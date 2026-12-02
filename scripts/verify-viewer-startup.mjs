@@ -328,7 +328,7 @@ console.log('Full Windows keyboard includes letters, numbers, punctuation, Caps 
 }
 
 {
- const updates=await start(true);updates.setServerBuild(23);updates.nodes.typing.value='unsent draft';await updates.intervals[1]();assert.equal(updates.navigations.length,0);updates.nodes.typing.value='';await updates.intervals[1]();assert.equal(updates.navigations.length,1);assert.match(updates.navigations[0],/_release=23/);await updates.intervals[1]();assert.equal(updates.navigations.length,1);console.log('Verified automatic release reload, cache bypass and unsent draft protection.');
+ const updates=await start(true);updates.setServerBuild(24);updates.nodes.typing.value='unsent draft';await updates.intervals[1]();assert.equal(updates.navigations.length,0);updates.nodes.typing.value='';await updates.intervals[1]();assert.equal(updates.navigations.length,1);assert.match(updates.navigations[0],/_release=24/);await updates.intervals[1]();assert.equal(updates.navigations.length,1);console.log('Verified automatic release reload, cache bypass and unsent draft protection.');
 }
 
 const pointer=(overrides={})=>({pointerId:77,pointerType:'touch',clientX:100,clientY:100,button:0,preventDefault(){},...overrides});
@@ -430,10 +430,16 @@ console.log('Verified congested touch boundaries, stale-input expiry, lost point
  screen.requestVideoFrameCallback=callback=>{callbacks.set(++callbackId,callback);return callbackId};screen.cancelVideoFrameCallback=id=>callbacks.delete(id);
  peer.ontrack({track:{kind:'video',stop(){}},receiver:{}});
  const present=count=>{const [id,callback]=callbacks.entries().next().value;callbacks.delete(id);callback(0,{presentedFrames:count})};
+ let overlayText='等待画面',overlayWrites=0;
+ Object.defineProperty(viewer.nodes.overlay,'textContent',{get:()=>overlayText,set:value=>{overlayWrites++;overlayText=value}});
+ for(let frame=0;frame<120;frame++)present(frame);
+ assert.equal(overlayText,'');assert.equal(overlayWrites,1,'Only the first presented frame needs to clear a visible overlay');
  const snapshot=second=>new Map([['video',{id:'video',type:'inbound-rtp',kind:'video',timestamp:second*1000,framesReceived:second*60,framesDecoded:second*60,bytesReceived:second*100000,jitterBufferEmittedCount:second*60,jitterBufferDelay:second*.3}]]);
  for(let second=1;second<=3;second++){viewer.advanceTime(1000);present(second*20);peer.stats=snapshot(second);await viewer.intervals[0]()}
  assert.match(screen.srcObject.getTracks()[0].kind,/video/);
  assert.match(viewer.nodes.stats.textContent,/解码 60 fps/);assert.match(viewer.nodes.stats.textContent,/显示 20 fps/,'Decode throughput must not be labeled as smooth presentation');
+ present(61);viewer.advanceTime(350);peer.stats=snapshot(3.35);await viewer.intervals[0]();
+ assert.match(viewer.nodes.diagnostics.textContent,/显示停留 350 ms/,'Sampling stats cannot move the last actual presentation forward');
  const firstRecovery=viewer.sent.filter(e=>e.type==='video-recover').length,plays=screen.playCalls;
  for(let second=4;second<=8;second++){viewer.advanceTime(1000);peer.stats=snapshot(second);await viewer.intervals[0]()}
  assert.equal(viewer.sent.filter(e=>e.type==='video-recover').length,firstRecovery,'A stalled compositor with healthy decoding must not request encoder keyframes');
@@ -503,6 +509,18 @@ console.log('Verified dead-decoder recovery despite incoming frames, unavailable
  ]);
  peer.stats=stats(1);await viewer.intervals[0]();viewer.advanceTime(1000);peer.stats=stats(2);await viewer.intervals[0]();
  assert.match(viewer.nodes.stats.textContent,/视频往返 12 ms/,'Video RTT must follow its own ICE transport, not the last reported control pair');
+ assert.match(viewer.nodes.stats.textContent,/心跳往返 — ms · 最近操作确认 — ms/);
+ const ping=viewer.sent.findLast(event=>event.type==='ping');
+ viewer.advanceTime(.25);viewer.channels[0].onmessage({data:JSON.stringify({type:'pong',time:ping.time,fps:0})});
+ viewer.nodes.typing.value='测试';viewer.dispatch('typing','input');
+ const input=viewer.sent.findLast(event=>event.type==='text');
+ viewer.channels[0].onmessage({data:JSON.stringify({type:'inputAck',id:input.id})});
+ const fast=stats(3);fast.get('video-pair').currentRoundTripTime=.0004;peer.stats=fast;await viewer.intervals[0]();
+ assert.match(viewer.nodes.stats.textContent,/心跳往返 0.3 ms · 最近操作确认 <0.1 ms · 视频往返 0.4 ms/);
+ assert.match(viewer.nodes.stats.textContent,/发送 0 fps/);
+ viewer.advanceTime(5100);peer.stats=stats(4);await viewer.intervals[0]();
+ assert.match(viewer.nodes.stats.textContent,/心跳往返 — ms/);
+ assert.match(viewer.nodes.diagnostics.textContent,/操作确认采样于 5 秒前/);
  const missing=stats(3);delete missing.get('video').transportId;peer.stats=missing;viewer.advanceTime(1000);await viewer.intervals[0]();
  assert.match(viewer.nodes.stats.textContent,/视频往返 — ms/,'Ambiguous multi-transport RTT must remain unknown');
  console.log('Verified video-specific transport RTT and safe unknown fallback.');
@@ -606,10 +624,10 @@ console.log('Verified same-endpoint UDP-first browser candidates, IPv6/plain/TLS
 }
 
 {
- const pages=await start(true,scripts,async(path)=>path.endsWith('/version.json')?{ok:true,json:async()=>({build:23})}:{ok:true,status:200,json:async()=>({type:'answer',sdp:'answer-sdp'})},undefined,19,undefined,false,undefined,'tycofficial.github.io');
+ const pages=await start(true,scripts,async(path)=>path.endsWith('/version.json')?{ok:true,json:async()=>({build:24})}:{ok:true,status:200,json:async()=>({type:'answer',sdp:'answer-sdp'})},undefined,19,undefined,false,undefined,'tycofficial.github.io');
  assert(pages.requests.some(request=>request.path.endsWith('/version.json')));
  assert.equal(pages.navigations.length,1,'GitHub Pages must see its own build even when the signaling Site reports an older version');
- assert.match(pages.navigations[0],/_release=23/);
+ assert.match(pages.navigations[0],/_release=24/);
  console.log('Verified GitHub Pages release checking independent of the signaling Site version.');
 }
 
