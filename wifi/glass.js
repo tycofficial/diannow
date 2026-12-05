@@ -116,11 +116,11 @@
   const searchLabel=make('label','glass-search'),search=make('input');search.type='search';search.placeholder='搜索电脑上的应用';search.setAttribute('aria-label','搜索电脑上的应用');search.autocomplete='off';
   searchLabel.append(icon('search'),search);const hint=make('p','glass-hint'),grid=make('div','glass-grid');
   hint.setAttribute('role','status');grid.setAttribute('aria-label','电脑应用');dialog.append(searchLabel,hint,grid);
-  let apps=[],loadedAt=0,loading=null,launching=false,iconsInFlight=0;
+  let apps=[],loadedAt=0,loading=null,launching=false,iconsInFlight=0,retryTimer,attempts=0;
   const icons=new Map(),queued=new Map();
   function showIcon(el,name,img){const node=make('img');node.alt='';node.src='data:image/png;base64,'+img;el.replaceChildren(node);}
   async function drain(){
-    if(!dialog.open)return;
+    if(!dialog.open||loading)return;
     while(iconsInFlight<2&&queued.size){const batch=[];
       for(const [key,el] of queued){queued.delete(key);if(el.isConnected)batch.push([key,el]);if(batch.length===4)break;}
       if(!batch.length)continue;
@@ -161,16 +161,32 @@
   }
   async function load(){
     if(loading)return loading;
-    loading=(async()=>{let total=0,rows=[];hint.textContent='正在读取电脑应用…';
-      do{const reply=await request('appsList',{offset:rows.length});
-        if(!Array.isArray(reply.items)||!Number.isInteger(reply.total)||reply.total>10000)throw Error('应用列表无效');
-        total=reply.total;const page=reply.items.filter(i=>typeof i.name==='string'&&/^[a-f0-9]{24}$/.test(i.key));
-        rows.push(...page);if(!page.length)break;
-      }while(rows.length<total&&dialog.open);
-      if(rows.length>=total){apps=rows;loadedAt=Date.now();}
-    })();try{await loading;loading=null;render();}catch(e){loading=null;hint.textContent=e.message;}
+    const fetchPage=async offset=>{
+      const reply=await request('appsList',{offset});
+      if(!Array.isArray(reply.items)||!Number.isInteger(reply.total)||reply.total<0||reply.total>10000)throw Error('应用列表无效');
+      return {items:reply.items.filter(i=>typeof i.name==='string'&&/^[a-f0-9]{24}$/.test(i.key)),total:reply.total};
+    };
+    loading=(async()=>{
+      hint.textContent='正在读取电脑应用…';
+      const first=await fetchPage(0);
+      apps=first.items;
+      if(!dialog.open)return;
+      render();
+      const size=first.items.length;
+      if(!size&&first.total)throw Error('电脑未返回应用');
+      for(let offset=size;offset<first.total&&dialog.open;offset+=2*size){
+        const offsets=[offset];if(offset+size<first.total)offsets.push(offset+size);
+        const pages=await Promise.all(offsets.map(fetchPage));
+        apps.push(...pages.flatMap(page=>page.items));if(dialog.open)render();
+      }
+      if(apps.length>=first.total)loadedAt=Date.now();
+    })();
+    try{await loading;loading=null;attempts=0;if(dialog.open){render();drain();}}
+    catch(e){loading=null;if(!dialog.open)return;hint.textContent=e.message;
+      if(++attempts<=2)retryTimer=setTimeout(()=>{if(dialog.open)load();},700*attempts);
+    }
   }
-  dialog.addEventListener('close',()=>{visible.disconnect();queued.clear();appsButton.focus({preventScroll:true});});
+  dialog.addEventListener('close',()=>{clearTimeout(retryTimer);attempts=0;visible.disconnect();queued.clear();appsButton.focus({preventScroll:true});});
   search.oninput=render;
   appsButton.onclick=()=>{dialog.showModal();search.value='';search.focus({preventScroll:true});
     if(apps.length)render();if(Date.now()-loadedAt>90000||!apps.length)load();};
