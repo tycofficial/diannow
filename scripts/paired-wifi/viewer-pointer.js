@@ -6,8 +6,10 @@ try{relativeMode=localStorage.getItem('diannow.desktop.relative')==='1';}catch{}
 function showPointerMode(){
  pointerModeButton.setAttribute('aria-pressed',String(relativeMode));
  pointerModeButton.textContent=relativeMode?'触控板模式':'直接指向';
- inputSurface.setAttribute('aria-label',relativeMode?'远程触控板，单指移动，轻点鼠标左键':'远程桌面，轻点点击，按住拖动');
+ const action=document.getElementById('touchMode').value;
+ inputSurface.setAttribute('aria-label',relativeMode?'远程触控板，单指移动，轻点鼠标左键':action==='scroll'?'远程桌面，单指上下滚动，轻点点击':action==='drag'?'远程桌面，按住并移动可拖动窗口或选中文字':'远程桌面，Windows 原生触摸');
 }
+document.getElementById('touchMode').addEventListener('change',showPointerMode);
 pointerModeButton.onclick=()=>{
  release();relativeMode=!relativeMode;showPointerMode();
  try{localStorage.setItem('diannow.desktop.relative',relativeMode?'1':'0');}catch{}
@@ -55,7 +57,7 @@ inputSurface.onpointermove=e=>{
 };
 inputSurface.onpointerup=e=>{
  if(e.pointerType==='touch'){
-  touchHandler().up(e);if(relativeMode)motionQueue.checkpointRelative();return;
+  touchHandler().up(e);if(relativeMode)motionQueue.checkpointRelative();scheduleMotion();return;
  }
  if(!pointers.has(e.pointerId))return;
  pendingMove=null;send({type:'button',button:pointers.get(e.pointerId),down:false,...point(e)});

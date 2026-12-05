@@ -17,7 +17,8 @@
   const info=make('span','window-state');info.id='windowState';$('status').after(info);
   let token='',selected=null,connection=null,renderChannel=null,size=null,serial=0,mutation=0,processing=Promise.resolve(),recovering=false,lastSceneAt=-Infinity;
   window.diannowWindowAlive=(ch,age)=>ch===connection&&!!token&&performance.now()-lastSceneAt<age;
-  let targetPoint=null,flashTimer=null,lastPointer=null;
+  let targetPoint=null,flashTimer=null,lastPointer=null,firstFrameTimer=0,selecting=false;
+  let pendingScroll=null,scrollBusy=false,scrollFrame=0,suppressTapUntil=0;
   function remember(key){try{if(key)sessionStorage.setItem('diannow.selected-window',key);else sessionStorage.removeItem('diannow.selected-window');}catch{}}
   const editor=ui.modal('编辑文本'),field=make('textarea'),commit=make('button','window-return','提交到 Windows');
   field.setAttribute('aria-label','窗口控件文本');field.maxLength=2048;editor.append(field,commit);
@@ -29,10 +30,17 @@
   }
   new ResizeObserver(fit).observe(viewport);
   function clear(){
+    pendingScroll=null;cancelAnimationFrame(scrollFrame);scrollFrame=0;targetPoint=null;
     size=null;nodes.clear();buttons.clear();widgets.replaceChildren();ctx.clearRect(0,0,canvas.width,canvas.height);serial=0;processing=Promise.resolve();
   }
   function mode(on){
     document.body.classList.toggle('window-view',on);viewport.hidden=!on;back.hidden=!on;zoom.hidden=!on;window.diannowSetWindowView(on);
+  }
+  function desktop(message=''){
+    ++mutation;clearTimeout(firstFrameTimer);selecting=false;selected=null;token='';connection=null;renderChannel=null;
+    $('desktopInput').inert=false;
+    remember(null);mode(false);clear();status(message);
+    ui.request('winEnd').catch(()=>{});$('desktopInput').focus({preventScroll:true});
   }
   async function act(data){
     const active=token;if(!active)return false;
@@ -79,18 +87,29 @@
   }
   async function apply(packet,ch){
     if(packet.window!==token||(ch!==connection&&ch!==renderChannel)||packet.seq<=serial)return;
+    const pieces=await Promise.all((packet.tiles||[]).map(async ([x,y,w,h,data])=>[x,y,w,h,data.startsWith('#')?data:await tileImage(data)]));
+    if(packet.window!==token||(ch!==connection&&ch!==renderChannel))return;
     if(packet.size){
-      size=packet.size;canvas.width=size[0];canvas.height=size[1];fit();
+      size=packet.size;
+      if(canvas.width!==size[0]||canvas.height!==size[1]){
+        const previous=document.createElement('canvas');previous.width=canvas.width;previous.height=canvas.height;
+        previous.getContext('2d').drawImage(canvas,0,0);
+        canvas.width=size[0];canvas.height=size[1];ctx.drawImage(previous,0,0,size[0],size[1]);
+      }
+      fit();
     }
     for(const key of packet.remove||[]){buttons.get(key)?.remove();buttons.delete(key);nodes.delete(key);}
     for(const [key,node] of Object.entries(packet.nodes||{}))place(key,node);
-    const pieces=await Promise.all((packet.tiles||[]).map(async ([x,y,w,h,data])=>[x,y,w,h,data.startsWith('#')?data:await tileImage(data)]));
-    if(packet.window!==token||(ch!==connection&&ch!==renderChannel))return;
     for(const [x,y,w,h,img] of pieces){
       if(typeof img==='string'){ctx.fillStyle=img;ctx.fillRect(x,y,w,h);}else ctx.drawImage(img,x,y,w,h);
     }
     serial=packet.seq;
     if(connection?.readyState==='open')connection.send(JSON.stringify({type:'winConsumed',window:token,seq:serial}));
+    if(selecting){
+      clearTimeout(firstFrameTimer);
+      if(packet.moreTiles){firstFrameTimer=setTimeout(()=>desktop('窗口画面超时，已返回桌面'),10000);return;}
+      selecting=false;$('desktopInput').inert=false;mode(true);fit();viewport.focus({preventScroll:true});
+    }
     if(!info.textContent||info.textContent==='正在读取窗口…')status(selected?.name||'应用窗口');
   }
   const watched=new WeakSet();
@@ -104,26 +123,25 @@
       let p;try{p=JSON.parse(event.data);}catch{return;}
       if(p.type!=='windowDelta'||p.window!==token||(ch!==connection&&ch!==renderChannel))return;
       lastSceneAt=performance.now();
-      if(p.ended){selected=null;token='';remember(null);clear();status('窗口已关闭，点「应用窗口」可重新选择');return;}
-      processing=processing.then(()=>apply(p,ch)).catch(()=>{if(p.window===token){token='';status('窗口内容已变化，正在重新同步');}});
+      if(p.ended){desktop('窗口已关闭，已返回桌面');return;}
+      processing=processing.then(()=>apply(p,ch)).catch(()=>{if(p.window===token)desktop('窗口画面未能显示，已返回桌面');});
     });
   }
   async function select(item){
     const id=++mutation,ch=window.diannowAppChannel?.();if(!ch){status('等待电脑连接');return;}
     observe(ch);connection=ch;renderChannel=window.diannowRenderChannel?.();if(renderChannel)observe(renderChannel);
-    token='';selected=item;clear();mode(true);status('正在读取窗口…');
+    clearTimeout(firstFrameTimer);token='';selected=item;clear();selecting=true;
+    document.body.classList.remove('window-view');viewport.hidden=true;back.hidden=false;zoom.hidden=true;$('desktopInput').inert=true;
+    status('正在读取窗口…');
     try{
       const reply=await ui.request('winSelect',{key:item.key,renderProtocol:2});
       if(id!==mutation||ch!==connection)return;
-      token=reply.window;lastSceneAt=performance.now();item.name=reply.name;remember(item.key);
+      token=reply.window;window.diannowSetWindowView(true);lastSceneAt=performance.now();item.name=reply.name;remember(item.key);
+      firstFrameTimer=setTimeout(()=>desktop('窗口首帧超时，已返回桌面'),10000);
       if(ch.readyState==='open')ch.send(JSON.stringify({type:'winConsumed',window:token,seq:0}));
-      viewport.focus({preventScroll:true});
-    }catch(e){if(id===mutation){selected=null;remember(null);status(e.message);}}
+    }catch(e){if(id===mutation)desktop(e.message+'，已返回桌面');}
   }
-  back.onclick=async()=>{
-    ++mutation;selected=null;token='';connection=null;remember(null);clear();ui.closePanel();
-    try{await ui.request('winEnd');}catch{}mode(false);status('');$('desktopInput').focus({preventScroll:true});
-  };
+  back.onclick=()=>{ui.closePanel();desktop();};
   button.onclick=async()=>{
     if(!ui.openDialog(dialog))return;
     list.replaceChildren();hint.textContent='正在读取打开的 Windows 窗口…';
@@ -145,16 +163,39 @@
     viewport.style.setProperty('--tap-y',(e.clientY-r.y)+'px');viewport.classList.add('pressed');
     clearTimeout(flashTimer);flashTimer=setTimeout(()=>viewport.classList.remove('pressed'),160);
   }
-  viewport.addEventListener('pointerdown',e=>{flash(e);lastPointer=point(e);if(!e.target.closest('button'))targetPoint={x:e.clientX,y:e.clientY};});
-  viewport.addEventListener('pointerup',e=>{
-    const start=targetPoint;targetPoint=null;if(!start||e.target.closest('button'))return;
-    const p=point(e);if(!p)return;
-    const amount=e.clientY-start.y;
-    if(Math.abs(amount)>15)act({kind:'scroll',...p,delta:Math.round(amount*2)});
-    else if(Math.abs(e.clientX-start.x)<12)act({kind:e.button===2?'right':'click',...p});
+  function scheduleScroll(p,delta){
+    if(!delta||!token)return;
+    pendingScroll={p,delta:Math.max(-960,Math.min(960,(pendingScroll?.delta||0)+delta)),window:token};
+    if(!scrollBusy&&!scrollFrame)scrollFrame=requestAnimationFrame(flushScroll);
+  }
+  async function flushScroll(){
+    scrollFrame=0;const next=pendingScroll;pendingScroll=null;
+    if(!next||next.window!==token)return;
+    scrollBusy=true;try{await act({kind:'scroll',...next.p,delta:Math.round(next.delta)});}
+    finally{scrollBusy=false;if(pendingScroll&&!scrollFrame)scrollFrame=requestAnimationFrame(flushScroll);}
+  }
+  viewport.addEventListener('pointerdown',e=>{
+    const p=point(e);if(!p||!e.isPrimary)return;
+    lastPointer=p;suppressTapUntil=0;targetPoint={id:e.pointerId,x:e.clientX,y:e.clientY,lastY:e.clientY,p,moved:false};
   });
+  function travel(e){
+    const start=targetPoint;if(!start||start.id!==e.pointerId)return;
+    if(!start.moved&&Math.hypot(e.clientX-start.x,e.clientY-start.y)<=6)return;
+    start.moved=true;const delta=(e.clientY-start.lastY)*3;start.lastY=e.clientY;
+    if(e.pointerType==='touch'||e.pointerType==='pen'){e.preventDefault();scheduleScroll(start.p,delta);}
+  }
+  viewport.addEventListener('pointermove',travel);
+  viewport.addEventListener('pointerup',e=>{
+    const start=targetPoint;if(!start||start.id!==e.pointerId)return;
+    travel(e);targetPoint=null;
+    if(start.moved){suppressTapUntil=performance.now()+650;return;}
+    flash(e);if(!e.target.closest('button'))act({kind:e.button===2?'right':'click',...start.p});
+  });
+  viewport.addEventListener('click',e=>{
+    if(e.detail&&performance.now()<suppressTapUntil){e.preventDefault();e.stopImmediatePropagation();}
+  },true);
   viewport.onpointercancel=()=>targetPoint=null;viewport.oncontextmenu=e=>e.preventDefault();
-  viewport.addEventListener('wheel',e=>{const p=point(e);if(!p)return;e.preventDefault();act({kind:'scroll',...p,delta:-e.deltaY});},{passive:false});
+  viewport.addEventListener('wheel',e=>{const p=point(e);if(!p)return;e.preventDefault();scheduleScroll(p,-e.deltaY*(e.deltaMode===1?16:e.deltaMode===2?viewport.clientHeight:1));},{passive:false});
   window.diannowWindowInput=(event,ack)=>{
     if(!token)return false;
     let operation;const p=lastPointer||{x:.5,y:.5};
@@ -175,7 +216,7 @@
   viewport.addEventListener('keyup',e=>{if(!e.ctrlKey&&!e.altKey&&!e.metaKey&&e.key.length===1)e.stopPropagation();});
   document.addEventListener('visibilitychange',()=>{
     if(document.hidden&&selected&&connection){
-      ++mutation;connection=null;token='';status('窗口已暂停');
+      ++mutation;clearTimeout(firstFrameTimer);selecting=false;connection=null;token='';status('窗口已暂停');
       ui.request('winEnd',{resume:false}).catch(()=>{});
     }
   });
@@ -184,7 +225,7 @@
   }
   // A replacement reliable channel starts a fresh snapshot for this window.
   setInterval(async()=>{
-    if(!selected||recovering||document.hidden||!document.body.classList.contains('window-view'))return;
+    if(!selected||selecting||recovering||document.hidden)return;
     const ch=window.diannowAppChannel?.();if(!ch||ch===connection&&token||!window.diannowInputHealth.ready(ch))return;
     if(ch===connection&&info.textContent==='正在读取窗口…')return;
     recovering=true;try{await select(selected);}finally{recovering=false;}

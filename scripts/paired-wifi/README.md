@@ -14,6 +14,6 @@ python scripts/paired-wifi/host.py --state "<私有目录>" --approve-browser "<
 python scripts/paired-wifi/host.py --state "<私有目录>"
 ```
 
-PeerServer 通过 TLS WebSocket 交换加密的连接信息。WebRTC 优先直连，必要时尝试 TURN。桌面模式活动期间，备用 WebRTC 会话暂停画面和声音，用来缩短断线后的恢复时间。触控板只使用一条数据通道，打开时不启动屏幕捕获或音视频设备。移动数据使用累计位移，排队时只保留最新位置。页面分别测量心跳往返和 Windows 输入线程处理后的确认耗时。
+PeerServer 通过 TLS WebSocket 交换加密的连接信息。WebRTC 会在当前网络探测直连，默认在线路不可用时尝试 TURN。在桌面设置或触控板底部选择“仅直连”后，两端只协商直接候选地址。部分运营商网络会阻止直连。桌面在已确认的直接线路上只保留当前会话；中继备用连接暂停画面和声音。触控板只使用一条数据通道，打开时不启动屏幕捕获或音视频设备。移动数据使用累计位移，排队时只保留最新位置。页面分别测量心跳往返和 Windows 输入线程处理后的确认耗时。
 
 运行 `python scripts/paired-wifi/build.py` 生成桌面和触控板共用的入口，再运行 `npm run build` 和 `npm run validate` 检查发布。仓库只有旧版根页面时，可用 `git fetch origin c56d60e9241a99b474a79d0fd06a5a2d4671acb5` 获取生成器使用的模板。

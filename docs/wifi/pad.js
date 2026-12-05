@@ -2,21 +2,21 @@
   'use strict';
   if(!window.diannowMode?.isPad)return;
   const el=id=>document.getElementById(id),surface=el('surface');
-  const STUN=[{urls:'stun:stun.cloudflare.com:3478'}];
+  const STUN=window.diannowRoute.stun;
   let peer,channel,credential,generation=0,retry,watch,probe,lastReply=0,lastApplied=0,opened=0,usedRelay=false,stopped=false;
   let x=0,y=0,sentX=0,sentY=0,wheel=0,sentWheel=0,sequence=0,lastSample=-Infinity;
   let heart=null,applied=null,route='测量中',pings=new Map(),acks=new Map();
-  let negotiated=false,legacyOnly=false,actionId=0,manualProbe=null,iceGrace;
+  let negotiated=false,legacyOnly=false,actionId=0,manualProbe=null,iceGrace,attemptTimer,attemptedMedia=false;
   let outageAt=0,readyMs=null,lastTiming=-Infinity;
   const actions=[];
   function render(){el('stats').textContent=route+' · 心跳 '+(heart===null?'—':heart.toFixed(1))+' ms · 操作确认 '+(applied===null?'—':applied.toFixed(1))+' ms';}
   function remember(relay){usedRelay=relay;try{if(relay)localStorage.setItem('diannow.pad.relay',String(Date.now()+600000));else localStorage.removeItem('diannow.pad.relay');}catch{}}
   function cleanup(){
-    clearTimeout(retry);clearInterval(watch);clearTimeout(probe);clearTimeout(iceGrace);
+    clearTimeout(retry);clearInterval(watch);clearTimeout(probe);clearTimeout(iceGrace);clearTimeout(attemptTimer);
     clearTimeout(manualProbe?.timer);manualProbe=null;releaseInput();
     if(peer){const old=peer;peer=channel=null;old.close();}
     actions.length=0;pings.clear();acks.clear();x=y=sentX=sentY=wheel=sentWheel=sequence=0;opened=lastApplied=lastReply=0;heart=applied=null;
-    lastSample=lastTiming=-Infinity;readyMs=null;actionId=0;negotiated=false;gestures.cancel();el('drag').setAttribute('aria-pressed','false');
+    route='测量中';lastSample=lastTiming=-Infinity;readyMs=null;actionId=0;negotiated=false;gestures.cancel();el('drag').setAttribute('aria-pressed','false');
   }
   function transmit(packet,seq,map){
     if(map){map.set(seq,performance.now());if(map.size>40)map.delete(map.keys().next().value);}
@@ -133,13 +133,19 @@
       credential=credential||await window.diannowAccess.get();
       if(!current())return;
       if(!credential){el('status').textContent='等待此浏览器获得设备授权';return;}
+      const strict=window.diannowRoute.directOnly;if(strict)needsRelay=false;
+      const budget=attemptedMedia?7500:9000;attemptedMedia=true;
+      attemptTimer=setTimeout(()=>{
+        if(!current()||opened||document.hidden||navigator.onLine===false)return;
+        window.diannowWifi.resetTransport(credential);start(!needsRelay);
+      },budget);
       const relayServers=window.diannowWifi.padServers(credential);
       relayServers.catch(()=>{});
       let servers=STUN;
       if(needsRelay)servers=await relayServers;
       else{
         const recent=await Promise.race([relayServers.catch(()=>null),new Promise(resolve=>setTimeout(()=>resolve(null),120))]);
-        if(recent?.length)servers=recent;
+        if(!strict&&recent?.length)servers=recent;
       }
       if(!current())return;
       const pc=new RTCPeerConnection({iceServers:servers,iceTransportPolicy:'all',bundlePolicy:'max-bundle'});peer=pc;
@@ -174,20 +180,34 @@
           try{ch.send(packet);}catch{}
         }
         render();};
-      ch.onopen=async()=>{
-        if(!current())return;clearTimeout(probe);opened=performance.now();el('status').textContent='正在等待电脑确认触控板操作';checkWindowsInput();frame(3);render();
+      let checkingRoute=false;
+      async function updateRoute(){
+        if(checkingRoute)return;checkingRoute=true;
+        try{
+          const stats=await pc.getStats();if(!current())return;
+          let pair;
+          for(const s of stats.values())if(s.type==='transport'&&s.selectedCandidatePairId){pair=stats.get(s.selectedCandidatePairId);if(pair)break;}
+          if(!pair){const nominated=[...stats.values()].filter(s=>s.type==='candidate-pair'&&s.nominated&&s.state==='succeeded');if(nominated.length===1)pair=nominated[0];}
+          const a=pair&&stats.get(pair.localCandidateId),b=pair&&stats.get(pair.remoteCandidateId);
+          if(a?.candidateType&&b?.candidateType){
+            const relay=[a,b].find(c=>c.candidateType==='relay'),protocol=(relay?.relayProtocol||a.protocol||b.protocol||'').toUpperCase();
+            remember(Boolean(relay));route=(relay?'中继':'直连')+(protocol?' · '+protocol:'');
+          }
+          else route='测量中';
+          render();
+        }catch{}finally{checkingRoute=false;}
+      }
+      ch.onopen=()=>{
+        if(!current())return;clearTimeout(probe);clearTimeout(attemptTimer);opened=performance.now();el('status').textContent='正在等待电脑确认触控板操作';checkWindowsInput();frame(3);render();
+        let routeTick=0;updateRoute();
         watch=setInterval(()=>{
           if(!current()||document.hidden)return;
+          if(++routeTick%4===0)updateRoute();
           const now=performance.now();
           if(now-(lastReply||opened)>4800||now-(lastApplied||opened)>5200){if(!manualProbe)verifyCurrent();return;}
           if(now-lastApplied>1800)checkWindowsInput();
           frame(3);
         },1000);
-        const stats=await pc.getStats();if(!current())return;
-        for(const s of stats.values())if(s.type==='transport'&&s.selectedCandidatePairId){
-          const pair=stats.get(s.selectedCandidatePairId),a=stats.get(pair.localCandidateId),b=stats.get(pair.remoteCandidateId);
-          const relay=[a?.candidateType,b?.candidateType].includes('relay');remember(relay);route=relay?'公网中继':'直连';render();
-        }
       };
       ch.onclose=()=>{if(current()&&peer===pc)reconnect(true);};
       pc.oniceconnectionstatechange=()=>{
@@ -202,10 +222,10 @@
         }
       };
       await pc.setLocalDescription(await pc.createOffer());await gather(pc,needsRelay);if(!current())return;
-      if(!/^a=candidate:/m.test(pc.localDescription.sdp)&&!needsRelay){return start(true);}
+      if(!/^a=candidate:/m.test(pc.localDescription.sdp)&&!needsRelay){if(strict)throw Error('当前网络尚未找到直连路径');return start(true);}
       const offer=pc.localDescription;
       const offerHasRelay=/^a=candidate:[^\r\n]+ typ relay\b/im.test(offer.sdp);
-      const desc=await window.diannowWifi.padAnswer(credential,{type:'offer',mode:'pad',clientKind:window.diannowMode.clientKind,padProtocol:negotiated?2:1,sdp:offer.sdp,preferences:{wifiRelay:needsRelay||offerHasRelay}});
+      const desc=await window.diannowWifi.padAnswer(credential,{type:'offer',mode:'pad',clientKind:window.diannowMode.clientKind,padProtocol:negotiated?2:1,sdp:offer.sdp,preferences:{directOnly:strict,wifiRelay:!strict&&(needsRelay||offerHasRelay)}});
       if(!current())return;
       window.diannowWifi.padVersion(credential,desc.padProtocol||1);
       if(negotiated&&desc.padProtocol!==2){legacyOnly=true;return start(needsRelay);}
@@ -233,5 +253,6 @@
   }
   el('retry').onclick=verifyCurrent;
   el('desktop').onclick=()=>window.diannowMode.select('desktop');
+  window.addEventListener('diannow-network-change',()=>{usedRelay=false;if(channel?.readyState!=='open')reconnect(true);else verifyCurrent();});
   start(usedRelay);
 })();

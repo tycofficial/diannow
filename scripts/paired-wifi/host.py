@@ -97,6 +97,8 @@ def init_pair(state):
 class Service:
     def __init__(self, state):
         self.state = state
+        self.rolling = False
+        self.drained = False
         master = read_key(state)
         self.host = 'dn24-' + derive(master, 'host')[:16].hex()
         self.token = enc(derive(master, 'registration'))
@@ -122,12 +124,26 @@ class Service:
         self.apps = DesktopApps()
         self.pad_prep_job = None
         self.desktop_last_used = 0
-        self.last_used = 0
-        self.stats = {'registered': False, 'offers': 0, 'answers': 0, 'nativeErrors': 0, 'pid': os.getpid(), 'passwordLogin':bool(self.browsers.password.config)}
+        self.last_used = time.monotonic()
+        self.stats = {'registered': False, 'offers': 0, 'answers': 0, 'nativeErrors': 0, 'pid': os.getpid(), 'passwordLogin':bool(self.browsers.password.config), 'mediaBuild':39,'sharedMicrophone':1}
 
     def status(self, **values):
         self.stats.update(values)
-        write_json(self.state / 'status.json', {**self.stats, 'updated': int(time.time())})
+        write_json(self.state / ('rolling-status.json' if self.rolling else 'status.json'), {**self.stats, 'updated': int(time.time())})
+
+    def rolling_can_retire(self):
+        if not self.rolling or time.monotonic()-self.last_used<120 or self.tasks:
+            return False
+        if getattr(self.pad,'sessions',None) or any(not peer.closed for peer in getattr(self.agent,'sessions',())):
+            return False
+        from shared_microphone import primary_process_alive
+        try:
+            primary=json.loads((self.state/'status.json').read_text(encoding='utf8'))
+            return (primary.get('registered') is True and primary.get('mediaBuild',0)>=39
+                    and 0<=time.time()-primary.get('updated',0)<25
+                    and primary_process_alive(self.state,primary.get('pid')))
+        except (ValueError,OSError,TypeError,AttributeError):
+            return False
 
     def input_timing(self, mode, client, connect_ms, heartbeat_ms, applied_ms, rendered=None):
         # Keep one recent measurement per device class locally. Input contents never enter this record.
@@ -176,7 +192,7 @@ class Service:
         if handle and handle.startswith('r-'):
             allowed=('request-access',)
         else:
-            allowed=('enroll',) if handle and handle.startswith('i-') else ('offer','ice-config','pad-config')
+            allowed=('enroll',) if handle and handle.startswith('i-') else ('offer','ice-config','pad-config','runtime-query')
         if not isinstance(desc, dict) or desc.get('type') not in allowed:
             return None
         if desc['type']=='offer' and (not isinstance(desc.get('sdp'),str) or not desc['sdp'].startswith('v=0') or len(desc['sdp']) > MAX_SDP):
@@ -277,7 +293,7 @@ class Service:
             from pad_host import PadHost
             native=await self.warming
             config={'iceServers':[STUN]}
-            if desc.get('preferences',{}).get('wifiRelay'):
+            if desc.get('preferences',{}).get('wifiRelay') and not desc.get('preferences',{}).get('directOnly'):
                 config=await self.relay_configuration()
                 if self.selected_ice.done():config=self.selected_ice.result()
             if self.pad is None:self.pad=PadHost(self.input_timing,self.apps)
@@ -291,6 +307,8 @@ class Service:
             if self.native is None:self.native=await self.warming
             if self.agent is None:
                 self.agent=self.native.DesktopAgent()
+                from shared_microphone import SharedMicrophone
+                self.agent.audio_router.shared_microphone=SharedMicrophone(self.state,self.rolling)
                 self.agent.wifi_peer_factory=self.take_peer
                 self.agent.wifi_input_timing=self.input_timing
                 self.agent.wifi_reload_capture=self.reload_capture
@@ -299,12 +317,13 @@ class Service:
                 self.agent.wifi_audio_setup=lambda session,pc,offer,cnames: configure(session,pc,offer,cnames,self.native)
                 self.clock=self.native.WindowsTimerResolution()
                 self.clock.__enter__()
-            use_relay=bool(desc.get('preferences',{}).get('wifiRelay'))
+            strict=desc.get('preferences',{}).get('directOnly') is True
+            use_relay=bool(desc.get('preferences',{}).get('wifiRelay')) and not strict
             config={'iceServers':[STUN]}
             if use_relay:
                 await self.relay_configuration()
                 config=self.selected_ice.result() if self.selected_ice.done() else self.ice
-            elif self.selected_ice is not None and self.selected_ice.done() and time.monotonic()<self.ice_until:
+            elif not strict and self.selected_ice is not None and self.selected_ice.done() and time.monotonic()<self.ice_until:
                 config=self.selected_ice.result()
             self.agent.selected_turn_transport=config.get('selectedTurnTransport','unchanged')
             self.agent.ice_config=config
@@ -323,16 +342,22 @@ class Service:
                 outcome['value']=self.browsers.request(handle,public,desc.get('device'),desc.get('proof'))
                 if not enrollment_only and outcome['value'].get('approved'):
                     self.desktop_last_used=time.monotonic();self.prime_soon()
+            elif desc['type']=='runtime-query':
+                self.last_used=time.monotonic()
+                outcome['value']={'type':'runtime','build':39}
             elif desc['type']=='enroll':
                 outcome['value']=self.grants.enroll(handle,desc.get('device'))
             elif desc['type'] in ('ice-config','pad-config'):
                 self.last_used=time.monotonic()
-                if desc['type']=='ice-config':
+                if desc.get('directOnly') is True:
+                    config={'iceServers':[STUN],'relayAvailable':False}
+                else:
+                    config=await self.relay_configuration()
+                if desc['type']=='ice-config' and not desc.get('directOnly'):
                     self.desktop_last_used=self.last_used
                     self.prime_soon()
-                config=await self.relay_configuration()
                 outcome['value']={'type':'ice-config',**config,'padProtocol':2}
-                if desc['type']=='pad-config':self.prepare_pad()
+                if desc['type']=='pad-config' and not desc.get('directOnly'):self.prepare_pad()
             else:
                 self.status(offers=self.stats['offers']+1)
                 outcome['value']=await self.create_answer(req,desc)
@@ -354,9 +379,15 @@ class Service:
                 await ws.send_json(frame)
 
     async def maintain(self, ws):
+        last_announcement=time.monotonic()
         while not ws.closed:
             await asyncio.sleep(5)
+            if self.rolling_can_retire():
+                self.drained=True;await ws.close();return
             await ws.send_json({'type':'HEARTBEAT'})
+            if not self.rolling and time.monotonic()-last_announcement>=10:
+                last_announcement=time.monotonic()
+                with contextlib.suppress(OSError):self.status()
             sessions=self.agent.sessions if self.agent is not None else []
             if time.monotonic()-self.desktop_last_used < 90 or any(not s.closed and s.pc and s.pc.connectionState=='connected' for s in sessions):
                 self.prime_soon()
@@ -381,7 +412,7 @@ class Service:
         async with aiohttp.ClientSession(trust_env=False) as client:
             while True:
                 try:
-                    params = {'key':'peerjs','id':self.host,'token':self.token,'version':'1.5.5'}
+                    params = {'key':'peerjs','id':self.host+('-media39' if self.rolling else ''),'token':self.token,'version':'1.5.5'}
                     async with client.ws_connect(BROKER, params=params, heartbeat=25, max_msg_size=180000) as ws:
                         first = await asyncio.wait_for(ws.receive_json(), 10)
                         if first.get('type') != 'OPEN':
@@ -391,7 +422,7 @@ class Service:
                         ping = asyncio.create_task(self.maintain(ws))
                         try:
                             async for frame in ws:
-                                if frame.type != aiohttp.WSMsgType.TEXT or len(self.tasks)>=3:
+                                if frame.type != aiohttp.WSMsgType.TEXT:
                                     continue
                                 try:
                                     wire = json.loads(frame.data)
@@ -399,6 +430,12 @@ class Service:
                                 except Exception:
                                     continue
                                 if obj:
+                                    # Discovery never allocates media or consumes a negotiation slot.
+                                    if obj[2]['type']=='runtime-query':
+                                        await self.respond(ws,*obj)
+                                        continue
+                                    if len(self.tasks)>=3:
+                                        continue
                                     task = asyncio.create_task(self.respond(ws, *obj))
                                     self.tasks.add(task)
                                     task.add_done_callback(self.tasks.discard)
@@ -408,6 +445,7 @@ class Service:
                 except (aiohttp.ClientError, OSError, ValueError, asyncio.TimeoutError, TypeError) as error:
                     self.status(lastTransportError=type(error).__name__)
                 self.status(registered=False)
+                if self.drained:return
                 await asyncio.sleep(delay+random.random())
                 delay = min(30, delay*2)
 
@@ -421,6 +459,7 @@ if __name__ == '__main__':
     args.add_argument('--list-requests',action='store_true')
     args.add_argument('--approve-browser',metavar='REQUEST_ID')
     args.add_argument('--password-upgrade',type=int,metavar='PREVIOUS_PID',help='Serve password enrollment while a previous running host drains')
+    args.add_argument('--rolling',action='store_true',help='Accept new sessions while the previous host drains')
     opt = args.parse_args()
     if opt.password_upgrade:
         from password_upgrade import serve
@@ -442,10 +481,14 @@ if __name__ == '__main__':
             sys.stdout = open(os.devnull,'w')
         if sys.stderr is None:
             sys.stderr = open(os.devnull,'w')
-        with (opt.state/'running.lock').open('a+b') as lock:
+        with (opt.state/('rolling.lock' if opt.rolling else 'running.lock')).open('a+b') as lock:
             lock.seek(0)
             try:
                 msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
             except OSError:
                 raise SystemExit(0)
-            asyncio.run(Service(opt.state).run())
+            service=Service(opt.state);service.rolling=opt.rolling
+            from realtime_clock import run_realtime
+            from shared_microphone import primary_capability
+            with primary_capability(opt.state,opt.rolling):
+                run_realtime(service.run())

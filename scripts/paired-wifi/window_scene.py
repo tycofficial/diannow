@@ -11,7 +11,7 @@ import zlib
 
 import cv2
 import numpy as np
-from window_controls import ControlTree, bounds, identity, pixel_action, set_focus_window, window_key, windows
+from window_controls import ControlTree, bounds, identity, pixel_action, restore_if_minimized, window_key, windows
 
 def flat_label(region,name):
     """Describe ordinary monochrome text if its original backdrop is flat."""
@@ -41,7 +41,7 @@ class WindowSource:
         self.first=threading.Event();self.nodes={};self.sent_nodes={};self.hashes={};self.size=None
         self.scanned=0;self.serial=0;self.processed=-1;self.pending=[];self.box=None;self.model={}
         self.tree=ControlTree()
-        self.capture=WindowsCapture(window_hwnd=hwnd,cursor_capture=False,minimum_update_interval=100)
+        self.capture=WindowsCapture(window_hwnd=hwnd,cursor_capture=False,minimum_update_interval=32)
         @self.capture.event
         def on_frame_arrived(frame,control):
             if self.closed:return
@@ -100,7 +100,7 @@ class WindowSource:
                 for x in range(0,size[0],96):
                     tile=np.ascontiguousarray(frame[y:y+96,x:x+96,:3]);hashvalue=zlib.crc32(memoryview(tile))
                     if self.hashes.get((x,y))!=hashvalue:tiles.append((x,y,hashvalue,tile))
-            self.pending=tiles
+            self.pending=sorted(tiles,key=lambda t:(t[0],t[1]) in self.hashes)
         changes={};remaining=7000
         for k,v in self.model.items():
             if self.sent_nodes.get(k)==v:continue
@@ -130,6 +130,7 @@ class WindowSource:
 
     def act(self,event):
         if self.closed or identity(self.hwnd)!=self.ident or not self.box:raise ValueError('窗口已经变化')
+        self.box=bounds(self.hwnd,*self.box[2:])
         kind=event.get('kind');key=event.get('node')
         if kind in ('insert','key'):
             window_key(self.hwnd,event);self.scanned=0;return
@@ -175,15 +176,20 @@ class WindowSession:
                     await asyncio.sleep(.05)
             target=self.render_target or self.channel
             while epoch==self.epoch and self.source and self.channel.readyState=='open':
+                diff=None
                 if self.seq-self.consumed<2 and self.channel.bufferedAmount<4096 and target.bufferedAmount<8192:
                     diff=await self.run(self.source.changes)
                     if epoch!=self.epoch:return
                     if diff:
-                        self.seq+=1;self.send({'type':'windowDelta','window':self.token,'seq':self.seq,**diff})
-                await asyncio.sleep(.11)
+                        source=self.source
+                        initial_tiles=source.size and ((source.size[0]+95)//96)*((source.size[1]+95)//96)
+                        self.seq+=1;self.send({'type':'windowDelta','window':self.token,'seq':self.seq,'moreTiles':len(source.hashes)<initial_tiles,**diff})
+                await asyncio.sleep(.025 if diff or self.seq>self.consumed else .075)
         except asyncio.CancelledError:raise
         except Exception:
-            if epoch==self.epoch:self.send({'type':'windowDelta','window':self.token,'ended':True});self.detach()
+            if epoch==self.epoch:
+                try:self.channel.send(json.dumps({'type':'windowDelta','window':self.token,'ended':True}))
+                finally:self.detach();self.desktop.set_video_enabled(True)
 
     def dispatch(self,event,channel):
         verb=event.get('type')
@@ -216,7 +222,7 @@ class WindowSession:
                     def select():
                         found=windows().get(event.get('key'))
                         if not found:raise ValueError('应用窗口已经关闭')
-                        hwnd,ident,name=found;set_focus_window(hwnd)
+                        hwnd,ident,name=found;restore_if_minimized(hwnd)
                         src=WindowSource(hwnd,ident)
                         if not src.first.wait(3) or src.closed:src.close();raise ValueError('Windows 未提供此窗口的画面')
                         if epoch!=self.epoch:src.close();raise ValueError('已取消切换窗口')

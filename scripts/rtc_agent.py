@@ -5,7 +5,7 @@ import asyncio, concurrent.futures, fractions, json, time, sys, ctypes, getpass,
 import threading,socket
 from collections import deque,OrderedDict
 from pathlib import Path
-import av, dxcam, aiohttp
+import av, aiohttp
 try:
     import cv2
     cv2.setNumThreads(2)
@@ -18,7 +18,7 @@ from remote_input import RemoteInput
 from desktop_audio import DesktopAudioTrack, MicrophoneSink, TimelineOpusEncoder
 from audio_receiver import install_audio_receive_buffers
 from audio_routing import AudioRouter
-from display_target import capture_target,displays,set_preference,activate_virtual,STATE as DISPLAY_STATE
+from display_target import capture_target,open_capture,displays,set_preference,activate_virtual,STATE as DISPLAY_STATE
 from display_switch import DisplaySwitchCoordinator
 from low_latency_rtp import configure_video_playout_delay
 from rtp_scheduling import install_cooperative_rtp_send
@@ -32,6 +32,7 @@ from capture_recovery import RecoveringCamera
 from control_transport import isolate_control
 from encoded_pipeline import install_encoded_pipeline
 from media_encoder import install_media_encoder
+from shared_video import SharedVideoProfiles,install_shared_catchup
 from video_retransmission import install_video_retransmission
 from bitrate_stability import BitrateStability
 from stream_profile import stream_dimensions, stream_bitrate
@@ -99,11 +100,17 @@ def independent_media_sender(sender,identity):
         await original_send(parameters)
     sender.send=send
 
-def independent_media_description(description,cnames):
+def independent_media_description(description,cnames,wifi_microphone=False):
     parsed=sdp.SessionDescription.parse(description.sdp)
     for media in parsed.media:
         if media.kind in cnames:
             for source in media.ssrc:source.cname=cnames[media.kind]
+        if wifi_microphone and media.kind=='audio':
+            for codec in media.rtp.codecs:
+                if codec.mimeType.lower()=='audio/opus':
+                    # Receiver preferences. Original-sound mode may carry stereo
+                    # and quiet ambient audio; speech capture stays mono.
+                    codec.parameters.update(stereo=1,maxaveragebitrate=128000,usedtx=0)
     return RTCSessionDescription(sdp=str(parsed),type=description.type)
 
 class DeliveryPolicy:
@@ -147,6 +154,37 @@ class DeliveryPolicy:
             self.fps=min(self.max_fps,self.fps+5);self.updated=now;self.reason='recovering-receiver-probe'
 
 class FastH264Encoder(H264Encoder):
+    def shared_delivery(self,entry):
+        self.shared_serial,payloads,capture=entry
+        if payloads:
+            self.wait_shared_idr=False
+            self.shared_pts=max(self.shared_pts+1,round((capture-self.shared_origin)*90000))
+        return payloads,self.shared_pts
+    def encode(self,frame,force_keyframe=False):
+        meta=frame.opaque if isinstance(frame.opaque,dict) else {}
+        pool=meta.get('sharedVideo') if meta.get('fixedProfile') else None
+        profile=(frame.width,frame.height,meta.get('fps'),bool(meta.get('wifiRelayVideo')),frame.format.name)
+        if pool is not None:
+            if getattr(self,'shared_key',None)!=profile or getattr(self,'shared_pool',None) is not pool:
+                self.shared_stream=pool.join(profile,FastH264Encoder)
+                self.shared_pool,self.shared_key,self.shared_serial=pool,profile,0
+                self.codec=None
+                self.wait_shared_idr=True
+                self.shared_origin=meta['capturedAt']-float(frame.pts*frame.time_base)
+                self.shared_pts=round(frame.pts*frame.time_base*90000)-1
+            self.wait_shared_idr|=force_keyframe
+            entry=self.shared_stream.read(self.shared_serial,frame,meta['capturedAt'],self.wait_shared_idr,H264Encoder.encode)
+            self.fixed_profile=True
+            self.profile_bitrate=self.shared_stream.encoder.profile_bitrate
+            self.applied_profile=(frame.width,frame.height,meta['fps'],True)
+            self.delivery=meta.get('delivery')
+            self.codec_generations=self.shared_stream.encoder.codec_generations
+            return self.shared_delivery(entry)
+        if getattr(self,'shared_stream',None) is not None:
+            self.shared_stream=self.shared_key=self.shared_pool=None
+            self.last_keyframe_seconds=None
+            force_keyframe=True
+        return super().encode(frame,force_keyframe)
     @property
     def target_bitrate(self):
         if getattr(self,'fixed_profile',False):return self.profile_bitrate
@@ -203,7 +241,8 @@ class FastH264Encoder(H264Encoder):
             for unit in units:
                 if unit[0]&31 in [7,8]:parameters[unit[0]&31]=unit
             self.parameter_sets=parameters
-            if any(unit[0]&31==5 for unit in units):
+            self.last_encoded_idr=any(unit[0]&31==5 for unit in units)
+            if self.last_encoded_idr:
                 present={unit[0]&31 for unit in units}
                 units=[parameters[kind] for kind in [7,8] if kind not in present and kind in parameters]+units
             yield from units
@@ -231,6 +270,7 @@ class SharedFrameSource:
     def __init__(self,camera,refresh=60,clock=time.perf_counter,hardware=False):
         self.camera=camera;self.refresh=max(1,refresh);self.clock=clock;self.lock=threading.Lock();self.closed=False
         self.raw=None;self.tick=None;self.captured_at=None;self.converted=OrderedDict();self.reformatter=av.video.reformatter.VideoReformatter()
+        self.video_profiles=SharedVideoProfiles()
         self.grabs=0;self.conversions=0;self.hardware=hardware;self.conversion_locks={};self.local=threading.local()
         self.condition=threading.Condition();self.reader=None;self.generation=0;self.reader_error=None
     def _capture(self):
@@ -265,8 +305,8 @@ class SharedFrameSource:
             conversion_lock=self.conversion_locks.setdefault(key,threading.Lock())
         # Different resolutions may convert in parallel; viewers at one
         # resolution share one immutable result for the current capture tick.
+        raw,captured_at,tick=self.snapshot(after)
         with conversion_lock:
-            raw,captured_at,tick=self.snapshot(after)
             with self.lock:
                 if self.closed:raise RuntimeError('Desktop frame source is closed.')
                 if not self.camera.is_capturing:raise RuntimeError('Desktop capture stopped.')
@@ -323,6 +363,8 @@ class DesktopTrack(VideoStreamTrack):
         # Never share AVFrame metadata/pict_type across encoder threads.
         frame=av.VideoFrame.from_numpy_buffer(pixels,format='bgra' if pixels.ndim==3 else 'yuv420p')
         frame.opaque={'fps':self.fps,'fixedProfile':self.fixed_profile,'delivery':self.delivery,'sessionId':self.session_id,'preparedAt':now,'capturedAt':captured_at,'wifiRelayVideo':getattr(self,'wifi_relay_video',False)}
+        if self.fixed_profile and getattr(self,'share_video',False):
+            frame.opaque={**frame.opaque,'sharedVideo':self.frame_source.video_profiles}
         frame.pts=round((now-self.first)*90000);frame.time_base=fractions.Fraction(1,90000)
         self.read_frames=getattr(self,'read_frames',0)+1
         self.read_total=getattr(self,'read_total',0)+read_time;self.convert_total=getattr(self,'convert_total',0)+convert_time
@@ -452,13 +494,15 @@ class DesktopSession:
                    'adaptive':bool(self.owner.display.get('virtual') and not self.owner.display.get('mirrored'))},
                'source':{'width':self.source_width,'height':self.source_height,'refresh':self.refresh},
                'stream':{'width':track.width,'height':track.height,'fps':track.fps},
-               'audio':self.audio_track is not None,
+               'audio':self.audio_track is not None or bool(getattr(self,'wifi_audio',None)),
                'audioError':self.audio_error or getattr(self.audio_track,'error',None),
-               'microphoneError':getattr(self.mic_sink,'error',None),
+               'microphoneError':getattr(self.mic_sink,'error',None) or getattr(getattr(self,'wifi_audio',None),'mic_error',None),
+               'microphoneReceiving':bool(self.mic_sink and self.mic_sink.device and time.monotonic()-getattr(self.mic_sink,'last_received_at',0)<2),
+               'microphoneRouteDeferred':bool(getattr(getattr(self.owner.audio_router,'shared_microphone',None),'deferred',False)),
                'audioIndependent':bool(self.audio_track and self.audio_track.independent and self.owner.audio_router.ready),
                'audioRouteError':self.owner.audio_router.error,
                'inputFeatures':['keyState','nativeTouch','relativePointer','cooperativeViewers'],
-               'microphoneReady':bool(self.mic_sink and self.mic_sink.device and self.owner.audio_router.microphone_ready)}
+               'microphoneReady':bool((getattr(self,'wifi_audio',None) or self.mic_sink and self.mic_sink.device) and self.owner.audio_router.microphone_ready)}
         if self.owner.display.get('mirrored'):
             value['display'].update(mirrored=True,mirrorHz=self.owner.display['mirrorHz'],sourceHz=self.owner.display['sourceHz'])
         if event.get('diagnostics') is True:
@@ -504,6 +548,8 @@ class DesktopSession:
             result['turnTcpRoutes']=sorted({route for pair in getattr(connection,'_nominated',{}).values() if (route:=getattr(pair.protocol.transport,'_desktop_turn_route',None))})
             result['turnFastPath']=[dict(state) for pair in getattr(connection,'_nominated',{}).values() if (state:=getattr(pair.protocol.transport,'_desktop_turn_fast_path',None)) is not None]
         if encoder is not None:result.update(targetBitrate=getattr(encoder,'target_bitrate',None),fixedProfile=getattr(encoder,'fixed_profile',False),codecGenerations=getattr(encoder,'codec_generations',0))
+        group=getattr(encoder,'shared_stream',None)
+        if group is not None:result.update(sharedEncodeCalls=group.requests,sharedPayloadReuses=group.reused)
         pipeline=getattr(sender,'_encoded_pipeline',None)
         if pipeline is not None:result['pipeline']=dict(pipeline.stats)
         worker=getattr(sender,'_media_encoder_worker',None)
@@ -547,9 +593,13 @@ class DesktopSession:
             track.delivery=DeliveryPolicy(track.fps,fixed=track.fixed_profile)
             self.owner.ensure_capture_rate(track.fps)
         elif kind=='videoState' and isinstance(event.get('enabled'),bool):self.set_video_enabled(event['enabled'])
-        elif kind=='microphoneState':self.owner.audio_router.set_microphone(self.session_id,bool(event.get('enabled')))
+        elif kind=='microphoneState':
+            enabled=bool(event.get('enabled'))
+            self.owner.audio_router.set_microphone(self.session_id,enabled)
+            if getattr(self,'wifi_audio',None):self.wifi_audio.set_mic(enabled)
         elif kind=='audioState' and getattr(self,'audio_sender',None):
             self.audio_sender._enabled=bool(event.get('enabled'))
+            if self.audio_sender._enabled and getattr(self,'wifi_audio',None):self.wifi_audio.enable_output()
             if getattr(self,'turn_flow',None):self.turn_flow['audioEnabled']=self.audio_sender._enabled
     async def change_display(self,event,channel):
         manager=self.owner.display_switch
@@ -597,13 +647,15 @@ class DesktopSession:
         width,height=stream_dimensions(self.source_width,self.source_height,preferences.get('quality','1080' if offer.get('wifiFast') else '480'))
         self.owner.ensure_capture_rate(fps)
         servers=session_ice_servers(self.owner,preferences)
-        factory=getattr(self.owner,'wifi_peer_factory',None) if offer.get('wifiFast') else None
+        factory=getattr(self.owner,'wifi_peer_factory',None) if offer.get('wifiFast') and not preferences.get('directOnly') else None
         self.pc=pc=await factory(servers) if factory else RTCPeerConnection(RTCConfiguration(iceServers=servers))
         self.track=track=DesktopTrack(self.camera,width,height,fps,self.session_id,frame_source=self.owner.frame_source,fixed_profile=preferences.get('fixedProfile') is True)
+        track.share_video=bool(offer.get('wifiFast'))
         track.set_streaming(False)
         cnames={'video':self.session_id+'-video','audio':self.session_id+'-audio'}
         self.video_sender=pc.addTrack(track);independent_media_sender(self.video_sender,cnames['video']);self.last_keyframe_request=0
         install_media_encoder(self.video_sender)
+        if track.share_video:install_shared_catchup(self.video_sender)
         install_encoded_pipeline(self.video_sender)
         install_video_retransmission(self.video_sender)
         print(json.dumps({'sessionId':self.session_id,'streamStarted':True,'width':width,'height':height,'targetFps':fps}),flush=True)
@@ -637,7 +689,8 @@ class DesktopSession:
                 self.remote_microphone_track=remote_track
                 receiver=next(item for item in pc.getReceivers() if item.track is remote_track)
                 self.microphone_buffers=install_audio_receive_buffers(receiver)
-                if self.mic_sink:self.mic_task=asyncio.create_task(self.mic_sink.consume(remote_track))
+                if getattr(self,'wifi_audio',None):self.wifi_audio.set_mic(self.wifi_audio.mic_enabled)
+                elif self.mic_sink:self.mic_task=asyncio.create_task(self.mic_sink.consume(remote_track))
         for transceiver in pc.getTransceivers():
             if transceiver.kind=='video':transceiver.setCodecPreferences(video_codec_preferences())
         @pc.on('datachannel')
@@ -645,13 +698,23 @@ class DesktopSession:
             if channel.label=='window-render':
                 self.window_render=channel
                 return
+            if channel.label=='input':
+                if not hasattr(self,'input_channels'):self.input_channels=set()
+                self.input_channels.add(channel)
             loop=asyncio.get_running_loop()
-            def input_result(identifier,error):
+            def input_result(identifier,error,received_at=None):
+                applied_at=time.perf_counter()
                 def reply():
-                    if channel.readyState=='open':channel.send(json.dumps({'type':'inputAck','id':identifier,'error':error}))
+                    if channel.readyState!='open':return
+                    result={'type':'inputAck','id':identifier,'error':error}
+                    if received_at is not None:
+                        result['hostQueueApplyMs']=round((applied_at-received_at)*1000,2)
+                        result['hostReplyWaitMs']=round((time.perf_counter()-applied_at)*1000,2)
+                    channel.send(json.dumps(result,separators=(',',':')))
                 loop.call_soon_threadsafe(reply)
             @channel.on('message')
             def on_message(message):
+                received_at=time.perf_counter()
                 try:
                     event=json.loads(message)
                     self.last_activity=time.monotonic()
@@ -699,7 +762,8 @@ class DesktopSession:
                             if event['type']=='move' and sequence<=self.move_sequence:return
                             self.move_sequence=max(self.move_sequence,sequence)
                         event['_owner']=self.session_id
-                        self.input.submit(event,input_result)
+                        callback=(lambda identifier,error:input_result(identifier,error,received_at)) if event.get('id') else None
+                        self.input.submit(event,callback)
                 except Exception as error:
                     print(json.dumps({'controlMessageError':type(error).__name__,'message':str(error)}),flush=True)
                     input_result(None,str(error))
@@ -709,7 +773,11 @@ class DesktopSession:
                 if scene and scene.channel is channel:scene.detach()
                 try:self.input.release_owner(self.session_id)
                 except OSError as error:print(json.dumps({'releaseInputError':str(error)}),flush=True)
-                if channel.label=='input':self.owner.audio_router.set_microphone(self.session_id,False)
+                if channel.label=='input':
+                    self.input_channels.discard(channel)
+                    if not any(ch.readyState=='open' for ch in self.input_channels):
+                        self.owner.audio_router.set_microphone(self.session_id,False)
+                        if getattr(self,'wifi_audio',None):self.wifi_audio.set_mic(False)
         @pc.on('connectionstatechange')
         async def on_state():
             pairs=[]
@@ -744,7 +812,7 @@ class DesktopSession:
             if transceiver.kind=='video':self.turn_flow=install_turn_flow_control(transceiver.sender.transport,[codec.payloadType for codec in transceiver._codecs],video_sender=transceiver.sender)
         playout=configure_video_playout_delay(pc,offer['sdp'],maximum_ms=150)
         print(json.dumps({'sessionId':self.session_id,'videoPlayoutDelay':playout}),flush=True)
-        answer=independent_media_description(await pc.createAnswer(),cnames)
+        answer=independent_media_description(await pc.createAnswer(),cnames,wifi_microphone=bool(fast_audio))
         if self.separate_control:answer,_=isolate_control(answer)
         await pc.setLocalDescription(answer)
         install_turn_fast_path(pc)
@@ -775,6 +843,7 @@ class DesktopSession:
         if setup is not None and not setup.done():
             setup.cancel()
             await asyncio.gather(setup,return_exceptions=True)
+        if getattr(self,'wifi_audio',None):await self.wifi_audio.close()
         if self.mic_task:
             task=self.mic_task;self.mic_task=None;task.cancel();await asyncio.gather(task,return_exceptions=True)
         if self.mic_sink:
@@ -827,7 +896,7 @@ class DesktopAgent:
             for session in self.sessions:session.refresh=self.refresh
             return False
         self.display_switch=DisplaySwitchCoordinator(refresh=refresh_displays,apply=apply_display)
-        self.camera=RecoveringCamera(lambda:dxcam.create(device_idx=device_index,output_idx=output_index,output_color='BGRA',max_buffer_len=2,processor_backend='numpy'),log=lambda event:print(json.dumps(event),flush=True))
+        self.camera=RecoveringCamera(lambda:open_capture(self.display),log=lambda event:print(json.dumps(event),flush=True))
         self.input=RemoteInput();self.sessions=[];self.closed=False
         self.input.bounds=tuple(self.display['bounds']);self.input.touch.bounds=self.input.bounds
         self.source_width=self.display['bounds'][2];self.source_height=self.display['bounds'][3]

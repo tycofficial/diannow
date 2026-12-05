@@ -139,7 +139,7 @@
     display.onclick=()=>{if(settings.hidden)$('settings').click();$('displayMode').focus();};
     nav.prepend(appsButton,display);
     for(const [id,label] of [['audio','声音'],['fullscreen','浏览器全屏'],['connect','重新连接'],['settings','设置'],['compact','无干扰']])decorate($(id),id,label,true);
-    for(const [id,key,label] of [['pointerMode','pad',$('pointerMode').textContent],['right','pointer','鼠标右键'],['keyboard','keyboard','输入文字'],['webKeyboard','keyboard','屏幕键盘'],['microphone','microphone','麦克风'],['more','more','更多操作']])decorate($(id),key,label,true);
+    for(const [id,key,label] of [['pointerMode','pad',$('pointerMode').textContent],['right','pointer','鼠标右键'],['keyboard','keyboard','输入文字'],['webKeyboard','keyboard','屏幕键盘'],['microphone','microphone',$('microphone').textContent],['more','more','更多操作']])decorate($(id),key,label,true);
     const extra=modal('更多操作'),actions=make('div','glass-other');extra.append(actions);
     for(const el of Array.from(right.children)){
       if(!['pointerMode','right','keyboard','webKeyboard','microphone','more'].includes(el.id))actions.append(el);

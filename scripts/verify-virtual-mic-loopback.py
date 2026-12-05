@@ -74,7 +74,8 @@ async def main():
         rate=int(input_device['defaultSampleRate']);channels=min(2,int(input_device['maxInputChannels']))
         def record(data,frame_count,time_info,status):
             nonlocal overflows
-            try:captured.put_nowait(data)
+            observed=time.monotonic()
+            try:captured.put_nowait((data,observed))
             except queue.Full:overflows+=1
             callback_times.append(time.monotonic())
             if status:callback_statuses.append(int(status))
@@ -101,7 +102,8 @@ async def main():
         blocks=[]
         while not captured.empty():blocks.append(captured.get_nowait())
         if not blocks:raise AssertionError('No virtual cable return samples')
-        samples=np.frombuffer(b''.join(blocks),dtype=np.int16).reshape(-1,channels).astype(np.float64).mean(axis=1)
+        block_ends=np.cumsum([len(data)//(2*channels) for data,_ in blocks])
+        samples=np.frombuffer(b''.join(data for data,_ in blocks),dtype=np.int16).reshape(-1,channels).astype(np.float64).mean(axis=1)
         block_size=max(1,rate//100)
         chunks=samples[:len(samples)//block_size*block_size].reshape(-1,block_size)
         rms=np.sqrt(np.mean(chunks**2,axis=1))
@@ -120,6 +122,7 @@ async def main():
         result={'actualVirtualCable':True,'realOpusEncodeDecode':True,
             'output':output['name'],'capture':input_device['name'],'sampleRate':rate,
             'generatedSeconds':1,'capturedSeconds':round(len(samples)/rate,3),
+            'toneStartToCableObservationMs':round(1000*(blocks[np.searchsorted(block_ends,(int(active[0])+1)*block_size)][1]-source.started),1) if active.size else None,
             'toneDetectedSeconds':round(len(active)*block_size/rate,3),
             'activeRmsMedian':round(float(np.median(rms[active])),1) if active.size else 0,
             'maximumInteriorToneGapMs':round(maximum_gap_ms,1) if maximum_gap_ms is not None else None,

@@ -40,8 +40,8 @@ once('  const offer=active.localDescription;', '''  const offer=active.localDesc
   }''')
 once("let reply;\n try{reply=await api('/api/ice',{cache:'no-store'})}catch{return}","const reply=await api('/api/ice',{cache:'no-store'});")
 once("viewerRelayTransport:tcpFallback?'tcp':undefined", 'wifiRelay:fullGather')
-once('12.02 · 23</small>','v38 · 跨 Wi-Fi</small>')
-once('const VIEWER_BUILD=24;','const VIEWER_BUILD=38;')
+once('12.02 · 23</small>','v39 · 远程桌面</small>')
+once('const VIEWER_BUILD=24;','const VIEWER_BUILD=39;')
 once("const mode=document.getElementById('deviceMode').value;pad.hidden=mode!=='trackpad';",
      """const mode=document.getElementById('deviceMode').value;
  if(mode==='trackpad'){window.diannowRecovery.discard();window.diannowMode.select('pad');return;}
@@ -116,17 +116,33 @@ function queueReconnect(){
  if(intentional||document.hidden||connecting||navigator.onLine===false)return;
  clearTimeout(autoRetry);autoRetry=setTimeout(()=>{if(!intentional)connect()},100);
 }
-let offlineSeen=false;
-window.addEventListener('offline',()=>{offlineSeen=true;});
+let attemptUntil=0,attemptedMedia=false,resumeProbe=0;
+function restartPending(){
+ if(!connecting||!attemptUntil||document.hidden||navigator.onLine===false||intentional)return;
+ attemptUntil=0;window.diannowWifi.resetTransport(pairingKey);
+ fullGatherNext=!window.diannowRoute.directOnly;relayNext=fullGatherNext;
+ connecting=false;connect();
+}
+function checkNetwork(changed){
+ if(document.hidden||navigator.onLine===false||intentional)return;
+ if(connecting){if(changed||attemptUntil&&Date.now()>=attemptUntil)restartPending();return;}
+ if(!connected){queueReconnect();return;}
+ const peer=pc,ch=control,check=++resumeProbe;
+ inputHealth.confirm(ch,1800).then(ok=>{
+  if(check!==resumeProbe||peer!==pc||ch!==control||document.hidden||intentional||ok)return;
+  if(!window.diannowWindowAlive?.(ch,1800)&&Date.now()-lastPresentedFrame>1800)queueReconnect();
+  else checkInput();
+ });
+}
 window.addEventListener('pagehide',()=>{if(control?.readyState==='open'){try{control.send('{"type":"disconnect"}');}catch{}}});
-window.addEventListener('online',()=>{if(offlineSeen||!connected){offlineSeen=false;queueReconnect();}});
-document.addEventListener('visibilitychange',()=>{if(!document.hidden){if(!connected)queueReconnect();else primeRecovery();}});
+document.addEventListener('visibilitychange',()=>{if(!document.hidden)checkNetwork(false);});
 setInterval(()=>{if(connected)primeRecovery();},2500);
 setInterval(()=>{
  if(!connected||connecting||intentional||document.hidden||navigator.onLine===false)return;
  checkInput();
- const now=Date.now();
- if(!window.diannowWindowActive&&lastPong&&now-lastPong>4500&&lastPresentedFrame&&now-lastPresentedFrame>4500&&!inputHealth.ready(control))queueReconnect();
+ const stale=Date.now()-Math.max(lastPong||0,lastPresentedFrame||0)>5500;
+ if(stale&&performance.now()-inputConnectedAt>5500&&!inputHealth.ready(control)
+    &&!window.diannowWindowAlive?.(control,5500))queueReconnect();
 },400);
 async function connect(){""")
 once("active.connectionState==='disconnected'&&!intentional){relayNext=false;fullGatherNext=true;connecting=false;connect()}},12000);",
@@ -327,8 +343,8 @@ once("originalEvent.dx/(video.videoWidth||1280)", "originalEvent.dx/(sourceWidth
 once("originalEvent.dy/(video.videoHeight||720)", "originalEvent.dy/(sourceHeight||video.videoHeight||720)")
 once('<div id="remoteCursor"', '<div id="desktopInput" tabindex="0" role="application"></div><div id="remoteCursor"')
 once('<button id="keyboard">','<button type="button" id="pointerMode">直接指向</button><button id="keyboard">')
-once('<option value="native">自动手势</option><option value="drag">直接拖动</option>',
-     '<option value="drag" selected>鼠标点击与拖动</option><option value="native">Windows 原生触摸</option>')
+once('<option value="native">自动手势</option><option value="drag">直接拖动</option><option value="scroll">滑动滚动</option>',
+     '<option value="scroll" selected>单指滚动 · 轻点点击</option><option value="drag">拖动窗口与选字</option><option value="native">Windows 原生触摸</option>')
 begin=page.index('video.onpointerdown=event=>')
 end=page.index('let lastRelativeCheckpoint=',begin)
 page=page[:begin]+(root/'scripts/paired-wifi/viewer-pointer.js').read_text(encoding='utf8')+'\n'+page[end:]
@@ -358,7 +374,11 @@ once("quality:'480',fps:target", "quality:activeQuality,fps:target")
 once("textContent='已选择更流畅的480P'", "textContent='自动画质 · '+activeQuality+'P'")
 once("videoEnabled:false,wifiRelay:fullGather", "videoEnabled:false,wifiRelay:relayAvailable")
 once("Date.now()+86400000", "Date.now()+600000")
-once("if(!local||!remote)return;", "if(!local||!remote)return; routeDescription=[local,remote].some(c=>c.candidateType==='relay')?'中继 · '+String(local.relayProtocol||remote.relayProtocol||local.protocol||'').toUpperCase():[local,remote].every(c=>c.candidateType==='host')?'主机直连':'跨网直连';")
+once("if(!pair)return;\n const local", "if(!pair){routeDescription='线路测量中';return;}\n const local")
+once("if(!local||!remote)return;", """if(!local?.candidateType||!remote?.candidateType){routeDescription='线路测量中';return;}
+ const relay=[local,remote].find(c=>c.candidateType==='relay');
+ const protocol=(relay?.relayProtocol||local.protocol||remote.protocol||'').toUpperCase();
+ routeDescription=(relay?'中继':'直连')+(protocol?' · '+protocol:'');""")
 once("let pickedFps=false,observedRoute=null;", "let pickedFps=false,observedRoute=null,routeDescription='线路测量中';")
 once("statsEl.textContent=(video.videoWidth?", "window.diannowRecovery.tuneReceiver(statsPeer,inbound,receiverReport,observedRoute);statsEl.textContent=routeDescription+' · '+(video.videoWidth?")
 once("' ms · 视频往返 '","' ms · ICE 网络往返 '")
@@ -396,11 +416,41 @@ once("if(!request&&!chosenDisplay)desiredDisplay=actual;\n if(!request&&actual!=
 once("const actual=video.videoHeight>1080?'2160':video.videoHeight>720?'1080':video.videoHeight>480?'720':'480';", "const side=Math.min(video.videoWidth,video.videoHeight);const actual=side>1080?'2160':side>720?'1080':side>480?'720':'480';")
 once("Boolean(sourceHeight&&h>sourceHeight)", "Boolean(sourceHeight&&h>Math.min(sourceHeight,sourceWidth||sourceHeight))")
 once("function recoverVideo(){if(window.diannowWindowActive)return;", "function recoverVideo(){if(window.diannowWindowActive||!primed||lastVideoStateSent!==true)return;")
+once("inputAckMs=Math.max(0,inputAckAt-sentAt);pendingInputTimes.delete(value.id)", "inputAckMs=Math.max(0,inputAckAt-sentAt);lastHostApply=Number.isFinite(value.hostQueueApplyMs)?value.hostQueueApplyMs:null;lastHostDispatch=Number.isFinite(value.hostReplyWaitMs)?value.hostReplyWaitMs:null;pendingInputTimes.delete(value.id)")
+once("const pendingInputTimes=new Map();", "let lastHostApply=null,lastHostDispatch=null;const pendingInputTimes=new Map();")
+once("+' · 接收完整帧 '+", "+(inputAckAt!==null&&lastHostApply!==null?' · 主机接收到执行 '+formatMs(lastHostApply)+' ms · 执行到发回 '+formatMs(lastHostDispatch)+' ms':'')+' · 接收完整帧 '+")
+route_option='<label>网络线路 <select id="routePolicy"><option value="auto">优先直连 · 自动回退</option><option value="direct">仅直连</option></select></label>'
+once('<label>声音播放 ',route_option+'<label>声音播放 ')
+once('function primeRecovery(){','function primeRecovery(){if(window.diannowRoute.directOnly||observedRoute===false)return;')
+once("function usedRelayRecently(){","window.addEventListener('diannow-network-change',()=>{fullGatherNext=false;relayNext=false;observedRoute=null;routeDescription='线路测量中';window.diannowRecovery.discard();checkNetwork(true);});\nfunction usedRelayRecently(){")
+begin=page.index('active=pc;connectionDeadline=setTimeout(')
+end=page.index('\n',begin)
+page=page[:begin]+'active=pc;'+page[end:]
+once("if(usedRelayRecently())fullGatherNext=true;observedRoute=null;", """if(!pairingKey)pairingKey=await window.diannowAccess.get();
+  if(!current())return;
+  const budget=attemptedMedia?7500:9000;attemptedMedia=true;attemptUntil=Date.now()+budget;
+  connectionDeadline=setTimeout(()=>{if(current()&&!attemptConnected)restartPending();},budget);
+  if(usedRelayRecently())fullGatherNext=true;observedRoute=null;routeDescription='线路测量中';""")
+once("attemptConnected=true;relayNext=false;", "attemptConnected=true;attemptUntil=0;relayNext=false;")
+once("const routeLost=transportLost()", "attemptUntil=0;const routeLost=transportLost()")
+once("Number.isInteger(info.build)&&info.build>VIEWER_BUILD", "Number.isSafeInteger(Number(info.build))&&Number(info.build)>VIEWER_BUILD")
+once("if(!fullGather&&!/^a=candidate:/m.test(offer.sdp)){", "if(!fullGather&&!/^a=candidate:/m.test(offer.sdp)){\n   if(window.diannowRoute.directOnly)throw Error('当前网络尚未找到直连路径');")
+once('<label>声音播放 <select id="audioMode">','<label>麦克风收音 <select id="micMode"><option value="speech">语音增强</option><option value="original">原声收音</option></select></label><p id="micInfo" role="status" aria-live="polite">麦克风 · 已关闭</p><label>声音播放 <select id="audioMode">')
+begin=page.index('function resetMicrophone(){')
+end=page.index('\n',begin)
+page=page[:begin]+page[end:]
+begin=page.index("document.getElementById('microphone').onclick=async()=>{")
+end=page.index("document.getElementById('fullscreen').onclick=",begin)
+page=page[:begin]+(root/'scripts/paired-wifi/viewer-microphone.js').read_text(encoding='utf8')+'\n'+page[end:]
+once("sessionStates.acknowledge(value);if(value.error)notice(value.error)", """const accepted=sessionStates.acknowledge(value);
+ if(accepted&&value.stateType==='microphoneState'&&micCapture){micEnabledAck=sessionStates.desired.get('microphoneState')?.state.enabled===true;micFeedback();}
+ if(value.error)notice(value.error)""")
+once("microphoneReady=Boolean(value.microphoneReady);", "microphoneReady=Boolean(value.microphoneReady);micFeedback(value);")
 if 'chatgpt.site' in page:
     raise ValueError('Legacy signaling origin is present')
 pad=(root/'web'/'trackpad.html').read_text(encoding='utf8')
 style=re.search(r'<style>(.*?)</style>',pad,re.S).group(1)
-body=re.search(r'<body>(.*?)</body>',pad,re.S).group(1)
+body=re.search(r'<body>(.*?)</body>',pad,re.S).group(1).replace('<label>速度 ',route_option+'<label>速度 ')
 once('<style>','<style id="desktopStyle">')
 original_scripts=list(re.finditer(r'<script>(.*?)</script>',page,re.S))
 if len(original_scripts)!=2:raise ValueError('Expected viewer and boot scripts')
@@ -418,12 +468,12 @@ if(window.diannowMode.isPad&&!window.diannowMode.alias){
 gestures=(root/'web/gestures.mjs').read_text(encoding='utf8')
 gesture_source=gestures[gestures.index('export class TrackpadGestures '):].replace('export class TrackpadGestures','window.DiannowPadGestures=class TrackpadGestures',1)
 (root/'wifi'/'pad-gestures.js').write_text(gesture_source,encoding='utf8',newline='\n')
-once('</head>','<meta name="apple-mobile-web-app-capable" content="yes"><meta name="mobile-web-app-capable" content="yes"><link rel="stylesheet" href="./glass.css?v=38"><script defer src="./glass.js?v=38"></script><script defer src="./window-scene.js?v=38"></script></head>')
-page=re.sub(r'(<script src="\./[a-z-]+\.js)"',r'\1?v=38"',page)
+once('</head>','<meta name="apple-mobile-web-app-capable" content="yes"><meta name="mobile-web-app-capable" content="yes"><link rel="stylesheet" href="./glass.css?v=39"><script defer src="./glass.js?v=39"></script><script defer src="./window-scene.js?v=39"></script></head>')
+page=re.sub(r'(<script src="\./[a-z-]+\.js)"',r'\1?v=39"',page)
 for folder in (root/'wifi',root/'docs'/'wifi'):
     folder.mkdir(parents=True,exist_ok=True)
     (folder/'index.html').write_text(page,encoding='utf8',newline='\n')
-    (folder/'version.json').write_text('{"build":38}\n',encoding='utf8',newline='\n')
+    (folder/'version.json').write_text('{"build":39}\n',encoding='utf8',newline='\n')
     if folder != root/'wifi':
         for asset in ('signal.js','access.js','input-health.js','recovery.js','mode.js','pad.js','pad-gestures.js','host-directory.json','glass.js','glass.css','window-scene.js'):
             (folder/asset).write_bytes((root/'wifi'/asset).read_bytes())

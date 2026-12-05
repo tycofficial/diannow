@@ -175,7 +175,8 @@ class AudioRouter:
         if self.thread:return
         self.thread=threading.Thread(target=self.run,name='IndependentAudioRouting',daemon=True);self.thread.start()
     def run(self):
-        core=None;saved={};routed=set();last_desktop=None;microphone=MicrophoneRouting();last_routes=0
+        core=None;saved={};routed=set();last_desktop=None;last_routes=0
+        microphone=getattr(self,'shared_microphone',None) or MicrophoneRouting()
         try:
             while not self.stop_event.is_set():
                 try:
@@ -224,8 +225,10 @@ class AudioRouter:
                     for role,value in previous.items():
                         try:core.set_route(pid,role,value,packed=True)
                         except OSError:pass
-                microphone.restore(core)
-                core.close()
+                try:microphone.restore(core)
+                finally:core.close()
+            elif getattr(self,'shared_microphone',None):
+                microphone.release_lease()
     def close(self):
         self.stop_event.set()
         self.wake_event.set()

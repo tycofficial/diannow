@@ -190,7 +190,7 @@ class MicrophoneSink:
     def __init__(self):
         self.audio=None;self.device=None;self.stream=None;self.closed=False;self.error=None;self.recoveries=0
         self.frames=LatestAudioFrames(2);self.playback=None;self.retry_at=0;self.retry_delay=.1;self.last_frame_time=None
-        self.output_generation=0;self.last_callback=0;self.callback_stalls=0;self.callback_statuses=0
+        self.output_generation=0;self.last_received_at=0;self.last_callback=0;self.callback_stalls=0;self.callback_statuses=0
         # All resampling and PortAudio ownership stays on one dedicated
         # thread. A slow device cannot stall the receiver or video executor.
         self.worker=threading.Thread(target=self._run,name='VirtualMicrophone',daemon=True);self.worker.start()
@@ -259,6 +259,7 @@ class MicrophoneSink:
         try:
             while not self.closed:
                 frame=await track.recv()
+                self.last_received_at=time.monotonic()
                 self.frames.put(frame)
         except asyncio.CancelledError:raise
         except Exception as error:

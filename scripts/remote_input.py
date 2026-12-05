@@ -101,21 +101,38 @@ class MotionInputQueue(queue.Queue):
                 previous=self.queue[-1][0];sequence='touchSeq' if item[0].get('type')=='touch' else 'seq'
                 if item[0].get(sequence,0)<previous.get(sequence,0):return
                 self.queue[-1]=item;return
+            if motion is not None and motion[1]=='move':
+                # Interleaved absolute positions from multiple viewers still
+                # supersede their own previous positions. Preserve the order
+                # of the latest positions and stop at every action boundary.
+                for index in range(len(self.queue)-1,-1,-1):
+                    previous=self.motion_key(self.queue[index])
+                    if previous is None or previous[1]!='move':break
+                    if previous==motion:
+                        if item[0].get('seq',0)<self.queue[index][0].get('seq',0):return
+                        del self.queue[index]
+                        self.queue.append(item)
+                        return
             if self.maxsize>0 and self._qsize()>=self.maxsize:raise queue.Full
             self._put(item);self.unfinished_tasks+=1;self.not_empty.notify()
 
 class RemoteInput:
+    _reset_queue = object()
+
     def __init__(self):
         self.touch=NativeTouch()
         self.native_touch=True;self.touch_error=None;self.compat_touch=None
         self.owners={};self.touch_owner=None;self.state_lock=threading.RLock()
+        self.submission_lock=threading.Lock()
         self.bounds=None
         self.events=MotionInputQueue(maxsize=512);self.buttons=set();self.pressed=set();self.running=True;self.error=None;self.enabled=False;self.on_result=None;self.input_epoch=0;self.owner_epochs={}
         self.thread=threading.Thread(target=self.run,name='RemoteInput',daemon=True);self.thread.start()
     def submit(self,event,on_result=None):
         if not self.enabled or not isinstance(event,dict):return
         callback=on_result or self.on_result;discarded=[]
-        with self.state_lock:
+        # Never make the WebRTC loop wait for SendInput, focus changes, or a
+        # held shortcut on the Windows worker. The FIFO owns the reset barrier.
+        with self.submission_lock:
             if not self.enabled:return
             owner=event.get('_owner','legacy')
             event={**event,'_inputEpoch':self.input_epoch,'_ownerEpoch':self.owner_epochs.get(owner,0)}
@@ -127,7 +144,8 @@ class RemoteInput:
                 while True:
                     try:discarded.append(self.events.get_nowait())
                     except queue.Empty:break
-                discarded.append((event,callback));self._release_all()
+                discarded.append((event,callback))
+                self.events.put_latest(({'type':self._reset_queue,'_inputEpoch':self.input_epoch},None))
         for dropped,reply in discarded:
             if reply and dropped.get('id'):reply(dropped['id'],'Input queue overflow; controls were released. Please repeat the action.')
     def release_all(self):
@@ -142,7 +160,8 @@ class RemoteInput:
         self.pressed.clear()
     def release_owner(self,owner,forget=True):
         with self.state_lock:
-            if forget:self.owner_epochs[owner]=self.owner_epochs.get(owner,0)+1
+            if forget:
+                with self.submission_lock:self.owner_epochs[owner]=self.owner_epochs.get(owner,0)+1
             if self.touch_owner==owner:self._release_touch();self.touch_owner=None
             state=self.owners.pop(owner,None)
             if not state:return
@@ -156,16 +175,20 @@ class RemoteInput:
                 self.owners[owner]=state
     def disable(self):
         with self.state_lock:
-            self.enabled=False;self.input_epoch+=1;self.error=None
-            while True:
-                try:self.events.get_nowait()
-                except queue.Empty:break
+            with self.submission_lock:
+                self.enabled=False;self.input_epoch+=1;self.error=None
+                while True:
+                    try:self.events.get_nowait()
+                    except queue.Empty:break
             self._release_all()
     def run(self):
         while self.running:
             event,on_result=self.events.get()
             try:
                 with self.state_lock:
+                    if event.get('type') is self._reset_queue:
+                        if event['_inputEpoch']==self.input_epoch:self._release_all()
+                        continue
                     if not self.enabled:raise OSError('The desktop input channel is not connected.')
                     if event.get('_inputEpoch',self.input_epoch)!=self.input_epoch or event.get('_ownerEpoch',self.owner_epochs.get(event.get('_owner','legacy'),0))!=self.owner_epochs.get(event.get('_owner','legacy'),0):
                         raise OSError('The input session was released before this action was applied.')
@@ -244,7 +267,9 @@ class RemoteInput:
         point=POINT()
         if user32.GetCursorPos(ctypes.byref(point)):
             target=user32.WindowFromPoint(point)
-            if target:user32.SetForegroundWindow(user32.GetAncestor(target,2) or target)
+            if target:
+                root=user32.GetAncestor(target,2) or target
+                if root!=user32.GetForegroundWindow():user32.SetForegroundWindow(root)
     def _apply(self,event):
         kind=event.get('type')
         owner=event.get('_owner','legacy')
@@ -345,8 +370,7 @@ class RemoteInput:
             state['pointerArmed']=True
             if 'x' in event and 'y' in event:
                 self.apply({'type':'move','x':event['x'],'y':event['y'],'_owner':owner})
-                point=POINT();user32.GetCursorPos(ctypes.byref(point));target=user32.WindowFromPoint(point)
-                if target:user32.SetForegroundWindow(user32.GetAncestor(target,2) or target)
+                self.focus_pointer_window()
             emit([mouse(0x0800,value)])
         elif kind=='text':
             text=str(event.get('text',''))[:4096]

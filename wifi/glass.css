@@ -39,6 +39,11 @@ body.glass-desktop,body.glass-pad{position:relative;isolation:isolate;margin:0;c
 #glassScreen #remoteCursor{position:absolute;z-index:3;pointer-events:none!important;width:24px!important;height:24px!important;transform:translate(-50%,-50%)!important;filter:drop-shadow(0 1px 2px #000b)!important}
 #remoteCursor circle{fill:#394354ad;stroke:#fff;stroke-width:1.6}
 #glassWorkspace #restoreTools{grid-area:left;align-self:start}
+#glassWorkspace #microphone[data-state=on]{background:#126044!important;color:#e5fff3!important;box-shadow:inset 0 0 0 1px #8affc08a}
+#glassWorkspace #microphone:is([data-state=waiting],[data-state=starting],[data-state=sending],[data-state=muted]){background:#664c24!important;color:#fff3d9!important}
+#glassWorkspace #microphone:is([data-state=lost],[data-state=failed]){color:#ffc3b8!important}
+#glassWorkspace #microphone[data-state=off] svg{opacity:.66}
+#micInfo{color:var(--muted);margin:4px 0 12px}
 body:not(.focusMode) #glassWorkspace #restoreTools,.focusMode #glassWorkspace :is(#leftRail,#glassFooter,.glass-top){display:none!important}
 .focusMode #glassWorkspace,.focusMode #glassWorkspace.with-panel{display:block;padding:0}
 .focusMode #glassWorkspace #glassScreen{height:100%;border-radius:0;outline:0}
@@ -94,7 +99,7 @@ body.glass-pad{display:flex!important;flex-direction:column;gap:8px;height:100dv
 @media(prefers-reduced-transparency:reduce),(prefers-contrast:more){.glass-rail,.glass-pane,.glass-pad nav,.glass-pad #surface,#glassWorkspace #restoreTools{background:#233242!important;border-color:#a9bfd0!important}}
 @media(prefers-reduced-motion:reduce){:is(.glass-desktop,.glass-pad) *{scroll-behavior:auto!important;transition:none!important}}
 .window-view #glassScreen>:is(#screen,#desktopInput,#remoteCursor,canvas),.window-view #actionReceipt{visibility:hidden!important;pointer-events:none!important}
-.window-viewport{position:absolute;inset:0;z-index:4;overflow:hidden;background:#0a121b;touch-action:none;outline:none}
+.window-viewport{position:absolute;inset:0;z-index:4;overflow:hidden;background:#0a121b;touch-action:none;user-select:none;-webkit-user-select:none;-webkit-touch-callout:none;outline:none}
 .window-viewport.pressed::after{content:"";position:absolute;left:var(--tap-x);top:var(--tap-y);width:20px;height:20px;transform:translate(-50%,-50%);pointer-events:none;border-radius:50%;border:2px solid #fff;box-shadow:0 0 0 1px #2c4257}
 .window-paper{position:absolute;transform-origin:top left;overflow:hidden;background:#1d2831}
 .window-paper>canvas,.window-widgets{position:absolute;inset:0;width:100%;height:100%}

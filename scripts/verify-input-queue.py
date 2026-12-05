@@ -19,22 +19,35 @@ except queue.Full:pass
 else:raise AssertionError('Reliable events must never be silently replaced')
 
 pending=module.MotionInputQueue(maxsize=3)
+for sequence in range(1,1001):
+    for viewer in ('phone','ipad'):put({'type':'move','_owner':viewer,'seq':sequence})
+put({'type':'move','_owner':'phone','seq':999})
+assert [(e['_owner'],e['seq']) for e,_ in pending.queue]==[('phone',1000),('ipad',1000)]
+put({'type':'move','_owner':'phone','seq':1001})
+assert [(e['_owner'],e['seq']) for e,_ in pending.queue]==[('ipad',1000),('phone',1001)]
+put({'type':'button','down':True,'id':2,'_owner':'ipad'})
+try:put({'type':'move','_owner':'phone','seq':1002})
+except queue.Full:pass
+else:raise AssertionError('Cross-viewer motion cannot move across a click')
+
+pending=module.MotionInputQueue(maxsize=3)
 for sequence in range(1,1001):pending.put_latest(({'type':'relative','totalX':sequence/10,'totalY':sequence/20,'seq':sequence},None))
 assert pending.qsize()==1 and pending.get_nowait()[0]['totalX']==100
 for sequence in range(1,1001):pending.put_latest(({'type':'touch','phase':'move','gesture':1,'touchSeq':sequence},None))
 assert pending.qsize()==1 and pending.get_nowait()[0]['touchSeq']==1000
 
 module.emit=lambda events:len(events)
-remote=module.RemoteInput();remote.enabled=True;remote.events=module.MotionInputQueue(maxsize=2)
-released=[];replies=[]
-remote._release_all=lambda:released.append(True)
+remote=module.RemoteInput();remote.enabled=True;remote.events.maxsize=2
+released=threading.Event();replies=[]
+remote._release_all=released.set
 # Freeze worker dispatch while filling its bounded queue.
 with remote.state_lock:
     for identifier in range(1,5):
         remote.submit({'type':'button','down':True,'id':identifier,'_owner':'phone'},lambda identifier,error:replies.append((identifier,error)))
-    assert released and remote.input_epoch>0
+    assert remote.input_epoch>0
     assert any(error and 'overflow' in error for _,error in replies)
     assert all(event.get('_inputEpoch')==remote.input_epoch for event,_ in remote.events.queue),'Overflow must remove every event from the old generation'
+assert released.wait(1),'Reset runs on the worker before any newer generation input'
 
 # An event already taken by the worker must also fail after owner disconnect.
 complete=threading.Event();results=[]
@@ -46,4 +59,24 @@ with owner.state_lock:
 assert complete.wait(1)
 assert results[-1][0]==99 and 'released' in results[-1][1]
 assert not owner.buttons
-print('Input queue: 1000 moves coalesce to one, reliable boundaries survive, overflow purges stale state, disconnect fences queued input. No desktop input was injected.')
+
+# Holding Windows input in one viewer must never block another viewer's WebRTC
+# event loop. Acknowledgement still waits until the worker actually applies it.
+entered=threading.Event();finish=threading.Event();submitted=threading.Event();applied=threading.Event()
+def slow(event):
+    if event['type']=='slow':
+        entered.set()
+        assert finish.wait(2)
+owner.apply=slow
+owner.submit({'type':'slow','_owner':'first'})
+assert entered.wait(1)
+def other_viewer():
+    owner.submit({'type':'relative','dx':0,'dy':0,'_owner':'second','id':11},lambda _,error:applied.set() if error is None else None)
+    submitted.set()
+thread=threading.Thread(target=other_viewer);thread.start()
+try:
+    assert submitted.wait(.5),'Windows input held the submission lock'
+    assert not applied.is_set()
+finally:finish.set();thread.join()
+assert applied.wait(1)
+print('Input queue: two independent submitters, ordered acknowledgements, latest motion, overflow recovery and owner disconnect fences passed. No desktop input was injected.')

@@ -6,6 +6,40 @@ adapters preserve the original decoder worker and never block RTP reception.
 """
 import asyncio
 import queue
+from aiortc.jitterbuffer import JitterFrame
+
+
+class MicrophoneJitterBuffer:
+    """Each negotiated Opus or G.711 RTP payload is one decodable audio packet.
+
+    Keep one packet of reorder allowance. Once a gap spans two sequence
+    numbers, release the next available payload and keep its RTP timestamp.
+    """
+    def __init__(self):
+        self.ssrc=None
+        self.next=None
+        self.packets={}
+
+    def add(self,packet):
+        seq=packet.sequence_number
+        if self.next is None or packet.ssrc!=self.ssrc:
+            self.next,self.ssrc=seq,packet.ssrc
+            self.packets.clear()
+        distance=(seq-self.next)&65535
+        if distance>=32768 or seq in self.packets:
+            return False,None
+        if distance>128:
+            self.packets.clear()
+            self.next=seq
+        self.packets[seq]=packet
+        order=sorted(self.packets,key=lambda n:(n-self.next)&65535)
+        ahead=(order[-1]-self.next)&65535
+        if not ahead or (self.next not in self.packets and ahead<2):
+            return False,None
+        chosen=order[0]
+        ready=self.packets.pop(chosen)
+        self.next=(chosen+1)&65535
+        return False,JitterFrame(data=ready._data,timestamp=ready.timestamp)
 
 
 class LatestDecoderPackets(queue.Queue):
@@ -87,6 +121,9 @@ def install_audio_receive_buffers(receiver):
         return None
     if not original.empty() or not output.empty() or output._getters:
         raise RuntimeError('Audio receive buffers must be installed before consuming')
+    # At 20 ms Opus, upstream's four-frame prefetch costs 80 ms. Keep one
+    # frame for reordering and limit how long a gap can block later audio.
+    receiver._RTCRtpReceiver__jitter_buffer = MicrophoneJitterBuffer()
     installed = AudioReceiveBuffers()
     receiver._RTCRtpReceiver__decoder_queue = installed.encoded
     track._queue = installed.decoded

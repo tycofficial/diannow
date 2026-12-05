@@ -45,7 +45,8 @@ class DisplaySwitchCoordinator:
     @staticmethod
     def _target(items, mode):
         if mode == 'virtual':
-            target = next((item for item in items if item.get('virtual') is True), None)
+            virtual = [item for item in items if item.get('virtual') is True]
+            target = next((item for item in virtual if item.get('attached')), virtual[0] if virtual else None)
             if target is None:
                 raise RuntimeError('Virtual display is unavailable; no display was substituted')
             return target

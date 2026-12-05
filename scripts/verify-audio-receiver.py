@@ -65,6 +65,21 @@ async def main():
     receiver._track=RemoteStreamTrack('audio')
     buffers=install_audio_receive_buffers(receiver)
     assert buffers is not None and install_audio_receive_buffers(receiver) is buffers
+    # Observe the RTP timestamp that actually becomes available to the decoder.
+    # Include a single reorder and a gap so a lost packet cannot cause an
+    # unbounded wait for later speech.
+    from aiortc.rtp import RtpPacket
+    jitter=receiver._RTCRtpReceiver__jitter_buffer
+    def push(index):
+        p=RtpPacket(sequence_number=index,timestamp=index*960,payload=b'voice')
+        p._data=p.payload
+        return jitter.add(p)[1]
+    assert push(0) is None
+    assert push(1).timestamp==0
+    assert push(3).timestamp==960
+    assert push(2).timestamp==1920
+    resumed=[frame.timestamp for i in range(5,20) if (frame:=push(i)) is not None]
+    assert resumed==sorted(resumed) and max(resumed)>=17*960
     codec=RTCRtpCodecParameters(mimeType='audio/opus',clockRate=48000,channels=2,payloadType=111)
     encoded=packet()
     try:

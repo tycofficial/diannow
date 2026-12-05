@@ -27,7 +27,13 @@ def mirror_targets(items):
     from display_clone import describe
     try: state=describe()
     except (OSError,RuntimeError):return items
-    if not state['mirrored']:return items
+    if not state['mirrored']:
+        # The active GDI source for an indirect target can belong to the
+        # physical rendering adapter. Identify it by the current target path.
+        virtual_sources={t['source'] for t in state['targets'] if t['virtual']}
+        for item in items:
+            if item['attached'] and item['name'] in virtual_sources:item['virtual']=True
+        return items
     remote=next(t for t in state['targets'] if t['virtual'])
     physical=next(t for t in state['targets'] if not t['virtual'])
     shared=next((i for i in items if i['attached'] and i['name']==physical['source']),None)
@@ -85,16 +91,30 @@ def select_capture_display(items,preference='original'):
     if physical:return physical[0]
     raise RuntimeError('Windows does not expose an attached physical desktop. Select virtual display explicitly to capture a virtual monitor.')
 
-def capture_target(preference=None):
-    target=select_capture_display(displays(),preference or get_preference())
+def live_output(target):
     from dxcam.util.io import enum_dxgi_adapters,enum_dxgi_outputs
     from dxcam._libs.dxgi import DXGI_OUTPUT_DESC
     for device_index,adapter in enumerate(enum_dxgi_adapters()):
         for output_index,output in enumerate(enum_dxgi_outputs(adapter)):
             description=DXGI_OUTPUT_DESC();output.GetDesc(c.byref(description))
             if description.DeviceName==target.get('captureName',target['name']) and description.AttachedToDesktop:
-                return target,device_index,output_index
+                return device_index,output_index,adapter,output
     raise RuntimeError('The selected monitor is not available to DXGI capture.')
+
+def capture_target(preference=None):
+    target=select_capture_display(displays(),preference or get_preference())
+    device_index,output_index,_,_=live_output(target)
+    return target,device_index,output_index
+
+def open_capture(target):
+    # DXcam's public factory snapshots its output list at import time. After
+    # a topology change construct the camera from the matching live handles.
+    from dxcam import DXCamera
+    from dxcam.core.device import Device
+    from dxcam.core.output import Output
+    _,_,adapter,output=live_output(target)
+    return DXCamera(output=Output(output),device=Device(adapter),region=None,
+                    output_color='BGRA',max_buffer_len=2,processor_backend='numpy')
 
 if __name__=='__main__':
     import sys

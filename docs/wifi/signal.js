@@ -4,7 +4,7 @@
   const encoder = new TextEncoder();
   const decoder = new TextDecoder();
   const endpoint = 'wss://0.peerjs.com/peerjs';
-  const ice = {iceServers:[{urls:'stun:stun.cloudflare.com:3478'}],relayAvailable:true};
+  const ice = {iceServers:window.diannowRoute.stun,relayAvailable:true};
 
   function binary(bytes) {
     let result = '';
@@ -95,7 +95,7 @@
   }
   function iceConfig(state,kind,onFresh){
     // Start signaling immediately. A recent config lets ICE gather during the WebSocket handshake.
-    const fresh=exchange(state,{type:kind},'ice-config');
+    const fresh=exchange(state,{type:kind,directOnly:window.diannowRoute.directOnly},'ice-config');
     fresh.then(config=>{onFresh(config);return saveRelay(state.secret,config);}).catch(()=>{});
     return savedRelay(state.secret).catch(()=>null).then(local=>local||fresh);
   }
@@ -126,6 +126,7 @@
     socket.onmessage=async event=>{
       let m;
       try { m=JSON.parse(event.data); } catch { return; }
+      if(m.type==='EXPIRE'||m.type==='LEAVE'){const req=pending.get(m.payload?.connectionId);if(req&&req.host===m.src)req.reject(Error('线路未注册'));return;}
       if(m.type==='OPEN'){
         registered=true;clearTimeout(timeout);resolveOpen();
         heartbeat=setInterval(()=>{if(socket.readyState===WebSocket.OPEN)socket.send('{"type":"HEARTBEAT"}')},5000);
@@ -142,6 +143,7 @@
         const value=await answerContents(plain);if(!Number.isFinite(value.at)||Math.abs(Date.now()-value.at)>120000)return;
         if(value.error){entry.reject(Error('电脑端暂时无法建立视频连接，请稍后重试'));return;}
         if(entry.expect==='ice-config'&&value.value?.type==='ice-config'&&Array.isArray(value.value.iceServers))entry.resolve(value.value);
+        if(entry.expect==='runtime'&&value.value?.type==='runtime'&&value.value.build>=39)entry.resolve(entry.host);
         if(entry.expect==='answer'&&value.value?.type==='answer'&&typeof value.value.sdp==='string')entry.resolve(value.value);
         if(entry.expect==='enrolled'&&value.value?.type==='enrolled')entry.resolve(value.value);
         if(entry.expect==='access'&&value.value?.type==='access')entry.resolve(value.value);
@@ -158,13 +160,14 @@
   }
   async function exchange(state,offer,expect='answer',destination) {
     await state.ready;const k=await state.keyset;
+    if(!destination&&['offer','ice-config','pad-config'].includes(offer.type))destination=await runtimeDestination(state,k.host);
     const id='mc_'+hex(random(16)),iv=random(12);
     const value=offer.type==='offer'&&typeof DecompressionStream==='function'?{...offer,acceptGzip:true}:offer;
     const body=encoder.encode(JSON.stringify({at:Date.now(),value}));
     const box=await crypto.subtle.encrypt({name:'AES-GCM',iv,additionalData:aad('OFFER',state.id,k.host,id)},k.offer,body);
     return new Promise((resolve,reject)=>{
-      const finish=(fn,value)=>{clearTimeout(timer);state.pending.delete(id);fn(value);};
-      const timer=setTimeout(()=>finish(reject,Error('电脑未应答，请检查电脑端和网络连接')),24000);
+      const finish=(fn,value)=>{clearTimeout(timer);state.pending.delete(id);if(expect==='answer'&&fn===reject)state.routeExpiry=0;fn(value);};
+      const timer=setTimeout(()=>finish(reject,Error('电脑未应答，请检查电脑端和网络连接')),expect==='runtime'?3500:24000);
       state.pending.set(id,{host:destination||k.host,identity:k.host,expect,resolve:v=>finish(resolve,v),reject:e=>finish(reject,e)});
       try{
         state.socket.send(JSON.stringify({type:'OFFER',dst:destination||k.host,payload:{type:'media',browser:'DIANNOW',connectionId:id,
@@ -172,6 +175,16 @@
       }catch(e){finish(reject,e);}
     });
   }
+  function runtimeDestination(state,host){
+    if(!state.mediaRoute||performance.now()>state.routeExpiry){
+      state.routeExpiry=performance.now()+12000;
+      const query=destination=>exchange(state,{type:'runtime-query'},'runtime',destination);
+      // One authenticated, media-free probe per address; submit the SDP just once.
+      state.mediaRoute=Promise.any([query(host),query(host+'-media39')]).catch(()=>{state.routeExpiry=0;return host;});
+    }
+    return state.mediaRoute;
+  }
+  window.addEventListener('diannow-network-change',()=>{if(active)active.routeExpiry=0;});
   function response(value,status=200){return new Response(JSON.stringify(value),{status,headers:{'Content-Type':'application/json'}});}
   function prepareRelay(state) {
     if(prepared?.secret===state.secret&&prepared.expires>Date.now())return prepared;
@@ -185,6 +198,12 @@
   }
   window.diannowWifi={
     padVersion,
+    resetTransport(secret){
+      if(!secret)return;
+      if(prepared?.secret===secret)prepared=null;
+      if(padConfig?.secret===secret)padConfig=null;
+      if(active?.secret===secret){const old=active;active=null;clearTimeout(old.idleTimer);old.close();}
+    },
     async requestBrowser(request,device,proof){
       const state=open(request);
       try{
@@ -214,7 +233,7 @@
     },
     async padAnswer(secret,desc){
       const state=open(secret);
-      try{return await exchange(state,desc);}
+      try{return window.diannowRoute.description(await exchange(state,desc));}
       finally{idleClose(state);}
     },
     async enroll(ticket,device){
@@ -223,13 +242,14 @@
       finally{idleClose(state);}
     },
     async waitForRelay(secret) {
-      if(!secret)return null;
+      if(!secret||window.diannowRoute.directOnly)return null;
       const entry=prepareRelay(open(secret));
       return entry.config||entry.ready;
     },
     async api(path,options,secret){
-      if(path==='/api/version')return response({build:38});
+      if(path==='/api/version')return response({build:39});
       if(!secret)return response({},401);
+      if(path==='/api/ice'&&window.diannowRoute.directOnly)return response({iceServers:window.diannowRoute.stun,relayAvailable:false});
       if(path==='/api/ice'){
         const state=open(secret);
         const entry=prepareRelay(state);
@@ -242,7 +262,7 @@
       }
       if(path==='/api/offer'&&options.method==='POST'){
         const state=open(secret);
-        try{return response(await exchange(state,JSON.parse(options.body)));}
+        try{const offer=JSON.parse(options.body);if(window.diannowRoute.directOnly)offer.preferences={...offer.preferences,wifiRelay:false,directOnly:true};return response(window.diannowRoute.description(await exchange(state,offer)));}
         finally{idleClose(state);}
       }
       return response({},404);
