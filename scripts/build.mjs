@@ -8,12 +8,5 @@ const page = (await readFile('web/viewer.html', 'utf8')).replace('//__GESTURES__
 for(const match of page.matchAll(/<script>([\s\S]*?)<\/script>/g))new (await import('node:vm')).Script(match[1]);
 await writeFile('dist/server/index.js', source.replace('"__VIEWER_HTML__"', JSON.stringify(page)));
 await copyFile('.openai/hosting.json', 'dist/.openai/hosting.json');
-await mkdir('docs',{recursive:true});
-await writeFile('docs/index.html',page);
-await writeFile('docs/.nojekyll','');
-await writeFile('index.html',page);
-await writeFile('.nojekyll','');
-const version=JSON.stringify({build:Number(page.match(/const VIEWER_BUILD=(\d+)/)[1])})+'\n';
-await writeFile('docs/version.json',version);
-await writeFile('version.json',version);
+await import('./publish-viewer.mjs');
 console.log('Built Worker ESM artifact.');

@@ -37,7 +37,8 @@ once('  const offer=active.localDescription;', '''  const offer=active.localDesc
   }''')
 once("let reply;\n try{reply=await api('/api/ice',{cache:'no-store'})}catch{return}","const reply=await api('/api/ice',{cache:'no-store'});")
 once("viewerRelayTransport:tcpFallback?'tcp':undefined", 'wifiRelay:fullGather')
-once('12.02 · 23</small>','跨 Wi-Fi</small>')
+once('12.02 · 23</small>','v25 · 跨 Wi-Fi</small>')
+once('const VIEWER_BUILD=24;','const VIEWER_BUILD=25;')
 once('function updateQualityLabels(){', '''let pickedFps=false,observedRoute=null;
 try{
  const choice=sessionStorage.getItem('diannow.wifi.fps');
@@ -75,7 +76,9 @@ if 'chatgpt.site' in page:
 for folder in (root/'wifi',root/'docs'/'wifi'):
     folder.mkdir(parents=True,exist_ok=True)
     (folder/'index.html').write_text(page,encoding='utf8',newline='\n')
-    (folder/'version.json').write_text('{"build":24}\n',encoding='utf8')
+    (folder/'version.json').write_text('{"build":25}\n',encoding='utf8')
     if folder != root/'wifi':
         for asset in ('signal.js','access.js'):
             (folder/asset).write_bytes((root/'wifi'/asset).read_bytes())
+
+subprocess.run(['node','scripts/publish-viewer.mjs'],cwd=root,check=True)
