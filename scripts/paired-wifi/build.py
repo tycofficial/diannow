@@ -40,8 +40,8 @@ once('  const offer=active.localDescription;', '''  const offer=active.localDesc
   }''')
 once("let reply;\n try{reply=await api('/api/ice',{cache:'no-store'})}catch{return}","const reply=await api('/api/ice',{cache:'no-store'});")
 once("viewerRelayTransport:tcpFallback?'tcp':undefined", 'wifiRelay:fullGather')
-once('12.02 · 23</small>','v40 · 远程桌面</small>')
-once('const VIEWER_BUILD=24;','const VIEWER_BUILD=40;')
+once('12.02 · 23</small>','v41 · 远程桌面</small>')
+once('const VIEWER_BUILD=24;','const VIEWER_BUILD=41;')
 once("const mode=document.getElementById('deviceMode').value;pad.hidden=mode!=='trackpad';",
      """const mode=document.getElementById('deviceMode').value;
  if(mode==='trackpad'){window.diannowRecovery.discard();window.diannowMode.select('pad');return;}
@@ -117,9 +117,9 @@ function queueReconnect(){
  clearTimeout(autoRetry);autoRetry=setTimeout(()=>{if(!intentional)connect()},100);
 }
 let attemptUntil=0,attemptedMedia=false,resumeProbe=0;
-function restartPending(){
+function restartPending(resetSignal=true){
  if(!connecting||!attemptUntil||document.hidden||navigator.onLine===false||intentional)return;
- attemptUntil=0;window.diannowWifi.resetTransport(pairingKey);
+ attemptUntil=0;if(resetSignal)window.diannowWifi.resetTransport(pairingKey);
  fullGatherNext=!window.diannowRoute.directOnly;relayNext=fullGatherNext;
  connecting=false;connect();
 }
@@ -373,7 +373,6 @@ once('从480P起步，持续稳定后再提高画质','从1080P起步，按持�
 once("activeQuality='480';sampleStart", "activeQuality=activeQuality==='2160'?'1080':activeQuality==='1080'?'720':'480';sampleStart")
 once("quality:'480',fps:target", "quality:activeQuality,fps:target")
 once("textContent='已选择更流畅的480P'", "textContent='自动画质 · '+activeQuality+'P'")
-once("videoEnabled:false,wifiRelay:fullGather", "videoEnabled:false,wifiRelay:relayAvailable")
 once("Date.now()+86400000", "Date.now()+600000")
 once("if(!pair)return;\n const local", "if(!pair){routeDescription='线路测量中';return;}\n const local")
 once("if(!local||!remote)return;", """if(!local?.candidateType||!remote?.candidateType){routeDescription='线路测量中';return;}
@@ -422,16 +421,34 @@ once("const pendingInputTimes=new Map();", "let lastHostApply=null,lastHostDispa
 once("+' · 接收完整帧 '+", "+(inputAckAt!==null&&lastHostApply!==null?' · 主机接收到执行 '+formatMs(lastHostApply)+' ms · 执行到发回 '+formatMs(lastHostDispatch)+' ms':'')+' · 接收完整帧 '+")
 route_option='<label>网络线路 <select id="routePolicy"><option value="auto">优先直连 · 自动回退</option><option value="direct">仅直连</option></select></label>'
 once('<label>声音播放 ',route_option+'<label>声音播放 ')
-once('function primeRecovery(){','function primeRecovery(){if(window.diannowRoute.directOnly||observedRoute===false)return;')
+once('function primeRecovery(){','function primeRecovery(){if(window.diannowRoute.directOnly||observedRoute!==true)return;')
 once("function usedRelayRecently(){","window.addEventListener('diannow-network-change',()=>{fullGatherNext=false;relayNext=false;observedRoute=null;routeDescription='线路测量中';window.diannowRecovery.discard();checkNetwork(true);});\nfunction usedRelayRecently(){")
 begin=page.index('active=pc;connectionDeadline=setTimeout(')
 end=page.index('\n',begin)
 page=page[:begin]+'active=pc;'+page[end:]
 once("if(usedRelayRecently())fullGatherNext=true;observedRoute=null;", """if(!pairingKey)pairingKey=await window.diannowAccess.get();
   if(!current())return;
-  const budget=attemptedMedia?7500:9000;attemptedMedia=true;attemptUntil=Date.now()+budget;
-  connectionDeadline=setTimeout(()=>{if(current()&&!attemptConnected)restartPending();},budget);
+  const budget=attemptedMedia?7500:9000;attemptedMedia=true;
+  function armDeadline(ms,resetSignal=true){
+   if(!current()||attemptConnected)return;
+   clearTimeout(connectionDeadline);
+   attemptUntil=Date.now()+ms;
+   connectionDeadline=setTimeout(()=>{if(current()&&!attemptConnected)restartPending(resetSignal);},ms);
+  }
+  function startHandshake(answer){
+   if(!current()||attemptConnected)return;
+   window.diannowRecovery.watchHandshake(active,answer,fullGather,ms=>armDeadline(ms,false),
+     ()=>current()&&!attemptConnected&&connecting,()=>restartPending(false));
+  }
+  armDeadline(budget);
   if(usedRelayRecently())fullGatherNext=true;observedRoute=null;routeDescription='线路测量中';""")
+once("  const response=await api('/api/offer'", "  armDeadline(budget);\n  const response=await api('/api/offer'")
+once("if(result.sdp){await active.setRemoteDescription(result);", "if(result.sdp){startHandshake(result);await active.setRemoteDescription(result);")
+once("if(!current())return;await active.setRemoteDescription(answer);", "if(!current())return;startHandshake(answer);await active.setRemoteDescription(answer);")
+once("if(active.connectionState==='connected'){active.onconnectionstatechange();", "if(active.connectionState!=='connected')startHandshake(active.remoteDescription);\n   if(active.connectionState==='connected'){active.onconnectionstatechange();")
+begin=page.index('  answerRecoveryTimer=setTimeout(()=>{if(current()&&!attemptConnected)')
+end=page.index('\n',begin)
+page=page[:begin]+page[end:]
 once("attemptConnected=true;relayNext=false;", "attemptConnected=true;attemptUntil=0;relayNext=false;")
 once("const routeLost=transportLost()", "attemptUntil=0;const routeLost=transportLost()")
 once("Number.isInteger(info.build)&&info.build>VIEWER_BUILD", "Number.isSafeInteger(Number(info.build))&&Number(info.build)>VIEWER_BUILD")
@@ -519,12 +536,12 @@ for name in ('event','e'):
     once(f"pendingWheel={{...{name},delta:Math.max(-1200,Math.min(1200,(pendingWheel?.delta||0)+{name}.delta))}}",f"queueWheel({name})")
 gesture_source=gestures[gestures.index('export class TrackpadGestures '):].replace('export class TrackpadGestures','window.DiannowPadGestures=class TrackpadGestures',1)
 (root/'wifi'/'pad-gestures.js').write_text(gesture_source,encoding='utf8',newline='\n')
-once('</head>','<meta name="apple-mobile-web-app-capable" content="yes"><meta name="mobile-web-app-capable" content="yes"><link rel="stylesheet" href="./glass.css?v=40"><script defer src="./glass.js?v=40"></script><script defer src="./window-scene.js?v=40"></script></head>')
-page=re.sub(r'(<script src="\./[a-z-]+\.js)"',r'\1?v=40"',page)
+once('</head>','<meta name="apple-mobile-web-app-capable" content="yes"><meta name="mobile-web-app-capable" content="yes"><link rel="stylesheet" href="./glass.css?v=41"><script defer src="./glass.js?v=41"></script><script defer src="./window-scene.js?v=41"></script></head>')
+page=re.sub(r'(<script src="\./[a-z-]+\.js)"',r'\1?v=41"',page)
 for folder in (root/'wifi',root/'docs'/'wifi'):
     folder.mkdir(parents=True,exist_ok=True)
     (folder/'index.html').write_text(page,encoding='utf8',newline='\n')
-    (folder/'version.json').write_text('{"build":40}\n',encoding='utf8',newline='\n')
+    (folder/'version.json').write_text('{"build":41}\n',encoding='utf8',newline='\n')
     if folder != root/'wifi':
         for asset in ('signal.js','access.js','input-health.js','recovery.js','mode.js','pad.js','pad-gestures.js','host-directory.json','glass.js','glass.css','window-scene.js'):
             (folder/asset).write_bytes((root/'wifi'/asset).read_bytes())

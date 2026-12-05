@@ -3,7 +3,7 @@
   if(!window.diannowMode?.isPad)return;
   const el=id=>document.getElementById(id),surface=el('surface');
   const STUN=window.diannowRoute.stun;
-  let peer,channel,credential,generation=0,retry,watch,probe,lastReply=0,lastApplied=0,opened=0,usedRelay=false,stopped=false;
+  let peer,channel,credential,generation=0,retry,watch,lastReply=0,lastApplied=0,opened=0,usedRelay=false,stopped=false;
   let x=0,y=0,sentX=0,sentY=0,wheel=0,sentWheel=0,sequence=0;
   let heart=null,applied=null,route='测量中',pings=new Map(),acks=new Map();
   let negotiated=false,legacyOnly=false,actionId=0,manualProbe=null,iceGrace,attemptTimer,attemptedMedia=false;
@@ -13,7 +13,7 @@
   function render(){el('stats').textContent=route+' · 心跳 '+(heart===null?'—':heart.toFixed(1))+' ms · 操作确认 '+(applied===null?'—':applied.toFixed(1))+' ms';}
   function remember(relay){usedRelay=relay;try{if(relay)localStorage.setItem('diannow.pad.relay',String(Date.now()+600000));else localStorage.removeItem('diannow.pad.relay');}catch{}}
   function cleanup(){
-    clearTimeout(retry);clearInterval(watch);clearTimeout(probe);clearTimeout(iceGrace);clearTimeout(attemptTimer);
+    clearTimeout(retry);clearInterval(watch);clearTimeout(iceGrace);clearTimeout(attemptTimer);
     clearTimeout(motionTimer);motionTimer=null;nextMotionAt=0;lastActionSeq=0;motionInFlight.clear();
     clearTimeout(manualProbe?.timer);manualProbe=null;releaseInput();
     if(peer){const old=peer;peer=channel=null;old.close();}
@@ -145,10 +145,15 @@
       if(!credential){el('status').textContent='等待此浏览器获得设备授权';return;}
       const strict=window.diannowRoute.directOnly;if(strict)needsRelay=false;
       const budget=attemptedMedia?7500:9000;attemptedMedia=true;
-      attemptTimer=setTimeout(()=>{
+      function retryStage(resetSignal){
         if(!current()||opened||document.hidden||navigator.onLine===false)return;
-        window.diannowWifi.resetTransport(credential);start(!needsRelay);
-      },budget);
+        if(resetSignal)window.diannowWifi.resetTransport(credential);
+        start(!needsRelay);
+      }
+      function armDeadline(ms,resetSignal=true){
+        clearTimeout(attemptTimer);attemptTimer=setTimeout(()=>retryStage(resetSignal),ms);
+      }
+      armDeadline(budget);
       const relayServers=window.diannowWifi.padServers(credential);
       relayServers.catch(()=>{});
       let servers=STUN;
@@ -159,10 +164,6 @@
       }
       if(!current())return;
       const pc=new RTCPeerConnection({iceServers:servers,iceTransportPolicy:'all',bundlePolicy:'max-bundle'});peer=pc;
-      let transportReadyAt=0;
-      pc.addEventListener('connectionstatechange',()=>{
-        if(pc.connectionState==='connected'&&!transportReadyAt)transportReadyAt=performance.now();
-      });
       negotiated=!legacyOnly&&window.diannowWifi.padVersion(credential)===2;
       let ch;
       if(negotiated){
@@ -214,7 +215,7 @@
         }catch{}finally{checkingRoute=false;}
       }
       ch.onopen=()=>{
-        if(!current())return;clearTimeout(probe);clearTimeout(attemptTimer);opened=performance.now();el('status').textContent='正在等待电脑确认触控板操作';checkWindowsInput();frame(3);render();
+        if(!current())return;clearTimeout(attemptTimer);opened=performance.now();el('status').textContent='正在等待电脑确认触控板操作';checkWindowsInput();frame(3);render();
         let routeTick=0;updateRoute();
         watch=setInterval(()=>{
           if(!current()||document.hidden)return;
@@ -241,18 +242,15 @@
       if(!/^a=candidate:/m.test(pc.localDescription.sdp)&&!needsRelay){if(strict)throw Error('当前网络尚未找到直连路径');return start(true);}
       const offer=pc.localDescription;
       const offerHasRelay=/^a=candidate:[^\r\n]+ typ relay\b/im.test(offer.sdp);
+      armDeadline(budget);
       const desc=await window.diannowWifi.padAnswer(credential,{type:'offer',mode:'pad',clientKind:window.diannowMode.clientKind,padProtocol:negotiated?2:1,sdp:offer.sdp,preferences:{directOnly:strict,wifiRelay:!strict&&(needsRelay||offerHasRelay)}});
       if(!current())return;
       window.diannowWifi.padVersion(credential,desc.padProtocol||1);
       if(negotiated&&desc.padProtocol!==2){legacyOnly=true;return start(needsRelay);}
-      if(!current())return;await pc.setRemoteDescription(desc);if(!current()||ch.readyState==='open')return;
-      const fallback=()=>{
-        if(!current()||opened)return;
-        const remaining=transportReadyAt?transportReadyAt+7500-performance.now():0;
-        if(remaining>0){probe=setTimeout(fallback,remaining);return;}
-        start(true);
-      };
-      probe=setTimeout(fallback,needsRelay||offerHasRelay?8200:2800);
+      if(!current())return;
+      window.diannowRecovery.watchHandshake(pc,desc,needsRelay||offerHasRelay,ms=>armDeadline(ms,false),
+        ()=>current()&&!opened&&ch.readyState!=='open',()=>retryStage(false));
+      await pc.setRemoteDescription(desc);
     }catch(error){if(current()){el('status').textContent=error.message||'正在重连';usedRelay=!needsRelay;reconnect();}}
   }
   document.addEventListener('visibilitychange',()=>{if(document.hidden){gestures.cancel();actions.length=0;releaseInput();}else if(channel?.readyState==='open'){opened=performance.now();lastApplied=lastReply=0;el('status').textContent='正在等待电脑确认触控板操作';checkWindowsInput();frame(3);}else reconnect(true);});

@@ -20,7 +20,7 @@ async function exercise(version) {
   const env={window:ns,document:{getElementById:el,addEventListener(){}},localStorage:{getItem(){}},navigator:{onLine:true},
     performance:{now:()=>now},RTCPeerConnection:Peer,setTimeout:()=>1,setInterval:()=>1,clearTimeout(){},clearInterval(){},ArrayBuffer,DataView,console};
   vm.createContext(env);
-  for(const name of ['pad-gestures','pad'])vm.runInContext(readFileSync('wifi/'+name+'.js','utf8'),env);
+  for(const name of ['pad-gestures','recovery','pad'])vm.runInContext(readFileSync('wifi/'+name+'.js','utf8'),env);
   for(let i=0;i<30;i++)await Promise.resolve();
   assert(channel?.onmessage,'Normal entry opened its input channel');
   const surf=el('surface'),point=(x,id=1)=>({pointerId:id,clientX:x,clientY:10,timeStamp:now,preventDefault(){}}),ack=(id,kind=32)=>{

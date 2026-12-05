@@ -5,6 +5,7 @@ import struct
 from aiortc import RTCBundlePolicy, RTCConfiguration, RTCPeerConnection, RTCSessionDescription
 from remote_input import RemoteInput, MOTION_SUPERSEDED
 from turn_fast_path import install_turn_fast_path
+from ice_mdns import enable_deferred_mdns
 
 MOVE, WHEEL, PING, BUTTON, RELEASE = 1, 2, 3, 4, 5
 CHECK = 6
@@ -238,6 +239,7 @@ class PadHost:
         def stop_timer():
             if pc.connectionState in ('closed','failed'):timeout.cancel()
         try:
+            enable_deferred_mdns(pc)
             await pc.setRemoteDescription(RTCSessionDescription(sdp=desc['sdp'],type='offer'))
             await pc.setLocalDescription(await pc.createAnswer())
             install_turn_fast_path(pc)

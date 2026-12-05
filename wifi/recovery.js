@@ -107,7 +107,35 @@
       canvas.setAttribute('aria-hidden','true');video.after(canvas);still=canvas;
     }catch{}
   }
-  window.diannowRecovery={take,canTake,prime,gather,tuneReceiver,discard,healthy,holdStill,clearStill};
+  // Offer/answer exchange here is non-trickle. Do not abandon a candidate
+  // merely because a mobile browser is still checking it.
+  function watchHandshake(peer,answer,relay,arm,alive,retry){
+    const start=performance.now(),budget=relay?8500:6500;
+    arm(budget);
+    let selected=false;
+    function onIce(){
+      if(selected||!alive()||!['connected','completed'].includes(peer.iceConnectionState))return;
+      selected=true;
+      const elapsed=performance.now()-start,extra=Math.min(2200,9000-elapsed);
+      if(extra>budget-elapsed&&extra>0)arm(extra);
+    }
+    peer.addEventListener('iceconnectionstatechange',onIce);
+    onIce();
+    const sdp=answer?.sdp||'';
+    if(!/^a=end-of-candidates\s*$/m.test(sdp))return;
+    const empty=!/^a=candidate:/m.test(sdp);
+    setTimeout(async()=>{
+      const checking=()=>alive()&&!selected&&peer.remoteDescription&&
+        !['connected','completed'].includes(peer.iceConnectionState);
+      if(!checking())return;
+      try{
+        const report=await peer.getStats(),pairs=[...report.values()].filter(s=>s.type==='candidate-pair');
+        if(!checking())return;
+        if(peer.iceGatheringState==='complete'&&((empty&&!pairs.length)||(pairs.length&&pairs.every(p=>p.state==='failed'))))retry();
+      }catch{/* A browser without pair statistics uses the normal ICE deadline. */}
+    },empty?1200:2200);
+  }
+  window.diannowRecovery={take,canTake,prime,gather,tuneReceiver,discard,healthy,holdStill,clearStill,watchHandshake};
   window.addEventListener('pagehide',discard);
   window.addEventListener('offline',discard);
 })();

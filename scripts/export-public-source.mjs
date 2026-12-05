@@ -7,7 +7,7 @@ runtimePaths.push('scripts/control_transport.py','scripts/paired-wifi/shared_mic
 runtimePaths.push('scripts/display_clone.py','scripts/display_adaptive.py','scripts/paired-wifi/desktop_apps.py','wifi/glass.js','wifi/glass.css','docs/wifi/glass.js','docs/wifi/glass.css');
 runtimePaths.push('scripts/paired-wifi/viewer-pointer.js','scripts/paired-wifi/viewer-microphone.js','scripts/paired-wifi/window_controls.py','scripts/paired-wifi/window_scene.py','wifi/window-scene.js','docs/wifi/window-scene.js');
 runtimePaths.push('wifi/input-health.js','docs/wifi/input-health.js');
-runtimePaths.push('scripts/rtp_send_time.py');
+runtimePaths.push('scripts/rtp_send_time.py','scripts/ice_mdns.py');
 runtimePaths.push('scripts/repair_headroom.py','scripts/session_state.py','web/session-state.mjs');
 runtimePaths.push('version.json','docs/version.json');
 runtimePaths.push('scripts/bitrate_stability.py');

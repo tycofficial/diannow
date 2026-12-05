@@ -108,7 +108,7 @@
     if(active&&active.secret===secret&&active.socket.readyState<=WebSocket.OPEN){clearTimeout(active.idleTimer);return active;}
     // The bootstrap public key and the remembered device share the same ECDH key.
     // Keep the already registered WebSocket when this specific device is enrolled.
-    if(active?.socket.readyState===WebSocket.OPEN&&!active.pending.size&&active.secret.host===secret.host&&
+    if(active?.socket.readyState===WebSocket.OPEN&&Array.from(active.pending.values()).every(p=>p.expect==='access')&&active.secret.host===secret.host&&
        active.secret.key===secret.key&&active.secret.handle?.startsWith('r-')&&secret.handle?.startsWith('d-')){
       clearTimeout(active.idleTimer);active.secret=secret;return active;
     }
@@ -129,7 +129,7 @@
       if(active===state)active=null;
     }
     function close(){settleClose();try{socket.close();}catch{}}
-    const state={id,socket,secret,ready,keyset,pending,close,closed:false};
+    const state={id,socket,secret,ready,keyset,pending,close,closed:false,copyHosts:new Set()};
     const timeout=setTimeout(close,10000);
     active=state;
     socket.onmessage=async event=>{
@@ -153,7 +153,10 @@
         const value=await answerContents(plain);if(!Number.isFinite(value.at)||Math.abs(Date.now()-value.at)>120000)return;
         if(value.error){entry.reject(Error('电脑端暂时无法建立视频连接，请稍后重试'));return;}
         if(entry.expect==='ice-config'&&value.value?.type==='ice-config'&&Array.isArray(value.value.iceServers))entry.resolve(value.value);
-        if(entry.expect==='runtime'&&value.value?.type==='runtime'&&value.value.build>=40)entry.resolve(entry.host);
+        if(entry.expect==='runtime'&&value.value?.type==='runtime'&&value.value.build>=41){
+          if(value.value.answerCopy===1)state.copyHosts.add(entry.host);
+          entry.resolve(entry.host);
+        }
         if(entry.expect==='answer'&&value.value?.type==='answer'&&typeof value.value.sdp==='string')entry.resolve(value.value);
         if(entry.expect==='enrolled'&&value.value?.type==='enrolled')entry.resolve(value.value);
         if(entry.expect==='access'&&value.value?.type==='access')entry.resolve(value.value);
@@ -163,33 +166,81 @@
     socket.onclose=settleClose;
     return state;
   }
-  async function exchange(state,offer,expect='answer',destination) {
+  async function exchange(state,offer,expect='answer',destination,timeoutMs) {
+    const sender=state.secret;
     await state.ready;const k=await state.keyset;
     if(state.closed)throw Error('配对信令已断开，请重新连接');
     if(!destination&&['offer','ice-config','pad-config'].includes(offer.type))destination=await runtimeDestination(state,k.host);
     const id='mc_'+hex(random(16)),iv=random(12);
-    const value=offer.type==='offer'&&typeof DecompressionStream==='function'?{...offer,acceptGzip:true}:offer;
+    const canCopy=offer.type==='offer'&&sender.handle?.startsWith('d-')&&state.copyHosts.has(destination);
+    let value=offer.type==='offer'&&typeof DecompressionStream==='function'?{...offer,acceptGzip:true}:offer;
+    if(canCopy)value={...value,answerCopy:1};
     const body=encoder.encode(JSON.stringify({at:Date.now(),value}));
     const box=await crypto.subtle.encrypt({name:'AES-GCM',iv,additionalData:aad('OFFER',state.id,k.host,id)},k.offer,body);
+    const fingerprint=canCopy?encode(new Uint8Array(await crypto.subtle.digest('SHA-256',box))):null;
     if(state.closed||state.socket.readyState!==WebSocket.OPEN)throw Error('配对信令已断开，请重新连接');
+    const frame=JSON.stringify({type:'OFFER',dst:destination||k.host,payload:{type:'media',browser:'DIANNOW',connectionId:id,
+      sdp:{type:'offer',sdp:'v=0\r\n'},metadata:{v:1,key:sender.handle,pub:sender.pub,iv:encode(iv),box:encode(new Uint8Array(box))}}});
+    if(expect==='answer-copy'){
+      // Replies use the original request's ciphertext, id and listener.
+      if(state.pending.has(offer.original))state.socket.send(frame);
+      return;
+    }
     return new Promise((resolve,reject)=>{
-      const finish=(fn,value)=>{clearTimeout(timer);state.pending.delete(id);if(expect==='answer'&&fn===reject)state.routeExpiry=0;fn(value);};
-      const timer=setTimeout(()=>finish(reject,Error('电脑未应答，请检查电脑端和网络连接')),expect==='runtime'?3500:24000);
+      const checks=[];
+      const finish=(fn,value)=>{clearTimeout(timer);for(const check of checks)clearTimeout(check);state.pending.delete(id);if(expect==='answer'&&fn===reject)state.routeExpiry=0;fn(value);};
+      const timer=setTimeout(()=>finish(reject,Error('电脑未应答，请检查电脑端和网络连接')),timeoutMs??(expect==='runtime'?3500:24000));
       state.pending.set(id,{host:destination||k.host,identity:k.host,expect,resolve:v=>finish(resolve,v),reject:e=>finish(reject,e)});
       try{
-        state.socket.send(JSON.stringify({type:'OFFER',dst:destination||k.host,payload:{type:'media',browser:'DIANNOW',connectionId:id,
-          sdp:{type:'offer',sdp:'v=0\r\n'},metadata:{v:1,key:state.secret.handle,pub:state.secret.pub,iv:encode(iv),box:encode(new Uint8Array(box))}}}));
+        state.socket.send(frame);
+        if(canCopy){
+          const ask=()=>{if(state.pending.has(id))exchange(state,{type:'answer-copy',original:id,fingerprint},'answer-copy',destination).catch(()=>{});};
+          for(const ms of [1000,2600,4900,6800,8200])checks.push(setTimeout(ask,ms));
+        }
       }catch(e){finish(reject,e);}
     });
   }
   function runtimeDestination(state,host){
     if(!state.mediaRoute||performance.now()>state.routeExpiry){
       state.routeExpiry=performance.now()+12000;
-      const query=destination=>exchange(state,{type:'runtime-query'},'runtime',destination);
-      // One authenticated, media-free probe per address; submit the SDP just once.
-      state.mediaRoute=Promise.any([query(host),query(host+'-media40')]).catch(()=>{state.routeExpiry=0;return host;});
+      const query=()=>Promise.any([host,host+'-media41'].map(address=>exchange(state,{type:'runtime-query'},'runtime',address,2500)));
+      // Only discovery is repeated. An SDP can create a session and is sent once.
+      state.mediaRoute=withBackup(query(),query,1000).catch(()=>{state.routeExpiry=0;return host;});
     }
     return state.mediaRoute;
+  }
+  function withBackup(first,runBackup,delay){
+    // A delayed original reply can still win after the alternate has started.
+    let start,timer,settled=false;
+    const second=new Promise((resolve,reject)=>{
+      let started=false;
+      start=()=>{
+        if(started||settled)return;
+        started=true;clearTimeout(timer);Promise.resolve().then(runBackup).then(resolve,reject);
+      };
+      timer=setTimeout(start,delay);
+    });
+    first.catch(start);
+    return Promise.any([first,second]).catch(error=>{throw error.errors[0];})
+      .finally(()=>{settled=true;clearTimeout(timer);});
+  }
+  async function browserStatus(state,request,device){
+    const canonical=request.host,rolling=canonical+'-media41';
+    const first=request.accessTarget===rolling?rolling:canonical,other=first===canonical?rolling:canonical;
+    const ask=async address=>({address,value:await exchange(state,{type:'request-access',device},'access',address,4000)});
+    // Stay on the same password authority for slow packets and rate limits.
+    // Try the other process only if both idempotent status requests fail.
+    const read=address=>withBackup(ask(address),()=>ask(address),900);
+    let reply;
+    try{reply=await read(first);}
+    catch(error){if(state.closed)throw error;reply=await read(other);}
+    if(request.passwordUpgrade&&reply.value.approved===false&&!reply.value.challenge&&!reply.value.retryAfter){
+      try{return await ask(canonical+'-login');}catch(error){if(state.closed)throw error;}
+      if(reply.address!==rolling){
+        try{return await ask(rolling);}catch(error){if(state.closed)throw error;}
+      }
+    }
+    return reply;
   }
   function retireTransport(){
     prepared=null;padConfig=null;
@@ -219,16 +270,29 @@
     async requestBrowser(request,device,proof){
       const state=open(request);
       try{
-        const message={type:'request-access',device,proof};
-        if(request.upgrading){
-          try{return await exchange(state,message,'access',request.host+'-login');}
-          catch{request.upgrading=false;}
+        let reply;
+        if(proof&&request.accessTarget){
+          const address=request.accessTarget;
+          const submit=()=>exchange(state,{type:'request-access',device,proof},'access',address,5000);
+          const check=async()=>{
+            const value=await exchange(state,{type:'request-access',device},'access',address,3500);
+            // If the first proof already ran, its grant, rate limit or new nonce
+            // is authoritative. Only an unchanged challenge can be retried.
+            if(value.approved||value.retryAfter||value.challenge?.nonce!==proof.nonce)return value;
+            return submit();
+          };
+          try{reply={address,value:await withBackup(submit(),check,1100)};}
+          catch(error){if(state.closed)throw error;}
         }
-        const result=await exchange(state,message,'access');
-        if(request.passwordUpgrade&&result.approved===false&&!result.challenge&&!result.retryAfter){
-          request.upgrading=true;return await exchange(state,message,'access',request.host+'-login');
+        if(!reply)reply=await browserStatus(state,request,device);
+        request.accessTarget=reply.address;
+        if(reply.value.approved&&reply.value.mediaBuild===41&&
+           [request.host,request.host+'-media41'].includes(reply.address)){
+          if(reply.value.answerCopy===1)state.copyHosts.add(reply.address);
+          state.routeExpiry=performance.now()+12000;
+          state.mediaRoute=Promise.resolve(reply.address);
         }
-        return result;
+        return reply.value;
       }
       finally{idleClose(state);}
     },
@@ -259,9 +323,13 @@
       return entry.config||entry.ready;
     },
     async api(path,options,secret){
-      if(path==='/api/version')return response({build:40});
+      if(path==='/api/version')return response({build:41});
       if(!secret)return response({},401);
-      if(path==='/api/ice'&&window.diannowRoute.directOnly)return response({iceServers:window.diannowRoute.stun,relayAvailable:false});
+      if(path==='/api/ice'&&window.diannowRoute.directOnly){
+        const state=open(secret);
+        state.keyset.then(k=>runtimeDestination(state,k.host)).catch(()=>{});
+        return response({...ice,relayAvailable:false});
+      }
       if(path==='/api/ice'){
         const state=open(secret);
         const entry=prepareRelay(state);
@@ -269,8 +337,9 @@
           const config=entry.config||await Promise.race([entry.ready,new Promise(resolve=>setTimeout(()=>resolve(null),2200))]);
           return response(config||{...ice,relayAvailable:false});
         }
-        const early=entry.config||await Promise.race([entry.ready,new Promise(resolve=>setTimeout(()=>resolve(null),120))]);
-        return response(early||ice);
+        // Gather direct candidates immediately while the relay credentials load
+        // for a later fallback. A cached TURN allocation is unnecessary here.
+        return response(ice);
       }
       if(path==='/api/offer'&&options.method==='POST'){
         const state=open(secret);

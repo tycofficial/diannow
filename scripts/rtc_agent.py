@@ -24,6 +24,7 @@ from low_latency_rtp import configure_video_playout_delay
 from rtp_scheduling import install_cooperative_rtp_send
 from rtp_send_time import install_rtp_send_time
 from ice_consent import install_consent_window
+from ice_mdns import enable_deferred_mdns
 from turn_flow_control import install_turn_flow_control
 from turn_proxy import install_turn_proxy
 from turn_route import select_udp_turn_route
@@ -647,7 +648,7 @@ class DesktopSession:
         width,height=stream_dimensions(self.source_width,self.source_height,preferences.get('quality','1080' if offer.get('wifiFast') else '480'))
         self.owner.ensure_capture_rate(fps)
         servers=session_ice_servers(self.owner,preferences)
-        factory=getattr(self.owner,'wifi_peer_factory',None) if offer.get('wifiFast') and not preferences.get('directOnly') else None
+        factory=getattr(self.owner,'wifi_peer_factory',None) if offer.get('wifiFast') else None
         self.pc=pc=await factory(servers) if factory else RTCPeerConnection(RTCConfiguration(iceServers=servers))
         self.track=track=DesktopTrack(self.camera,width,height,fps,self.session_id,frame_source=self.owner.frame_source,fixed_profile=preferences.get('fixedProfile') is True)
         track.share_video=bool(offer.get('wifiFast'))
@@ -809,6 +810,7 @@ class DesktopSession:
                     await self.close()
         self.watchdog=asyncio.create_task(expire_idle())
         remote_description,self.separate_control=isolate_control(RTCSessionDescription(sdp=offer['sdp'],type=offer['type']),bool(offer.get('separateControl')))
+        enable_deferred_mdns(pc)
         await pc.setRemoteDescription(remote_description)
         install_rtp_send_time(self.video_sender)
         for transceiver in pc.getTransceivers():
@@ -945,16 +947,15 @@ class DesktopAgent:
         if any(session.pc and session.pc.connectionState=='connected' for session in self.sessions):self.input.enabled=True
         else:self.input.disable()
     async def answer(self,offer,session_id=None):
-        for session in list(self.sessions):
-            if session.expired() and not session.closed:
-                try:await asyncio.wait_for(session.close(),2)
-                except asyncio.TimeoutError:pass
         viewer=offer.get('viewerId')
-        if isinstance(viewer,str) and len(viewer)<=80:
-            for previous in list(self.sessions):
-                if previous.session_id!=session_id and getattr(previous,'viewer_id',None)==viewer and not previous.closed:
-                    try:await asyncio.wait_for(previous.close(),2)
-                    except asyncio.TimeoutError:pass
+        has_viewer=isinstance(viewer,str) and len(viewer)<=80
+        retiring=[s for s in self.sessions if not s.closed and (s.expired() or
+                  (has_viewer and s.session_id!=session_id and getattr(s,'viewer_id',None)==viewer))]
+        if retiring:
+            # close() shields each owned teardown. Wait for the group once so
+            # multiple dead connections do not each cost another two seconds.
+            try:await asyncio.wait_for(asyncio.gather(*(s.close() for s in retiring)),2)
+            except asyncio.TimeoutError:pass
         if session_id:
             for session in self.sessions:
                 if session.session_id==session_id and session.answer_result is not None:return session.answer_result

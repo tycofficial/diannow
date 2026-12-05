@@ -18,6 +18,7 @@ import re
 import secrets
 import sys
 import time
+import weakref
 
 import aiohttp
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
@@ -32,6 +33,24 @@ STUN = {'urls': 'stun:stun.cloudflare.com:3478'}
 ID = re.compile(r'dn-ipad-[0-9a-f]{32}\Z')
 CONNECTION = re.compile(r'mc_[0-9a-f]{32}\Z')
 MAX_SDP = 100000
+
+
+@contextlib.asynccontextmanager
+async def registered_socket(client, endpoint, params, registration_seconds=4.5):
+    # A half-open TLS/WebSocket connection must not hold the host registration
+    # slot indefinitely after an interface change. Existing media run separately.
+    ws=None
+    try:
+        async with asyncio.timeout(registration_seconds):
+            ws=await client.ws_connect(endpoint,params=params,heartbeat=4,
+                timeout=aiohttp.ClientWSTimeout(ws_close=1),max_msg_size=180000)
+            first=await ws.receive_json()
+            if first.get('type')!='OPEN':
+                raise ValueError('registration unavailable')
+        yield ws
+    finally:
+        if ws is not None:
+            await ws.close()
 
 
 class Blob(ctypes.Structure):
@@ -94,6 +113,43 @@ def init_pair(state):
             f.write(value)
 
 
+class AnswerCopies:
+    """Keep only recent encrypted media replies on this broker connection."""
+    lifetime=12
+    capacity=16
+
+    def __init__(self,ws):
+        self.ws=ws
+        self.records={}
+
+    def save(self,ws,binding,deadline,frame,peer):
+        if ws is not self.ws or ws.closed or not peer or time.monotonic()>=deadline:
+            return
+        if len(frame['payload']['metadata']['box'])>150000:return
+        if len(self.records)>=self.capacity:
+            self.forget(next(iter(self.records)))
+        timer=asyncio.get_running_loop().call_later(deadline-time.monotonic(),self.forget,binding)
+        self.records[binding]=[deadline,frame,weakref.ref(peer),2,timer]
+
+    def take(self,ws,binding,peer):
+        record=self.records.get(binding)
+        if ws is not self.ws or ws.closed or not record:return None
+        if time.monotonic()>=record[0] or peer is None or record[2]() is not peer:
+            self.forget(binding)
+            return None
+        record[3]-=1
+        if not record[3]:self.forget(binding)
+        return record[1]
+
+    def forget(self,binding):
+        record=self.records.pop(binding,None)
+        if record:record[4].cancel()
+
+    def close(self):
+        self.ws=None
+        for binding in list(self.records):self.forget(binding)
+
+
 class Service:
     def __init__(self, state):
         self.state = state
@@ -116,6 +172,10 @@ class Service:
         self.selected_ice = None
         self.warm = None
         self.warm_job = None
+        self.direct_warm = None
+        self.direct_job = None
+        self.direct_last_used = 0
+        self.relay_last_used = 0
         self.ice_until = 0
         self.ice_lock = asyncio.Lock()
         self.agent = None
@@ -123,13 +183,12 @@ class Service:
         from desktop_apps import DesktopApps
         self.apps = DesktopApps()
         self.pad_prep_job = None
-        self.desktop_last_used = 0
         self.last_used = time.monotonic()
-        self.stats = {'registered': False, 'offers': 0, 'answers': 0, 'nativeErrors': 0, 'pid': os.getpid(), 'passwordLogin':bool(self.browsers.password.config), 'mediaBuild':40,'sharedMicrophone':1}
+        self.stats = {'registered': False, 'offers': 0, 'answers': 0, 'nativeErrors': 0, 'pid': os.getpid(), 'passwordLogin':bool(self.browsers.password.config), 'mediaBuild':41,'sharedMicrophone':1}
 
     def status(self, **values):
         self.stats.update(values)
-        write_json(self.state / ('rolling-status.json' if self.rolling else 'status.json'), {**self.stats, 'updated': int(time.time())})
+        write_json(self.state / ('rolling-v41-status.json' if self.rolling else 'status.json'), {**self.stats, 'updated': int(time.time())})
 
     def rolling_can_retire(self):
         if not self.rolling or time.monotonic()-self.last_used<120 or self.tasks:
@@ -139,7 +198,7 @@ class Service:
         from shared_microphone import primary_process_alive
         try:
             primary=json.loads((self.state/'status.json').read_text(encoding='utf8'))
-            return (primary.get('registered') is True and primary.get('mediaBuild',0)>=40
+            return (primary.get('registered') is True and primary.get('mediaBuild',0)>=41
                     and 0<=time.time()-primary.get('updated',0)<25
                     and primary_process_alive(self.state,primary.get('pid')))
         except (ValueError,OSError,TypeError,AttributeError):
@@ -188,7 +247,8 @@ class Service:
         elif handle is not None:
             key=dec(self.grants.record(handle)['key'])
             offer_key,answer_key=AESGCM(derive(key,'offer')),AESGCM(derive(key,'answer'))
-        plain = offer_key.decrypt(iv, dec(packet.get('box')), aad('OFFER', src, self.host, req))
+        ciphertext=dec(packet.get('box'))
+        plain = offer_key.decrypt(iv, ciphertext, aad('OFFER', src, self.host, req))
         obj = json.loads(plain)
         if not isinstance(obj, dict) or not isinstance(obj.get('at'), (int, float)) or abs(time.time()*1000-obj['at']) > 120000:
             return None
@@ -196,11 +256,23 @@ class Service:
         if handle and handle.startswith('r-'):
             allowed=('request-access',)
         else:
-            allowed=('enroll',) if handle and handle.startswith('i-') else ('offer','ice-config','pad-config','runtime-query')
+            allowed=('enroll',) if handle and handle.startswith('i-') else ('offer','ice-config','pad-config','runtime-query','answer-copy')
         if not isinstance(desc, dict) or desc.get('type') not in allowed:
             return None
         if desc['type']=='offer' and (not isinstance(desc.get('sdp'),str) or not desc['sdp'].startswith('v=0') or len(desc['sdp']) > MAX_SDP):
             return None
+        # These fields are local provenance, never values supplied by a browser.
+        desc.pop('_copyBinding',None);desc.pop('_copyUntil',None)
+        if desc['type']=='answer-copy':
+            original=desc.get('original')
+            fingerprint=desc.get('fingerprint')
+            if (not handle or not handle.startswith('d-') or not isinstance(original,str) or not CONNECTION.fullmatch(original)
+                    or not isinstance(fingerprint,str) or not re.fullmatch(r'[A-Za-z0-9_-]{43}',fingerprint)):
+                return None
+            desc['_copyBinding']=(src,handle,hashlib.sha256(key).digest(),original,fingerprint)
+        elif desc['type']=='offer' and desc.get('answerCopy')==1 and handle and handle.startswith('d-'):
+            desc['_copyBinding']=(src,handle,hashlib.sha256(key).digest(),req,enc(hashlib.sha256(ciphertext).digest()))
+            desc['_copyUntil']=now+AnswerCopies.lifetime
         self.seen[(src, req)] = now + 245
         return src, req, desc, handle, answer_key,packet.get('pub')
 
@@ -265,8 +337,30 @@ class Service:
             self.warm_job=asyncio.create_task(self.prime())
             self.warm_job.add_done_callback(lambda task: None if task.cancelled() else task.exception())
 
+    def prime_direct_soon(self):
+        self.direct_last_used=time.monotonic()
+        if self.direct_job is not None and not self.direct_job.done():return
+        async def prepare():
+            native=await self.warming
+            from warm_transport import WarmTransport
+            if self.direct_warm is None:self.direct_warm=WarmTransport()
+            if self.direct_warm.peer is not None and time.monotonic()-self.direct_warm.created>100:
+                await self.direct_warm.close()
+            self.direct_warm.start(native.desktop_ice_servers({'iceServers':[STUN]}))
+        self.direct_job=asyncio.create_task(prepare())
+        self.direct_job.add_done_callback(lambda task:None if task.cancelled() else task.exception())
+
     async def take_peer(self, servers):
         from warm_transport import new_peer
+        urls = [url for server in servers for url in ([server.urls] if isinstance(server.urls,str) else server.urls)]
+        if not any(url.startswith(('turn:','turns:')) for url in urls):
+            # A host-only request must also remain host-only.
+            if urls!=[STUN['urls']]:return new_peer(servers)
+            self.prime_direct_soon()
+            await asyncio.shield(self.direct_job)
+            peer=await self.direct_warm.take(servers,claim_gather=True)
+            self.prime_direct_soon()
+            return peer
         if self.warm is None:return new_peer(servers)
         peer=await self.warm.take(servers)
         self.prime_soon()
@@ -305,9 +399,17 @@ class Service:
             if desc.get('padProtocol')==2 and desc.get('preferences',{}).get('wifiRelay'):
                 self.prepare_pad()
             return answer
+        strict=desc.get('preferences',{}).get('directOnly') is True
+        use_relay=bool(desc.get('preferences',{}).get('wifiRelay')) and not strict
+        config={'iceServers':[STUN]}
+        if use_relay:
+            self.relay_last_used=time.monotonic()
+            await self.relay_configuration()
+            config=self.selected_ice.result() if self.selected_ice.done() else self.ice
+        else:
+            self.prime_direct_soon()
         async with self.gate:
             self.last_used=time.monotonic()
-            self.desktop_last_used=self.last_used
             if self.native is None:self.native=await self.warming
             if self.agent is None:
                 self.agent=self.native.DesktopAgent()
@@ -321,14 +423,6 @@ class Service:
                 self.agent.wifi_audio_setup=lambda session,pc,offer,cnames: configure(session,pc,offer,cnames,self.native)
                 self.clock=self.native.WindowsTimerResolution()
                 self.clock.__enter__()
-            strict=desc.get('preferences',{}).get('directOnly') is True
-            use_relay=bool(desc.get('preferences',{}).get('wifiRelay')) and not strict
-            config={'iceServers':[STUN]}
-            if use_relay:
-                await self.relay_configuration()
-                config=self.selected_ice.result() if self.selected_ice.done() else self.ice
-            elif not strict and self.selected_ice is not None and self.selected_ice.done() and time.monotonic()<self.ice_until:
-                config=self.selected_ice.result()
             self.agent.selected_turn_transport=config.get('selectedTurnTransport','unchanged')
             self.agent.ice_config=config
             self.agent.ice_servers=self.native.desktop_ice_servers(config)
@@ -339,16 +433,35 @@ class Service:
                         lastOfferCandidates=candidate_types(desc['sdp']),lastAnswerCandidates=candidate_types(ans['sdp']))
             return {'sdp':ans['sdp'],'type':ans['type']}
 
-    async def respond(self, ws, src, req, desc, handle, answer_key, public=None, enrollment_only=False):
+    def live_media_peer(self,req):
+        peer=getattr(self.pad,'sessions',{}).get(req)
+        if peer is None:
+            peer=next((s.pc for s in getattr(self.agent,'sessions',()) if s.session_id==req and not s.closed),None)
+        return peer if peer and peer.connectionState not in ('closed','failed','disconnected') else None
+
+    async def respond(self, ws, src, req, desc, handle, answer_key, public=None, enrollment_only=False,copies=None):
+        binding=desc.pop('_copyBinding',None)
+        deadline=desc.pop('_copyUntil',0)
+        if desc['type']=='answer-copy':
+            if copies and binding and not enrollment_only:
+                frame=copies.take(ws,binding,self.live_media_peer(binding[3]))
+                if frame:
+                    with contextlib.suppress(aiohttp.ClientError,OSError,RuntimeError):
+                        await ws.send_json(frame)
+            return
         outcome={}
         try:
             if desc['type']=='request-access':
                 outcome['value']=self.browsers.request(handle,public,desc.get('device'),desc.get('proof'))
                 if not enrollment_only and outcome['value'].get('approved'):
-                    self.desktop_last_used=time.monotonic();self.prime_soon()
+                    self.last_used=time.monotonic()
+                    outcome['value']['mediaBuild']=self.stats['mediaBuild']
+                    outcome['value']['answerCopy']=1
+                    self.prime_direct_soon()
             elif desc['type']=='runtime-query':
                 self.last_used=time.monotonic()
-                outcome['value']={'type':'runtime','build':40}
+                if not enrollment_only:self.prime_direct_soon()
+                outcome['value']={'type':'runtime','build':41,'answerCopy':1}
             elif desc['type']=='enroll':
                 outcome['value']=self.grants.enroll(handle,desc.get('device'))
             elif desc['type'] in ('ice-config','pad-config'):
@@ -358,7 +471,7 @@ class Service:
                 else:
                     config=await self.relay_configuration()
                 if desc['type']=='ice-config' and not desc.get('directOnly'):
-                    self.desktop_last_used=self.last_used
+                    self.relay_last_used=self.last_used
                     self.prime_soon()
                 outcome['value']={'type':'ice-config',**config,'padProtocol':2}
                 if desc['type']=='pad-config' and not desc.get('directOnly'):self.prepare_pad()
@@ -379,6 +492,8 @@ class Service:
         frame = {'type':'ANSWER','dst':src,'payload':{'type':'media','connectionId':req,
                  'sdp':{'type':'answer','sdp':'v=0\r\n'},'metadata':{'v':1,'iv':enc(iv),'box':enc(box)}}}
         if not ws.closed:
+            if copies and binding and 'error' not in outcome and desc['type']=='offer':
+                copies.save(ws,binding,deadline,frame,self.live_media_peer(req))
             with contextlib.suppress(aiohttp.ClientError, OSError, RuntimeError):
                 await ws.send_json(frame)
 
@@ -392,8 +507,9 @@ class Service:
             if not self.rolling and time.monotonic()-last_announcement>=10:
                 last_announcement=time.monotonic()
                 with contextlib.suppress(OSError):self.status()
-            sessions=self.agent.sessions if self.agent is not None else []
-            if time.monotonic()-self.desktop_last_used < 90 or any(not s.closed and s.pc and s.pc.connectionState=='connected' for s in sessions):
+            if self.direct_warm is not None and self.direct_warm.peer is not None and time.monotonic()-self.direct_last_used>90:
+                await self.direct_warm.close()
+            if time.monotonic()-self.relay_last_used < 90:
                 self.prime_soon()
             elif self.warm is not None and self.warm.peer is not None and not self.gate.locked():
                 await self.warm.close()
@@ -410,20 +526,20 @@ class Service:
                             self.clock=None
 
     async def run(self):
-        delay = 1
+        delay = .35
+        registration_seconds = 4.5
         self.warming=asyncio.create_task(asyncio.to_thread(importlib.import_module,'rtc_agent'))
         self.status(registered=False)
         async with aiohttp.ClientSession(trust_env=False) as client:
             while True:
                 try:
-                    params = {'key':'peerjs','id':self.host+('-media40' if self.rolling else ''),'token':self.token,'version':'1.5.5'}
-                    async with client.ws_connect(BROKER, params=params, heartbeat=25, max_msg_size=180000) as ws:
-                        first = await asyncio.wait_for(ws.receive_json(), 10)
-                        if first.get('type') != 'OPEN':
-                            raise ValueError('registration unavailable')
-                        delay = 1
+                    params = {'key':'peerjs','id':self.host+('-media41' if self.rolling else ''),'token':self.token,'version':'1.5.5'}
+                    async with registered_socket(client,BROKER,params,registration_seconds) as ws:
+                        delay = .35
+                        registration_seconds = 4.5
                         self.status(registered=True, lastRegistration=int(time.time()))
                         ping = asyncio.create_task(self.maintain(ws))
+                        copies=AnswerCopies(ws)
                         try:
                             async for frame in ws:
                                 if frame.type != aiohttp.WSMsgType.TEXT:
@@ -435,23 +551,26 @@ class Service:
                                     continue
                                 if obj:
                                     # Discovery never allocates media or consumes a negotiation slot.
-                                    if obj[2]['type']=='runtime-query':
-                                        await self.respond(ws,*obj)
+                                    if obj[2]['type'] in ('runtime-query','answer-copy'):
+                                        await self.respond(ws,*obj,copies=copies)
                                         continue
                                     if len(self.tasks)>=3:
                                         continue
-                                    task = asyncio.create_task(self.respond(ws, *obj))
+                                    task = asyncio.create_task(self.respond(ws,*obj,copies=copies))
                                     self.tasks.add(task)
                                     task.add_done_callback(self.tasks.discard)
                         finally:
+                            copies.close()
                             ping.cancel()
                             await asyncio.gather(ping, return_exceptions=True)
                 except (aiohttp.ClientError, OSError, ValueError, asyncio.TimeoutError, TypeError) as error:
+                    if isinstance(error,asyncio.TimeoutError):
+                        registration_seconds = min(12,registration_seconds * 1.6)
                     self.status(lastTransportError=type(error).__name__)
                 self.status(registered=False)
                 if self.drained:return
-                await asyncio.sleep(delay+random.random())
-                delay = min(30, delay*2)
+                await asyncio.sleep(delay+random.uniform(0,.2))
+                delay = min(3, delay*2)
 
 
 if __name__ == '__main__':
@@ -485,7 +604,7 @@ if __name__ == '__main__':
             sys.stdout = open(os.devnull,'w')
         if sys.stderr is None:
             sys.stderr = open(os.devnull,'w')
-        with (opt.state/('rolling.lock' if opt.rolling else 'running.lock')).open('a+b') as lock:
+        with (opt.state/('rolling-v41.lock' if opt.rolling else 'running.lock')).open('a+b') as lock:
             lock.seek(0)
             try:
                 msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
