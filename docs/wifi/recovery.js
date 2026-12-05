@@ -1,9 +1,9 @@
 /* Gather the next connection's candidates in advance, without a second media stream. */
 (() => {
   'use strict';
-  let spare=null,epoch=0;
-  function create(iceServers,separate){
-    const peer=new RTCPeerConnection({iceServers,bundlePolicy:separate?'balanced':'max-bundle'});
+  let spare=null,epoch=0,preparing=null;
+  function create(iceServers){
+    const peer=new RTCPeerConnection({iceServers,bundlePolicy:'max-bundle'});
     const input=peer.createDataChannel('input',{ordered:true});
     const pointer=peer.createDataChannel('pointer',{ordered:false,maxRetransmits:0});
     const state=peer.createDataChannel('state',{ordered:false,maxRetransmits:0});
@@ -11,38 +11,39 @@
     const audio=peer.addTransceiver('audio',{direction:'sendrecv'}).sender;
     const local=peer.createOffer().then(offer=>peer.setLocalDescription(offer));
     local.catch(()=>{});
-    const slot={peer,input,pointer,state,audio,local,separate,at:Date.now(),tracks:[],lastReply:0};
+    const slot={peer,input,pointer,state,audio,local,separate:false,at:Date.now(),tracks:[]};
     peer.addEventListener('track',event=>{
       slot.tracks.push(event.track);
       try{if('jitterBufferTarget' in event.receiver)event.receiver.jitterBufferTarget=0;}catch{}
     });
     return slot;
   }
-  function stopBeacon(slot){clearInterval(slot.beacon);if(slot.echo)slot.input.removeEventListener('message',slot.echo);}
+  function stopBeacon(slot){clearInterval(slot.beacon);}
   function dispose(slot){
     stopBeacon(slot);
     if(slot.input.readyState==='open'){try{slot.input.send('{"type":"disconnect"}');}catch{}}
     slot.peer.close();
   }
   function discard(){
-    epoch++;
+    epoch++;preparing=null;
     if(spare){dispose(spare);spare=null;}
   }
   function healthy(){
-    return spare?.peer.connectionState==='connected'&&spare.input.readyState==='open'&&Date.now()-spare.lastReply<7000;
+    return spare?.peer.connectionState==='connected'&&window.diannowInputHealth.ready(spare.input);
   }
-  function take(servers,relay){
-    if(spare&&(healthy()||spare.negotiated&&Date.now()-spare.at<18000)&&!['failed','closed','disconnected'].includes(spare.peer.connectionState)){
+  function take(servers){
+    if(healthy()){
       const current=spare;spare=null;epoch++;stopBeacon(current);return current;
     }
-    discard();return create(servers,true);
+    discard();return create(servers);
   }
   async function prime(getServers,negotiate){
-    if(healthy()||spare&&Date.now()-spare.at<18000&&!['failed','closed'].includes(spare.peer.connectionState))return;
-    discard();const mark=epoch;
-    const config=await getServers();
+    if(preparing!==null||healthy()||spare&&Date.now()-spare.at<18000&&!['failed','closed'].includes(spare.peer.connectionState))return;
+    discard();const mark=epoch;preparing=mark;
+    let config;
+    try{config=await getServers();}finally{if(preparing===mark)preparing=null;}
     if(epoch!==mark||!config?.length)return;
-    const slot=create(config,true);spare=slot;
+    const slot=create(config);spare=slot;
     slot.negotiated=(async()=>{
       await gather(slot,true);
       if(slot.peer.signalingState==='closed')throw Error('standby closed');
@@ -50,10 +51,8 @@
       if(slot.peer.signalingState==='closed')throw Error('standby closed');
       await slot.peer.setRemoteDescription(answer);
     })();
-    slot.echo=event=>{try{if(JSON.parse(event.data).type==='pong')slot.lastReply=Date.now();}catch{}};
-    slot.input.addEventListener('message',slot.echo);
-    const ping=()=>{if(slot.input.readyState==='open')slot.input.send(JSON.stringify({type:'ping',time:performance.now()}));};
-    slot.input.addEventListener('open',()=>{if(spare===slot){ping();slot.beacon=setInterval(ping,2200);}}, {once:true});
+    const ping=()=>window.diannowInputHealth.probe(slot.input);
+    slot.input.addEventListener('open',()=>{if(spare===slot){ping();slot.beacon=setInterval(ping,1800);}}, {once:true});
     try{await slot.negotiated;}catch{if(spare===slot)discard();}
   }
   async function gather(slot,relay){

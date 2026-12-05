@@ -34,6 +34,7 @@
 
   let active=null;
   let prepared=null;
+  let padConfig=null;
   function idleClose(state) {
     clearTimeout(state.idleTimer);
     state.idleTimer=setTimeout(()=>{if(!state.pending.size)state.close();},90000);
@@ -92,7 +93,7 @@
     const box=await crypto.subtle.encrypt({name:'AES-GCM',iv,additionalData:aad('OFFER',state.id,k.host,id)},k.offer,body);
     return new Promise((resolve,reject)=>{
       const finish=(fn,value)=>{clearTimeout(timer);state.pending.delete(id);fn(value);};
-      const timer=setTimeout(()=>finish(reject,Error('电脑未应答，请检查配对码和电脑端在线状态')),24000);
+      const timer=setTimeout(()=>finish(reject,Error('电脑未应答，请检查电脑端和网络连接')),24000);
       state.pending.set(id,{host:k.host,expect,resolve:v=>finish(resolve,v),reject:e=>finish(reject,e)});
       try{
         state.socket.send(JSON.stringify({type:'OFFER',dst:k.host,payload:{type:'media',browser:'DIANNOW',connectionId:id,
@@ -118,9 +119,15 @@
       finally{idleClose(state);}
     },
     async padServers(secret){
+      if(padConfig?.secret===secret&&padConfig.until>Date.now())return padConfig.promise;
       const state=open(secret);
-      try{return (await exchange(state,{type:'pad-config'},'ice-config')).iceServers;}
-      finally{idleClose(state);}
+      const entry={secret,until:Date.now()+45000};
+      padConfig=entry;
+      entry.promise=exchange(state,{type:'pad-config'},'ice-config')
+        .then(config=>config.iceServers)
+        .catch(error=>{if(padConfig===entry)padConfig=null;throw error;})
+        .finally(()=>idleClose(state));
+      return entry.promise;
     },
     async padAnswer(secret,desc){
       const state=open(secret);
@@ -138,7 +145,7 @@
       return entry.config||entry.ready;
     },
     async api(path,options,secret){
-      if(path==='/api/version')return response({build:26});
+      if(path==='/api/version')return response({build:27});
       if(!secret)return response({},401);
       if(path==='/api/ice'){
         const state=open(secret);
