@@ -18,15 +18,21 @@ const call=(path,method='GET',role=null,body=null,origin=null)=>{
  return worker.fetch(new Request('https://screen.example'+path,{method,headers,...(body?{body:JSON.stringify(body)}:{})}),env);
 };
 assert.equal((await call('/')).status,200);
-assert.equal((await (await call('/api/ice')).json()).relayAvailable,false);
+assert.equal((await (await call('/api/ice','GET','viewer')).json()).relayAvailable,false);
 env.TURN_ICE_SERVERS_JSON=JSON.stringify([{urls:['turn:relay.example:3478?transport=tcp'],username:'test',credential:'test'}]);
-assert.equal((await (await call('/api/ice','GET',null,null,'https://tycofficial.github.io')).json()).relayAvailable,true);
-let response=await call('/api/offer','POST',null,{type:'offer',sdp:'v=0'});assert.equal(response.status,200);const {id}=await response.json();
+assert.equal((await (await call('/api/ice','GET','viewer',null,'https://tycofficial.github.io')).json()).relayAvailable,true);
+for(const path of ['/api/ice','/api/offer','/api/answer/00000000-0000-4000-8000-000000000000']){
+ const method=path==='/api/offer'?'POST':'GET';
+ assert.equal((await call(path,method)).status,401);
+}
+assert.equal((await call('/api/ice','GET','agent')).status,200);
+assert.equal((await call('/api/offer','POST','agent',{type:'offer',sdp:'no'})).status,401);
+let response=await call('/api/offer','POST','viewer',{type:'offer',sdp:'v=0'});assert.equal(response.status,200);const {id}=await response.json();
 assert.equal((await call('/api/agent/poll','GET','viewer')).status,403);
 assert.equal((await (await call('/api/agent/poll','GET','agent')).json()).id,id);
 assert.equal((await call('/api/answer/'+id,'POST','viewer',{type:'answer',sdp:'v=0'})).status,403);
 assert.equal((await call('/api/answer/'+id,'POST','agent',{type:'answer',sdp:'v=0'})).status,200);
-assert.equal((await call('/api/answer/'+id)).status,200);
+assert.equal((await call('/api/answer/'+id,'GET','viewer')).status,200);
 assert.equal((await (await call('/api/answer/'+id,'GET','viewer')).json()).type,'answer');
 assert.equal((await call('/api/offer','POST','viewer',{type:'offer',sdp:'v=0'},'https://other.example')).status,403);
 response=await call('/api/offer','OPTIONS',null,null,'https://tycofficial.github.io');assert.equal(response.status,204);assert.equal(response.headers.get('access-control-allow-origin'),'https://tycofficial.github.io');
@@ -34,7 +40,7 @@ assert.equal((await call('/api/agent/poll','GET','viewer')).status,403);
 
 // Separate viewers must remain pending until their own answer is published.
 values.clear();
-const offers=await Promise.all(['first-viewer','second-viewer'].map(async sdp=>(await call('/api/offer','POST',null,{type:'offer',sdp})).json()));
+const offers=await Promise.all(['first-viewer','second-viewer'].map(async sdp=>(await call('/api/offer','POST','viewer',{type:'offer',sdp})).json()));
 const expected=new Set(offers.map(offer=>offer.id)),answered=new Set();
 for(let i=0;i<offers.length;i++){
  const pending=await (await call('/api/agent/poll','GET','agent')).json();
@@ -43,7 +49,7 @@ for(let i=0;i<offers.length;i++){
  assert.equal((await call('/api/answer/'+pending.id,'POST','agent',{type:'answer',sdp:'reply-'+pending.offer.sdp})).status,200);
  answered.add(pending.id);
 }
-for(const offer of offers)assert.equal((await call('/api/answer/'+offer.id)).status,200);
+for(const offer of offers)assert.equal((await call('/api/answer/'+offer.id,'GET','viewer')).status,200);
 assert.deepEqual(await (await call('/api/agent/poll','GET','agent')).json(),{});
 
 // Expired items cannot block later pages in the R2 listing.
@@ -52,7 +58,7 @@ for(let i=0;i<40;i++){
  const expiredId='00000000-0000-4000-8000-'+String(i).padStart(12,'0');
  values.set('rtc/pending/'+expiredId,JSON.stringify({id:expiredId,offer:{type:'offer',sdp:'expired'},createdAt:Date.now()-61000}));
 }
-const active=await (await call('/api/offer','POST',null,{type:'offer',sdp:'active'})).json();
+const active=await (await call('/api/offer','POST','viewer',{type:'offer',sdp:'active'})).json();
 assert.equal((await (await call('/api/agent/poll','GET','agent')).json()).id,active.id);
 assert(listCalls.length>=2,'Polling must continue after an expired listing page');
 assert.equal([...values.keys()].filter(key=>key.startsWith('rtc/pending/')).length,1);
@@ -71,4 +77,4 @@ values.delete('rtc/answer/'+legacyId);
 assert.equal((await (await call('/api/agent/poll','GET','agent')).json()).id,legacyId);
 await call('/api/answer/'+legacyId,'POST','agent',{type:'answer',sdp:'legacy-answer'});
 assert.deepEqual(await (await call('/api/agent/poll','GET','agent')).json(),{});
-console.log('Signaling checks passed: concurrent viewers, completed and expired queue cleanup, legacy migration, anonymous viewing, agent access and Pages CORS. No network traffic.');
+console.log('Signaling checks passed: concurrent viewers, completed and expired queue cleanup, legacy migration, authenticated viewing, agent access and Pages CORS. No network traffic.');

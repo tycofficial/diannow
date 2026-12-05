@@ -11,6 +11,8 @@ async function matchesHash(value, expected) {
   return difference===0;
 }
 
+function bucketCanWait(bucket){return typeof bucket.waitFor==='function'}
+
 async function storageRead(bucket,key){for(let attempt=0;;attempt++){try{return await bucket.get(key)}catch(error){if(attempt>=2)throw error;await new Promise(resolve=>setTimeout(resolve,150*(attempt+1)));}}}
 
 async function readPending(bucket,key,now){
@@ -46,6 +48,17 @@ export default {
     if(!path.startsWith('/api/'))return json({error:'Not found'},404);
     if(origin&&!allowedOrigins.has(origin))return json({error:'Origin is not allowed.'},403);
     if(path==='/api/version'&&request.method==='GET')return json({build:Number((page.match(/const VIEWER_BUILD=(\d+)/)||[])[1]||0)});
+    const answerPath=path.startsWith('/api/answer/');
+    const agentWrite=path==='/api/agent/poll'||(answerPath&&request.method==='POST');
+    const viewerOperation=path==='/api/offer'||(answerPath&&['GET','DELETE'].includes(request.method));
+    const iceRequest=path==='/api/ice'&&request.method==='GET';
+    if(agentWrite&&!await matchesHash(request.headers.get('x-agent-key'),env.AGENT_KEY_SHA256))return json({error:'Agent authorization failed.'},403);
+    if(viewerOperation||iceRequest){
+      const agentIce=iceRequest&&await matchesHash(request.headers.get('x-agent-key'),env.AGENT_KEY_SHA256);
+      const authorization=request.headers.get('authorization')||'';
+      const viewerKey=authorization.startsWith('Bearer ')?authorization.slice(7):null;
+      if(!agentIce&&!await matchesHash(viewerKey,env.VIEWER_KEY_SHA256))return json({error:'Viewer pairing required.'},401);
+    }
     if(path==='/api/ice'&&request.method==='GET'){
       let configured=[];try{configured=JSON.parse(env.TURN_ICE_SERVERS_JSON||'[]')}catch{}
       const iceServers=Array.isArray(configured)?configured.filter(server=>server&&typeof server.username==='string'&&typeof server.credential==='string'&&(Array.isArray(server.urls)?server.urls:[server.urls]).every(value=>typeof value==='string'&&/^turns?:[^\s]+$/.test(value))):[];
@@ -60,8 +73,6 @@ export default {
       return new Response(null,{status:204,headers});
     }
     if(!env.BUCKET)return json({error:'Signaling storage is not ready.'},503);
-    const isAgentOperation=path==='/api/agent/poll'||(path.startsWith('/api/answer/')&&request.method!=='GET');
-    if(isAgentOperation&&!await matchesHash(request.headers.get('x-agent-key'),env.AGENT_KEY_SHA256))return json({error:'Agent authorization failed.'},403);
 
     if(path==='/api/offer'&&request.method==='POST'){
       if(Number(request.headers.get('content-length'))>100000)return json({error:'Offer is too large.'},413);
@@ -69,10 +80,15 @@ export default {
       if(offer.type!=='offer'||typeof offer.sdp!=='string'||offer.sdp.length>100000)return json({error:'Invalid offer'},400);
       const id=crypto.randomUUID(),createdAt=Date.now();
       await env.BUCKET.put('rtc/pending/'+id,JSON.stringify({id,offer,createdAt}),{httpMetadata:{contentType:'application/json'}});
-      return json({id});
+      return json(bucketCanWait(env.BUCKET)?{id,answerWaitMs:4000}:{id});
     }
     if(path==='/api/agent/poll'&&request.method==='GET'){
-      return json(await nextPending(env.BUCKET));
+      let pending=await nextPending(env.BUCKET);
+      if(!pending.id&&bucketCanWait(env.BUCKET)){
+        await env.BUCKET.waitFor('pending',1000,request.signal);
+        pending=await nextPending(env.BUCKET);
+      }
+      return json(pending);
     }
     if(path.startsWith('/api/answer/')){
       const id=path.slice('/api/answer/'.length);if(!idPattern.test(id))return json({error:'Invalid session'},400);
@@ -87,7 +103,13 @@ export default {
         return json({ok:true});
       }
       if(request.method==='GET'){
-        const object=await storageRead(env.BUCKET,'rtc/answer/'+id);if(!object)return new Response(null,{status:204,headers});
+        const key='rtc/answer/'+id;
+        let object=await storageRead(env.BUCKET,key);
+        if(!object&&url.searchParams.get('wait')==='1'&&bucketCanWait(env.BUCKET)){
+          await env.BUCKET.waitFor(key,4000,request.signal);
+          object=await storageRead(env.BUCKET,key);
+        }
+        if(!object)return new Response(null,{status:204,headers});
         const answer=await object.json();if(Date.now()-answer.createdAt>60000)return new Response(null,{status:204,headers});
         return json({sdp:answer.sdp,type:answer.type});
       }
