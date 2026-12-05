@@ -31,18 +31,16 @@ for items in [[virtual],[{**physical,'attached':False},virtual],[{**physical,'bo
 
 # Installing/preparing a virtual display must not silently select it. Only
 # the explicit viewer command owns set_preference('virtual').
-mode_calls=[]
-def mode_settings(name,index,pointer):
-    pointer._obj.width=1920;pointer._obj.height=1080;pointer._obj.frequency=120
-    return 1
-def change_settings(*args):mode_calls.append(args);return 0
-api=SimpleNamespace(EnumDisplaySettingsW=mode_settings,ChangeDisplaySettingsExW=change_settings)
-ctypes_stub=SimpleNamespace(windll=SimpleNamespace(user32=api),sizeof=ctypes.sizeof,
-    byref=ctypes.byref,POINTER=ctypes.POINTER,c_void_p=ctypes.c_void_p)
-with patch.object(display,'c',ctypes_stub),patch.object(display,'displays',lambda:[physical,virtual]),patch.object(display,'set_preference') as selected:
+with patch('display_clone.ensure_clone') as clone,patch.object(display,'displays',lambda:[physical,virtual]),patch.object(display,'set_preference') as selected:
     display.activate_virtual()
+    clone.assert_called_once_with(120)
     selected.assert_not_called()
-assert len(mode_calls)==2
+with patch('display_clone.describe',return_value={'mirrored':True,'targets':[
+        {'source':physical['name'],'virtual':False,'refresh':60},
+        {'source':physical['name'],'virtual':True,'refresh':120}]}):
+    targets=display.mirror_targets([dict(physical),dict(virtual)])
+    paired=next(item for item in targets if item['virtual'])
+    assert paired['captureName']==physical['name'] and paired['refresh']==120 and paired['sourceHz']==60
 
 
 class Description(ctypes.Structure):

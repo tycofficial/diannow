@@ -1,5 +1,6 @@
 """A data-only mobile touchpad. No camera, encoder or audio devices are opened."""
 import asyncio
+import json
 import struct
 from aiortc import RTCBundlePolicy, RTCConfiguration, RTCPeerConnection, RTCSessionDescription
 from remote_input import RemoteInput
@@ -120,8 +121,9 @@ class UnorderedPadInput(PadInput):
 
 
 class PadHost:
-    def __init__(self, timing=None):
+    def __init__(self, timing=None, apps=None):
         self.timing=timing
+        self.apps=apps
         self.input=None
         self.sessions={}
         self.prepared=None
@@ -192,6 +194,12 @@ class PadHost:
                 if ch.readyState=='open':ch.send(data)
             protocol=UnorderedPadInput(self.input,req,reply,ch.close) if fast else PadInput(self.input,req,reply)
             def receive(packet):
+                if isinstance(packet,str):
+                    if self.apps is not None and len(packet)<512:
+                        try:event=json.loads(packet)
+                        except ValueError:return
+                        if isinstance(event,dict):self.apps.dispatch(event,req,lambda value:reply(json.dumps(value,separators=(',',':'))))
+                    return
                 if fast and isinstance(packet,bytes) and len(packet)==TIMING.size and packet[0]==7:
                     _,elapsed,heartbeat,applied=TIMING.unpack(packet)
                     if self.timing:self.timing('pad',desc.get('clientKind'),elapsed,heartbeat/10,applied/10)

@@ -71,7 +71,7 @@
     }
   }
   async function establish(){
-    const existing=await entry('access');
+    const existing=await storedAccess;
     let pending;
     try{pending=sessionStorage.getItem('diannow.pending-open');}catch{}
     const link=invite||pending;
@@ -102,6 +102,12 @@
     return ordinaryAccess();
   }
   let pending;
+  const storedAccess=entry('access');
+  storedAccess.then(existing=>{
+    if(!existing||invite||oldLink)return;
+    return window.diannowAccess.get().then(secret=>window.diannowMode.isPad?
+      window.diannowWifi.padServers(secret):window.diannowWifi.waitForRelay(secret));
+  }).catch(()=>{});
   window.diannowAccess={get(){
     if(!pending)pending=establish().catch(error=>{pending=null;throw error;});
     return pending;

@@ -119,9 +119,10 @@ class DisplaySwitchCoordinator:
                 if self.latest.get(owner) != request_id:
                     raise RuntimeError('Display request was superseded before applying')
                 changed = not self._same(current_display, target, mode, resolution)
-                await self.apply(mode, resolution, changed)
-                result['stage'] = 'restarting' if changed else 'applied'
-                if changed:
+                applied=await self.apply(mode, resolution, changed)
+                restart=changed if applied is None else applied
+                result['stage'] = 'restarting' if restart else 'applied'
+                if restart:
                     self.restarting = key
             except Exception as error:
                 result['error'] = str(error)[:240]

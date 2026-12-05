@@ -48,7 +48,7 @@
     if(padVersions.has(secret))return padVersions.get(secret);
     try{return sessionStorage.getItem(name)==='2'?2:1;}catch{return 1;}
   }
-  const relayCache='diannow.relay-config.1',relayLifetime=45000;
+  const relayCache='diannow.relay-config.1',relayLifetime=300000;
   const storageKeys=new WeakMap();
   function relayStorageKey(secret){
     if(!secret?.key||!secret.host)return null;
@@ -60,9 +60,9 @@
     return storageKeys.get(secret);
   }
   async function savedRelay(secret){
-    const value=JSON.parse(sessionStorage.getItem(relayCache)||'null');
+    const value=JSON.parse(sessionStorage.getItem(relayCache)||localStorage.getItem(relayCache)||'null');
     if(!value)return null;
-    if(value.until<=Date.now()||value.until>Date.now()+relayLifetime){sessionStorage.removeItem(relayCache);return null;}
+    if(value.until<=Date.now()||value.until>Date.now()+relayLifetime){sessionStorage.removeItem(relayCache);localStorage.removeItem(relayCache);return null;}
     const key=await relayStorageKey(secret);
     if(!key)return null;
     const plain=await crypto.subtle.decrypt({name:'AES-GCM',iv:decode(value.iv)},key,decode(value.box));
@@ -74,12 +74,14 @@
     if(!key||!config?.relayAvailable||!Array.isArray(config.iceServers))return;
     const until=Date.now()+relayLifetime,iv=random(12);
     const box=await crypto.subtle.encrypt({name:'AES-GCM',iv},key,encoder.encode(JSON.stringify({until,config})));
-    sessionStorage.setItem(relayCache,JSON.stringify({until,iv:encode(iv),box:encode(new Uint8Array(box))}));
+    const envelope=JSON.stringify({until,iv:encode(iv),box:encode(new Uint8Array(box))});
+    sessionStorage.setItem(relayCache,envelope);
+    localStorage.setItem(relayCache,envelope);
   }
-  function iceConfig(state,kind){
+  function iceConfig(state,kind,onFresh){
     // Start signaling immediately. A recent config lets ICE gather during the WebSocket handshake.
     const fresh=exchange(state,{type:kind},'ice-config');
-    fresh.then(config=>saveRelay(state.secret,config)).catch(()=>{});
+    fresh.then(config=>{onFresh(config);return saveRelay(state.secret,config);}).catch(()=>{});
     return savedRelay(state.secret).catch(()=>null).then(local=>local||fresh);
   }
   function idleClose(state) {
@@ -153,8 +155,8 @@
     if(prepared?.secret===state.secret&&prepared.expires>Date.now())return prepared;
     const entry={secret:state.secret,expires:Date.now()+45000,config:null,ready:null};
     prepared=entry;
-    entry.ready=iceConfig(state,'ice-config')
-      .then(config=>{entry.config=config;return config;})
+    entry.ready=iceConfig(state,'ice-config',config=>{entry.config=config;})
+      .then(config=>{entry.config=entry.config||config;return entry.config;})
       .catch(()=>{entry.expires=0;return null;})
       .finally(()=>idleClose(state));
     return entry;
@@ -167,11 +169,11 @@
       finally{idleClose(state);}
     },
     async padServers(secret){
-      if(padConfig?.secret===secret&&padConfig.until>Date.now())return padConfig.promise;
+      if(padConfig?.secret===secret&&padConfig.until>Date.now())return padConfig.latest||padConfig.promise;
       const state=open(secret);
       const entry={secret,until:Date.now()+45000};
       padConfig=entry;
-      entry.promise=iceConfig(state,'pad-config')
+      entry.promise=iceConfig(state,'pad-config',config=>{entry.latest=config.iceServers;padVersion(secret,config.padProtocol||1);})
         .then(config=>{if(config.padProtocol)padVersion(secret,config.padProtocol);return config.iceServers;})
         .catch(error=>{if(padConfig===entry)padConfig=null;throw error;})
         .finally(()=>idleClose(state));
@@ -193,7 +195,7 @@
       return entry.config||entry.ready;
     },
     async api(path,options,secret){
-      if(path==='/api/version')return response({build:30});
+      if(path==='/api/version')return response({build:31});
       if(!secret)return response({},401);
       if(path==='/api/ice'){
         const state=open(secret);

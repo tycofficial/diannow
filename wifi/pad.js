@@ -155,6 +155,7 @@
       }
       if(!ch)ch=pc.createDataChannel('pad',{ordered:true});
       channel=ch;ch.binaryType='arraybuffer';ch.bufferedAmountLowThreshold=256;
+      window.diannowAppChannel=()=>ch.readyState==='open'?ch:null;
       ch.onbufferedamountlow=flush;
       ch.onmessage=e=>{if(!current()||!(e.data instanceof ArrayBuffer)||e.data.byteLength!==8)return;const v=new DataView(e.data),kind=v.getUint8(0),seq=v.getUint32(4),now=performance.now(),map=kind===33?pings:acks;
         if(!map.has(seq))return;const sent=map.get(seq),delay=now-sent;map.delete(seq);lastReply=now;

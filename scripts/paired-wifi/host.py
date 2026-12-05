@@ -117,6 +117,8 @@ class Service:
         self.ice_lock = asyncio.Lock()
         self.agent = None
         self.pad = None
+        from desktop_apps import DesktopApps
+        self.apps = DesktopApps()
         self.pad_prep_job = None
         self.desktop_last_used = 0
         self.last_used = 0
@@ -255,10 +257,19 @@ class Service:
             from pad_host import PadHost
             native=await self.warming
             config=await self.selected_ice
-            if self.pad is None:self.pad=PadHost(self.input_timing)
+            if self.pad is None:self.pad=PadHost(self.input_timing,self.apps)
             self.pad.prepare(native.desktop_ice_servers(config))
         self.pad_prep_job=asyncio.create_task(prepare())
         self.pad_prep_job.add_done_callback(lambda task: None if task.cancelled() else task.exception())
+
+    async def reload_capture(self, previous):
+        async with self.gate:
+            if self.agent is not previous:return
+            await previous.close()
+            self.agent=None
+            if self.clock:
+                self.clock.__exit__(None,None,None)
+                self.clock=None
 
     async def create_answer(self, req, desc):
         if desc.get('mode')=='pad':
@@ -268,7 +279,7 @@ class Service:
             if desc.get('preferences',{}).get('wifiRelay'):
                 config=await self.relay_configuration()
                 if self.selected_ice.done():config=self.selected_ice.result()
-            if self.pad is None:self.pad=PadHost(self.input_timing)
+            if self.pad is None:self.pad=PadHost(self.input_timing,self.apps)
             answer=await self.pad.answer(req,desc,native.desktop_ice_servers(config))
             if desc.get('padProtocol')==2 and desc.get('preferences',{}).get('wifiRelay'):
                 self.prepare_pad()
@@ -281,6 +292,8 @@ class Service:
                 self.agent=self.native.DesktopAgent()
                 self.agent.wifi_peer_factory=self.take_peer
                 self.agent.wifi_input_timing=self.input_timing
+                self.agent.wifi_reload_capture=self.reload_capture
+                self.agent.wifi_apps=self.apps
                 from deferred_audio import configure
                 self.agent.wifi_audio_setup=lambda session,pc,offer,cnames: configure(session,pc,offer,cnames,self.native)
                 self.clock=self.native.WindowsTimerResolution()

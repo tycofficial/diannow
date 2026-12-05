@@ -456,6 +456,8 @@ class DesktopSession:
                'audioRouteError':self.owner.audio_router.error,
                'inputFeatures':['keyState','nativeTouch','relativePointer','cooperativeViewers'],
                'microphoneReady':bool(self.mic_sink and self.mic_sink.device and self.owner.audio_router.microphone_ready)}
+        if self.owner.display.get('mirrored'):
+            value['display'].update(mirrored=True,mirrorHz=self.owner.display['mirrorHz'],sourceHz=self.owner.display['sourceHz'])
         if event.get('diagnostics') is True:
             value.update(videoDiagnostics=self.video_diagnostics(),display={**self.owner.display,**value['display']},displays=displays(),
                          audioCaptureRecoveries=getattr(self.audio_track,'recoveries',0),
@@ -558,7 +560,10 @@ class DesktopSession:
             # This acknowledges accepted/persisted intent, not a new frame.
             # The next connection reports the actual newly captured display.
             await asyncio.sleep(.25)
-            try:await asyncio.to_thread((DISPLAY_STATE/'restart.request').touch)
+            try:
+                reload_capture=getattr(self.owner,'wifi_reload_capture',None)
+                if reload_capture:asyncio.create_task(reload_capture(self.owner))
+                else:await asyncio.to_thread((DISPLAY_STATE/'restart.request').touch)
             except Exception as error:
                 manager.restart_failed(self.session_id,event.get('requestId'),error)
                 acknowledge({**reply,'error':str(error)[:240]})
@@ -644,6 +649,9 @@ class DesktopSession:
                 try:
                     event=json.loads(message)
                     self.last_activity=time.monotonic()
+                    apps=getattr(self.owner,'wifi_apps',None)
+                    if apps and channel.label=='input' and apps.dispatch(event,self.session_id,
+                            lambda value:channel.send(json.dumps(value,separators=(',',':'))) if channel.readyState=='open' else None):return
                     if event.get('type')=='sessionState':
                         acknowledgement=self.state_gate.handle(event,self.apply_state)
                         channel.send(json.dumps(acknowledgement,separators=(',',':')))
@@ -764,15 +772,23 @@ class DesktopSession:
 class DesktopAgent:
     def __init__(self):
         self.display,device_index,output_index=capture_target()
+        self.capture_output=(device_index,output_index)
         print(json.dumps({'captureDisplay':self.display,'captureDevice':device_index,'captureOutput':output_index}),flush=True)
         async def refresh_displays():return await asyncio.to_thread(displays)
         async def apply_display(mode,resolution,changed):
             def apply():
-                if mode=='virtual' and changed:
-                    width,height=(3840,2160) if resolution=='2160' else (1920,1080)
-                    activate_virtual(width,height,120)
+                if mode=='virtual':
+                    from display_clone import ensure_clone
+                    ensure_clone(120)
+                target,adapter,output=capture_target(mode)
                 set_preference(mode)
-            await asyncio.to_thread(apply)
+                return target,(adapter,output)
+            target,output=await asyncio.to_thread(apply)
+            if output!=self.capture_output or tuple(target['bounds'])!=tuple(self.display['bounds']):return True
+            self.display=target
+            self.refresh=max(30,min(240,target.get('refresh') or 60))
+            for session in self.sessions:session.refresh=self.refresh
+            return False
         self.display_switch=DisplaySwitchCoordinator(refresh=refresh_displays,apply=apply_display)
         self.camera=RecoveringCamera(lambda:dxcam.create(device_idx=device_index,output_idx=output_index,output_color='BGRA',max_buffer_len=2,processor_backend='numpy'),log=lambda event:print(json.dumps(event),flush=True))
         self.input=RemoteInput();self.sessions=[];self.closed=False

@@ -21,26 +21,32 @@ def displays():
         if not api.EnumDisplaySettingsW(device.DeviceName,-1,c.byref(mode)) and not api.EnumDisplaySettingsW(device.DeviceName,-2,c.byref(mode)):continue
         virtual=any(word in device.DeviceString.lower() for word in ['virtual display','mttvdd'])
         result.append({'name':device.DeviceName,'title':device.DeviceString,'virtual':virtual,'primary':bool(device.StateFlags&4),'attached':bool(device.StateFlags&1),'bounds':[mode.x,mode.y,mode.width,mode.height],'refresh':mode.frequency})
-    return result
+    return mirror_targets(result)
+
+def mirror_targets(items):
+    from display_clone import describe
+    try: state=describe()
+    except (OSError,RuntimeError):return items
+    if not state['mirrored']:return items
+    remote=next(t for t in state['targets'] if t['virtual'])
+    physical=next(t for t in state['targets'] if not t['virtual'])
+    shared=next((i for i in items if i['attached'] and i['name']==physical['source']),None)
+    if shared is None:return items
+    shared.update(mirrored=True,mirrorHz=remote['refresh'],sourceHz=physical['refresh'])
+    target=next((i for i in items if i['virtual']),None)
+    if target is None:
+        target={'name':remote['source'],'title':remote['title'],'primary':False,'virtual':True}
+        items.append(target)
+    target.update(attached=True,mirrored=True,captureName=shared['name'],bounds=list(shared['bounds']),
+                  refresh=round(remote['refresh']),mirrorHz=remote['refresh'],sourceHz=physical['refresh'])
+    return items
 
 def activate_virtual(width=1920,height=1080,refresh=120):
     # Driver setup may call this to prepare a monitor. Selecting that monitor
     # for remote capture is a separate, explicit set_preference('virtual').
     if (width,height) not in [(1280,720),(1920,1080),(3840,2160)] or refresh not in [60,120]:raise ValueError('Unsupported virtual display mode')
-    api=c.windll.user32;items=displays();target=next((d for d in items if d['virtual']),None)
-    if not target:raise RuntimeError('The signed virtual display driver has not created a monitor yet.')
-    mode=DEVMODE();mode.dmSize=c.sizeof(mode);index=0;found=False
-    while api.EnumDisplaySettingsW(target['name'],index,c.byref(mode)):
-        if mode.width==width and mode.height==height and mode.frequency==refresh:found=True;break
-        index+=1
-    if not found:raise RuntimeError('The virtual display does not advertise the requested mode.')
-    mode.x=max((d['bounds'][0]+d['bounds'][2] for d in items if not d['virtual'] and d['attached']),default=1920);mode.y=0
-    mode.dmFields|=0x20|0x40000|0x80000|0x100000|0x400000
-    api.ChangeDisplaySettingsExW.argtypes=[w.LPCWSTR,c.POINTER(DEVMODE),w.HWND,w.DWORD,c.c_void_p]
-    code=api.ChangeDisplaySettingsExW(target['name'],c.byref(mode),None,2,None)
-    if code!=0:raise RuntimeError(f'Windows rejected the virtual 120Hz mode ({code}).')
-    code=api.ChangeDisplaySettingsExW(target['name'],c.byref(mode),None,1,None)
-    if code!=0:raise RuntimeError(f'Windows could not activate the virtual display ({code}).')
+    from display_clone import ensure_clone
+    ensure_clone(refresh)
     return displays()
 
 def set_preference(mode):
@@ -75,14 +81,14 @@ def select_capture_display(items,preference='original'):
     if physical:return physical[0]
     raise RuntimeError('Windows does not expose an attached physical desktop. Select virtual display explicitly to capture a virtual monitor.')
 
-def capture_target():
-    target=select_capture_display(displays(),get_preference())
+def capture_target(preference=None):
+    target=select_capture_display(displays(),preference or get_preference())
     from dxcam.util.io import enum_dxgi_adapters,enum_dxgi_outputs
     from dxcam._libs.dxgi import DXGI_OUTPUT_DESC
     for device_index,adapter in enumerate(enum_dxgi_adapters()):
         for output_index,output in enumerate(enum_dxgi_outputs(adapter)):
             description=DXGI_OUTPUT_DESC();output.GetDesc(c.byref(description))
-            if description.DeviceName==target['name'] and description.AttachedToDesktop:
+            if description.DeviceName==target.get('captureName',target['name']) and description.AttachedToDesktop:
                 return target,device_index,output_index
     raise RuntimeError('The selected monitor is not available to DXGI capture.')
 

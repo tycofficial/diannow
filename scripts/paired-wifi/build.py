@@ -40,8 +40,8 @@ once('  const offer=active.localDescription;', '''  const offer=active.localDesc
   }''')
 once("let reply;\n try{reply=await api('/api/ice',{cache:'no-store'})}catch{return}","const reply=await api('/api/ice',{cache:'no-store'});")
 once("viewerRelayTransport:tcpFallback?'tcp':undefined", 'wifiRelay:fullGather')
-once('12.02 · 23</small>','v30 · 跨 Wi-Fi</small>')
-once('const VIEWER_BUILD=24;','const VIEWER_BUILD=30;')
+once('12.02 · 23</small>','v31 · 跨 Wi-Fi</small>')
+once('const VIEWER_BUILD=24;','const VIEWER_BUILD=31;')
 once("const mode=document.getElementById('deviceMode').value;pad.hidden=mode!=='trackpad';",
      """const mode=document.getElementById('deviceMode').value;
  if(mode==='trackpad'){window.diannowRecovery.discard();window.diannowMode.select('pad');return;}
@@ -271,7 +271,16 @@ once("const frame=(now,metadata)=>{if(generation!==frameObserverGeneration)retur
      "const frame=(now,metadata)=>{if(generation!==frameObserverGeneration)return;window.diannowRecovery.clearStill();frameObserverId=null;")
 once('async function closeConnection(){resetInputRepair();','async function closeConnection(){if(!intentional)window.diannowRecovery.holdStill(video);else window.diannowRecovery.clearStill();resetInputRepair();')
 once("document.getElementById('stop').onclick=async()=>{intentional=true;","document.getElementById('stop').onclick=async()=>{intentional=true;window.diannowRecovery.discard();")
-page=page.replace("sessionStorage.getItem('diannow.wifi.relayUntil')","localStorage.getItem('diannow.wifi.relayUntil')").replace("sessionStorage.setItem('diannow.wifi.relayUntil'","localStorage.setItem('diannow.wifi.relayUntil'").replace("sessionStorage.removeItem('diannow.wifi.relayUntil')","localStorage.removeItem('diannow.wifi.relayUntil')")
+once('function writeInput(channel,event){', "window.diannowAppChannel=()=>control?.readyState==='open'?control:null;\nfunction writeInput(channel,event){")
+once('<option value="virtual">虚拟桌面 · 1080P / 120Hz</option><option value="virtual4k">虚拟桌面 · 4K / 120Hz</option>',
+     '<option value="virtual">虚拟显示器 · 复制原屏幕</option>')
+once('虚拟桌面是独立屏幕，已有窗口不会自动移入；看不到窗口时点击“原电脑桌面”。','复制模式中，两台显示器显示同一个 Windows 桌面。')
+once("value==='virtual4k'?'虚拟桌面 · 4K':'虚拟桌面 · 1080P'","'虚拟显示器 · 镜像'")
+once("const actual=value.display.virtual?((value.display.height||value.source?.height||sourceHeight)>=2160?'virtual4k':'virtual'):'original';",
+     """const actual=value.display.virtual?'virtual':'original';
+ const output=document.getElementById('mirrorInfo');
+ if(output)output.textContent=value.display.mirrored?'复制显示器 · 原屏 '+value.display.sourceHz+' Hz · 虚拟屏 '+value.display.mirrorHz+' Hz':'';""")
+once('<p id="displayStatus"', '<p id="mirrorInfo" role="status"></p><p id="displayStatus"')
 if 'chatgpt.site' in page:
     raise ValueError('Legacy signaling origin is present')
 pad=(root/'web'/'trackpad.html').read_text(encoding='utf8')
@@ -294,12 +303,13 @@ if(window.diannowMode.isPad&&!window.diannowMode.alias){
 gestures=(root/'web/gestures.mjs').read_text(encoding='utf8')
 gesture_source=gestures[gestures.index('export class TrackpadGestures '):].replace('export class TrackpadGestures','window.DiannowPadGestures=class TrackpadGestures',1)
 (root/'wifi'/'pad-gestures.js').write_text(gesture_source,encoding='utf8',newline='\n')
-page=re.sub(r'(<script src="\./[a-z-]+\.js)"',r'\1?v=30"',page)
+once('</head>','<link rel="stylesheet" href="./glass.css?v=31"><script defer src="./glass.js?v=31"></script></head>')
+page=re.sub(r'(<script src="\./[a-z-]+\.js)"',r'\1?v=31"',page)
 for folder in (root/'wifi',root/'docs'/'wifi'):
     folder.mkdir(parents=True,exist_ok=True)
     (folder/'index.html').write_text(page,encoding='utf8',newline='\n')
-    (folder/'version.json').write_text('{"build":30}\n',encoding='utf8',newline='\n')
+    (folder/'version.json').write_text('{"build":31}\n',encoding='utf8',newline='\n')
     if folder != root/'wifi':
-        for asset in ('signal.js','access.js','input-health.js','recovery.js','mode.js','pad.js','pad-gestures.js','host-directory.json'):
+        for asset in ('signal.js','access.js','input-health.js','recovery.js','mode.js','pad.js','pad-gestures.js','host-directory.json','glass.js','glass.css'):
             (folder/asset).write_bytes((root/'wifi'/asset).read_bytes())
 subprocess.run(['node','scripts/publish-viewer.mjs'],cwd=root,check=True)
