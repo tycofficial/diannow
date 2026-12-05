@@ -32,6 +32,7 @@ PAGE = 'https://tycofficial.github.io/diannow/'
 STUN = {'urls': 'stun:stun.cloudflare.com:3478'}
 ID = re.compile(r'dn-ipad-[0-9a-f]{32}\Z')
 CONNECTION = re.compile(r'mc_[0-9a-f]{32}\Z')
+ANSWER_INBOX = re.compile(r'dn-answer-[0-9a-f]{32}\Z')
 MAX_SDP = 100000
 
 
@@ -121,25 +122,41 @@ class AnswerCopies:
     def __init__(self,ws):
         self.ws=ws
         self.records={}
+        self.preparing={}
 
-    def save(self,ws,binding,deadline,frame,peer):
+    def report_preparing(self,ws,binding):
+        item=self.preparing.get(binding)
+        if ws is not self.ws or ws.closed or not item or time.monotonic()>=item[0] or not item[1]:return False
+        item[1]-=1
+        return True
+
+    def save(self,ws,binding,deadline,frame,peer,inbox=None):
         if ws is not self.ws or ws.closed or not peer or time.monotonic()>=deadline:
             return
         if len(frame['payload']['metadata']['box'])>150000:return
         if len(self.records)>=self.capacity:
             self.forget(next(iter(self.records)))
         timer=asyncio.get_running_loop().call_later(deadline-time.monotonic(),self.forget,binding)
-        self.records[binding]=[deadline,frame,weakref.ref(peer),2,timer]
+        self.records[binding]=[deadline,frame,weakref.ref(peer),2,timer,inbox]
 
-    def take(self,ws,binding,peer):
+    def take(self,ws,binding,peer,via_inbox=False):
         record=self.records.get(binding)
         if ws is not self.ws or ws.closed or not record:return None
         if time.monotonic()>=record[0] or peer is None or record[2]() is not peer:
             self.forget(binding)
             return None
-        record[3]-=1
-        if not record[3]:self.forget(binding)
-        return record[1]
+        if via_inbox:
+            if not record[5]:return None
+            # Only the outer broker address changes. The original ciphertext
+            # remains bound to the original authenticated sender and request.
+            frame={**record[1],'dst':record[5]}
+            record[5]=None
+        else:
+            if not record[3]:return None
+            frame=record[1]
+            record[3]-=1
+        if not record[3] and not record[5]:self.forget(binding)
+        return frame
 
     def forget(self,binding):
         record=self.records.pop(binding,None)
@@ -147,6 +164,7 @@ class AnswerCopies:
 
     def close(self):
         self.ws=None
+        self.preparing.clear()
         for binding in list(self.records):self.forget(binding)
 
 
@@ -184,7 +202,7 @@ class Service:
         self.apps = DesktopApps()
         self.pad_prep_job = None
         self.last_used = time.monotonic()
-        self.stats = {'registered': False, 'offers': 0, 'answers': 0, 'nativeErrors': 0, 'pid': os.getpid(), 'passwordLogin':bool(self.browsers.password.config), 'mediaBuild':42,'sharedMicrophone':1}
+        self.stats = {'registered': False, 'offers': 0, 'answers': 0, 'nativeErrors': 0, 'pid': os.getpid(), 'passwordLogin':bool(self.browsers.password.config), 'mediaBuild':43,'sharedMicrophone':1}
 
     def status(self, **values):
         self.stats.update(values)
@@ -201,7 +219,7 @@ class Service:
         from shared_microphone import primary_process_alive
         try:
             primary=json.loads((self.state/'status.json').read_text(encoding='utf8'))
-            return (primary.get('registered') is True and primary.get('mediaBuild',0)>=42
+            return (primary.get('registered') is True and primary.get('mediaBuild',0)>=43
                     and 0<=time.time()-primary.get('updated',0)<25
                     and primary_process_alive(self.state,primary.get('pid')))
         except (ValueError,OSError,TypeError,AttributeError):
@@ -442,16 +460,42 @@ class Service:
             peer=next((s.pc for s in getattr(self.agent,'sessions',()) if s.session_id==req and not s.closed),None)
         return peer if peer and peer.connectionState not in ('closed','failed','disconnected') else None
 
+    def record_answer_write(self,kind):
+        counts=self.stats.setdefault('answerSignal',{})
+        counts[kind]=counts.get(kind,0)+1
+
+    def answer_frame(self,src,req,answer_key,outcome,allow_gzip=False):
+        outcome['at']=int(time.time()*1000)
+        iv=secrets.token_bytes(12)
+        body=json.dumps(outcome,separators=(',',':')).encode()
+        if allow_gzip and len(body)>1800:
+            compressed=b'DZ\x01'+gzip.compress(body,compresslevel=1,mtime=0)
+            if len(compressed)<len(body):body=compressed
+        box=answer_key.encrypt(iv,body,aad('ANSWER',self.host,src,req))
+        return {'type':'ANSWER','dst':src,'payload':{'type':'media','connectionId':req,
+                'sdp':{'type':'answer','sdp':'v=0\r\n'},'metadata':{'v':1,'iv':enc(iv),'box':enc(box)}}}
+
     async def respond(self, ws, src, req, desc, handle, answer_key, public=None, enrollment_only=False,copies=None):
         binding=desc.pop('_copyBinding',None)
         deadline=desc.pop('_copyUntil',0)
         if desc['type']=='answer-copy':
             if copies and binding and not enrollment_only:
-                frame=copies.take(ws,binding,self.live_media_peer(binding[3]))
+                via_inbox=desc.get('viaInbox') is True
+                frame=copies.take(ws,binding,self.live_media_peer(binding[3]),via_inbox)
+                kind='inbox' if via_inbox else 'copy'
+                if frame is None and not via_inbox and copies.report_preparing(ws,binding):
+                    kind='preparing'
+                    frame=self.answer_frame(src,binding[3],answer_key,{'value':{'type':'answer-preparing'}})
                 if frame:
-                    with contextlib.suppress(aiohttp.ClientError,OSError,RuntimeError):
-                        await ws.send_json(frame)
+                    try:await ws.send_json(frame)
+                    except (aiohttp.ClientError,OSError,RuntimeError):self.record_answer_write(kind+'WriteFailed')
+                    else:self.record_answer_write(kind+'Written')
+                else:self.record_answer_write(kind+'Unavailable')
             return
+        inbox=desc.get('answerInbox')
+        if not isinstance(inbox,str) or not ANSWER_INBOX.fullmatch(inbox):inbox=None
+        if copies and binding and inbox and ws is copies.ws and len(copies.preparing)<4:
+            copies.preparing[binding]=[deadline,4]
         outcome={}
         try:
             if desc['type']=='request-access':
@@ -460,11 +504,12 @@ class Service:
                     self.last_used=time.monotonic()
                     outcome['value']['mediaBuild']=self.stats['mediaBuild']
                     outcome['value']['answerCopy']=1
+                    outcome['value']['answerInbox']=1
                     self.prime_direct_soon()
             elif desc['type']=='runtime-query':
                 self.last_used=time.monotonic()
                 if not enrollment_only:self.prime_direct_soon()
-                outcome['value']={'type':'runtime','build':42,'answerCopy':1}
+                outcome['value']={'type':'runtime','build':43,'answerCopy':1,'answerInbox':1}
             elif desc['type']=='enroll':
                 outcome['value']=self.grants.enroll(handle,desc.get('device'))
             elif desc['type'] in ('ice-config','pad-config'):
@@ -485,20 +530,18 @@ class Service:
         except Exception as error:
             if not enrollment_only:self.status(nativeErrors=self.stats['nativeErrors']+1, lastNativeError=type(error).__name__)
             outcome['error'] = 'media-unavailable'
-        outcome['at'] = int(time.time()*1000)
-        iv = secrets.token_bytes(12)
-        body=json.dumps(outcome,separators=(',',':')).encode()
-        if desc.get('acceptGzip') is True and len(body)>1800:
-            compressed=b'DZ\x01'+gzip.compress(body,compresslevel=1,mtime=0)
-            if len(compressed)<len(body):body=compressed
-        box = answer_key.encrypt(iv, body, aad('ANSWER', self.host, src, req))
-        frame = {'type':'ANSWER','dst':src,'payload':{'type':'media','connectionId':req,
-                 'sdp':{'type':'answer','sdp':'v=0\r\n'},'metadata':{'v':1,'iv':enc(iv),'box':enc(box)}}}
+        finally:
+            if copies and binding:copies.preparing.pop(binding,None)
+        frame=self.answer_frame(src,req,answer_key,outcome,desc.get('acceptGzip') is True)
         if not ws.closed:
             if copies and binding and 'error' not in outcome and desc['type']=='offer':
-                copies.save(ws,binding,deadline,frame,self.live_media_peer(req))
-            with contextlib.suppress(aiohttp.ClientError, OSError, RuntimeError):
-                await ws.send_json(frame)
+                copies.save(ws,binding,deadline,frame,self.live_media_peer(req),inbox)
+            try:await ws.send_json(frame)
+            except (aiohttp.ClientError,OSError,RuntimeError):
+                if desc['type']=='offer':self.record_answer_write('originalWriteFailed')
+            else:
+                if desc['type']=='offer':self.record_answer_write('originalWritten')
+        elif desc['type']=='offer':self.record_answer_write('originalSocketClosed')
 
     async def maintain(self, ws):
         last_announcement=time.monotonic()

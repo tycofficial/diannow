@@ -48,6 +48,7 @@
   }
 
   let active=null;
+  const answerSignals={primaryFrames:0,preparing:0,inboxOpened:0,inboxFrames:0,authenticated:0,invalid:0};
   let prepared=null;
   let padConfig=null;
   const padVersions=new WeakMap();
@@ -129,10 +130,10 @@
       if(active===state)active=null;
     }
     function close(){settleClose();try{socket.close();}catch{}}
-    const state={id,socket,secret,ready,keyset,pending,close,closed:false,copyHosts:new Set()};
+    const state={id,socket,secret,ready,keyset,pending,close,closed:false,copyHosts:new Set(),inboxHosts:new Set()};
     const timeout=setTimeout(close,10000);
     active=state;
-    socket.onmessage=async event=>{
+    socket.onmessage=async(event,viaInbox=false)=>{
       if(state.closed)return;
       let m;
       try { m=JSON.parse(event.data); } catch { return; }
@@ -146,21 +147,29 @@
       if(m.type!=='ANSWER')return;
       const req=m.payload?.connectionId,entry=pending.get(req);
       if(!entry||m.src!==entry.host)return;
+      if(entry.expect==='answer')answerSignals[viaInbox?'inboxFrames':'primaryFrames']++;
       try{
         const packet=m.payload.metadata, k=await keyset;
         if(packet?.v!==1||typeof packet.box!=='string')return;
         const plain=await crypto.subtle.decrypt({name:'AES-GCM',iv:decode(packet.iv),additionalData:aad('ANSWER',entry.identity,id,req)},k.answer,decode(packet.box));
-        const value=await answerContents(plain);if(!Number.isFinite(value.at)||Math.abs(Date.now()-value.at)>120000)return;
+        const value=await answerContents(plain);if(state.closed||state.pending.get(req)!==entry)return;
+        if(!Number.isFinite(value.at)||Math.abs(Date.now()-value.at)>120000)return;
         if(value.error){entry.reject(Error('电脑端暂时无法建立视频连接，请稍后重试'));return;}
+        if(entry.expect==='answer'&&!viaInbox&&value.value?.type==='answer-preparing'){
+          entry.preparingAt=performance.now();answerSignals.preparing++;return;
+        }
         if(entry.expect==='ice-config'&&value.value?.type==='ice-config'&&Array.isArray(value.value.iceServers))entry.resolve(value.value);
         if(entry.expect==='runtime'&&value.value?.type==='runtime'&&value.value.build>=41){
           if(value.value.answerCopy===1)state.copyHosts.add(entry.host);
+          if(value.value.answerInbox===1)state.inboxHosts.add(entry.host);
           entry.resolve(entry.host);
         }
-        if(entry.expect==='answer'&&value.value?.type==='answer'&&typeof value.value.sdp==='string')entry.resolve(value.value);
+        if(entry.expect==='answer'&&value.value?.type==='answer'&&typeof value.value.sdp==='string'){
+          answerSignals.authenticated++;entry.resolve(value.value);
+        }
         if(entry.expect==='enrolled'&&value.value?.type==='enrolled')entry.resolve(value.value);
         if(entry.expect==='access'&&value.value?.type==='access')entry.resolve(value.value);
-      }catch{/* Ignore replies that do not authenticate under this pairing. */}
+      }catch{if(entry.expect==='answer')answerSignals.invalid++;}
     };
     socket.onerror=close;
     socket.onclose=settleClose;
@@ -173,8 +182,10 @@
     if(!destination&&['offer','ice-config','pad-config'].includes(offer.type))destination=await runtimeDestination(state,k.host);
     const id='mc_'+hex(random(16)),iv=random(12);
     const canCopy=offer.type==='offer'&&sender.handle?.startsWith('d-')&&state.copyHosts.has(destination);
+    const inbox=canCopy&&state.inboxHosts.has(destination)?'dn-answer-'+hex(random(16)):null;
     let value=offer.type==='offer'&&typeof DecompressionStream==='function'?{...offer,acceptGzip:true}:offer;
     if(canCopy)value={...value,answerCopy:1};
+    if(inbox)value.answerInbox=inbox;
     const body=encoder.encode(JSON.stringify({at:Date.now(),value}));
     const box=await crypto.subtle.encrypt({name:'AES-GCM',iv,additionalData:aad('OFFER',state.id,k.host,id)},k.offer,body);
     const fingerprint=canCopy?encode(new Uint8Array(await crypto.subtle.digest('SHA-256',box))):null;
@@ -188,14 +199,40 @@
     }
     return new Promise((resolve,reject)=>{
       const checks=[];
-      const finish=(fn,value)=>{clearTimeout(timer);for(const check of checks)clearTimeout(check);state.pending.delete(id);if(expect==='answer'&&fn===reject)state.routeExpiry=0;fn(value);};
+      let receiver,registeredInbox=false;
+      const finish=(fn,value)=>{
+        clearTimeout(timer);for(const check of checks)clearTimeout(check);
+        state.pending.delete(id);if(receiver)try{receiver.close();}catch{}
+        if(expect==='answer'&&fn===reject)state.routeExpiry=0;fn(value);
+      };
       const timer=setTimeout(()=>finish(reject,Error('电脑未应答，请检查电脑端和网络连接')),timeoutMs??(expect==='runtime'?3500:24000));
       state.pending.set(id,{host:destination||k.host,identity:k.host,expect,resolve:v=>finish(resolve,v),reject:e=>finish(reject,e)});
       try{
         state.socket.send(frame);
         if(canCopy){
-          const ask=()=>{if(state.pending.has(id))exchange(state,{type:'answer-copy',original:id,fingerprint},'answer-copy',destination).catch(()=>{});};
-          for(const ms of [1000,2600,4900,6800,8200])checks.push(setTimeout(ask,ms));
+          const ask=(viaInbox=false)=>{
+            if(state.pending.has(id))exchange(state,{type:'answer-copy',original:id,fingerprint,viaInbox},'answer-copy',destination).catch(()=>{});
+          };
+          for(const ms of [1000,2600,4900,6800,8200])checks.push(setTimeout(()=>ask(registeredInbox&&ms!==4900),ms));
+          const openInbox=()=>{
+            const entry=state.pending.get(id);
+            if(receiver||state.closed||!entry||performance.now()-(entry.preparingAt??-Infinity)<2500)return;
+            try{receiver=new WebSocket(wsUrl(inbox));}catch{return;}
+            receiver.onclose=()=>{registeredInbox=false;};
+            receiver.onmessage=event=>{
+              if(!state.pending.has(id))return;
+              let m;try{m=JSON.parse(event.data);}catch{return;}
+              if(m.type==='OPEN'&&!registeredInbox){
+                registeredInbox=true;answerSignals.inboxOpened++;ask(true);
+              }else if(m.type==='ANSWER'&&m.src===destination&&m.payload?.connectionId===id){
+                state.socket.onmessage(event,true);
+              }
+            };
+          };
+          if(inbox){
+            const first=offer.separateControl||/\btyp relay\b/.test(offer.sdp)?3900:2400;
+            for(const ms of [first,5600,7350])checks.push(setTimeout(openInbox,ms));
+          }
         }
       }catch(e){finish(reject,e);}
     });
@@ -260,6 +297,7 @@
     return entry;
   }
   window.diannowWifi={
+    signalStats:()=>({...answerSignals}),
     padVersion,
     resetTransport(secret){
       if(!secret)return;
@@ -289,6 +327,7 @@
         if(reply.value.approved&&reply.value.mediaBuild>=41&&
            [request.host,request.host+'-media41'].includes(reply.address)){
           if(reply.value.answerCopy===1)state.copyHosts.add(reply.address);
+          if(reply.value.answerInbox===1)state.inboxHosts.add(reply.address);
           state.routeExpiry=performance.now()+12000;
           state.mediaRoute=Promise.resolve(reply.address);
         }
@@ -323,7 +362,7 @@
       return entry.config||entry.ready;
     },
     async api(path,options,secret){
-      if(path==='/api/version')return response({build:42});
+      if(path==='/api/version')return response({build:43});
       if(!secret)return response({},401);
       if(path==='/api/ice'&&window.diannowRoute.directOnly){
         const state=open(secret);

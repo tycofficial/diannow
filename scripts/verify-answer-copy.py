@@ -64,11 +64,11 @@ async def main():
     task=asyncio.create_task(s.respond(ws,*s.unpack(wire),copies=copies))
     await now_processing.wait()
     serial=1
-    async def lookup(socket=ws,handle=owner,source=src,fprint=fingerprint,cache=copies,query_id=None,orig=original):
+    async def lookup(socket=ws,handle=owner,source=src,fprint=fingerprint,cache=copies,query_id=None,orig=original,**extra):
         nonlocal serial
         serial+=1
         rid=query_id or 'mc_'+format(serial,'032x')
-        query,_=request(s.host,source,handle,keys[handle],rid,{'type':'answer-copy','original':orig,'fingerprint':fprint})
+        query,_=request(s.host,source,handle,keys[handle],rid,{'type':'answer-copy','original':orig,'fingerprint':fprint,**extra})
         unpacked=s.unpack(query)
         if unpacked:await s.respond(socket,*unpacked,copies=cache)
         return query
@@ -118,6 +118,23 @@ async def main():
     await lookup()
     assert not copies.records and len(ws.sent)==3 and s.unpack(wire) is None
     assert s.stats['offers']==s.stats['answers']==1
+    inbox='dn-answer-'+'5'*32
+    next_cache=AnswerCopies(ws)
+    next_cache.save(ws,key,time.monotonic()+10,original_frame,peer,inbox)
+    await lookup(cache=next_cache,source=inbox,viaInbox=True)
+    await lookup(cache=next_cache,source=other_src,viaInbox=True)
+    await lookup(cache=next_cache,handle=other,viaInbox=True)
+    await lookup(cache=next_cache,fprint='A'*43,viaInbox=True)
+    assert len(ws.sent)==3
+    await lookup(cache=next_cache,viaInbox=True,answerInbox='dn-answer-'+'8'*32)
+    assert ws.sent[-1]=={**original_frame,'dst':inbox}
+    await lookup(cache=next_cache,viaInbox=True)
+    assert len(ws.sent)==4
+    next_cache.save(ws,key,time.monotonic()+.03,original_frame,peer,inbox)
+    await asyncio.sleep(.06)
+    await lookup(cache=next_cache,viaInbox=True)
+    next_cache.close()
+    assert len(ws.sent)==4 and s.stats['offers']==1
     print('Verified pending, complete, exact ciphertext, two resend cap, expiry, grant revocation, key rotation, socket and peer isolation, cache cap and original replay protection. One synthetic negotiation.')
 
 if __name__=='__main__':asyncio.run(main())
