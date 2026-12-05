@@ -2,8 +2,8 @@
 (() => {
   'use strict';
   let spare=null,epoch=0,preparing=null;
-  function create(iceServers){
-    const peer=new RTCPeerConnection({iceServers,iceTransportPolicy:'all',bundlePolicy:'max-bundle'});
+  function create(iceServers,separate=false){
+    const peer=new RTCPeerConnection({iceServers,iceTransportPolicy:'all',bundlePolicy:separate?'balanced':'max-bundle'});
     const input=peer.createDataChannel('input',{ordered:true});
     const pointer=peer.createDataChannel('pointer',{ordered:false,maxRetransmits:0});
     const state=peer.createDataChannel('state',{ordered:false,maxRetransmits:0});
@@ -11,7 +11,7 @@
     const audio=peer.addTransceiver('audio',{direction:'sendrecv'}).sender;
     const local=peer.createOffer().then(offer=>peer.setLocalDescription(offer));
     local.catch(()=>{});
-    const slot={peer,input,pointer,state,audio,local,separate:false,at:Date.now(),tracks:[]};
+    const slot={peer,input,pointer,state,audio,local,separate,at:Date.now(),tracks:[]};
     peer.addEventListener('track',event=>{
       slot.tracks.push(event.track);
       try{if('jitterBufferTarget' in event.receiver)event.receiver.jitterBufferTarget=0;}catch{}
@@ -36,11 +36,11 @@
       (Date.now()-spare.at<14000||window.diannowInputHealth.recent(spare.input,10000))&&
       !['failed','closed','disconnected'].includes(spare.peer.connectionState));
   }
-  function take(servers,routeLost=false){
+  function take(servers,routeLost=false,separate=false){
     if(canTake(routeLost)){
       const current=spare;spare=null;epoch++;stopBeacon(current);return current;
     }
-    discard();return create(servers);
+    discard();return create(servers,separate);
   }
   async function prime(getServers,negotiate){
     if(preparing!==null||healthy()||spare&&Date.now()-spare.at<18000&&!['failed','closed'].includes(spare.peer.connectionState))return;
@@ -48,11 +48,11 @@
     let config;
     try{config=await getServers();}finally{if(preparing===mark)preparing=null;}
     if(epoch!==mark||!config?.length)return;
-    const slot=create(config);spare=slot;
+    const slot=create(config,true);spare=slot;
     slot.negotiated=(async()=>{
       await gather(slot,true);
       if(slot.peer.signalingState==='closed')throw Error('standby closed');
-      const answer=await negotiate(slot.peer.localDescription);
+      const answer=await negotiate(slot.peer.localDescription,slot.separate);
       if(slot.peer.signalingState==='closed')throw Error('standby closed');
       await slot.peer.setRemoteDescription(answer);
     })();

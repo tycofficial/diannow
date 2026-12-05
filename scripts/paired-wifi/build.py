@@ -40,8 +40,8 @@ once('  const offer=active.localDescription;', '''  const offer=active.localDesc
   }''')
 once("let reply;\n try{reply=await api('/api/ice',{cache:'no-store'})}catch{return}","const reply=await api('/api/ice',{cache:'no-store'});")
 once("viewerRelayTransport:tcpFallback?'tcp':undefined", 'wifiRelay:fullGather')
-once('12.02 · 23</small>','v37 · 跨 Wi-Fi</small>')
-once('const VIEWER_BUILD=24;','const VIEWER_BUILD=37;')
+once('12.02 · 23</small>','v38 · 跨 Wi-Fi</small>')
+once('const VIEWER_BUILD=24;','const VIEWER_BUILD=38;')
 once("const mode=document.getElementById('deviceMode').value;pad.hidden=mode!=='trackpad';",
      """const mode=document.getElementById('deviceMode').value;
  if(mode==='trackpad'){window.diannowRecovery.discard();window.diannowMode.select('pad');return;}
@@ -83,7 +83,7 @@ once('else if(pairCount>1)pair=null;let playbackQuality=null;', 'else if(pairCou
 once('autoRetry=setTimeout(connect,1000)}},12000);','autoRetry=setTimeout(connect,1000)}},fullGather?12000:5500);')
 begin=page.index('pc=new RTCPeerConnection({iceServers:attemptServers')
 end=page.index('active=pc;connectionDeadline',begin)
-page=page[:begin]+"const slot=window.diannowRecovery.take(attemptServers,routeLost);pc=slot.peer;"+page[end:]
+page=page[:begin]+"const slot=window.diannowRecovery.take(attemptServers,routeLost,fullGather);pc=slot.peer;"+page[end:]
 begin=page.index("  control=pc.createDataChannel('input'")
 end=page.index('remoteStream=new MediaStream();',begin)
 page=page[:begin]+"""  control=slot.input;motion=slot.pointer;stateChannel=slot.state;
@@ -105,9 +105,9 @@ once('separateControl:true,sdp:offer.sdp','separateControl:slot.separate,wifiFas
 once('async function connect(){',"""function primeRecovery(){
  if(!connected||!inputHealth.ready(control)||intentional||document.hidden||window.diannowWindowActive||!pairingKey)return;
  if(!video.videoWidth||Date.now()-lastPresentedFrame>1800||performance.now()-inputConnectedAt<(inputHealth.rtt(control)>200?4000:1000))return;
- window.diannowRecovery.prime(async()=>{const config=await window.diannowWifi.waitForRelay(pairingKey);return config&&normalizeIceServers(config.iceServers)},async desc=>{
+ window.diannowRecovery.prime(async()=>{const config=await window.diannowWifi.waitForRelay(pairingKey);return config&&normalizeIceServers(config.iceServers)},async (desc,separate)=>{
   const id=viewerId.slice(0,43)+'-reserve-'+crypto.randomUUID().slice(0,12);
-  const payload={viewerId:id,viewerVersion:'wifi-'+VIEWER_BUILD,clientKind:window.diannowMode.clientKind,separateControl:false,wifiFast:true,type:desc.type,sdp:desc.sdp,
+  const payload={viewerId:id,viewerVersion:'wifi-'+VIEWER_BUILD,clientKind:window.diannowMode.clientKind,separateControl:separate,wifiFast:true,type:desc.type,sdp:desc.sdp,
    preferences:{display:desiredDisplay,quality:qualitySelect.value==='auto'?'480':qualitySelect.value,fps:Number(fpsSelect.value),fixedProfile:qualitySelect.value!=='auto',videoEnabled:false,wifiRelay:true}};
   const reply=await api('/api/offer',{method:'POST',body:JSON.stringify(payload)});if(!reply.ok)throw Error('备用线路尚未就绪');return reply.json();
  }).catch(()=>{});
@@ -395,6 +395,7 @@ once("notice('已切换至'+displayName(actual));return", """notice('已切换�
 once("if(!request&&!chosenDisplay)desiredDisplay=actual;\n if(!request&&actual!==desiredDisplay&&!displayError){requestDisplay(desiredDisplay);return}", """if(!request){desiredDisplay=actual;if(following&&adaptiveMode(actual)&&lastFitMode!==fitMode(actual)&&!displayError)rotated();}""")
 once("const actual=video.videoHeight>1080?'2160':video.videoHeight>720?'1080':video.videoHeight>480?'720':'480';", "const side=Math.min(video.videoWidth,video.videoHeight);const actual=side>1080?'2160':side>720?'1080':side>480?'720':'480';")
 once("Boolean(sourceHeight&&h>sourceHeight)", "Boolean(sourceHeight&&h>Math.min(sourceHeight,sourceWidth||sourceHeight))")
+once("function recoverVideo(){if(window.diannowWindowActive)return;", "function recoverVideo(){if(window.diannowWindowActive||!primed||lastVideoStateSent!==true)return;")
 if 'chatgpt.site' in page:
     raise ValueError('Legacy signaling origin is present')
 pad=(root/'web'/'trackpad.html').read_text(encoding='utf8')
@@ -417,12 +418,12 @@ if(window.diannowMode.isPad&&!window.diannowMode.alias){
 gestures=(root/'web/gestures.mjs').read_text(encoding='utf8')
 gesture_source=gestures[gestures.index('export class TrackpadGestures '):].replace('export class TrackpadGestures','window.DiannowPadGestures=class TrackpadGestures',1)
 (root/'wifi'/'pad-gestures.js').write_text(gesture_source,encoding='utf8',newline='\n')
-once('</head>','<link rel="stylesheet" href="./glass.css?v=37"><script defer src="./glass.js?v=37"></script><script defer src="./window-scene.js?v=37"></script></head>')
-page=re.sub(r'(<script src="\./[a-z-]+\.js)"',r'\1?v=37"',page)
+once('</head>','<meta name="apple-mobile-web-app-capable" content="yes"><meta name="mobile-web-app-capable" content="yes"><link rel="stylesheet" href="./glass.css?v=38"><script defer src="./glass.js?v=38"></script><script defer src="./window-scene.js?v=38"></script></head>')
+page=re.sub(r'(<script src="\./[a-z-]+\.js)"',r'\1?v=38"',page)
 for folder in (root/'wifi',root/'docs'/'wifi'):
     folder.mkdir(parents=True,exist_ok=True)
     (folder/'index.html').write_text(page,encoding='utf8',newline='\n')
-    (folder/'version.json').write_text('{"build":37}\n',encoding='utf8',newline='\n')
+    (folder/'version.json').write_text('{"build":38}\n',encoding='utf8',newline='\n')
     if folder != root/'wifi':
         for asset in ('signal.js','access.js','input-health.js','recovery.js','mode.js','pad.js','pad-gestures.js','host-directory.json','glass.js','glass.css','window-scene.js'):
             (folder/asset).write_bytes((root/'wifi'/asset).read_bytes())

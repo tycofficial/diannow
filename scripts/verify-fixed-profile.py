@@ -48,5 +48,12 @@ with patch.object(module.av,'CodecContext',SimpleNamespace(create=create)):
     assert len(created)==3 and not encoder.fixed_profile
     list(encoder._encode_frame(frame(92,fps=30,fixed=False,width=1280,height=720),False))
     assert len(created)==4 and encoder.codec.width==1280
+    relay=module.FastH264Encoder()
+    for index in range(3):
+        sample=frame(index);sample.opaque={**sample.opaque,'wifiRelayVideo':True}
+        relay.target_bitrate=350000 if index%2 else 14000000
+        list(relay._encode_frame(sample,index==0))
+    assert relay.applied_bitrate==3_000_000 and relay.codec.width==1920 and relay.codec.height==1080
+    assert len(created)==5 and relay.fixed_profile
 
-print(json.dumps({'fixed1080Bitrate':8_000_000,'fixed60Fps':True,'feedbackChanges':90,'feedbackEncoderRecreates':0,'explicitProfileChangesRecreateOnce':True,'hardwareCallsMocked':True,'desktopCaptured':False,'networkTraffic':False}))
+print(json.dumps({'fixed1080Bitrate':8_000_000,'fixed60Fps':True,'relay1080Bitrate':3_000_000,'feedbackChanges':90,'feedbackEncoderRecreates':0,'explicitProfileChangesRecreateOnce':True,'hardwareCallsMocked':True,'desktopCaptured':False,'networkTraffic':False}))

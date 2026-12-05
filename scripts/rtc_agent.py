@@ -159,6 +159,8 @@ class FastH264Encoder(H264Encoder):
         metadata=frame.opaque if isinstance(frame.opaque,dict) else {'fps':frame.opaque or 60}
         self.fixed_profile=metadata.get('fixedProfile') is True
         self.profile_bitrate=stream_bitrate(frame.width,frame.height,metadata['fps'])
+        if metadata.get('wifiRelayVideo'):
+            self.profile_bitrate=min(self.profile_bitrate,max(900000,round(self.profile_bitrate*.375)))
         self.delivery=metadata.get('delivery')
         if self.delivery:self.delivery.bandwidth=self.target_bitrate
         profile=(frame.width,frame.height,int(metadata['fps']),self.fixed_profile)
@@ -320,7 +322,7 @@ class DesktopTrack(VideoStreamTrack):
         now=time.perf_counter();self.first=self.first or now
         # Never share AVFrame metadata/pict_type across encoder threads.
         frame=av.VideoFrame.from_numpy_buffer(pixels,format='bgra' if pixels.ndim==3 else 'yuv420p')
-        frame.opaque={'fps':self.fps,'fixedProfile':self.fixed_profile,'delivery':self.delivery,'sessionId':self.session_id,'preparedAt':now,'capturedAt':captured_at}
+        frame.opaque={'fps':self.fps,'fixedProfile':self.fixed_profile,'delivery':self.delivery,'sessionId':self.session_id,'preparedAt':now,'capturedAt':captured_at,'wifiRelayVideo':getattr(self,'wifi_relay_video',False)}
         frame.pts=round((now-self.first)*90000);frame.time_base=fractions.Fraction(1,90000)
         self.read_frames=getattr(self,'read_frames',0)+1
         self.read_total=getattr(self,'read_total',0)+read_time;self.convert_total=getattr(self,'convert_total',0)+convert_time
@@ -714,7 +716,11 @@ class DesktopSession:
             if pc.sctp:
                 for pair in pc.sctp.transport.transport._connection._nominated.values():pairs.append({'local':pair.local_candidate.type,'remote':pair.remote_candidate.type})
             print(json.dumps({'sessionId':self.session_id,'connection':pc.connectionState,'ageSeconds':round(time.monotonic()-self.created_at,1),'candidatePairs':pairs}),flush=True)
-            if self.track is not None:self.track.set_streaming(pc.connectionState=='connected' and self.video_enabled)
+            if self.track is not None:
+                if pc.connectionState=='connected' and offer.get('wifiFast') and self.video_sender:
+                    primary=self.video_sender.transport.transport._connection._nominated.values()
+                    self.track.wifi_relay_video=any('relay' in (p.local_candidate.type,p.remote_candidate.type) for p in primary)
+                self.track.set_streaming(pc.connectionState=='connected' and self.video_enabled)
             if pc.connectionState=='connected':self.last_activity=time.monotonic()
             self.owner.update_input_state()
             if pc.connectionState in ['failed','closed']:asyncio.create_task(self.close('transport-'+pc.connectionState))
@@ -732,7 +738,8 @@ class DesktopSession:
         remote_description,self.separate_control=isolate_control(RTCSessionDescription(sdp=offer['sdp'],type=offer['type']),bool(offer.get('separateControl')))
         await pc.setRemoteDescription(remote_description)
         install_rtp_send_time(self.video_sender)
-        for transceiver in pc.getTransceivers():install_cooperative_rtp_send(transceiver.sender.transport)
+        for transceiver in pc.getTransceivers():
+            install_cooperative_rtp_send(transceiver.sender.transport,packet_limit=8 if offer.get('wifiFast') else 16,burst_seconds=.001 if offer.get('wifiFast') else .002)
         for transceiver in pc.getTransceivers():
             if transceiver.kind=='video':self.turn_flow=install_turn_flow_control(transceiver.sender.transport,[codec.payloadType for codec in transceiver._codecs],video_sender=transceiver.sender)
         playout=configure_video_playout_delay(pc,offer['sdp'],maximum_ms=150)

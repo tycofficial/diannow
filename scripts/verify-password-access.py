@@ -7,7 +7,7 @@ import sys
 import tempfile
 
 sys.path.insert(0, str(Path(__file__).parent / 'paired-wifi'))
-from password_access import PasswordAccess, ROUNDS, b64, install, raw
+from password_access import PasswordAccess, ROUNDS, b64, install
 
 
 def make_proof(client, host, handle, public, nonce):
