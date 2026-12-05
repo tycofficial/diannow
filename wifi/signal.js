@@ -1,0 +1,115 @@
+/* DIANNOW paired WebRTC negotiation. The relay receives encrypted descriptions. */
+(() => {
+  'use strict';
+  const encoder = new TextEncoder();
+  const decoder = new TextDecoder();
+  const endpoint = 'wss://0.peerjs.com/peerjs';
+  const ice = {iceServers:[{urls:'stun:stun.cloudflare.com:3478'}],relayAvailable:true};
+
+  function binary(bytes) {
+    let result = '';
+    for (let i=0;i<bytes.length;i+=8192) result+=String.fromCharCode(...bytes.subarray(i,i+8192));
+    return result;
+  }
+  function encode(bytes) { return btoa(binary(bytes)).replace(/\+/g,'-').replace(/\//g,'_').replace(/=+$/,''); }
+  function decode(value) {
+    if (typeof value!=='string'||!/^[\w-]+$/.test(value)||value.length>170000) throw Error('配对数据无效');
+    return Uint8Array.from(atob(value.replace(/-/g,'+').replace(/_/g,'/')),c=>c.charCodeAt(0));
+  }
+  function hex(bytes) { return Array.from(bytes,n=>n.toString(16).padStart(2,'0')).join(''); }
+  const random = n => crypto.getRandomValues(new Uint8Array(n));
+  const aad = (direction,from,to,id) => encoder.encode(['DIANNOW/1',direction,from,to,id].join('|'));
+  async function keys(secret) {
+    const master=await crypto.subtle.importKey('raw',decode(secret),{name:'HMAC',hash:'SHA-256'},false,['sign']);
+    const derive=label=>crypto.subtle.sign('HMAC',master,encoder.encode('DIANNOW/1/'+label));
+    const aes=async(label,usage)=>crypto.subtle.importKey('raw',await derive(label),'AES-GCM',false,[usage]);
+    return {host:'dn24-'+hex(new Uint8Array(await derive('host')).slice(0,16)),
+      offer:await aes('offer','encrypt'),answer:await aes('answer','decrypt')};
+  }
+  function wsUrl(id) {
+    const u=new URL(endpoint);
+    u.search=new URLSearchParams({key:'peerjs',id,token:hex(random(24)),version:'1.5.5'}).toString();
+    return u.href;
+  }
+
+  let active=null;
+  function open(secret) {
+    if(active&&active.secret===secret&&active.socket.readyState<=WebSocket.OPEN)return active;
+    if(active)active.close();
+    const id='dn-ipad-'+hex(random(16));
+    const socket=new WebSocket(wsUrl(id));
+    const pending=new Map();
+    let resolveOpen,rejectOpen,registered=false,heartbeat;
+    const ready=new Promise((resolve,reject)=>{resolveOpen=resolve;rejectOpen=reject});
+    ready.catch(()=>{});
+    const keyset=keys(secret);keyset.catch(()=>{});
+    const close=()=>{try{socket.close()}catch{}};
+    const timeout=setTimeout(close,10000);
+    const state={id,socket,secret,ready,keyset,pending,close};
+    active=state;
+    socket.onmessage=async event=>{
+      let m;
+      try { m=JSON.parse(event.data); } catch { return; }
+      if(m.type==='OPEN'){
+        registered=true;clearTimeout(timeout);resolveOpen();
+        heartbeat=setInterval(()=>{if(socket.readyState===WebSocket.OPEN)socket.send('{"type":"HEARTBEAT"}')},5000);
+        return;
+      }
+      if(m.type==='ERROR'||m.type==='ID-TAKEN'||m.type==='INVALID-KEY'){close();return;}
+      if(m.type!=='ANSWER')return;
+      const req=m.payload?.connectionId,entry=pending.get(req);
+      if(!entry||m.src!==entry.host)return;
+      try{
+        const packet=m.payload.metadata, k=await keyset;
+        if(packet?.v!==1||typeof packet.box!=='string')return;
+        const plain=await crypto.subtle.decrypt({name:'AES-GCM',iv:decode(packet.iv),additionalData:aad('ANSWER',m.src,id,req)},k.answer,decode(packet.box));
+        const value=JSON.parse(decoder.decode(plain));if(!Number.isFinite(value.at)||Math.abs(Date.now()-value.at)>120000)return;
+        if(value.error){entry.reject(Error('电脑端暂时无法建立视频连接，请稍后重试'));return;}
+        if(entry.expect==='ice-config'&&value.value?.type==='ice-config'&&Array.isArray(value.value.iceServers))entry.resolve(value.value);
+        if(entry.expect==='answer'&&value.value?.type==='answer'&&typeof value.value.sdp==='string')entry.resolve(value.value);
+      }catch{/* Ignore replies that do not authenticate under this pairing. */}
+    };
+    socket.onerror=close;
+    socket.onclose=()=>{
+      clearTimeout(timeout);clearInterval(heartbeat);
+      const error=Error(registered?'配对信令已断开，请重新连接':'无法连接配对信令，请检查 Wi-Fi');
+      rejectOpen(error);for(const entry of pending.values())entry.reject(error);pending.clear();
+      if(active===state)active=null;
+    };
+    return state;
+  }
+  async function exchange(state,offer,expect='answer') {
+    await state.ready;const k=await state.keyset;
+    const id='mc_'+hex(random(16)),iv=random(12);
+    const body=encoder.encode(JSON.stringify({at:Date.now(),value:offer}));
+    const box=await crypto.subtle.encrypt({name:'AES-GCM',iv,additionalData:aad('OFFER',state.id,k.host,id)},k.offer,body);
+    return new Promise((resolve,reject)=>{
+      const finish=(fn,value)=>{clearTimeout(timer);state.pending.delete(id);fn(value);};
+      const timer=setTimeout(()=>finish(reject,Error('电脑未应答，请检查配对码和电脑端在线状态')),24000);
+      state.pending.set(id,{host:k.host,expect,resolve:v=>finish(resolve,v),reject:e=>finish(reject,e)});
+      try{
+        state.socket.send(JSON.stringify({type:'OFFER',dst:k.host,payload:{type:'media',browser:'DIANNOW',connectionId:id,
+          sdp:{type:'offer',sdp:'v=0\r\n'},metadata:{v:1,iv:encode(iv),box:encode(new Uint8Array(box))}}}));
+      }catch(e){finish(reject,e);}
+    });
+  }
+  function response(value,status=200){return new Response(JSON.stringify(value),{status,headers:{'Content-Type':'application/json'}});}
+  window.diannowWifi={
+    async api(path,options,secret){
+      if(path==='/api/version')return response({build:24});
+      if(!/^[A-Za-z0-9_-]{43}$/.test(secret))return response({},401);
+      if(path==='/api/ice'){
+        const state=open(secret);
+        if(options.relayAttempt)return response(await exchange(state,{type:'ice-config'},'ice-config'));
+        return response(ice);
+      }
+      if(path==='/api/offer'&&options.method==='POST'){
+        const state=open(secret);
+        try{return response(await exchange(state,JSON.parse(options.body)));}
+        finally{state.close();}
+      }
+      return response({},404);
+    }
+  };
+  window.addEventListener('pagehide',()=>active?.close());
+})();
