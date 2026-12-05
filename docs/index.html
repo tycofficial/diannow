@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="zh-CN"><head><meta name="referrer" content="no-referrer"><script src="./wifi/mode.js?v=29"></script><script src="./wifi/signal.js?v=29"></script><script src="./wifi/access.js?v=29"></script><script src="./wifi/input-health.js?v=29"></script><script src="./wifi/recovery.js?v=29"></script><script src="./wifi/pad-gestures.js?v=29" defer></script><script src="./wifi/pad.js?v=29" defer></script><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><meta name="color-scheme" content="dark"><title>远程电脑</title><style id="desktopStyle">
+<html lang="zh-CN"><head><meta name="referrer" content="no-referrer"><script src="./wifi/mode.js?v=30"></script><script src="./wifi/signal.js?v=30"></script><script src="./wifi/access.js?v=30"></script><script src="./wifi/input-health.js?v=30"></script><script src="./wifi/recovery.js?v=30"></script><script src="./wifi/pad-gestures.js?v=30" defer></script><script src="./wifi/pad.js?v=30" defer></script><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><meta name="color-scheme" content="dark"><title>远程电脑</title><style id="desktopStyle">
 *{box-sizing:border-box}html,body{margin:0;height:100%;font-family:system-ui,-apple-system,"Segoe UI",sans-serif;background:#080b11;color:#edf2ff}body{height:100dvh;display:flex;flex-direction:column;overflow:hidden}header{display:flex;justify-content:space-between;align-items:center;gap:12px;padding:11px 14px;background:#151b28;flex:none}h1{font-size:15px;margin:0;font-weight:600}.status{font-size:11px;color:#aab8ce;margin-top:4px}button{font:inherit;font-size:12px;line-height:1.3;color:#e5edfc;background:#252e42;border:1px solid #3d4b68;border-radius:7px;padding:9px 11px;white-space:nowrap;cursor:pointer}button:disabled{opacity:.5;cursor:default}button[aria-pressed=true]{background:#3269be;border-color:#82afff}button:focus-visible,textarea:focus-visible{outline:2px solid #88b7ff;outline-offset:2px}#stop{color:#ffbec5;background:#39212c;border-color:#6e3d4e}nav{display:flex;gap:6px}main{flex:1;min-height:0;position:relative;display:flex;align-items:center;justify-content:center;overflow:hidden}video{width:100%;height:100%;object-fit:contain;display:block;touch-action:none;user-select:none}#overlay{position:absolute;inset:0;display:flex;justify-content:center;align-items:center;text-align:center;background:rgba(8,11,17,.85);padding:24px;font-size:14px;line-height:1.8;pointer-events:none}#overlay:empty{display:none}#stats{padding:6px 12px;font-size:11px;color:#acbbd2;background:#101521;flex:none;font-variant-numeric:tabular-nums;min-height:25px}footer{background:#151b28;padding:8px 10px max(8px,env(safe-area-inset-bottom));flex:none}#tools{display:flex;gap:6px;overflow:auto}#tools button{min-width:43px}#keyboard{background:#3065b7;border-color:#6498ea}#keyboardbox{padding-top:8px;display:none}#keyboardbox.open{display:block}textarea{width:100%;min-height:52px;max-height:100px;border:1px solid #596b8e;border-radius:7px;background:#0c121e;color:#edf2ff;padding:9px;font-family:inherit;font-size:16px;resize:none}#keys{display:none;gap:6px;flex-wrap:wrap;padding-top:8px}#keys.open{display:flex}#inputHint{color:#aab8ce;font-size:11px;margin:6px 0 0}@media(max-width:400px){header{padding:8px 10px;gap:6px}button{padding:8px}h1{font-size:14px}}body:fullscreen header{display:none}body:fullscreen #stats{opacity:.8}
 main,video{min-width:0;min-height:0}
 button,textarea{border-radius:0!important;box-shadow:none!important}
@@ -31,7 +31,7 @@ body{height:var(--app-height,100dvh);display:grid;grid-template-columns:minmax(0
 #pairBox{position:fixed;inset:0;z-index:20;display:grid;place-content:center;background:rgba(8,11,17,.95);padding:1rem}#pairBox[hidden]{display:none}#pairBox label{display:grid;gap:.5rem}#pairBox input{font:inherit;padding:.6rem}#pairBox button{margin-top:.75rem}
 </style></head><body>
 
-<aside id="leftRail"><header><div><h1>远程电脑 <small style="font-size:9px;color:#999">v29 · 跨 Wi-Fi</small></h1><div id="status" class="status" role="status">正在连接</div></div><nav><button id="audio">开启声音</button><button id="fullscreen">全屏</button><button id="connect">重连</button><button id="settings">设置</button><button id="compact">收起工具</button></nav></header><div id="qualitybar"><label>清晰度 <select id="quality"><option value="auto" selected>自动 · 优先低延迟</option><option value="2160">4K · 待检测</option><option value="1080">高清1080P · 未测</option><option value="720">720P · 未测</option><option value="480">流畅480P · 未测</option></select></label> <label>帧率 <select id="framerate"><option>60</option><option>30</option><option>120</option></select> fps</label><label>声音播放 <select id="audioMode"><option value="low">低延迟</option><option value="compatible">兼容</option></select></label><label>本设备 <select id="deviceMode"><option value="desktop">桌面与操作</option><option value="trackpad">触控板</option><option value="keyboard">实体键盘</option></select></label><label>触控 <select id="touchMode"><option value="native">自动手势</option><option value="drag">直接拖动</option><option value="scroll">滑动滚动</option></select></label><span id="qualityhint">从 480P 起步，按网络调整帧率</span></div><div id="stats">接收 — fps · 网络往返 — ms · 画面缓冲 — ms</div></aside>
+<aside id="leftRail"><header><div><h1>远程电脑 <small style="font-size:9px;color:#999">v30 · 跨 Wi-Fi</small></h1><div id="status" class="status" role="status">正在连接</div></div><nav><button id="audio">开启声音</button><button id="fullscreen">全屏</button><button id="connect">重连</button><button id="settings">设置</button><button id="compact">收起工具</button></nav></header><div id="qualitybar"><label>清晰度 <select id="quality"><option value="auto" selected>自动 · 优先低延迟</option><option value="2160">4K · 待检测</option><option value="1080">高清1080P · 未测</option><option value="720">720P · 未测</option><option value="480">流畅480P · 未测</option></select></label> <label>帧率 <select id="framerate"><option>60</option><option>30</option><option>120</option></select> fps</label><label>声音播放 <select id="audioMode"><option value="low">低延迟</option><option value="compatible">兼容</option></select></label><label>本设备 <select id="deviceMode"><option value="desktop">桌面与操作</option><option value="trackpad">触控板</option><option value="keyboard">实体键盘</option></select></label><label>触控 <select id="touchMode"><option value="native">自动手势</option><option value="drag">直接拖动</option><option value="scroll">滑动滚动</option></select></label><span id="qualityhint">从 480P 起步，按网络调整帧率</span></div><div id="stats">接收 — fps · 网络往返 — ms · 画面缓冲 — ms</div></aside>
 <main><video id="screen" autoplay playsinline muted aria-label="远程电脑完整桌面，支持点击和拖动"></video><audio id="desktopAudio" autoplay muted hidden></audio><div id="remoteCursor" hidden style="position:absolute;pointer-events:none;z-index:3;width:9px;height:13px;filter:drop-shadow(1px 1px 1px #000);transform:translate(-2px,-1px)"><svg viewBox="0 0 16 23" width="100%" height="100%"><path d="M1 1v18l4-4 3 7 3-1-3-7h6z" fill="white" stroke="#111" stroke-width="1.5"/></svg></div><div id="overlay">正在建立视频连接…</div><div id="trackpad" hidden><div>触控板</div><small>轻点点击 · 双指右键／滚动</small></div><div id="notice" role="status"></div></main>
 
 <footer><div id="tools"><button id="keyboard">系统键盘</button><button id="webKeyboard">网页键盘</button><button id="microphone">麦克风</button><button id="escape">Esc</button><button id="taskManager">任务管理器</button><button id="originalDesktop">原电脑桌面</button><button id="moveWindow">窗口换屏</button><button data-mod="Control" aria-pressed="false">Ctrl</button><button data-mod="Alt" aria-pressed="false">Alt</button><button data-mod="Shift" aria-pressed="false">Shift</button><button data-mod="Meta" aria-pressed="false">Win</button><button id="right">右键</button><button id="dragLock">拖动</button><button id="more">更多</button><button id="stop">断开</button></div>
@@ -45,7 +45,7 @@ a{color:#9fc9ff}button,select{padding:9px 12px;border:1px solid #414d5b;backgrou
 #surface{position:relative;flex:1;min-height:110px;background:#1b252f;border:1px solid #49586a;border-radius:14px;touch-action:none;user-select:none;-webkit-user-select:none;display:grid;place-items:center;color:#aebac9;text-align:center;padding:16px}
 nav{flex-wrap:wrap}nav button{flex:1}button[aria-pressed=true]{background:#286492}small{font-size:12px;color:#aebac9}footer{flex-wrap:wrap;justify-content:space-between}
 #status{font-size:14px}#stats{font-variant-numeric:tabular-nums}#retry{font-size:14px}
-</style><header><h1>手机触控板 <small>v29</small></h1><button type="button" id="desktop">桌面模式</button></header>
+</style><header><h1>手机触控板 <small>v30</small></h1><button type="button" id="desktop">桌面模式</button></header>
 <div role="status" id="status">正在连接电脑…</div>
 <div id="surface" role="application" aria-label="远程触控板">单指移动或轻点，双指滚动或轻点右键</div>
 <nav aria-label="鼠标按钮"><button id="left">左键</button><button id="drag" aria-pressed="false">拖动锁定</button><button id="right">右键</button></nav>
@@ -240,7 +240,7 @@ class SessionStateSync {
   }
 }
 
-const VIEWER_BUILD=29;
+const VIEWER_BUILD=30;
 const video=document.getElementById('screen'),desktopAudio=document.getElementById('desktopAudio'),statusEl=document.getElementById('status'),overlay=document.getElementById('overlay'),statsEl=document.getElementById('stats'),typing=document.getElementById('typing');
 let pc,control,motion,stateChannel,sessionId,connected=false,intentional=false,connecting=false,connectionGeneration=0,previousStats=null,lastFrame=0,pingRtt=null,sourceFps=null,held=new Set(),pointers=new Map(),mouseDown=false,lastY=0,composing=false,lastPoint={x:.5,y:.5},pendingMove=null,autoRetry,recoveryTimer,answerRecoveryTimer,lastPong=0,lastVideoRecovery=0;
 let mouseControlActive=false;
@@ -536,6 +536,14 @@ const inputHealth=window.diannowInputHealth;
 let inputConnectedAt=0,inputOpenedAt=0,repairStarted=0,repairChannel=null,primed=false,lastMotionSample=-Infinity;
 let outageAt=0,sessionConnectMs=null;
 function resetInputRepair(){repairStarted=0;repairChannel=null;inputConnectedAt=inputOpenedAt=0;primed=false;}
+function startInputRepair(now){
+ if(!repairStarted)repairStarted=now;
+ statusEl.textContent='正在恢复操作通道，画面继续播放';
+ if(!repairChannel||repairChannel.readyState==='closed'){
+  try{repairChannel=pc.createDataChannel('input',{ordered:true});}catch{}
+ }
+ if(repairChannel)inputHealth.probe(repairChannel);
+}
 function checkInput(){
  if(!connected||intentional||document.hidden||pc?.connectionState!=='connected')return;
  const now=performance.now();
@@ -562,13 +570,9 @@ function checkInput(){
  statusEl.textContent=video.videoWidth?'画面已连 · 等待电脑确认操作':'已连接电脑 · 正在确认操作';
  if(control?.readyState==='connecting'&&now-inputConnectedAt<6200)return;
  if(control?.readyState==='open'&&now-(inputOpenedAt||inputConnectedAt)<2500)return;
- if(!repairStarted){
-  repairStarted=now;statusEl.textContent='正在恢复操作通道，画面继续播放';
-  if(!repairChannel||repairChannel.readyState==='closed'){
-   try{repairChannel=pc.createDataChannel('input',{ordered:true});}catch{}
-  }
- }
- if(now-repairStarted>(window.diannowRecovery.healthy()?1500:3000))queueReconnect();
+ if(!repairStarted)startInputRepair(now);
+ const videoActive=Date.now()-lastPresentedFrame<2500;
+ if(now-repairStarted>(window.diannowRecovery.healthy()?1500:videoActive?4500:3000))queueReconnect();
 }
 async function closeConnection(){if(!intentional)window.diannowRecovery.holdStill(video);else window.diannowRecovery.clearStill();resetInputRepair();clearTimeout(connectionDeadline);clearTimeout(recoveryTimer);clearTimeout(answerRecoveryTimer);lastPong=0;send({type:'audioState',enabled:false});send({type:'microphoneState',enabled:false});send({type:'disconnect'});release();sessionStates.reset();resetDisplayConnection();motionQueue?.reset();connected=false;document.getElementById('remoteCursor').hidden=true;resetAudioOutput();resetMicrophone();resetVideoProgress();lastVideoStateSent=null;lastVideoStateSentAt=0;videoPlaybackBlocked=false;video.srcObject=null;desktopAudio.srcObject=null;for(const stream of [remoteStream,remoteAudioStream])stream?.getTracks().forEach(track=>track.stop());remoteStream=null;remoteAudioStream=null;desktopAudioAvailable=false;previousStats=null;previousAudioStats=null;previousPlayoutStats=null;previousPlaybackQuality=null;pendingInputTimes.clear();inputAckMs=null;inputAckAt=null;receiverReport=null;lastReceiverReport=0;sourceFps=null;pingRtt=null;statsEl.textContent='等待接收统计';document.getElementById('diagnostics').textContent='等待接收统计';if(pc){const old=pc;pc=null;await old.close()}resetInputQueue();control=null;motion=null;stateChannel=null;backendFeatures=[]}
 function bindChannel(channel){const peer=pc;
@@ -801,19 +805,22 @@ document.getElementById('settings').onclick=()=>{document.getElementById('settin
 let manualCheck=false;
 document.getElementById('connect').onclick=async()=>{
  if(manualCheck||connecting)return;
- if(!connected||intentional||transportLost()){connect();return;}
+ if(!connected||intentional||!pc||['closed','failed'].includes(pc.connectionState)){connect();return;}
  const peer=pc,channel=control;
  const wait=Math.min(3200,Math.max(450,2*(inputHealth.rtt(channel)??300)+180,(pingRtt||0)+450));
  manualCheck=true;
  try{
+  statusEl.textContent='正在确认电脑操作';
   const ok=await inputHealth.confirm(channel,wait);
   if(pc!==peer||intentional||connecting)return;
-  if(ok&&!video.paused&&Date.now()-lastPresentedFrame<1800){checkInput();return;}
   if(ok){
-   const last=lastPresentedFrame;
-   writeInput(channel,{type:'video-recover'});resumeVideoPlayback();
-   await new Promise(resolve=>setTimeout(resolve,1000));
-   if(pc!==peer||intentional||connecting||lastPresentedFrame>last)return;
+   if(video.paused||Date.now()-lastPresentedFrame>=1800){
+    writeInput(channel,{type:'video-recover'});resumeVideoPlayback();
+   }
+   checkInput();return;
+  }
+  if(!transportLost()&&(Date.now()-lastPresentedFrame<3000||Date.now()-lastReceivedFrame<3000||inputHealth.ready(motion)||inputHealth.ready(control))){
+   startInputRepair(performance.now());return;
   }
   connect();
  }finally{manualCheck=false;}

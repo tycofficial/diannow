@@ -5,7 +5,7 @@
   let sequence = 0;
   function observe(channel) {
     if (!channel || streams.has(channel)) return;
-    const record = {lastSent: -Infinity, confirmed: -Infinity, rtt: null, pending: new Map()};
+    const record = {lastSent: -Infinity, confirmed: -Infinity, confirmedSent: -Infinity, rtt: null, pending: new Map()};
     streams.set(channel, record);
     channel.addEventListener('message', event => {
       let ack;
@@ -16,6 +16,7 @@
       if (ack.error) return;
       const wasReady = ready(channel);
       record.confirmed = performance.now();
+      record.confirmedSent = Math.max(record.confirmedSent, sent);
       record.rtt = record.confirmed - sent;
       if (!wasReady) channel.dispatchEvent(new Event('diannowinputready'));
     });
@@ -39,6 +40,8 @@
   }
   function confirm(channel, timeout) {
     if(channel?.readyState!=='open')return Promise.resolve(false);
+    observe(channel);
+    const since=performance.now();
     return new Promise(resolve=>{
       let id,timer;
       const finish=success=>{
@@ -51,7 +54,9 @@
       function receive(event){
         let data;
         try{data=JSON.parse(event.data);}catch{return;}
-        if(data.type==='inputAck'&&data.id===id)finish(!data.error);
+        if(data.type!=='inputAck')return;
+        if(data.id===id)finish(!data.error);
+        else if(!data.error&&streams.get(channel).confirmedSent>=since)finish(true);
       }
       channel.addEventListener('message',receive);
       channel.addEventListener('close',closed);

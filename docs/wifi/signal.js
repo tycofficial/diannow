@@ -193,7 +193,7 @@
       return entry.config||entry.ready;
     },
     async api(path,options,secret){
-      if(path==='/api/version')return response({build:29});
+      if(path==='/api/version')return response({build:30});
       if(!secret)return response({},401);
       if(path==='/api/ice'){
         const state=open(secret);

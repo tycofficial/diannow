@@ -40,8 +40,8 @@ once('  const offer=active.localDescription;', '''  const offer=active.localDesc
   }''')
 once("let reply;\n try{reply=await api('/api/ice',{cache:'no-store'})}catch{return}","const reply=await api('/api/ice',{cache:'no-store'});")
 once("viewerRelayTransport:tcpFallback?'tcp':undefined", 'wifiRelay:fullGather')
-once('12.02 · 23</small>','v29 · 跨 Wi-Fi</small>')
-once('const VIEWER_BUILD=24;','const VIEWER_BUILD=29;')
+once('12.02 · 23</small>','v30 · 跨 Wi-Fi</small>')
+once('const VIEWER_BUILD=24;','const VIEWER_BUILD=30;')
 once("const mode=document.getElementById('deviceMode').value;pad.hidden=mode!=='trackpad';",
      """const mode=document.getElementById('deviceMode').value;
  if(mode==='trackpad'){window.diannowRecovery.discard();window.diannowMode.select('pad');return;}
@@ -141,6 +141,14 @@ page=page[:begin]+"""const inputHealth=window.diannowInputHealth;
 let inputConnectedAt=0,inputOpenedAt=0,repairStarted=0,repairChannel=null,primed=false,lastMotionSample=-Infinity;
 let outageAt=0,sessionConnectMs=null;
 function resetInputRepair(){repairStarted=0;repairChannel=null;inputConnectedAt=inputOpenedAt=0;primed=false;}
+function startInputRepair(now){
+ if(!repairStarted)repairStarted=now;
+ statusEl.textContent='正在恢复操作通道，画面继续播放';
+ if(!repairChannel||repairChannel.readyState==='closed'){
+  try{repairChannel=pc.createDataChannel('input',{ordered:true});}catch{}
+ }
+ if(repairChannel)inputHealth.probe(repairChannel);
+}
 function checkInput(){
  if(!connected||intentional||document.hidden||pc?.connectionState!=='connected')return;
  const now=performance.now();
@@ -167,13 +175,9 @@ function checkInput(){
  statusEl.textContent=video.videoWidth?'画面已连 · 等待电脑确认操作':'已连接电脑 · 正在确认操作';
  if(control?.readyState==='connecting'&&now-inputConnectedAt<6200)return;
  if(control?.readyState==='open'&&now-(inputOpenedAt||inputConnectedAt)<2500)return;
- if(!repairStarted){
-  repairStarted=now;statusEl.textContent='正在恢复操作通道，画面继续播放';
-  if(!repairChannel||repairChannel.readyState==='closed'){
-   try{repairChannel=pc.createDataChannel('input',{ordered:true});}catch{}
-  }
- }
- if(now-repairStarted>(window.diannowRecovery.healthy()?1500:3000))queueReconnect();
+ if(!repairStarted)startInputRepair(now);
+ const videoActive=Date.now()-lastPresentedFrame<2500;
+ if(now-repairStarted>(window.diannowRecovery.healthy()?1500:videoActive?4500:3000))queueReconnect();
 }
 """+page[end:]
 once('resetInputRepair();lastInputRepair=0;', 'resetInputRepair();')
@@ -207,19 +211,22 @@ once('const fullGather=fullGatherNext;', "const fullGather=relayAvailable&&(full
 once("document.getElementById('connect').onclick=connect;", """let manualCheck=false;
 document.getElementById('connect').onclick=async()=>{
  if(manualCheck||connecting)return;
- if(!connected||intentional||transportLost()){connect();return;}
+ if(!connected||intentional||!pc||['closed','failed'].includes(pc.connectionState)){connect();return;}
  const peer=pc,channel=control;
  const wait=Math.min(3200,Math.max(450,2*(inputHealth.rtt(channel)??300)+180,(pingRtt||0)+450));
  manualCheck=true;
  try{
+  statusEl.textContent='正在确认电脑操作';
   const ok=await inputHealth.confirm(channel,wait);
   if(pc!==peer||intentional||connecting)return;
-  if(ok&&!video.paused&&Date.now()-lastPresentedFrame<1800){checkInput();return;}
   if(ok){
-   const last=lastPresentedFrame;
-   writeInput(channel,{type:'video-recover'});resumeVideoPlayback();
-   await new Promise(resolve=>setTimeout(resolve,1000));
-   if(pc!==peer||intentional||connecting||lastPresentedFrame>last)return;
+   if(video.paused||Date.now()-lastPresentedFrame>=1800){
+    writeInput(channel,{type:'video-recover'});resumeVideoPlayback();
+   }
+   checkInput();return;
+  }
+  if(!transportLost()&&(Date.now()-lastPresentedFrame<3000||Date.now()-lastReceivedFrame<3000||inputHealth.ready(motion)||inputHealth.ready(control))){
+   startInputRepair(performance.now());return;
   }
   connect();
  }finally{manualCheck=false;}
@@ -287,11 +294,11 @@ if(window.diannowMode.isPad&&!window.diannowMode.alias){
 gestures=(root/'web/gestures.mjs').read_text(encoding='utf8')
 gesture_source=gestures[gestures.index('export class TrackpadGestures '):].replace('export class TrackpadGestures','window.DiannowPadGestures=class TrackpadGestures',1)
 (root/'wifi'/'pad-gestures.js').write_text(gesture_source,encoding='utf8',newline='\n')
-page=re.sub(r'(<script src="\./[a-z-]+\.js)"',r'\1?v=29"',page)
+page=re.sub(r'(<script src="\./[a-z-]+\.js)"',r'\1?v=30"',page)
 for folder in (root/'wifi',root/'docs'/'wifi'):
     folder.mkdir(parents=True,exist_ok=True)
     (folder/'index.html').write_text(page,encoding='utf8',newline='\n')
-    (folder/'version.json').write_text('{"build":29}\n',encoding='utf8',newline='\n')
+    (folder/'version.json').write_text('{"build":30}\n',encoding='utf8',newline='\n')
     if folder != root/'wifi':
         for asset in ('signal.js','access.js','input-health.js','recovery.js','mode.js','pad.js','pad-gestures.js','host-directory.json'):
             (folder/asset).write_bytes((root/'wifi'/asset).read_bytes())
