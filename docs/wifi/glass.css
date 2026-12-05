@@ -84,3 +84,24 @@ body.glass-pad{display:flex!important;flex-direction:column;gap:8px;height:100dv
 @media(max-height:530px){#glassWorkspace .glass-rail button{min-height:43px;gap:1px;padding-block:3px!important}#glassWorkspace .glass-rail .glass-icon{width:15px;height:15px}#glassWorkspace .glass-top{min-height:24px}.glass-logo{width:22px;height:22px}#glassWorkspace.with-panel{--panel-h:44%}}
 @media(prefers-reduced-transparency:reduce),(prefers-contrast:more){.glass-rail,.glass-pane,.glass-pad nav,.glass-pad #surface,#glassWorkspace #restoreTools{background:#233242!important;border-color:#a9bfd0!important}}
 @media(prefers-reduced-motion:reduce){:is(.glass-desktop,.glass-pad) *{scroll-behavior:auto!important;transition:none!important}}
+.window-view #glassScreen>:is(#screen,#desktopInput,#remoteCursor,canvas),.window-view #actionReceipt{visibility:hidden!important;pointer-events:none!important}
+.window-viewport{position:absolute;inset:0;z-index:4;overflow:hidden;background:#0a121b;touch-action:none;outline:none}
+.window-viewport.pressed::after{content:"";position:absolute;left:var(--tap-x);top:var(--tap-y);width:20px;height:20px;transform:translate(-50%,-50%);pointer-events:none;border-radius:50%;border:2px solid #fff;box-shadow:0 0 0 1px #2c4257}
+.window-paper{position:absolute;transform-origin:top left;overflow:hidden;background:#1d2831}
+.window-paper>canvas,.window-widgets{position:absolute;inset:0;width:100%;height:100%}
+.window-widgets{pointer-events:none}
+#windowSurface .window-widget{position:absolute;overflow:hidden;display:flex;align-items:center;justify-content:center;padding:0 2px!important;margin:0;min-height:0!important;min-width:0!important;line-height:1.12;text-overflow:ellipsis;white-space:nowrap;font-family:"Segoe UI","Microsoft YaHei UI",sans-serif;font-weight:400;letter-spacing:normal;border:0!important;border-radius:0!important;box-shadow:none!important;background:transparent!important;pointer-events:auto}
+#windowSurface span.window-widget{pointer-events:none}
+#windowSurface .window-widget[data-paint=yes]{background:var(--window-bg)!important;color:var(--window-fg)!important}
+#windowSurface .window-widget[data-paint=yes][data-role=button]{border:1px solid color-mix(in srgb,var(--window-fg) 52%,var(--window-bg))!important;border-radius:3px!important}
+#windowSurface .window-widget:is([data-role=text],[data-role=radio],[data-role=check]){justify-content:flex-start;text-align:left}
+#windowSurface .window-widget[data-role=text]{padding-left:var(--window-indent,0px)!important}
+#windowSurface .window-widget[data-paint=yes][data-role=edit]{justify-content:flex-start;text-align:left;padding-left:4px!important;border:1px solid #80858c!important}
+#windowSurface .window-widget[data-paint=yes]:is([data-role=radio],[data-role=check])::before{content:"";display:grid;place-content:center;flex:none;width:.85em;height:.85em;margin:0 .4em 0 0;border:1px solid currentColor}
+#windowSurface .window-widget[data-role=radio]::before{border-radius:50%}
+#windowSurface .window-widget[data-checked="1"]::before{content:"✓"!important}
+#windowSurface button.window-widget:active{outline:2px solid #4098ef!important;outline-offset:-2px;background-color:#60b8ff30!important}
+.window-state{max-width:45vw;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#b4d9eb;font-size:12px}
+.window-list{display:grid;grid-template-columns:repeat(auto-fill,minmax(155px,1fr));align-content:start;gap:6px;overflow:auto}
+.window-option,.window-return{min-height:39px;padding:7px 12px!important;white-space:normal!important;text-align:left;color:var(--ink);border:1px solid #cce8f240!important;border-radius:12px!important;background:#e1f5ff0c!important}
+.window-return{width:fit-content;margin:1px 0 6px}.glass-dialog textarea{min-height:50px;margin:5px 0 9px}

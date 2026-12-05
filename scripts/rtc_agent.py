@@ -525,7 +525,7 @@ class DesktopSession:
         if state=='disconnected':return now-self.last_activity>90
         return now-self.created_at>35
     def set_video_enabled(self,enabled):
-        enabled=bool(enabled)
+        enabled=bool(enabled) and not getattr(getattr(self,'window_scene',None),'active',False)
         if enabled!=getattr(self,'video_enabled',True):
             self.media_progress=None
             pipeline=getattr(getattr(self,'video_sender',None),'_encoded_pipeline',None)
@@ -650,6 +650,11 @@ class DesktopSession:
                     event=json.loads(message)
                     self.last_activity=time.monotonic()
                     apps=getattr(self.owner,'wifi_apps',None)
+                    if apps and channel.label=='input' and event.get('type') in ('winList','winSelect','winEnd','winAct','winConsumed'):
+                        if not getattr(self,'window_scene',None):
+                            from window_scene import WindowSession
+                            self.window_scene=WindowSession(self)
+                        self.window_scene.dispatch(event,channel);return
                     if apps and channel.label=='input' and apps.dispatch(event,self.session_id,
                             lambda value:channel.send(json.dumps(value,separators=(',',':'))) if channel.readyState=='open' else None):return
                     if event.get('type')=='sessionState':
@@ -679,6 +684,10 @@ class DesktopSession:
                             print(json.dumps({'sessionId':self.session_id,'videoRecovery':'keyframe-requested'}),flush=True)
                     elif event.get('type')=='disconnect':asyncio.create_task(self.close('viewer-request'))
                     else:
+                        if getattr(getattr(self,'window_scene',None),'active',False):
+                            probe=event.get('type')=='relative' and not event.get('dx') and not event.get('dy') and 'totalX' not in event
+                            if not probe and event.get('type')!='release':
+                                input_result(event.get('id'),'请在当前应用窗口内操作');return
                         if event.get('type') in ['move','button'] and event.get('seq'):
                             sequence=int(event['seq'])
                             if event['type']=='move' and sequence<=self.move_sequence:return
@@ -690,6 +699,8 @@ class DesktopSession:
                     input_result(None,str(error))
             @channel.on('close')
             def on_close():
+                scene=getattr(self,'window_scene',None)
+                if scene and scene.channel is channel:scene.detach()
                 try:self.input.release_owner(self.session_id)
                 except OSError as error:print(json.dumps({'releaseInputError':str(error)}),flush=True)
                 if channel.label=='input':self.owner.audio_router.set_microphone(self.session_id,False)
@@ -740,6 +751,7 @@ class DesktopSession:
     async def _close(self):
         if self.closed:return
         self.closed=True
+        if getattr(self,'window_scene',None):self.window_scene.close()
         self.owner.audio_router.set_microphone(self.session_id,False)
         try:self.input.release_owner(self.session_id)
         except OSError as error:print(json.dumps({'releaseInputError':str(error)}),flush=True)

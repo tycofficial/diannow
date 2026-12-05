@@ -11,6 +11,7 @@
     location.replace(root.href);
   }
   const clientKind=/iPad/.test(navigator.userAgent)||navigator.platform==='MacIntel'&&navigator.maxTouchPoints>1?'iPad':phone?'phone':'desktop';
+  try{window.diannowWindowActive=!isPad&&/^[a-f0-9]{20}$/.test(sessionStorage.getItem('diannow.selected-window')||'');}catch{}
   window.diannowMode={isPad,alias,clientKind,select(mode){
     if(!['pad','desktop'].includes(mode))return;
     try{localStorage.setItem('diannow.start-mode',mode);}catch{}

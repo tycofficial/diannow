@@ -40,8 +40,8 @@ once('  const offer=active.localDescription;', '''  const offer=active.localDesc
   }''')
 once("let reply;\n try{reply=await api('/api/ice',{cache:'no-store'})}catch{return}","const reply=await api('/api/ice',{cache:'no-store'});")
 once("viewerRelayTransport:tcpFallback?'tcp':undefined", 'wifiRelay:fullGather')
-once('12.02 · 23</small>','v34 · 跨 Wi-Fi</small>')
-once('const VIEWER_BUILD=24;','const VIEWER_BUILD=34;')
+once('12.02 · 23</small>','v35 · 跨 Wi-Fi</small>')
+once('const VIEWER_BUILD=24;','const VIEWER_BUILD=35;')
 once("const mode=document.getElementById('deviceMode').value;pad.hidden=mode!=='trackpad';",
      """const mode=document.getElementById('deviceMode').value;
  if(mode==='trackpad'){window.diannowRecovery.discard();window.diannowMode.select('pad');return;}
@@ -103,7 +103,7 @@ page=page[:begin]+"""  if(slot.negotiated){
 """+page[end:]
 once('separateControl:true,sdp:offer.sdp','separateControl:slot.separate,wifiFast:true,sdp:offer.sdp')
 once('async function connect(){',"""function primeRecovery(){
- if(!connected||!inputHealth.ready(control)||intentional||document.hidden||!pairingKey)return;
+ if(!connected||!inputHealth.ready(control)||intentional||document.hidden||window.diannowWindowActive||!pairingKey)return;
  if(!video.videoWidth||Date.now()-lastPresentedFrame>1800||performance.now()-inputConnectedAt<(inputHealth.rtt(control)>200?4000:1000))return;
  window.diannowRecovery.prime(async()=>{const config=await window.diannowWifi.waitForRelay(pairingKey);return config&&normalizeIceServers(config.iceServers)},async desc=>{
   const id=viewerId.slice(0,43)+'-reserve-'+crypto.randomUUID().slice(0,12);
@@ -244,8 +244,20 @@ once("writeState:event=>stateChannel?.readyState==='open'&&stateChannel.buffered
  return !!target&&target.bufferedAmount<2048&&writeInput(target,event);
 }""")
 once("function syncVideoState(force=false){const enabled=!document.hidden,now=Date.now();",
-     """function syncVideoState(force=false){const enabled=!document.hidden,now=Date.now();
+     """window.diannowSetWindowView=active=>{
+ window.diannowWindowActive=active;if(active)window.diannowRecovery.discard();syncVideoState(true);
+ if(!active&&connected){writeInput(control,{type:'video-recover'});resumeVideoPlayback();}
+};
+function syncVideoState(force=false){const enabled=!document.hidden&&!window.diannowWindowActive,now=Date.now();
  if(enabled&&!primed&&!inputHealth.ready(control))return false;""")
+once("value.videoEnabled!==!document.hidden","value.videoEnabled!==(!document.hidden&&!window.diannowWindowActive)")
+once("function recoverVideo(){","function recoverVideo(){if(window.diannowWindowActive)return;")
+once("function send(event,fast=false,legacyState=false){","""function send(event,fast=false,legacyState=false){
+ if(window.diannowWindowActive&&['key','keyState','text','button','wheel'].includes(event.type)){
+  if(!event.id)event.id=++inputId;
+  return !!window.diannowWindowInput?.(event,error=>typingAck({id:event.id,error:error?'Windows 未执行此操作':null}));
+ }
+""")
 once("videoEnabled:!document.hidden,wifiRelay:fullGather", "videoEnabled:false,wifiRelay:fullGather")
 once("if(event.type==='ping'&&stateChannel?.readyState==='open'&&stateChannel.bufferedAmount<2048&&writeInput(stateChannel,event))return true;",
      """if(event.type==='ping'){
@@ -343,13 +355,13 @@ if(window.diannowMode.isPad&&!window.diannowMode.alias){
 gestures=(root/'web/gestures.mjs').read_text(encoding='utf8')
 gesture_source=gestures[gestures.index('export class TrackpadGestures '):].replace('export class TrackpadGestures','window.DiannowPadGestures=class TrackpadGestures',1)
 (root/'wifi'/'pad-gestures.js').write_text(gesture_source,encoding='utf8',newline='\n')
-once('</head>','<link rel="stylesheet" href="./glass.css?v=34"><script defer src="./glass.js?v=34"></script></head>')
-page=re.sub(r'(<script src="\./[a-z-]+\.js)"',r'\1?v=34"',page)
+once('</head>','<link rel="stylesheet" href="./glass.css?v=35"><script defer src="./glass.js?v=35"></script><script defer src="./window-scene.js?v=35"></script></head>')
+page=re.sub(r'(<script src="\./[a-z-]+\.js)"',r'\1?v=35"',page)
 for folder in (root/'wifi',root/'docs'/'wifi'):
     folder.mkdir(parents=True,exist_ok=True)
     (folder/'index.html').write_text(page,encoding='utf8',newline='\n')
-    (folder/'version.json').write_text('{"build":34}\n',encoding='utf8',newline='\n')
+    (folder/'version.json').write_text('{"build":35}\n',encoding='utf8',newline='\n')
     if folder != root/'wifi':
-        for asset in ('signal.js','access.js','input-health.js','recovery.js','mode.js','pad.js','pad-gestures.js','host-directory.json','glass.js','glass.css'):
+        for asset in ('signal.js','access.js','input-health.js','recovery.js','mode.js','pad.js','pad-gestures.js','host-directory.json','glass.js','glass.css','window-scene.js'):
             (folder/asset).write_bytes((root/'wifi'/asset).read_bytes())
 subprocess.run(['node','scripts/publish-viewer.mjs'],cwd=root,check=True)

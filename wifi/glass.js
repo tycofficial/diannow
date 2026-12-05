@@ -166,6 +166,7 @@
       path.remove();const svg=$('remoteCursor').querySelector('svg');svg.setAttribute('viewBox','0 0 24 24');
       const ring=document.createElementNS(svg.namespaceURI,'circle');ring.setAttribute('cx','12');ring.setAttribute('cy','12');ring.setAttribute('r','8.3');svg.append(ring);
     }
+    window.diannowWindowTools={request,modal,openDialog,closePanel,decorate};
     installGlassOptics(body,[nav,right,pane,restore]);
   }else{
     const h=body.querySelector('header h1'),brand=make('div','glass-brand');h.before(brand);h.textContent='触控板';brand.append(logo(),h);

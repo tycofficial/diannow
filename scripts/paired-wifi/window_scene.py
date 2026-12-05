@@ -1,0 +1,223 @@
+"""Replicate one selected Windows window as UI nodes and changed visual tiles."""
+import asyncio
+import base64
+import concurrent.futures
+import contextlib
+import json
+import secrets
+import threading
+import time
+import zlib
+
+import cv2
+import numpy as np
+from window_controls import ControlTree, bounds, identity, pixel_action, set_focus_window, window_key, windows
+
+def flat_label(region,name):
+    """Describe ordinary monochrome text if its original backdrop is flat."""
+    h,w=region.shape[:2]
+    if not name.strip() or not 7<=h<=64 or not 6<=w<=850:return None
+    rgb=region[:,:,:3].astype('int16')
+    edge=np.concatenate((rgb[0],rgb[-1],rgb[:,0],rgb[:,-1]))
+    bg=np.median(edge,axis=0).astype('int16')
+    if np.mean(np.max(np.abs(edge-bg),axis=1)<=10)<.84:return None
+    diff=np.max(np.abs(rgb-bg),axis=2);ink=diff>44;coverage=float(ink.mean())
+    if not .025<coverage<.43:return None
+    ys,xs=np.nonzero(ink);glyph_h=int(ys.max()-ys.min()+1);glyph_w=int(xs.max()-xs.min()+1)
+    if glyph_h<6 or glyph_h>40 or glyph_w<min(180,len(name.strip())*2.5):return None
+    fg=np.median(rgb[diff>=np.percentile(diff[ink],80)],axis=0)
+    # Colored art and gradients do not lie on the single ink/background line.
+    vector=fg-bg;norm=float(np.dot(vector,vector))
+    if norm<2000:return None
+    sample=rgb[::2,::2];alpha=np.clip(np.sum((sample-bg)*vector,axis=2)/norm,0,1)
+    if np.mean(np.max(np.abs(sample-(bg+alpha[:,:,None]*vector)),axis=2)>14)>.045:return None
+    hexcolor=lambda v:'#%02x%02x%02x'%tuple(int(i) for i in v[::-1])
+    return {'bg':hexcolor(bg),'fg':hexcolor(fg),'font':round(glyph_h*1.18),'indent':int(xs.min())}
+
+class WindowSource:
+    def __init__(self,hwnd,ident):
+        from windows_capture import WindowsCapture
+        self.hwnd=hwnd;self.ident=ident;self.latest=None;self.closed=False;self.lock=threading.Lock()
+        self.first=threading.Event();self.nodes={};self.sent_nodes={};self.hashes={};self.size=None
+        self.scanned=0;self.serial=0;self.processed=-1;self.pending=[];self.box=None;self.model={}
+        self.tree=ControlTree()
+        self.capture=WindowsCapture(window_hwnd=hwnd,cursor_capture=False,minimum_update_interval=100)
+        @self.capture.event
+        def on_frame_arrived(frame,control):
+            if self.closed:return
+            pixels=frame.frame_buffer.copy()
+            with self.lock:self.latest=pixels;self.serial+=1
+            self.first.set()
+        @self.capture.event
+        def on_closed():
+            self.closed=True;self.first.set()
+        self.control=self.capture.start_free_threaded()
+
+    def close(self):
+        self.closed=True
+        with contextlib.suppress(Exception):self.control.stop()
+        self.tree.entries.clear();self.latest=None
+
+    def changes(self):
+        if self.closed or identity(self.hwnd)!=self.ident:raise ValueError('应用窗口已关闭')
+        with self.lock:raw,serial=self.latest,self.serial
+        if raw is None:return None
+        h,w=raw.shape[:2]
+        if w<2 or h<2:return None
+        box=bounds(self.hwnd,w,h);scale=min(1,1024/w,800/h)
+        size=(max(1,round(w*scale)),max(1,round(h*scale)));new_size=self.size!=size or self.box is None or self.box[2:]!=box[2:]
+        self.box=box;now=time.monotonic();scan=new_size or now-self.scanned>1.1
+        previous=self.nodes
+        if scan:
+            self.scanned=now
+            try:self.nodes=self.tree.scan(self.hwnd,box)
+            except (OSError,ValueError):self.nodes={};self.tree.entries.clear()
+        if new_size:self.size=size;self.hashes.clear();self.sent_nodes={};self.pending=[]
+        patch={}
+        if new_size:patch.update(size=size,source=box[2:])
+        if serial!=self.processed or new_size or scan and self.nodes!=previous:
+            self.processed=serial
+            frame=cv2.resize(raw,size,interpolation=cv2.INTER_AREA) if size!=(w,h) else raw.copy()
+            sx=size[0]/box[2];sy=size[1]/box[3];plain={}
+            for key,original in self.nodes.items():
+                node=dict(original);x,y,rw,rh=original['r']
+                a,b,ww,hh=round(x*sx),round(y*sy),max(1,round(rw*sx)),max(1,round(rh*sy))
+                node['r']=[a,b,ww,hh]
+                region=frame[b:b+hh,a:a+ww]
+                label=flat_label(region,node['name']) if node['role']=='text' and region.size else None
+                if label:
+                    node.update(label,paint=True)
+                    region[:,:,:3]=[int(label['bg'][i:i+2],16) for i in (5,3,1)]
+                elif node['paint'] and region.size:
+                    sample=region[::max(1,hh//12),::max(1,ww//18),:3].reshape(-1,3)
+                    color=np.median(sample,axis=0).astype('uint8')
+                    node['bg']='#%02x%02x%02x'%tuple(int(v) for v in color[::-1])
+                    region[:,:,:3]=color
+                plain[key]=node
+            self.model=plain
+            tiles=[]
+            for y in range(0,size[1],96):
+                for x in range(0,size[0],96):
+                    tile=np.ascontiguousarray(frame[y:y+96,x:x+96,:3]);hashvalue=zlib.crc32(memoryview(tile))
+                    if self.hashes.get((x,y))!=hashvalue:tiles.append((x,y,hashvalue,tile))
+            self.pending=tiles
+        changes={};remaining=7000
+        for k,v in self.model.items():
+            if self.sent_nodes.get(k)==v:continue
+            weight=len(json.dumps(v,ensure_ascii=False).encode('utf8'))+24
+            if changes and weight>remaining:break
+            changes[k]=v;self.sent_nodes[k]=v;remaining-=weight
+        if changes:patch['nodes']=changes
+        gone=list(self.sent_nodes.keys()-self.model.keys())
+        if gone:
+            patch['remove']=gone
+            for k in gone:self.sent_nodes.pop(k)
+        # One small packet at a time, also when the first view has many images.
+        budget=8200;encoded=[]
+        while self.pending and len(encoded)<16:
+            x,y,checksum,tile=self.pending[0]
+            if np.all(tile==tile[0,0]):
+                encoding='#%02x%02x%02x'%tuple(int(v) for v in tile[0,0,::-1])
+            else:
+                ok,buf=cv2.imencode('.webp',tile,[cv2.IMWRITE_WEBP_QUALITY,75])
+                if not ok:raise ValueError('窗口图块编码失败')
+                encoding=base64.b64encode(buf).decode('ascii')
+            if encoded and len(encoding)>budget:break
+            self.pending.pop(0);self.hashes[(x,y)]=checksum
+            encoded.append([x,y,tile.shape[1],tile.shape[0],encoding]);budget-=len(encoding)
+        if encoded:patch['tiles']=encoded
+        return patch or None
+
+    def act(self,event):
+        if self.closed or identity(self.hwnd)!=self.ident or not self.box:raise ValueError('窗口已经变化')
+        kind=event.get('kind');key=event.get('node')
+        if kind in ('insert','key'):
+            window_key(self.hwnd,event);self.scanned=0;return
+        if kind in ('activate','text'):
+            if not isinstance(key,str) or key not in self.nodes:raise ValueError('请等待窗口更新')
+            if self.tree.activate(key,kind,event.get('value')):self.scanned=0;return
+            if kind=='text':raise ValueError('软件不支持直接编辑该控件')
+            x,y,w,h=self.nodes[key]['r'];event={'kind':'click','x':(x+w/2)/self.box[2],'y':(y+h/2)/self.box[3]}
+        pixel_action(self.hwnd,self.box,event);self.scanned=0
+
+class WindowSession:
+    def __init__(self,desktop):
+        import comtypes
+        self.desktop=desktop;self.pool=concurrent.futures.ThreadPoolExecutor(max_workers=1,thread_name_prefix='WindowUI',initializer=comtypes.CoInitialize)
+        self.source=None;self.active=False;self.channel=None;self.epoch=0;self.token='';self.seq=0;self.consumed=0
+        self.task=None;self.jobs=set();self.busy=False;self.disposed=False
+
+    async def run(self,func,*args):
+        return await asyncio.get_running_loop().run_in_executor(self.pool,func,*args)
+
+    def send(self,value):
+        if not self.channel or self.channel.readyState!='open':return
+        self.channel.send(json.dumps(value,ensure_ascii=False,separators=(',',':')))
+
+    def detach(self):
+        self.epoch+=1;self.active=False;self.token=''
+        if self.task:self.task.cancel();self.task=None
+        source,self.source=self.source,None
+        if source and not self.disposed:self.pool.submit(source.close)
+
+    def close(self):
+        self.detach()
+        for job in list(self.jobs):job.cancel()
+        self.disposed=True;self.pool.shutdown(wait=False)
+
+    async def push(self,epoch):
+        try:
+            while epoch==self.epoch and self.source and self.channel.readyState=='open':
+                if self.seq-self.consumed<2 and self.channel.bufferedAmount<4096:
+                    diff=await self.run(self.source.changes)
+                    if epoch!=self.epoch:return
+                    if diff:
+                        self.seq+=1;self.send({'type':'windowDelta','window':self.token,'seq':self.seq,**diff})
+                await asyncio.sleep(.11)
+        except asyncio.CancelledError:raise
+        except Exception:
+            if epoch==self.epoch:self.send({'type':'windowDelta','window':self.token,'ended':True});self.detach()
+
+    def dispatch(self,event,channel):
+        verb=event.get('type')
+        if verb not in ('winList','winSelect','winEnd','winAct','winConsumed'):return False
+        if channel.label!='input' or self.disposed:return True
+        if verb=='winConsumed':
+            n=event.get('seq')
+            if channel is self.channel and event.get('window')==self.token and type(n) is int and self.consumed<n<=self.seq:self.consumed=n
+            return True
+        req=event.get('id')
+        if not isinstance(req,str) or not 1<=len(req)<=64:return True
+        def reply(**fields):
+            if channel.readyState=='open':channel.send(json.dumps({'type':'appsReply','id':req,**fields},ensure_ascii=False,separators=(',',':')))
+        if len(self.jobs)>=6:reply(error='请等待上一次窗口操作');return True
+        async def handle():
+            try:
+                if verb=='winList':
+                    options=await self.run(windows);reply(items=[{'key':k,'name':v[2]} for k,v in options.items()]);return
+                if verb=='winEnd':
+                    self.detach();self.desktop.set_video_enabled(event.get('resume') is not False);reply(ok=True);return
+                if verb=='winAct':
+                    if event.get('window')!=self.token or self.source is None:raise ValueError('应用窗口已经变化')
+                    await self.run(self.source.act,event);reply(ok=True);return
+                if self.busy:raise ValueError('正在切换窗口')
+                self.busy=True
+                try:
+                    self.detach();epoch=self.epoch
+                    def select():
+                        found=windows().get(event.get('key'))
+                        if not found:raise ValueError('应用窗口已经关闭')
+                        hwnd,ident,name=found;set_focus_window(hwnd)
+                        src=WindowSource(hwnd,ident)
+                        if not src.first.wait(3) or src.closed:src.close();raise ValueError('Windows 未提供此窗口的画面')
+                        if epoch!=self.epoch:src.close();raise ValueError('已取消切换窗口')
+                        return src,name
+                    src,name=await self.run(select)
+                    if epoch!=self.epoch:self.pool.submit(src.close);return
+                    self.source=src;self.channel=channel;self.active=True;self.token=secrets.token_hex(8);self.seq=self.consumed=0
+                    self.desktop.set_video_enabled(False);reply(window=self.token,name=name)
+                    self.task=asyncio.create_task(self.push(epoch))
+                finally:self.busy=False
+            except ValueError as err:reply(error=str(err))
+            except Exception:reply(error='Windows 无法完成窗口操作')
+        job=asyncio.create_task(handle());self.jobs.add(job);job.add_done_callback(self.jobs.discard);return True

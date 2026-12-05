@@ -1,0 +1,162 @@
+"""Window-local Windows UI Automation tree. All COM objects stay on one worker."""
+import ctypes as c
+from ctypes import wintypes as w
+import hashlib
+import math
+
+import comtypes
+from comtypes.client import CreateObject, GetModule
+
+user=c.windll.user32
+user.GetForegroundWindow.restype=w.HWND
+user.GetAncestor.argtypes=[w.HWND,w.UINT];user.GetAncestor.restype=w.HWND
+user.WindowFromPoint.argtypes=[w.POINT];user.WindowFromPoint.restype=w.HWND
+user.GetWindow.argtypes=[w.HWND,w.UINT];user.GetWindow.restype=w.HWND
+user.SendMessageTimeoutW.argtypes=[w.HWND,w.UINT,w.WPARAM,w.LPARAM,w.UINT,w.UINT,c.POINTER(c.c_size_t)]
+enumproc=c.WINFUNCTYPE(w.BOOL,w.HWND,w.LPARAM)
+roles={50000:'button',50002:'check',50003:'combo',50004:'edit',50007:'listitem',50011:'menuitem',
+       50013:'radio',50019:'tab',50020:'text',50024:'treeitem',50031:'splitbutton',50035:'headeritem'}
+
+def identity(hwnd):
+    pid=w.DWORD();tid=user.GetWindowThreadProcessId(hwnd,c.byref(pid))
+    return pid.value,tid
+
+def title(hwnd):
+    text=c.create_unicode_buffer(256);user.GetWindowTextW(hwnd,text,256);return text.value
+
+def classname(hwnd):
+    buf=c.create_unicode_buffer(128);user.GetClassNameW(hwnd,buf,128);return buf.value
+
+def windows():
+    found={}
+    @enumproc
+    def visit(hwnd,_):
+        if not user.IsWindowVisible(hwnd) or user.GetWindowLongW(hwnd,-20)&0x80:return True
+        if classname(hwnd) in ('Progman','WorkerW','Shell_TrayWnd','Shell_SecondaryTrayWnd'):return True
+        cloaked=w.DWORD()
+        if c.windll.dwmapi.DwmGetWindowAttribute(hwnd,14,c.byref(cloaked),4)==0 and cloaked.value:return True
+        name=title(hwnd);ident=identity(hwnd)
+        if name and ident[0]:
+            key=hashlib.sha256(f'{hwnd}:{ident}:{classname(hwnd)}'.encode()).hexdigest()[:20]
+            found[key]=(hwnd,ident,name)
+        return len(found)<100
+    user.EnumWindows(visit,0);return found
+
+def bounds(hwnd,width,height):
+    win=w.RECT();ext=w.RECT()
+    if not user.GetWindowRect(hwnd,c.byref(win)):raise ValueError('窗口已关闭')
+    options=[win]
+    if c.windll.dwmapi.DwmGetWindowAttribute(hwnd,9,c.byref(ext),c.sizeof(ext))==0:options.append(ext)
+    r=min(options,key=lambda r:abs(r.right-r.left-width)+abs(r.bottom-r.top-height))
+    return r.left,r.top,max(1,r.right-r.left),max(1,r.bottom-r.top)
+
+def set_focus_window(hwnd):
+    if user.IsIconic(hwnd):user.ShowWindowAsync(hwnd,9)
+    user.SetForegroundWindow(hwnd)
+
+class ControlTree:
+    def __init__(self):
+        # UIA and WGC must describe the same physical pixels at 125–200% DPI.
+        user.SetThreadDpiAwarenessContext(c.c_void_p(-4))
+        self.types=GetModule('UIAutomationCore.dll')
+        self.api=CreateObject(self.types.CUIAutomation,interface=self.types.IUIAutomation)
+        self.entries={}
+
+    def scan(self,hwnd,box):
+        left,top,width,height=box;root=self.api.ElementFromHandle(hwnd)
+        walker=self.api.ControlViewWalker;queue=[(root,0)];items={};entries={}
+        # A bounded traversal prevents documents and very large accessibility trees
+        # from filling the input channel. Unrepresented content remains in tiles.
+        for el,depth in queue:
+            try:
+                role=roles.get(el.CurrentControlType);password=bool(el.CurrentIsPassword)
+                if el.CurrentIsOffscreen:continue
+                if depth and role and not password:
+                    r=el.CurrentBoundingRectangle;x=max(0,r.left-left);y=max(0,r.top-top)
+                    rw=min(width,r.right-left)-x;rh=min(height,r.bottom-top)-y
+                    name=str(el.CurrentName or '')[:140]
+                    if rw>=3 and rh>=3 and (name or role=='edit'):
+                        key=hashlib.blake2s(repr(tuple(el.GetRuntimeId() or ())).encode(),digest_size=8).hexdigest()
+                        winclass=str(el.CurrentClassName or '').lower()
+                        # Only paint known standard widgets from code. Preserve
+                        # original custom-drawn pixels for every other provider.
+                        native=winclass in ('button','static') and role in ('button','check','radio','text') and bool(name)
+                        items[key]={'role':role,'name':name,'r':[x,y,rw,rh],'paint':native,'enabled':bool(el.CurrentIsEnabled)}
+                        if role=='edit':
+                            try:
+                                pattern=self.pattern(el,10002,'Value')
+                                if not pattern.CurrentIsReadOnly:
+                                    items[key]['value']=str(pattern.CurrentValue or '')[:2048]
+                                    if winclass=='edit' and rh<=52 and '\n' not in items[key]['value']:items[key]['paint']=True
+                            except (OSError,ValueError,comtypes.COMError):pass
+                        if role=='check':
+                            try:items[key]['checked']=int(self.pattern(el,10015,'Toggle').CurrentToggleState)
+                            except (OSError,ValueError,comtypes.COMError):pass
+                        entries[key]=el
+                if password or depth>=9 or len(queue)>=160:continue
+                child=walker.GetFirstChildElement(el)
+                while child and len(queue)<160:
+                    queue.append((child,depth+1));child=walker.GetNextSiblingElement(child)
+            except (OSError,ValueError,comtypes.COMError):continue
+        self.entries=entries;return items
+
+    def pattern(self,el,code,name):
+        ptr=el.GetCurrentPattern(code)
+        if not ptr:raise ValueError('此控件没有该操作')
+        return ptr.QueryInterface(getattr(self.types,'IUIAutomation'+name+'Pattern'))
+
+    def activate(self,key,kind,value=None):
+        el=self.entries.get(key)
+        if el is None or el.CurrentIsOffscreen or not el.CurrentIsEnabled or el.CurrentIsPassword:raise ValueError('控件已经变化')
+        if kind=='text':
+            if el.CurrentControlType!=50004 or not isinstance(value,str) or len(value)>2048:raise ValueError('文本无法提交')
+            self.pattern(el,10002,'Value').SetValue(value);return True
+        for number,name,method in ((10015,'Toggle','Toggle'),(10010,'SelectionItem','Select'),(10000,'Invoke','Invoke')):
+            try:pat=self.pattern(el,number,name)
+            except (OSError,ValueError,comtypes.COMError):continue
+            getattr(pat,method)();return True
+        return False
+
+def pixel_action(hwnd,box,event):
+    kind=event.get('kind');x=event.get('x');y=event.get('y')
+    if type(x) not in (int,float) or type(y) not in (int,float) or not (math.isfinite(x) and math.isfinite(y) and 0<=x<=1 and 0<=y<=1):raise ValueError('窗口坐标无效')
+    sx=box[0]+round(x*(box[2]-1));sy=box[1]+round(y*(box[3]-1));pt=w.POINT(sx,sy)
+    target=user.WindowFromPoint(pt)
+    if not target or user.GetAncestor(target,2)!=hwnd:raise ValueError('这个位置被其他窗口遮挡')
+    user.ScreenToClient(target,c.byref(pt))
+    lp=(pt.x&65535)|((pt.y&65535)<<16)
+    def send(msg,wp,coord):
+        result=c.c_size_t()
+        if not user.SendMessageTimeoutW(target,msg,wp,coord,2,180,c.byref(result)):raise ValueError('软件尚未响应')
+    if kind in ('click','right'):
+        down,up,state=(0x204,0x205,2) if kind=='right' else (0x201,0x202,1)
+        send(down,state,lp);send(up,0,lp)
+    elif kind=='scroll':
+        delta=event.get('delta')
+        if type(delta) not in (int,float) or not math.isfinite(delta):raise ValueError('滚动量无效')
+        send(0x20a,(max(-960,min(960,round(delta)))&65535)<<16,(sx&65535)|((sy&65535)<<16))
+    else:raise ValueError('不支持的窗口操作')
+
+class ThreadInfo(c.Structure):
+    _fields_=[('size',w.DWORD),('flags',w.DWORD)]+[(n,w.HWND) for n in ('active','focus','capture','menu','move','caret')]+[('rect',w.RECT)]
+
+def window_key(hwnd,event):
+    info=ThreadInfo();info.size=c.sizeof(info);thread=user.GetWindowThreadProcessId(hwnd,None)
+    user.GetGUIThreadInfo(thread,c.byref(info));target=info.focus or hwnd
+    if user.GetAncestor(target,2)!=hwnd or user.GetAncestor(user.GetForegroundWindow(),2)!=hwnd:raise ValueError('请先点选此应用窗口')
+    def send(msg,value,flags=1):
+        res=c.c_size_t()
+        if not user.SendMessageTimeoutW(target,msg,value,flags,2,150,c.byref(res)):raise ValueError('窗口没有接收按键')
+    if event['kind']=='insert':
+        text=event.get('text')
+        if not isinstance(text,str) or not 1<=len(text)<=2048:raise ValueError('文本长度无效')
+        units=text.replace('\r\n','\n').replace('\n','\r').encode('utf-16-le')
+        for i in range(0,len(units),2):send(0x102,int.from_bytes(units[i:i+2],'little'))
+        return
+    code=event.get('code');down=event.get('down')
+    keys={'Escape':27,'Enter':13,'Backspace':8,'Tab':9,'Delete':46,'Space':32,'Home':36,'End':35,'PageUp':33,'PageDown':34,'ArrowLeft':37,'ArrowUp':38,'ArrowRight':39,'ArrowDown':40,'Insert':45}
+    if isinstance(code,str) and code.startswith('F') and code[1:].isdigit() and 1<=int(code[1:])<=12:keys[code]=111+int(code[1:])
+    if code not in keys or type(down) is not bool:raise ValueError('此按键组合请在原桌面中使用')
+    vk=keys[code];flags=1|(user.MapVirtualKeyW(vk,0)<<16)
+    send(0x100 if down else 0x101,vk,flags if down else flags|(3<<30))
+    if down and code in ('Enter','Backspace','Tab','Space'):send(0x102,vk)
