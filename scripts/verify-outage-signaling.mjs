@@ -47,14 +47,22 @@ async function fixture(){
       const {value}=JSON.parse(dec.decode(bytes));
       events.push({type:value.type,dst,time:performance.now(),order});
       if(dst!==route.target){this.deliver({type:'EXPIRE',src:dst,payload:{connectionId:id}});return;}
+      if(value.type==='offer'&&route.heldOffer){
+        const held=route.heldOffer;
+        held.entered.resolve({id,dst,socket:this});
+        await held.release.promise;
+      }
       const gate=value.type==='runtime-query'?route.gate:null;
       if(gate){gate.entered.resolve(order);await gate.release.promise;}
-      const reply=value.type==='runtime-query'?{type:'runtime',build:45}:
+      const reply=value.type==='runtime-query'?{type:'runtime',build:45,answerCopy:Number(!!route.heldOffer)}:
         value.type==='ice-config'?{type:'ice-config',iceServers:[],relayAvailable:false}:{type:'answer',sdp:'v=0\r\n'};
-      const iv=webcrypto.getRandomValues(new Uint8Array(12));
-      const box=await webcrypto.subtle.encrypt({name:'AES-GCM',iv,additionalData:aad('ANSWER',host,this.id,id)},answerKey,enc.encode(JSON.stringify({at:Date.now(),value:reply})));
-      await this.deliver({type:'ANSWER',src:dst,payload:{connectionId:id,metadata:{v:1,iv:b64(iv),box:b64(box)}}});
+      await this.deliver(await this.sealAnswer(id,dst,reply));
       if(gate){await new Promise(setImmediate);gate.answered.resolve();}
+    }
+    async sealAnswer(id,dst,value,at=Date.now()){
+      const iv=webcrypto.getRandomValues(new Uint8Array(12));
+      const box=await webcrypto.subtle.encrypt({name:'AES-GCM',iv,additionalData:aad('ANSWER',host,this.id,id)},answerKey,enc.encode(JSON.stringify({at,value})));
+      return {type:'ANSWER',src:dst,payload:{connectionId:id,metadata:{v:1,iv:b64(iv),box:b64(box)}}};
     }
   }
   // The scenarios advance lease time and release the ICE grace explicitly.
@@ -175,8 +183,42 @@ async function cachedReturn(previous=false){
   f.api.resetTransport(f.secret);
   console.log('cached return',previous?'baseline':'candidate',Math.round(offers[0].time-start),'ms to dispatch one SDP (100ms debounce, 80ms local setup, 240ms discovery)');
 }
+async function authenticatedPreparing(){
+  const f=await fixture(),value={type:'answer-preparing'},at=Date.now();
+  let calls=0;
+  function start(){
+    const gate={entered:deferred(),release:deferred()};f.route.heldOffer=gate;
+    const response=f.api.api('/api/offer',{method:'POST',body:JSON.stringify({type:'offer',sdp:'v=0'}),onAnswerPreparing(){calls++;}},f.secret);
+    return {gate,response};
+  }
+  const first=start(),{id,dst,socket}=await first.gate.entered.promise;
+  const valid=await socket.sealAnswer(id,dst,value,at);
+  await socket.deliver({...valid,src:f.host});
+  await socket.deliver({...valid,payload:{...valid.payload,connectionId:'mc_unrelated'}});
+  await socket.deliver(await socket.sealAnswer(id,dst,value,at-120500));
+  const corrupt=structuredClone(valid),changed=from(corrupt.payload.metadata.box);
+  changed[0]^=1;corrupt.payload.metadata.box=b64(changed);await socket.deliver(corrupt);
+  await socket.onmessage({data:JSON.stringify(valid)},true);
+  assert.equal(calls,0,'only a verified current primary reply can signal progress');
+  await socket.deliver(valid);await socket.deliver(valid);await socket.deliver(await socket.sealAnswer(id,dst,value,at-25));
+  assert.equal(calls,1,'replayed or older evidence must not signal fresh progress');
+  await socket.deliver(await socket.sealAnswer(id,dst,value,at+1));
+  assert.equal(calls,2,'fresh evidence for this request is forwarded');
+  first.gate.release.resolve();await first.response;
+  const second=start(),next=await second.gate.entered.promise;
+  await socket.deliver(valid);
+  const renamed=structuredClone(valid);renamed.payload.connectionId=next.id;await socket.deliver(renamed);
+  assert.equal(calls,2,'old request evidence cannot move to the next offer');
+  const rejected=assert.rejects(second.response,/配对信令已断开/);
+  f.api.resetTransport(f.secret);
+  await next.socket.onmessage({data:JSON.stringify(await next.socket.sealAnswer(next.id,next.dst,value))});
+  second.gate.release.resolve();await rejected;
+  assert.equal(calls,2,'canceled transport cannot deliver new progress');
+  assert.equal(f.events.filter(e=>e.type==='offer').length,2);assert.equal(f.sockets.length,1);
+  console.log('Authenticated, per-request, primary-only progress passed ciphertext, age, replay, successor and cancellation checks.');
+}
 const returnBaseline=process.argv.includes('--return-baseline');
-const pending=returnBaseline?cachedReturn(true):Promise.all([run('desktop'),run('pad'),...(!baseline?[edges(),cachedReturn()]:[])]);
+const pending=returnBaseline?cachedReturn(true):Promise.all([run('desktop'),run('pad'),...(!baseline?[edges(),cachedReturn(),authenticatedPreparing()]:[])]);
 let timeout;
 const deadlock=new Promise((_,reject)=>{timeout=setTimeout(()=>reject(Error('Signaling fixture stalled before its expected protocol event')),20000);});
 try{await Promise.race([pending,deadlock]);}finally{clearTimeout(timeout);}

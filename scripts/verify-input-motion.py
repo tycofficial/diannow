@@ -66,4 +66,23 @@ remote.touch=SimpleNamespace(apply=failed_update,release=lambda cancel:cancelled
 remote._touch_drag_target=lambda x,y:False
 remote.apply({'type':'touch','phase':'down','_owner':'phone','x':.4,'y':.4})
 assert cancelled==[True] and not remote.native_touch
+
+# Unordered pointer traffic can overtake the one credit-bearing position on
+# the reliable channel. Retire its id even when it has no motionSample flag.
+from rtc_agent import DesktopSession
+submitted=[];replies=[]
+owner=SimpleNamespace(camera=None,input=SimpleNamespace(submit=lambda event,cb:submitted.append((event,cb))),
+                      source_width=1920,source_height=1080,refresh=60)
+session=DesktopSession(owner,'viewer')
+def deliver(event):session.submit_input(event,lambda *args:replies.append(args),1.5)
+deliver({'type':'move','seq':42,'x':.9,'y':.1})
+deliver({'type':'move','seq':41,'id':157,'x':.8,'y':.1})
+deliver({'type':'move','seq':40,'x':.7,'y':.1})
+assert replies==[(157,module.MOTION_SUPERSEDED)] and len(submitted)==1
+deliver({'type':'button','seq':39,'id':158,'button':0,'down':False})
+deliver({'type':'move','seq':43,'id':159,'x':1,'y':.1})
+for event,cb in submitted[1:]:
+    assert event['_owner']=='viewer'
+    cb(event['id'],None)
+assert replies[1:]==[(158,None,1.5),(159,None,1.5)] and session.move_sequence==43
 print('Verified dropped relative packets recover before click and stale touch cannot revive a released contact. No desktop input was injected.')

@@ -572,6 +572,18 @@ class DesktopSession:
         self.fps_samples=deque();self.last_report_log=0;self.video_enabled=True
         self.state_gate=SessionStateGate()
         self.display_tasks=set();self.legacy_display_request=0
+    def submit_input(self,event,input_result,received_at):
+        if event.get('type') in ('move','button') and event.get('seq'):
+            sequence=int(event['seq'])
+            if event['type']=='move' and sequence<=self.move_sequence:
+                # A delayed reliable position can be overtaken by the pointer
+                # channel. Its id still owns the viewer's one fallback credit.
+                if event.get('id'):input_result(event['id'],MOTION_SUPERSEDED)
+                return
+            self.move_sequence=max(self.move_sequence,sequence)
+        event['_owner']=self.session_id
+        callback=(lambda identifier,error:input_result(identifier,error,received_at)) if event.get('id') else None
+        self.input.submit(event,callback)
     def recent_fps(self,track,now=None):
         now=time.perf_counter() if now is None else now
         # Measure frame delivery, not heartbeat arrival. A lost / delayed
@@ -696,8 +708,10 @@ class DesktopSession:
         kind=event['type']
         if kind=='settings':
             track=self.track
-            track.width,track.height=stream_dimensions(self.source_width,self.source_height,event.get('quality','480'))
-            track.fps=max(15,min(120,self.refresh,int(event.get('fps',60))))
+            self.requested_quality=event.get('quality','480')
+            self.requested_fps=int(event.get('fps',60))
+            track.width,track.height=stream_dimensions(self.source_width,self.source_height,self.requested_quality)
+            track.fps=max(15,min(120,self.refresh,self.requested_fps))
             track.fixed_profile=event.get('fixedProfile',track.fixed_profile) is True
             track.delivery=DeliveryPolicy(track.fps,fixed=track.fixed_profile)
             if hasattr(self.owner, 'update_capture_demand'):
@@ -734,7 +748,7 @@ class DesktopSession:
                 acknowledge({**reply,'error':str(error)[:240]})
     def media_failure(self,now=None):
         """A live data channel cannot keep a dead video sender alive forever."""
-        if self.closed or not self.pc or self.pc.connectionState!='connected' or not getattr(self,'video_enabled',True):
+        if self.closed or not self.pc or self.pc.connectionState!='connected' or not getattr(self,'video_enabled',True) or getattr(getattr(self,'owner',None),'display_changing',False):
             self.media_progress=None;return None
         track=getattr(self,'track',None);sender=getattr(self,'video_sender',None)
         if track is None or sender is None:return None
@@ -755,9 +769,9 @@ class DesktopSession:
         print(json.dumps({'sessionId':self.session_id,'offerVersion':str(offer.get('viewerVersion','legacy'))[:32],'separateControlRequested':bool(offer.get('separateControl')),'offeredMedia':[{'kind':media.kind,'mid':media.rtp.muxId,'port':media.port,'candidateTypes':sorted({candidate.type for candidate in media.ice_candidates})} for media in offered.media]}),flush=True)
         preferences=offer.get('preferences',{})
         self.video_enabled=preferences.get('videoEnabled') is not False
-        fps=max(15,min(120,self.refresh,int(preferences.get('fps',60))))
-        width,height=stream_dimensions(self.source_width,self.source_height,preferences.get('quality','1080' if offer.get('wifiFast') else '480'))
-        self.starting_capture_fps = fps
+        self.requested_fps=int(preferences.get('fps',60))
+        self.requested_quality=preferences.get('quality','1080' if offer.get('wifiFast') else '480')
+        self.starting_capture_fps=max(15,min(120,self.refresh,self.requested_fps))
         if getattr(self.owner, 'display_changing', False):
             raise RuntimeError('显示器切换中，请等待新画面')
         capture_job = self.owner.update_capture_demand()
@@ -766,6 +780,8 @@ class DesktopSession:
         servers=session_ice_servers(self.owner,preferences)
         factory=getattr(self.owner,'wifi_peer_factory',None) if offer.get('wifiFast') else None
         self.pc=pc=await factory(servers) if factory else RTCPeerConnection(RTCConfiguration(iceServers=servers))
+        width,height=stream_dimensions(self.source_width,self.source_height,self.requested_quality)
+        fps=max(15,min(120,self.refresh,self.requested_fps))
         self.track=track=DesktopTrack(self.camera,width,height,fps,self.session_id,frame_source=self.owner.frame_source,fixed_profile=preferences.get('fixedProfile') is True)
         track.share_video=bool(offer.get('wifiFast'))
         track.set_streaming(False)
@@ -894,15 +910,7 @@ class DesktopSession:
                             probe=event.get('type')=='relative' and not event.get('dx') and not event.get('dy') and 'totalX' not in event
                             if not probe and event.get('type')!='release':
                                 input_result(event.get('id'),'请在当前应用窗口内操作');return
-                        if event.get('type') in ['move','button'] and event.get('seq'):
-                            sequence=int(event['seq'])
-                            if event['type']=='move' and sequence<=self.move_sequence:
-                                if event.get('motionSample') and event.get('id'):input_result(event['id'],MOTION_SUPERSEDED)
-                                return
-                            self.move_sequence=max(self.move_sequence,sequence)
-                        event['_owner']=self.session_id
-                        callback=(lambda identifier,error:input_result(identifier,error,received_at)) if event.get('id') else None
-                        self.input.submit(event,callback)
+                        self.submit_input(event,input_result,received_at)
                 except Exception as error:
                     print(json.dumps({'controlMessageError':type(error).__name__,'message':str(error)}),flush=True)
                     input_result(None,str(error))
@@ -1027,10 +1035,12 @@ class DesktopAgent:
             fitting=mode=='virtual' and resolution in FIT_SIZES
             switching=fitting or mode=='virtual' or adaptive_preference()
             reconfigure=switching and (changed if fitting else not (await asyncio.to_thread(describe))['mirrored'])
-            def apply():
+            wanted_rate=self.wanted_capture_rate()
+            def apply(rebind=False):
                 from display_clone import ensure_clone, paths, restore
                 snapshot=paths() if switching else None
                 try:
+                    if rebind:self.camera.prepare_output()
                     if fitting:
                         from display_adaptive import ensure_adaptive
                         ensure_adaptive(*FIT_SIZES[resolution])
@@ -1039,19 +1049,34 @@ class DesktopAgent:
                     target,adapter,output=capture_target(mode)
                     if mode=='virtual' and not target.get('virtual'):
                         raise RuntimeError('虚拟屏幕未就绪')
-                    set_preference(mode,'adaptive' if fitting else 'clone')
-                    return target,(adapter,output)
+                    rate=min(wanted_rate,target.get('refresh') or 60)
+                    if rebind:
+                        self.camera.prepare_output(lambda:open_capture(target))
+                        if rate:self.camera.start(target_fps=rate,video_mode=True)
+                    if rebind or ((adapter,output)==self.capture_output and tuple(target['bounds'])==tuple(self.display['bounds'])):
+                        set_preference(mode,'adaptive' if fitting else 'clone')
+                    return target,(adapter,output),rate
                 except Exception:
-                    if snapshot is not None:restore(snapshot)
+                    try:
+                        if rebind:
+                            self.frame_source.stop_capture()
+                            self.camera.prepare_output()
+                    finally:
+                        if snapshot is not None:restore(snapshot)
                     raise
-            if reconfigure:
-                target,output=await self.reconfigure_display_capture(apply)
-            else:
-                target,output=await asyncio.to_thread(apply)
-            if reconfigure or output!=self.capture_output or tuple(target['bounds'])!=tuple(self.display['bounds']):return True
-            self.display=target
-            self.refresh=max(30,min(240,target.get('refresh') or 60))
-            for session in self.sessions:session.refresh=self.refresh
+            rebind=changed or reconfigure
+            if not rebind:
+                target,output,_=await asyncio.to_thread(apply)
+                rebind=output!=self.capture_output or tuple(target['bounds'])!=tuple(self.display['bounds'])
+            if rebind:
+                target,output,rate=await self.reconfigure_display_capture(lambda:apply(True))
+                self.capture_rate=self.capture_ready_rate=rate
+                self.frame_source.refresh=rate or target.get('refresh') or 60
+                self.frame_source.video_profiles=SharedVideoProfiles()
+            self.adopt_capture_display(target,output,rebind)
+            if rebind:
+                self.display_changing=False
+                self.update_capture_demand()
             return False
         self.display_switch=DisplaySwitchCoordinator(refresh=refresh_displays,apply=apply_display)
         self.camera=RecoveringCamera(lambda:open_capture(self.display),log=lambda event:print(json.dumps(event),flush=True))
@@ -1072,6 +1097,29 @@ class DesktopAgent:
         self.capture_ready_rate=0
         self.capture_job=None
         self.capture_idle_timer=None
+
+    def adopt_capture_display(self,target,output,rebind):
+        self.display=target
+        self.capture_output=output
+        self.refresh=max(30,min(240,target.get('refresh') or 60))
+        bounds=tuple(target['bounds'])
+        self.input.bounds=self.input.touch.bounds=bounds
+        self.source_width,self.source_height=bounds[2:4]
+        for session in self.sessions:
+            session.source_width,session.source_height=self.source_width,self.source_height
+            session.refresh=self.refresh
+            if not rebind or session.closed:continue
+            if not hasattr(session,'requested_fps'):continue
+            session.starting_capture_fps=max(15,min(120,self.refresh,session.requested_fps))
+            track=session.track
+            if track is None:continue
+            track.width,track.height=stream_dimensions(self.source_width,self.source_height,session.requested_quality)
+            if track.fps!=session.starting_capture_fps:
+                track.fps=session.starting_capture_fps
+                track.delivery=DeliveryPolicy(track.fps,fixed=track.fixed_profile)
+            pipeline=getattr(session.video_sender,'_encoded_pipeline',None)
+            if pipeline is not None:pipeline.invalidate()
+            else:session.video_sender._send_keyframe()
 
     async def reconfigure_display_capture(self, apply):
         """Drain an already admitted hardware operation before changing outputs."""
@@ -1190,6 +1238,9 @@ class DesktopAgent:
             asyncio.create_task(session.close());raise
     async def close(self):
         self.closed=True
+        pending=getattr(getattr(self,'display_switch',None),'pending',None)
+        if pending is not None:
+            await asyncio.shield(pending['task'])
         self.update_capture_demand()
         if self.capture_job is not None:
             await asyncio.gather(asyncio.shield(self.capture_job),return_exceptions=True)

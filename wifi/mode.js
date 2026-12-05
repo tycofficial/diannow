@@ -17,26 +17,36 @@
     const transports=Array.from(report.values());
     const selected=record=>report.get(report.get(record?.transportId)?.selectedCandidatePairId);
     const videoDtls=pc.getReceivers().find(r=>r.track?.kind==='video')?.transport;
-    const format=(local,remote)=>{
-      if(!local?.candidateType||!remote?.candidateType)return null;
-      const relay=[local,remote].find(x=>x.candidateType==='relay');
+    const unknown='线路测量中';
+    const validTypes=['host','srflx','prflx','relay'];
+    const format=(local,remote,field)=>{
+      const localType=local?.[field],remoteType=remote?.[field];
+      if(!validTypes.includes(localType)||!validTypes.includes(remoteType))return unknown;
+      const relay=localType==='relay'?local:remoteType==='relay'?remote:null;
       const protocol=(relay?.relayProtocol||local.protocol||remote.protocol||'').toUpperCase();
       return (relay?'中继':'直连')+(protocol?' · '+protocol:'');
     };
     function route(dtls,record){
-      let selectedPair;
-      try{selectedPair=dtls?.iceTransport?.getSelectedCandidatePair?.();}catch{}
-      const actual=format(selectedPair?.local,selectedPair?.remote);
-      if(actual)return actual;
+      const ice=dtls?.iceTransport;
+      if(ice?.state&&!['connected','completed'].includes(ice.state))return unknown;
+      if(typeof ice?.getSelectedCandidatePair==='function'){
+        try{
+          const pair=ice.getSelectedCandidatePair();
+          // The live getter can report a switch or loss after getStats() sampled the peer.
+          return format(pair?.local,pair?.remote,'type');
+        }catch{/* Some browsers expose the getter without implementing it. */}
+      }
       let pair=selected(record);
       if(!pair&&dtls&&dtls===videoDtls)pair=videoPair;
-      if(!pair||pair.state!=='succeeded')return '线路测量中';
-      return format(report.get(pair.localCandidateId),report.get(pair.remoteCandidateId))||'线路测量中';
+      if(!pair||pair.state!=='succeeded')return unknown;
+      return format(report.get(pair.localCandidateId),report.get(pair.remoteCandidateId),'candidateType');
     }
     const sctp=transports.find(r=>r.type==='sctp-transport');
     const outgoing=transports.find(r=>r.type==='outbound-rtp'&&(r.kind||r.mediaType)==='audio'&&!r.isRemote);
     const mic=pc.getSenders().find(s=>s.track?.kind==='audio');
-    return '触控 '+route(pc.sctp?.transport,sctp)+' · 麦克风 '+(micOn?route(mic?.transport,outgoing):'关闭');
+    let micRoute='关闭';
+    if(micOn)micRoute=mic?route(mic.transport,outgoing):unknown;
+    return '触控 '+route(pc.sctp?.transport,sctp)+' · 麦克风 '+micRoute;
   }
   window.diannowRoute={
     channelRoutes,

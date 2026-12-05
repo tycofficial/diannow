@@ -26,4 +26,8 @@ for(const e of output)env.gestureReceipts.ack(control,{id:e.id});
 assert(env.send({type:'move',x:1,y:0},true));
 assert(env.send({type:'wheel',delta:40}));
 assert.equal(output.at(-2).x,1);
+const position=output.at(-2);
+assert.equal(env.send({type:'move',x:.5,y:0},true),false,'One reliable fallback position is still outstanding');
+env.gestureReceipts.ack(control,{type:'inputSuperseded',id:position.id,superseded:true});
+assert(env.send({type:'move',x:.7,y:0},true),'A retired fallback position frees its credit without acknowledging execution');
 console.log('1,200 scroll updates and 1,200 fallback positions without ACKs admitted 2 scrolls and 1 position. Release crossed the bounded backlog; the next sample resumed on ACK.');

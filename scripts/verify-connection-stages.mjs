@@ -5,7 +5,7 @@ import vm from 'node:vm';
 const html=fs.readFileSync(process.argv[2]||'wifi/index.html','utf8');
 const section=(a,b)=>html.slice(html.indexOf(a),html.indexOf(b,html.indexOf(a)));
 const main=section('async function connect(){','function point(event)'),restart=section('function restartPending(',"window.addEventListener('pagehide'"),queue=section('function queueReconnect(){','let attemptUntil=');
-async function scenario({answer=0,ice=0,dtls=0,strict=false,relay=false,gather=0,retry=false,silent=false,empty=false,pair='in-progress',loss,measured=false,secondFails=false,noCandidates=false,handoff},duration=26000){
+async function scenario({answer=0,ice=0,dtls=0,strict=false,relay=false,gather=0,retry=false,silent=false,empty=false,pair='in-progress',loss,measured=false,secondFails=false,noCandidates=false,handoff,progress=[]},duration=26000){
  let now=0,seq=0,peers=0;const timers=new Map(),trace=[];
  const defer=(callback,delay)=>{const id=++seq;timers.set(id,{at:now+delay,callback});return id;};
  const delay=ms=>new Promise(resolve=>defer(resolve,ms));
@@ -42,7 +42,12 @@ async function scenario({answer=0,ice=0,dtls=0,strict=false,relay=false,gather=0
     }};
    return {peer:p,input:{readyState:'open'},pointer:{},state:{},audio:{}};
  },gather:()=>delay(gather)});
- env.api=async(_path,options)=>{trace.push(['offer',now,JSON.parse(options.body).preferences.wifiRelay]);await delay(answer);return {ok:true,status:200,json:async()=>({type:'answer',sdp:(empty?'':'a=candidate:1\r\n')+'a=end-of-candidates\r\n'})};};
+ env.api=async(_path,options)=>{
+   trace.push(['offer',now,JSON.parse(options.body).preferences.wifiRelay]);
+   if(peers===1)for(const ms of progress)defer(()=>options.onAnswerPreparing?.(),ms);
+   await delay(answer);
+   return {ok:true,status:200,json:async()=>({type:'answer',sdp:(empty?'':'a=candidate:1\r\n')+'a=end-of-candidates\r\n'})};
+ };
  vm.runInContext(queue+restart+main,env);env.connect();
  async function drain(){for(let i=0;i<24;i++)await Promise.resolve();}
  while(now<=duration){await drain();const next=[...timers].sort((a,b)=>a[1].at-b[1].at)[0];if(!next||next[1].at>duration)break;now=next[1].at;timers.delete(next[0]);next[1].callback();}
@@ -73,6 +78,10 @@ for(const [cfg,policies,configCalls] of [
 const cases=[
  ['direct checking 4.5s',{strict:true,answer:450,ice:4500,dtls:150},5100],
  ['late authenticated answer on retry',{retry:true,gather:1250,answer:6200,ice:700,dtls:150},8300],
+ ['host still preparing just before timeout',{retry:true,answer:7600,ice:180,dtls:100,progress:[6800]},7880],
+ ['initial offer with recent progress',{answer:9600,ice:100,progress:[6800]},9700],
+ ['progress too early for late grace',{retry:true,answer:Infinity,progress:[1000,2600]},null,7500],
+ ['grace bounded despite repeated progress',{retry:true,answer:Infinity,progress:[6700,7000,8300,8750]},null,9000],
  ['auto direct ICE 4s',{answer:500,ice:4000,dtls:200},4700],
  ['selected path waiting on DTLS',{answer:500,ice:6100,dtls:1950},8550],
  ['prompt connection',{answer:25,ice:25,dtls:10},60],
@@ -89,6 +98,12 @@ for(const [name,cfg,wanted,firstRetry] of cases){
  if(process.argv.includes('--baseline'))continue;
  if(wanted!==null){assert.equal(done,wanted);assert.equal(offers.length,1);}
  else{assert(offers.length>=2);assert(offers[1]-offers[0]<10000);if(firstRetry)assert.equal(offers[1],firstRetry);}
+}
+
+if(!process.argv.includes('--baseline')){
+ const trace=await scenario({retry:true,answer:Infinity,progress:[6800,15100,15400]},18000);
+ assert.deepEqual(trace.filter(e=>e[0]==='offer').map(e=>e[1]),[0,9000,16500],
+   'progress from the expired first request must not extend its successor');
 }
 
 async function silentRoute({direct,iceState='connected',recovered=false,foreground=true}){

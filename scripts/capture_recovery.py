@@ -197,6 +197,20 @@ class RecoveringCamera:
                 camera.stop()
             self._running_expected = False
 
+    def prepare_output(self, factory=None):
+        """Replace a stopped output while its shared reader is paused."""
+        with self._lock:
+            if self._requested or self._released:
+                raise RuntimeError('Desktop capture is not paused')
+            self._release_inner()
+            self._invalid = self._unconfirmed_recovery = False
+            self._retry_at = 0
+            self._last_frame = None
+            if factory is None:
+                return
+            self._camera = factory()
+            self._stats['generation'] += 1
+
     def release(self):
         with self._lock:
             self._requested = False

@@ -46,7 +46,7 @@ export class TouchGestures {
     }else if(this.gesture){
       const g=this.gesture;
       if(!g.multi){
-        if(g.mode==='native')this.emit({type:'touch',phase:'cancel',...this.point(g.last)});
+        if(g.mode==='native')this.emit({type:'touch',phase:'cancel',...(g.moved?this.point(g.last):g.start)});
         if(g.mode==='drag'&&g.dragStarted)this.emit({type:'button',button:0,down:false,...this.point(g.last)});
         const pair=[...this.pointers.values()];g.mid=this.point({clientX:(pair[0].clientX+pair[1].clientX)/2,clientY:(pair[0].clientY+pair[1].clientY)/2});
         g.origins=new Map(pair.map(p=>[p.pointerId,{x:p.clientX,y:p.clientY}]));g.lastY=this.averageY();g.multi=true;
@@ -65,7 +65,7 @@ export class TouchGestures {
     }else{
       if(Math.hypot(event.clientX-g.startClientX,event.clientY-g.startClientY)>8)g.moved=true;
       if(Math.hypot(event.clientX-g.last.clientX,event.clientY-g.last.clientY)>0){
-        if(g.mode==='native')this.emit({type:'touch',phase:'move',...this.point(event)});
+        if(g.mode==='native'&&g.moved)this.emit({type:'touch',phase:'move',...this.point(event)});
         else if(g.mode==='drag'&&g.moved){
           if(!g.dragStarted){g.dragStarted=true;this.emit({type:'button',button:0,down:true,...g.start});}
           this.emit({type:'move',...this.point(event)});
@@ -81,7 +81,7 @@ export class TouchGestures {
   up(event){
     if(!this.pointers.has(event.pointerId))return;this.move(event);const g=this.gesture;
     if(g&&!g.multi){
-      if(g.mode==='native')this.emit({type:'touch',phase:'up',...this.point(event)});
+      if(g.mode==='native')this.emit({type:'touch',phase:'up',...(g.moved?this.point(event):g.start)});
       else if(g.mode==='drag'&&g.dragStarted)this.emit({type:'button',button:0,down:false,...this.point(event)});
       else if(!g.moved){this.emit({type:'button',button:0,down:true,...g.start});this.emit({type:'button',button:0,down:false,...g.start})}
     }
@@ -91,7 +91,7 @@ export class TouchGestures {
       this.gesture=null;
     }
   }
-  cancel(){const g=this.gesture;if(g&&!g.multi){if(g.mode==='native')this.emit({type:'touch',phase:'cancel',...this.point(g.last)});if(g.mode==='drag'&&g.dragStarted)this.emit({type:'button',button:0,down:false,...this.point(g.last)})}this.pointers.clear();this.gesture=null}
+  cancel(){const g=this.gesture;if(g&&!g.multi){if(g.mode==='native')this.emit({type:'touch',phase:'cancel',...(g.moved?this.point(g.last):g.start)});if(g.mode==='drag'&&g.dragStarted)this.emit({type:'button',button:0,down:false,...this.point(g.last)})}this.pointers.clear();this.gesture=null}
 }
 
 export class TrackpadGestures {

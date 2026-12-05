@@ -5,6 +5,12 @@ const gestures=new TouchGestures({emit:e=>events.push(e),point:e=>({x:e.clientX/
 const e=(x,y,id=1)=>({clientX:x,clientY:y,pointerId:id});
 gestures.down(e(10,20));assert.equal(events[0].phase,'down');gestures.move(e(30,50));gestures.up(e(30,50));
 assert.deepEqual(events.map(e=>e.phase),['down','move','up']);
+events.length=0;gestures.down(e(20,30));gestures.move(e(23,32));now+=600;gestures.up(e(21,30));
+assert.deepEqual(events,[{type:'touch',phase:'down',x:.2,y:.3},{type:'touch',phase:'up',x:.2,y:.3}],'A native tap or long press stays at its initial position through finger jitter');
+events.length=0;gestures.down(e(20,30));gestures.move(e(23,32));gestures.cancel();
+assert.deepEqual(events.map(v=>[v.phase,v.x,v.y]),[['down',.2,.3],['cancel',.2,.3]]);
+events.length=0;gestures.down(e(20,30));gestures.move(e(23,32));gestures.move(e(29,30));gestures.up(e(33,31));
+assert.deepEqual(events.map(v=>[v.phase,v.x,v.y]),[['down',.2,.3],['move',.29,.3],['move',.33,.31],['up',.33,.31]],'A deliberate native drag retains its latest positions including the final one');
 events.length=0;gestures.down(e(20,30));gestures.down(e(80,50,2));gestures.up(e(20,30));gestures.up(e(80,50,2));
 assert.equal(events[1].phase,'cancel');const right=events.filter(e=>e.type==='button');assert.equal(right.length,2);assert(right.every(e=>e.button===2&&e.x===.5&&e.y===.4));
 events.length=0;gestures.down(e(20,20));gestures.down(e(80,20,2));gestures.move(e(20,60));gestures.up(e(20,60));gestures.up(e(80,20,2));assert(events.some(e=>e.type==='wheel'));assert(!events.some(e=>e.type==='button'));

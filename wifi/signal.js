@@ -157,7 +157,9 @@
         if(!Number.isFinite(value.at)||Math.abs(Date.now()-value.at)>120000)return;
         if(value.error){entry.reject(Error('电脑端暂时无法建立视频连接，请稍后重试'));return;}
         if(entry.expect==='answer'&&!viaInbox&&value.value?.type==='answer-preparing'){
-          entry.preparingAt=performance.now();answerSignals.preparing++;return;
+          if(value.at<=(entry.preparingStamp??-Infinity))return;
+          entry.preparingStamp=value.at;entry.preparingAt=performance.now();
+          answerSignals.preparing++;entry.onPreparing?.();return;
         }
         if(entry.expect==='ice-config'&&value.value?.type==='ice-config'&&Array.isArray(value.value.iceServers))entry.resolve(value.value);
         if(entry.expect==='runtime'&&value.value?.type==='runtime'&&value.value.build>=41){
@@ -176,7 +178,7 @@
     socket.onclose=settleClose;
     return state;
   }
-  async function exchange(state,offer,expect='answer',destination,timeoutMs,onSent) {
+  async function exchange(state,offer,expect='answer',destination,timeoutMs,hooks={}) {
     const sender=state.secret;
     await state.ready;const k=await state.keyset;
     if(state.closed)throw Error('配对信令已断开，请重新连接');
@@ -207,7 +209,7 @@
         if(expect==='answer'&&fn===reject){state.mediaRoute=null;state.routeExpiry=0;}fn(value);
       };
       const timer=setTimeout(()=>finish(reject,Error('电脑未应答，请检查电脑端和网络连接')),timeoutMs??(expect==='runtime'?3500:24000));
-      state.pending.set(id,{host:destination||k.host,identity:k.host,expect,resolve:v=>{
+      state.pending.set(id,{host:destination||k.host,identity:k.host,expect,onPreparing:canCopy?hooks.onAnswerPreparing:null,resolve:v=>{
         if(['runtime','access','ice-config'].includes(expect)){
           const elapsed=performance.now()-sentAt;
           state.setupRtt=Math.max(state.setupRtt||0,elapsed);
@@ -216,7 +218,7 @@
       },reject:e=>finish(reject,e)});
       try{
         state.socket.send(frame);
-        onSent?.();
+        hooks.onSent?.();
         if(canCopy){
           const ask=(viaInbox=false)=>{
             if(state.pending.has(id))exchange(state,{type:'answer-copy',original:id,fingerprint,viaInbox},'answer-copy',destination).catch(()=>{});
@@ -357,9 +359,9 @@
         let reply;
         if(proof&&request.accessTarget){
           const address=request.accessTarget;
-          const submit=()=>exchange(state,{type:'request-access',device,proof},'access',address,5000,()=>{
+          const submit=()=>exchange(state,{type:'request-access',device,proof},'access',address,5000,{onSent:()=>{
             const sent=onSent;onSent=null;try{sent?.();}catch{}
-          });
+          }});
           const check=async()=>{
             const value=await exchange(state,{type:'request-access',device},'access',address,3500);
             // If the first proof already ran, its grant, rate limit or new nonce
@@ -410,7 +412,7 @@
       return entry.config||entry.ready;
     },
     async api(path,options,secret){
-      if(path==='/api/version')return response({build:47});
+      if(path==='/api/version')return response({build:48});
       if(!secret)return response({},401);
       if(path==='/api/ice'&&window.diannowRoute.directOnly){
         const state=open(secret);
@@ -430,7 +432,7 @@
       }
       if(path==='/api/offer'&&options.method==='POST'){
         const state=open(secret);
-        try{const offer=JSON.parse(options.body);if(window.diannowRoute.directOnly)offer.preferences={...offer.preferences,wifiRelay:false,directOnly:true};return response(window.diannowRoute.description(await exchange(state,offer)));}
+        try{const offer=JSON.parse(options.body);if(window.diannowRoute.directOnly)offer.preferences={...offer.preferences,wifiRelay:false,directOnly:true};return response(window.diannowRoute.description(await exchange(state,offer,'answer',undefined,undefined,options)));}
         finally{idleClose(state);}
       }
       return response({},404);
