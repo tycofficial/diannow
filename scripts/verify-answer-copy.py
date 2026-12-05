@@ -9,7 +9,7 @@ import time
 from types import SimpleNamespace
 
 sys.path.insert(0,str(Path(__file__).parent/'paired-wifi'))
-from host import AESGCM, AnswerCopies, Service, aad, derive, enc
+from host import AESGCM, AnswerCopies, Service, aad, dec, derive, enc
 
 
 class Socket:
@@ -135,6 +135,41 @@ async def main():
     await lookup(cache=next_cache,viaInbox=True)
     next_cache.close()
     assert len(ws.sent)==4 and s.stats['offers']==1
-    print('Verified pending, complete, exact ciphertext, two resend cap, expiry, grant revocation, key rotation, socket and peer isolation, cache cap and original replay protection. One synthetic negotiation.')
+    # Use an enrolled viewer and real encrypted polls while a single media
+    # creation remains pending. Times correspond to the viewer schedule.
+    gated=asyncio.Event()
+    processing=asyncio.Event()
+    late_id='mc_'+'1'*32
+    async def late_answer(req,desc):
+        assert req==late_id
+        processing.set()
+        await gated.wait()
+        s.agent.sessions.append(SimpleNamespace(session_id=req,closed=False,pc=peer))
+        return {'type':'answer','sdp':'v=0-late'}
+    s.create_answer=late_answer
+    cache=AnswerCopies(ws)
+    original_packet,late_hash=request(s.host,src,owner,prior,late_id,{'type':'offer','sdp':'v=0-late','answerCopy':1,'answerInbox':inbox})
+    live=asyncio.create_task(s.respond(ws,*s.unpack(original_packet),copies=cache))
+    await processing.wait()
+    cipher=AESGCM(derive(prior,'answer'))
+    async def poll(via=False):
+        await lookup(cache=cache,orig=late_id,fprint=late_hash,viaInbox=via)
+    for when,via,expect in [(1000,False,True),(2350,True,False),(2600,True,False),(4900,False,True),
+                            (6550,False,True),(6800,True,False),(7000,False,True),(7100,False,False)]:
+        before=len(ws.sent)
+        await poll(via)
+        assert len(ws.sent)==before+expect,when
+        if expect:
+            packet=ws.sent[-1];m=packet['payload']['metadata']
+            assert packet['dst']==src and packet['payload']['connectionId']==late_id
+            plain=cipher.decrypt(dec(m['iv']),dec(m['box']),aad('ANSWER',s.host,src,late_id))
+            assert json.loads(plain)['value']['type']=='answer-preparing'
+    gated.set();await live
+    answer=ws.sent[-1];await poll(True)  # 8.2 s, final answer now available
+    assert ws.sent[-1]=={**answer,'dst':inbox}
+    assert s.stats['offers']==s.stats['answers']==2
+    cache.close()
+    print('Confirmed four encrypted primary progress receipts per offer, an inbox cannot consume them, and the last inbox poll recovers the exact final answer.')
+    print('Verified pending, complete, exact ciphertext, two resend cap, expiry, grant revocation, key rotation, socket and peer isolation, cache cap and original replay protection. One synthetic negotiation per offer.')
 
 if __name__=='__main__':asyncio.run(main())

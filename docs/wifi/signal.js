@@ -159,7 +159,9 @@
         if(entry.expect==='answer'&&!viaInbox&&value.value?.type==='answer-preparing'){
           if(value.at<=(entry.preparingStamp??-Infinity))return;
           entry.preparingStamp=value.at;entry.preparingAt=performance.now();
-          answerSignals.preparing++;entry.onPreparing?.();return;
+          answerSignals.preparing++;
+          if(entry.onPreparing?.())entry.graceApplied=true;
+          return;
         }
         if(entry.expect==='ice-config'&&value.value?.type==='ice-config'&&Array.isArray(value.value.iceServers))entry.resolve(value.value);
         if(entry.expect==='runtime'&&value.value?.type==='runtime'&&value.value.build>=41){
@@ -202,7 +204,7 @@
     }
     return new Promise((resolve,reject)=>{
       const checks=[],sentAt=performance.now();
-      let receiver,registeredInbox=false;
+      let receiver,registeredInbox=false,latePrimarySent=false;
       const finish=(fn,value)=>{
         clearTimeout(timer);for(const check of checks)clearTimeout(check);
         state.pending.delete(id);if(receiver)try{receiver.close();}catch{}
@@ -223,12 +225,23 @@
           const ask=(viaInbox=false)=>{
             if(state.pending.has(id))exchange(state,{type:'answer-copy',original:id,fingerprint,viaInbox},'answer-copy',destination).catch(()=>{});
           };
+          // An inbox can return a finished answer only. The primary can also
+          // report that this exact offer is still being prepared.
+          const askLatePrimary=()=>{
+            const entry=state.pending.get(id);
+            if(!registeredInbox||latePrimarySent||!entry?.onPreparing||entry.graceApplied)return;
+            latePrimarySent=true;ask();
+          };
           // Keep the existing request budget. On long round trips, ask for the
           // authenticated progress / copy early enough to precede a direct inbox.
           const directInbox=inbox&&!offer.separateControl&&!/\btyp relay\b/.test(offer.sdp);
           const rttBudget=directInbox?1.35*(state.setupRtt||0):0;
           const copyAt=Math.max(250,Math.min(1000,2400-rttBudget));
-          for(const ms of [copyAt,2600,4900,6800,8200])checks.push(setTimeout(()=>ask(registeredInbox&&ms!==4900),ms));
+          if(inbox&&hooks.onAnswerPreparing)checks.push(setTimeout(askLatePrimary,6550));
+          for(const ms of [copyAt,2600,4900,6800,8200])checks.push(setTimeout(()=>{
+            if(ms===6800)askLatePrimary();
+            ask(registeredInbox&&ms!==4900);
+          },ms));
           const openInbox=()=>{
             const entry=state.pending.get(id);
             if(receiver||state.closed||!entry||performance.now()-(entry.preparingAt??-Infinity)<2500)return;
@@ -412,7 +425,7 @@
       return entry.config||entry.ready;
     },
     async api(path,options,secret){
-      if(path==='/api/version')return response({build:48});
+      if(path==='/api/version')return response({build:49});
       if(!secret)return response({},401);
       if(path==='/api/ice'&&window.diannowRoute.directOnly){
         const state=open(secret);
