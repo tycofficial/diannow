@@ -8,7 +8,7 @@ assert.doesNotMatch(html,/<option value="1080" selected>/);
 const scripts=[...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].map(match=>match[1]);
 assert.equal(scripts.length,2);
 async function flush(){for(let i=0;i<60;i++)await Promise.resolve()}
-async function start(rtcAvailable,sources=scripts,fetchResponse,AudioContextClass,serverBuild=12,sessionStorage,initialHidden=false,iceConfiguration,viewerHost='screen.example'){
+async function start(rtcAvailable,sources=scripts,fetchResponse,AudioContextClass,serverBuild=12,sessionStorage,initialHidden=false,iceConfiguration,viewerHost='screen.example',initialGathering='complete'){
   const navigations=[];const nodes={},stages=[],requests=[],peers=[],timers=new Map(),channels=[],sent=[],intervals=[],animationFrames=[],documentListeners={};let timerId=0,clockNow=Date.now();
   for(const [,id] of html.matchAll(/id="([^"]+)"/g)){
     let open=false;
@@ -17,7 +17,10 @@ async function start(rtcAvailable,sources=scripts,fetchResponse,AudioContextClas
       classList:{toggle(){open=!open;return open}},attributes:{},setAttribute(name,value){this.attributes[name]=String(value)},appendChild(child){this.children.push(child)},addEventListener(type,listener){(listeners[type]??=[]).push(listener)},focus(){this.focusCalls=(this.focusCalls||0)+1},blur(){},async play(){this.playCalls++;if(this.playFailure)throw new Error('Playback blocked')},setPointerCapture(){},getBoundingClientRect(){return {left:0,top:0,width:1280,height:720}}};
   }
   class Peer{
-    iceGatheringState='complete';connectionState='new';
+    iceGatheringState=initialGathering;connectionState='new';listeners=new Map();
+    addEventListener(name,fn){if(!this.listeners.has(name))this.listeners.set(name,new Set());this.listeners.get(name).add(fn)}
+    removeEventListener(name,fn){this.listeners.get(name)?.delete(fn)}
+    emit(name){for(const fn of this.listeners.get(name)||[])fn()}
     remoteDescriptions=0;
     constructor(config){this.config=config;peers.push(this)}
     createDataChannel(label,options){const channel={label,options,readyState:'open',bufferedAmount:0,send(value){if(channel.fail)throw new Error('Data channel failed');sent.push(JSON.parse(value))}};channels.push(channel);return channel}
@@ -67,6 +70,25 @@ assert.equal(JSON.parse(connected.requests[0].options.body).preferences.fps,60);
 assert.equal(JSON.parse(connected.requests[0].options.body).preferences.fixedProfile,true);
 assert.equal(JSON.parse(connected.requests[0].options.body).preferences.display,'original','Every new page must explicitly prefer the physical computer desktop');
 assert.equal(connected.requests[0].options.credentials,'omit');
+// Closing the reliable input channel must not discard a healthy video peer.
+const repairedInput=await start(true);
+const healthyPeer=repairedInput.peers[0],oldInput=repairedInput.channels[0];
+oldInput.readyState='closed';
+for(const tick of repairedInput.intervals)await tick();
+const replacement=repairedInput.channels.at(-1);
+assert.notEqual(replacement,oldInput);
+assert.equal(replacement.label,'input');
+assert.equal(repairedInput.peers.length,1);
+replacement.onopen();
+assert.equal(healthyPeer.connectionState,'connected');
+assert(repairedInput.sent.some(message=>message.type==='release'));
+assert(![...repairedInput.timers.values()].some(timer=>timer.delay===6000));
+const failedRepair=await start(true);
+failedRepair.channels[0].readyState='closed';
+for(const tick of failedRepair.intervals)await tick();
+failedRepair.channels.at(-1).readyState='connecting';
+await failedRepair.fireTimer(6000);
+assert(failedRepair.peers.length>=2,'A failed input-only repair must still reconnect');
 const unavailable=await start(false);
 assert(unavailable.stages.includes('connection-error'));
 assert.match(unavailable.nodes.overlay.textContent,/没有提供/);
@@ -328,9 +350,24 @@ console.log('Full Windows keyboard includes letters, numbers, punctuation, Caps 
 }
 
 {
- const updates=await start(true);updates.setServerBuild(24);updates.nodes.typing.value='unsent draft';await updates.intervals[1]();assert.equal(updates.navigations.length,0);updates.nodes.typing.value='';await updates.intervals[1]();assert.equal(updates.navigations.length,1);assert.match(updates.navigations[0],/_release=24/);await updates.intervals[1]();assert.equal(updates.navigations.length,1);console.log('Verified automatic release reload, cache bypass and unsent draft protection.');
+ const updates=await start(true);updates.setServerBuild(25);updates.nodes.typing.value='unsent draft';await updates.intervals[1]();assert.equal(updates.navigations.length,0);updates.nodes.typing.value='';await updates.intervals[1]();assert.equal(updates.navigations.length,0,'Keep the active desktop session');
+ await updates.nodes.stop.onclick();await flush();await updates.intervals[1]();assert.equal(updates.navigations.length,1);assert.match(updates.navigations[0],/_release=25/);await updates.intervals[1]();assert.equal(updates.navigations.length,1);console.log('Verified automatic release reload, cache bypass and unsent draft protection.');
 }
 
+{
+ const gathering=await start(true,scripts,undefined,undefined,12,undefined,false,undefined,'screen.example','gathering');
+ const peer=gathering.peers[0], requestCount=()=>gathering.requests.filter(r=>r.path==='/api/offer').length;
+ const media=kind=>'m='+kind+' 9 UDP/TLS/RTP/SAVPF 96\r\n';
+ const candidate=kind=>'a=candidate:123 1 UDP 16777215 192.0.2.1 10000 typ '+kind+'\r\n';
+ peer.localDescription.sdp=media('video')+candidate('relay')+media('application')+candidate('host');
+ peer.emit('icecandidate');assert.equal(requestCount(),0);
+ assert(!Array.from(gathering.timers.values()).some(t=>t.delay===100),'Do not omit the still-gathering control relay');
+ peer.localDescription.sdp+=candidate('relay');peer.emit('icecandidate');await gathering.fireTimer(100);
+ assert.equal(requestCount(),1);assert.equal(peer.iceGatheringState,'gathering');
+ assert([...peer.listeners.values()].every(set=>set.size===0),'Remove all gathering listeners once the offer is sent');
+ const stalled=await start(true,scripts,undefined,undefined,12,undefined,false,undefined,'screen.example','gathering');
+ await stalled.fireTimer(8000);assert(stalled.requests.some(r=>r.path==='/api/offer'),'Keep the bounded fallback');
+}
 const pointer=(overrides={})=>({pointerId:77,pointerType:'touch',clientX:100,clientY:100,button:0,preventDefault(){},...overrides});
 {
  const viewer=await start(true),control=viewer.channels[0],screen=viewer.nodes.screen;
@@ -464,7 +501,9 @@ console.log('Verified bounded dead-video recovery with live controls, measured c
  const sample=second=>new Map([['video',{type:'inbound-rtp',kind:'video',timestamp:second*1000,framesReceived:second*60,framesDecoded:0,bytesReceived:second*100000}]]);
  peer.stats=sample(1);await viewer.intervals[0]();let second=1;
  for(const gap of [4000,6000,3001]){second+=gap/1000;viewer.advanceTime(gap);peer.stats=sample(second);control.onmessage({data:JSON.stringify({type:'pong',time:0})});await viewer.intervals[0]();await flush()}
- assert.equal(viewer.peers.length,2,'Complete received frames and healthy pongs cannot preserve a decoder that remains dead after repeated keyframe requests');
+ assert.equal(viewer.peers.length,1,'Keep live input and arriving frames during the first 13 seconds of decoder recovery');
+ for(const gap of [6000,6000,6000]){second+=gap/1000;viewer.advanceTime(gap);peer.stats=sample(second);control.onmessage({data:JSON.stringify({type:'pong',time:0})});await viewer.intervals[0]();await flush()}
+ assert.equal(viewer.peers.length,2,'Recover a decoder still stalled after 30 seconds');
 }
 for(const stuck of ['pending','rejected']){
  const viewer=await start(true),peer=viewer.peers[0],control=viewer.channels[0];let calls=0,resolve;
@@ -624,10 +663,12 @@ console.log('Verified same-endpoint UDP-first browser candidates, IPv6/plain/TLS
 }
 
 {
- const pages=await start(true,scripts,async(path)=>path.endsWith('/version.json')?{ok:true,json:async()=>({build:24})}:{ok:true,status:200,json:async()=>({type:'answer',sdp:'answer-sdp'})},undefined,19,undefined,false,undefined,'tycofficial.github.io');
+ const pages=await start(true,scripts,async(path)=>path.endsWith('/version.json')?{ok:true,json:async()=>({build:25})}:{ok:true,status:200,json:async()=>({type:'answer',sdp:'answer-sdp'})},undefined,19,undefined,false,undefined,'tycofficial.github.io');
  assert(pages.requests.some(request=>request.path.endsWith('/version.json')));
- assert.equal(pages.navigations.length,1,'GitHub Pages must see its own build even when the signaling Site reports an older version');
- assert.match(pages.navigations[0],/_release=24/);
+ assert.equal(pages.navigations.length,0,'An in-flight release check must preserve the active viewer');
+ await pages.nodes.stop.onclick();await pages.intervals[1]();
+ assert.equal(pages.navigations.length,1,'An idle GitHub Pages client sees its own build independently of the signaling site');
+ assert.match(pages.navigations[0],/_release=25/);
  console.log('Verified GitHub Pages release checking independent of the signaling Site version.');
 }
 
