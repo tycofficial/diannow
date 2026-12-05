@@ -10,28 +10,21 @@ def once(old, new):
     if page.count(old) != 1:
         raise ValueError('Viewer source changed: ' + old[:50])
     page = page.replace(old,new)
-once('<head>', '<head><meta name="referrer" content="no-referrer"><script src="./signal.js"></script>')
+once('<head>', '<head><meta name="referrer" content="no-referrer"><script src="./signal.js"></script><script src="./access.js"></script>')
 begin = page.index("  var stage='boot',origin=")
 end = page.index('  function fail(', begin)
 page = page[:begin] + "  var stage='boot';\n  function report(next){stage=next;}\n" + page[end:]
-begin = page.index('const signalingOrigin=')
-end = page.index('function showPairing()',begin)
-page = page[:begin]+"""const keySlot='diannow.paired-wifi.v1';
-let pairingKey='';
-const fragment=new URLSearchParams(location.hash.slice(1));
-const supplied=fragment.get('pair');
-if(supplied!==null){
- history.replaceState(null,'',location.pathname+location.search);
- if(/^[A-Za-z0-9_-]{43}$/.test(supplied)){
-  pairingKey=supplied;
-  try{sessionStorage.setItem(keySlot,supplied)}catch{}
- }
-}
-if(!pairingKey){try{pairingKey=sessionStorage.getItem(keySlot)||''}catch{}}
-""" + page[end:]
-begin=page.index('async function api(path,options={})')
+begin=page.index('<form id="pairBox"')
+end=page.index('</form>',begin)+len('</form>')
+page=page[:begin]+page[end:]
+begin=page.index('const signalingOrigin=')
 end=page.index('function gatherForOffer(',begin)
-page=page[:begin]+"""function api(path,options={}){return window.diannowWifi.api(path,{...options,relayAttempt:fullGatherNext},pairingKey)}
+page=page[:begin]+"""let pairingKey=null;
+function showPairing(){statusEl.textContent='等待打开个人入口';overlay.textContent='在 Safari 打开聊天里的「连接我的电脑」，此后这个浏览器会自动连接。'}
+async function api(path,options={}){
+ if(!pairingKey)pairingKey=await window.diannowAccess.get();
+ return window.diannowWifi.api(path,{...options,relayAttempt:fullGatherNext},pairingKey);
+}
 """+page[end:]
 begin = page.index('  const attemptServers=tcpFallback?')
 end = page.index('pc=new RTCPeerConnection', begin)
@@ -84,4 +77,5 @@ for folder in (root/'wifi',root/'docs'/'wifi'):
     (folder/'index.html').write_text(page,encoding='utf8',newline='\n')
     (folder/'version.json').write_text('{"build":24}\n',encoding='utf8')
     if folder != root/'wifi':
-        (folder/'signal.js').write_bytes((root/'wifi'/'signal.js').read_bytes())
+        for asset in ('signal.js','access.js'):
+            (folder/asset).write_bytes((root/'wifi'/asset).read_bytes())

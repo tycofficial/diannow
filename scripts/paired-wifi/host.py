@@ -21,6 +21,7 @@ import time
 
 import aiohttp
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from access_grants import Grants
 
 SCRIPTS = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(SCRIPTS))
@@ -116,6 +117,7 @@ class Service:
         self.token = enc(derive(master, 'registration'))
         self.offer = AESGCM(derive(master, 'offer'))
         self.answer = AESGCM(derive(master, 'answer'))
+        self.grants = Grants(state, dpapi, enc, dec)
         self.seen = {}
         self.tasks = set()
         self.gate = asyncio.Lock()
@@ -124,6 +126,8 @@ class Service:
         self.clock = None
         self.ice = None
         self.selected_ice = None
+        self.warm = None
+        self.warm_job = None
         self.ice_until = 0
         self.ice_lock = asyncio.Lock()
         self.agent = None
@@ -152,17 +156,23 @@ class Service:
         iv = dec(packet.get('iv'))
         if len(iv) != 12:
             return None
-        plain = self.offer.decrypt(iv, dec(packet.get('box')), aad('OFFER', src, self.host, req))
+        handle=packet.get('key')
+        offer_key,answer_key=self.offer,self.answer
+        if handle is not None:
+            key=dec(self.grants.record(handle)['key'])
+            offer_key,answer_key=AESGCM(derive(key,'offer')),AESGCM(derive(key,'answer'))
+        plain = offer_key.decrypt(iv, dec(packet.get('box')), aad('OFFER', src, self.host, req))
         obj = json.loads(plain)
         if not isinstance(obj, dict) or not isinstance(obj.get('at'), (int, float)) or abs(time.time()*1000-obj['at']) > 120000:
             return None
         desc = obj.get('value')
-        if not isinstance(desc, dict) or desc.get('type') not in ('offer','ice-config'):
+        allowed=('enroll',) if handle and handle.startswith('i-') else ('offer','ice-config')
+        if not isinstance(desc, dict) or desc.get('type') not in allowed:
             return None
         if desc['type']=='offer' and (not isinstance(desc.get('sdp'),str) or not desc['sdp'].startswith('v=0') or len(desc['sdp']) > MAX_SDP):
             return None
         self.seen[(src, req)] = now + 245
-        return src, req, desc
+        return src, req, desc, handle, answer_key
 
     async def relay_configuration(self):
         async with self.ice_lock:
@@ -210,19 +220,42 @@ class Service:
         except Exception:
             return config
 
+    async def prime(self):
+        from warm_transport import WarmTransport
+        if self.warm is None:self.warm=WarmTransport()
+        await self.relay_configuration()
+        config=await self.selected_ice
+        native=await self.warming
+        if self.warm.peer is not None and time.monotonic()-self.warm.created>100:
+            await self.warm.close()
+        self.warm.start(native.desktop_ice_servers(config))
+
+    def prime_soon(self):
+        if self.warm_job is None or self.warm_job.done():
+            self.warm_job=asyncio.create_task(self.prime())
+            self.warm_job.add_done_callback(lambda task: None if task.cancelled() else task.exception())
+
+    async def take_peer(self, servers):
+        from warm_transport import new_peer
+        if self.warm is None:return new_peer(servers)
+        peer=await self.warm.take(servers)
+        self.prime_soon()
+        return peer
+
     async def create_answer(self, req, desc):
         async with self.gate:
             self.last_used=time.monotonic()
             if self.native is None:self.native=await self.warming
             if self.agent is None:
                 self.agent=self.native.DesktopAgent()
+                self.agent.wifi_peer_factory=self.take_peer
                 self.clock=self.native.WindowsTimerResolution()
                 self.clock.__enter__()
             use_relay=bool(desc.get('preferences',{}).get('wifiRelay'))
             config={'iceServers':[STUN]}
             if use_relay:
                 await self.relay_configuration()
-                config=await self.selected_ice
+                config=self.selected_ice.result() if self.selected_ice.done() else self.ice
             elif self.selected_ice is not None and self.selected_ice.done() and time.monotonic()<self.ice_until:
                 config=self.selected_ice.result()
             self.agent.selected_turn_transport=config.get('selectedTurnTransport','unchanged')
@@ -235,10 +268,14 @@ class Service:
                         lastOfferCandidates=candidate_types(desc['sdp']),lastAnswerCandidates=candidate_types(ans['sdp']))
             return {'sdp':ans['sdp'],'type':ans['type']}
 
-    async def respond(self, ws, src, req, desc):
+    async def respond(self, ws, src, req, desc, handle, answer_key):
         outcome={}
         try:
-            if desc['type']=='ice-config':
+            if desc['type']=='enroll':
+                outcome['value']=self.grants.enroll(handle,desc.get('device'))
+            elif desc['type']=='ice-config':
+                self.last_used=time.monotonic()
+                self.prime_soon()
                 outcome['value']={'type':'ice-config',**await self.relay_configuration()}
             else:
                 self.status(offers=self.stats['offers']+1)
@@ -249,7 +286,7 @@ class Service:
             outcome['error'] = 'media-unavailable'
         outcome['at'] = int(time.time()*1000)
         iv = secrets.token_bytes(12)
-        box = self.answer.encrypt(iv, json.dumps(outcome, separators=(',', ':')).encode(), aad('ANSWER', self.host, src, req))
+        box = answer_key.encrypt(iv, json.dumps(outcome, separators=(',', ':')).encode(), aad('ANSWER', self.host, src, req))
         frame = {'type':'ANSWER','dst':src,'payload':{'type':'media','connectionId':req,
                  'sdp':{'type':'answer','sdp':'v=0\r\n'},'metadata':{'v':1,'iv':enc(iv),'box':enc(box)}}}
         if not ws.closed:
@@ -260,6 +297,11 @@ class Service:
         while not ws.closed:
             await asyncio.sleep(5)
             await ws.send_json({'type':'HEARTBEAT'})
+            sessions=self.agent.sessions if self.agent is not None else []
+            if time.monotonic()-self.last_used < 90 or any(not s.closed and s.pc and s.pc.connectionState=='connected' for s in sessions):
+                self.prime_soon()
+            elif self.warm is not None and self.warm.peer is not None and not self.gate.locked():
+                await self.warm.close()
             if self.agent is not None and not self.gate.locked() and time.monotonic()-self.last_used > 60:
                 async with self.gate:
                     for session in list(self.agent.sessions):
@@ -314,8 +356,14 @@ if __name__ == '__main__':
     args = argparse.ArgumentParser()
     args.add_argument('--state', required=True, type=Path)
     args.add_argument('--init', action='store_true')
+    args.add_argument('--invite', type=Path)
     opt = args.parse_args()
-    if opt.init:
+    if opt.invite:
+        if opt.invite.resolve().parent != opt.state.resolve():
+            raise ValueError('Save the invitation in the private state directory')
+        service=Service(opt.state)
+        service.grants.issue(service.host,PAGE,opt.invite)
+    elif opt.init:
         init_pair(opt.state)
     else:
         if sys.stdout is None:

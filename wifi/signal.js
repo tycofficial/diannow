@@ -20,10 +20,10 @@
   const random = n => crypto.getRandomValues(new Uint8Array(n));
   const aad = (direction,from,to,id) => encoder.encode(['DIANNOW/1',direction,from,to,id].join('|'));
   async function keys(secret) {
-    const master=await crypto.subtle.importKey('raw',decode(secret),{name:'HMAC',hash:'SHA-256'},false,['sign']);
+    const master=typeof secret==='string'?await crypto.subtle.importKey('raw',decode(secret),{name:'HMAC',hash:'SHA-256'},false,['sign']):secret.key;
     const derive=label=>crypto.subtle.sign('HMAC',master,encoder.encode('DIANNOW/1/'+label));
     const aes=async(label,usage)=>crypto.subtle.importKey('raw',await derive(label),'AES-GCM',false,[usage]);
-    return {host:'dn24-'+hex(new Uint8Array(await derive('host')).slice(0,16)),
+    return {host:secret.host||'dn24-'+hex(new Uint8Array(await derive('host')).slice(0,16)),
       offer:await aes('offer','encrypt'),answer:await aes('answer','decrypt')};
   }
   function wsUrl(id) {
@@ -36,7 +36,7 @@
   let prepared=null;
   function idleClose(state) {
     clearTimeout(state.idleTimer);
-    state.idleTimer=setTimeout(()=>{if(!state.pending.size)state.close();},8000);
+    state.idleTimer=setTimeout(()=>{if(!state.pending.size)state.close();},90000);
   }
   function open(secret) {
     if(active&&active.secret===secret&&active.socket.readyState<=WebSocket.OPEN){clearTimeout(active.idleTimer);return active;}
@@ -72,6 +72,7 @@
         if(value.error){entry.reject(Error('电脑端暂时无法建立视频连接，请稍后重试'));return;}
         if(entry.expect==='ice-config'&&value.value?.type==='ice-config'&&Array.isArray(value.value.iceServers))entry.resolve(value.value);
         if(entry.expect==='answer'&&value.value?.type==='answer'&&typeof value.value.sdp==='string')entry.resolve(value.value);
+        if(entry.expect==='enrolled'&&value.value?.type==='enrolled')entry.resolve(value.value);
       }catch{/* Ignore replies that do not authenticate under this pairing. */}
     };
     socket.onerror=close;
@@ -94,7 +95,7 @@
       state.pending.set(id,{host:k.host,expect,resolve:v=>finish(resolve,v),reject:e=>finish(reject,e)});
       try{
         state.socket.send(JSON.stringify({type:'OFFER',dst:k.host,payload:{type:'media',browser:'DIANNOW',connectionId:id,
-          sdp:{type:'offer',sdp:'v=0\r\n'},metadata:{v:1,iv:encode(iv),box:encode(new Uint8Array(box))}}}));
+          sdp:{type:'offer',sdp:'v=0\r\n'},metadata:{v:1,key:state.secret.handle,iv:encode(iv),box:encode(new Uint8Array(box))}}}));
       }catch(e){finish(reject,e);}
     });
   }
@@ -110,14 +111,19 @@
     return entry;
   }
   window.diannowWifi={
+    async enroll(ticket,device){
+      const state=open(ticket);
+      try{return await exchange(state,{type:'enroll',device},'enrolled');}
+      finally{idleClose(state);}
+    },
     async waitForRelay(secret) {
-      if(!/^[A-Za-z0-9_-]{43}$/.test(secret))return null;
+      if(!secret)return null;
       const entry=prepareRelay(open(secret));
       return entry.config||entry.ready;
     },
     async api(path,options,secret){
       if(path==='/api/version')return response({build:24});
-      if(!/^[A-Za-z0-9_-]{43}$/.test(secret))return response({},401);
+      if(!secret)return response({},401);
       if(path==='/api/ice'){
         const state=open(secret);
         const entry=prepareRelay(state);
