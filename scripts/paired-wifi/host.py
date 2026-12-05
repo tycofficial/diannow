@@ -117,6 +117,7 @@ class Service:
         self.ice_lock = asyncio.Lock()
         self.agent = None
         self.pad = None
+        self.pad_prep_job = None
         self.desktop_last_used = 0
         self.last_used = 0
         self.stats = {'registered': False, 'offers': 0, 'answers': 0, 'nativeErrors': 0, 'pid': os.getpid()}
@@ -124,6 +125,19 @@ class Service:
     def status(self, **values):
         self.stats.update(values)
         write_json(self.state / 'status.json', {**self.stats, 'updated': int(time.time())})
+
+    def input_timing(self, mode, client, connect_ms, heartbeat_ms, applied_ms, rendered=None):
+        # Keep one recent measurement per device class locally. Input contents never enter this record.
+        if client not in ('iPad','phone','desktop'):return
+        values=(connect_ms,heartbeat_ms,applied_ms)
+        if any(type(v) not in (int,float) or not 0<=v<=180000 for v in values):return
+        timings=self.stats.setdefault('inputTiming',{})
+        key=client+'-'+mode;now=int(time.time())
+        if now-timings.get(key,{}).get('at',0)<8:return
+        item={'at':now,'connectMs':round(connect_ms),'heartbeatMs':round(heartbeat_ms,1),'windowsAckMs':round(applied_ms,1)}
+        if type(rendered) in (int,float) and 0<=rendered<=240:item['displayFps']=round(rendered,1)
+        timings[key]=item
+        with contextlib.suppress(OSError):self.status()
 
     def unpack(self, wire):
         if wire.get('type') != 'OFFER':
@@ -235,6 +249,17 @@ class Service:
         self.prime_soon()
         return peer
 
+    def prepare_pad(self):
+        if self.pad_prep_job is not None and not self.pad_prep_job.done():return
+        async def prepare():
+            from pad_host import PadHost
+            native=await self.warming
+            config=await self.selected_ice
+            if self.pad is None:self.pad=PadHost(self.input_timing)
+            self.pad.prepare(native.desktop_ice_servers(config))
+        self.pad_prep_job=asyncio.create_task(prepare())
+        self.pad_prep_job.add_done_callback(lambda task: None if task.cancelled() else task.exception())
+
     async def create_answer(self, req, desc):
         if desc.get('mode')=='pad':
             from pad_host import PadHost
@@ -243,8 +268,11 @@ class Service:
             if desc.get('preferences',{}).get('wifiRelay'):
                 config=await self.relay_configuration()
                 if self.selected_ice.done():config=self.selected_ice.result()
-            if self.pad is None:self.pad=PadHost()
-            return await self.pad.answer(req,desc,native.desktop_ice_servers(config))
+            if self.pad is None:self.pad=PadHost(self.input_timing)
+            answer=await self.pad.answer(req,desc,native.desktop_ice_servers(config))
+            if desc.get('padProtocol')==2 and desc.get('preferences',{}).get('wifiRelay'):
+                self.prepare_pad()
+            return answer
         async with self.gate:
             self.last_used=time.monotonic()
             self.desktop_last_used=self.last_used
@@ -252,6 +280,7 @@ class Service:
             if self.agent is None:
                 self.agent=self.native.DesktopAgent()
                 self.agent.wifi_peer_factory=self.take_peer
+                self.agent.wifi_input_timing=self.input_timing
                 from deferred_audio import configure
                 self.agent.wifi_audio_setup=lambda session,pc,offer,cnames: configure(session,pc,offer,cnames,self.native)
                 self.clock=self.native.WindowsTimerResolution()
@@ -285,7 +314,9 @@ class Service:
                 if desc['type']=='ice-config':
                     self.desktop_last_used=self.last_used
                     self.prime_soon()
-                outcome['value']={'type':'ice-config',**await self.relay_configuration()}
+                config=await self.relay_configuration()
+                outcome['value']={'type':'ice-config',**config,'padProtocol':2}
+                if desc['type']=='pad-config':self.prepare_pad()
             else:
                 self.status(offers=self.stats['offers']+1)
                 outcome['value']=await self.create_answer(req,desc)

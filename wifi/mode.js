@@ -10,7 +10,8 @@
     root.search=location.search;root.hash=location.hash;
     location.replace(root.href);
   }
-  window.diannowMode={isPad,alias,select(mode){
+  const clientKind=/iPad/.test(navigator.userAgent)||navigator.platform==='MacIntel'&&navigator.maxTouchPoints>1?'iPad':phone?'phone':'desktop';
+  window.diannowMode={isPad,alias,clientKind,select(mode){
     if(!['pad','desktop'].includes(mode))return;
     try{localStorage.setItem('diannow.start-mode',mode);}catch{}
     location.reload();

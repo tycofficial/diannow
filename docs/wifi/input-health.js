@@ -21,20 +21,44 @@
     });
     channel.addEventListener('close', () => record.pending.clear(), {once: true});
   }
-  function ready(channel) {
-    return channel?.readyState === 'open' && performance.now() - (streams.get(channel)?.confirmed ?? -Infinity) < 5200;
+  function recent(channel, milliseconds) {
+    return channel?.readyState === 'open' && performance.now() - (streams.get(channel)?.confirmed ?? -Infinity) < milliseconds;
   }
-  function probe(channel) {
+  function ready(channel) { return recent(channel, 5200); }
+  function probe(channel, force=false) {
     if (channel?.readyState !== 'open' || channel.bufferedAmount > 4096) return;
     observe(channel);
     const record = streams.get(channel), now = performance.now();
-    if (now - record.lastSent < (ready(channel) ? 1800 : 700)) return;
+    if (!force && now - record.lastSent < (ready(channel) ? 1800 : 700)) return;
     const id = 'input-probe-' + (++sequence);
     record.lastSent = now;
     record.pending.set(id, now);
     for (const [key, at] of record.pending) if (now - at > 8000) record.pending.delete(key);
-    try { channel.send(JSON.stringify({type: 'relative', dx: 0, dy: 0, id})); }
+    try { channel.send(JSON.stringify({type: 'relative', dx: 0, dy: 0, id})); return id; }
     catch { record.pending.delete(id); }
   }
-  window.diannowInputHealth = {ready, probe, rtt: channel => ready(channel) ? streams.get(channel).rtt : null};
+  function confirm(channel, timeout) {
+    if(channel?.readyState!=='open')return Promise.resolve(false);
+    return new Promise(resolve=>{
+      let id,timer;
+      const finish=success=>{
+        clearTimeout(timer);
+        channel.removeEventListener('message',receive);
+        channel.removeEventListener('close',closed);
+        resolve(success);
+      };
+      const closed=()=>finish(false);
+      function receive(event){
+        let data;
+        try{data=JSON.parse(event.data);}catch{return;}
+        if(data.type==='inputAck'&&data.id===id)finish(!data.error);
+      }
+      channel.addEventListener('message',receive);
+      channel.addEventListener('close',closed);
+      timer=setTimeout(closed,timeout);
+      id=probe(channel,true);
+      if(!id)finish(false);
+    });
+  }
+  window.diannowInputHealth = {ready, recent, probe, confirm, rtt: channel => ready(channel) ? streams.get(channel).rtt : null};
 })();

@@ -479,6 +479,9 @@ class DesktopSession:
         if now-self.last_report_log<5:return
         if values:
             self.last_report_log=now
+            timing=getattr(self,'wifi_timing',None)
+            if timing and values.get('viewerVisible')==1:
+                timing('desktop',self.wifi_client,report.get('connectMs'),report.get('heartbeatMs'),report.get('controlAckMs'),values.get('presentedFps'))
             diagnostics=self.track.delivery_diagnostics() if getattr(self,'track',None) else {}
             print(json.dumps({'wallTime':round(time.time(),3),'sessionId':self.session_id,'receiverReport':values,'videoDiagnostics':self.video_diagnostics(),**diagnostics}),flush=True)
     def video_diagnostics(self):
@@ -576,6 +579,8 @@ class DesktopSession:
         return None
     async def answer(self,offer):
         self.owner.audio_router.start()
+        self.wifi_timing=getattr(self.owner,'wifi_input_timing',None) if offer.get('wifiFast') else None
+        self.wifi_client=offer.get('clientKind')
         offered=sdp.SessionDescription.parse(offer['sdp'])
         print(json.dumps({'sessionId':self.session_id,'offerVersion':str(offer.get('viewerVersion','legacy'))[:32],'separateControlRequested':bool(offer.get('separateControl')),'offeredMedia':[{'kind':media.kind,'mid':media.rtp.muxId,'port':media.port,'candidateTypes':sorted({candidate.type for candidate in media.ice_candidates})} for media in offered.media]}),flush=True)
         preferences=offer.get('preferences',{})

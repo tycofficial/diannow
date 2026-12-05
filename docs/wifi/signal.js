@@ -35,6 +35,19 @@
   let active=null;
   let prepared=null;
   let padConfig=null;
+  const padVersions=new WeakMap();
+  function padVersion(secret,advertised){
+    if(!secret?.host)return 1;
+    const name='diannow.pad.protocol.'+secret.host;
+    if(advertised!==undefined){
+      const version=advertised===2?2:1;
+      padVersions.set(secret,version);
+      try{if(version===2)sessionStorage.setItem(name,'2');else sessionStorage.removeItem(name);}catch{}
+      return version;
+    }
+    if(padVersions.has(secret))return padVersions.get(secret);
+    try{return sessionStorage.getItem(name)==='2'?2:1;}catch{return 1;}
+  }
   const relayCache='diannow.relay-config.1',relayLifetime=45000;
   const storageKeys=new WeakMap();
   function relayStorageKey(secret){
@@ -147,6 +160,7 @@
     return entry;
   }
   window.diannowWifi={
+    padVersion,
     async requestBrowser(request,device){
       const state=open(request);
       try{return await exchange(state,{type:'request-access',device},'access');}
@@ -158,7 +172,7 @@
       const entry={secret,until:Date.now()+45000};
       padConfig=entry;
       entry.promise=iceConfig(state,'pad-config')
-        .then(config=>config.iceServers)
+        .then(config=>{if(config.padProtocol)padVersion(secret,config.padProtocol);return config.iceServers;})
         .catch(error=>{if(padConfig===entry)padConfig=null;throw error;})
         .finally(()=>idleClose(state));
       return entry.promise;
@@ -179,17 +193,17 @@
       return entry.config||entry.ready;
     },
     async api(path,options,secret){
-      if(path==='/api/version')return response({build:28});
+      if(path==='/api/version')return response({build:29});
       if(!secret)return response({},401);
       if(path==='/api/ice'){
         const state=open(secret);
         const entry=prepareRelay(state);
         if(options.relayAttempt){
-          const config=entry.config||await entry.ready;
-          if(!config)throw Error('中继线路暂时不可用，请稍后重试');
-          return response(config);
+          const config=entry.config||await Promise.race([entry.ready,new Promise(resolve=>setTimeout(()=>resolve(null),2200))]);
+          return response(config||{...ice,relayAvailable:false});
         }
-        return response(entry.config||ice);
+        const early=entry.config||await Promise.race([entry.ready,new Promise(resolve=>setTimeout(()=>resolve(null),120))]);
+        return response(early||ice);
       }
       if(path==='/api/offer'&&options.method==='POST'){
         const state=open(secret);

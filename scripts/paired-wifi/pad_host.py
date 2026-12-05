@@ -3,12 +3,18 @@ import asyncio
 import struct
 from aiortc import RTCBundlePolicy, RTCConfiguration, RTCPeerConnection, RTCSessionDescription
 from remote_input import RemoteInput
+from turn_fast_path import install_turn_fast_path
 
 MOVE, WHEEL, PING, BUTTON, RELEASE = 1, 2, 3, 4, 5
+CHECK = 6
 ACK, PONG, ERROR = 32, 33, 34
 POINT=struct.Struct('!B3xIii')
 SHORT=struct.Struct('!B3xI')
 BUTTON_EVENT=struct.Struct('!B3xIiiBB')
+SNAPSHOT, ACTION = 17, 18
+MOTION_V2 = struct.Struct('!B3xIIiii')
+ACTION_V2 = struct.Struct('!B3xIIiiiBB')
+TIMING = struct.Struct('!B3xIII')
 
 
 class PadInput:
@@ -47,53 +53,172 @@ class PadInput:
         self.output.submit(event,self.complete)
 
 
+class UnorderedPadInput(PadInput):
+    """Apply cumulative motion immediately, with ordered boundaries for clicks and releases."""
+    def __init__(self, output, owner, reply, close):
+        super().__init__(output, owner, reply)
+        self.close = close
+        self.action = 0
+        self.sequence = 0
+        self.actions = {}
+        self.motion = {}
+
+    def snapshot(self, seq, x, y, wheel, acknowledge):
+        if seq <= self.sequence:
+            return
+        self.sequence = seq
+        delta = wheel - self.wheel_total
+        self.wheel_total = wheel
+        identifier = seq if acknowledge else 0
+        self.output.submit({'type':'relative', '_owner':self.owner, 'totalX':x, 'totalY':y,
+                            'seq':seq, 'id':0 if delta else identifier}, self.complete)
+        if delta:
+            self.output.submit({'type':'wheel', '_owner':self.owner, 'delta':max(-1200,min(1200,delta)),
+                                'id':identifier}, self.complete)
+
+    def receive(self, packet):
+        if not isinstance(packet,bytes):
+            return
+        if len(packet)==SHORT.size:
+            kind,seq=SHORT.unpack(packet)
+            if kind==PING:
+                self.reply(SHORT.pack(PONG,seq))
+            elif kind==CHECK and seq:
+                self.output.submit({'type':'relative','dx':0,'dy':0,'_owner':self.owner,'id':seq},self.complete)
+            return
+        if len(packet) not in (MOTION_V2.size,ACTION_V2.size):
+            return
+        kind,seq,barrier,x,y,wheel=MOTION_V2.unpack_from(packet)
+        if not seq or any(abs(value)>1_000_000_000 for value in (x,y,wheel)):
+            return
+        if barrier<self.action:
+            return
+        if barrier-self.action>64:
+            self.close()
+            return
+        if kind==SNAPSHOT and len(packet)==MOTION_V2.size:
+            sample=(seq,x,y,wheel,(seq&31)==1)
+            if barrier==self.action:
+                self.snapshot(*sample)
+            elif barrier not in self.motion or seq>self.motion[barrier][0]:
+                self.motion[barrier]=sample
+            return
+        if kind!=ACTION or len(packet)!=ACTION_V2.size or barrier==self.action:
+            return
+        button,down=packet[-2:]
+        if button not in (0,1,2,255) or down>1 or (button==255 and down):
+            return
+        self.actions.setdefault(barrier,(seq,x,y,wheel,button,down))
+        while self.action+1 in self.actions:
+            self.action+=1
+            seq,x,y,wheel,button,down=self.actions.pop(self.action)
+            self.snapshot(seq,x,y,wheel,False)
+            event={'type':'release'} if button==255 else {'type':'button','button':button,'down':bool(down)}
+            self.output.submit({**event,'_owner':self.owner,'id':seq},self.complete)
+            pending=self.motion.pop(self.action,None)
+            if pending:self.snapshot(*pending)
+
+
 class PadHost:
-    def __init__(self):
-        self.input=RemoteInput()
+    def __init__(self, timing=None):
+        self.timing=timing
+        self.input=None
         self.sessions={}
+        self.prepared=None
+
+    def prepare(self, servers):
+        if self.prepared is not None:return
+        pc=RTCPeerConnection(RTCConfiguration(iceServers=servers,bundlePolicy=RTCBundlePolicy.MAX_BUNDLE))
+        channel=pc.createDataChannel('pad',ordered=False,negotiated=True,id=0)
+        gathering=asyncio.create_task(pc.sctp.transport.transport.iceGatherer.gather())
+        async def expire():
+            try:
+                await asyncio.sleep(35)
+                if self.prepared and self.prepared[0] is pc:
+                    self.prepared=None
+                    await pc.close()
+            except asyncio.CancelledError:pass
+        self.prepared=(pc,channel,gathering,asyncio.create_task(expire()),tuple(servers))
+        # Consume a failed background gather even if nobody requests an offer.
+        gathering.add_done_callback(lambda t: None if t.cancelled() else t.exception())
+
+    async def take(self, servers):
+        item=self.prepared
+        if item is not None and item[4]==tuple(servers):
+            self.prepared=None
+            pc,ch,gathering,expiry,_=item
+            expiry.cancel()
+            try:
+                await gathering
+                return pc,ch
+            except asyncio.CancelledError:
+                await pc.close()
+                raise
+            except Exception:
+                await pc.close()
+        pc=RTCPeerConnection(RTCConfiguration(iceServers=servers,bundlePolicy=RTCBundlePolicy.MAX_BUNDLE))
+        return pc,pc.createDataChannel('pad',ordered=False,negotiated=True,id=0)
 
     async def close(self, owner):
         pc=self.sessions.pop(owner,None)
         if pc:
-            self.input.release_owner(owner)
-            if not self.sessions:self.input.disable()
+            if self.input is not None:
+                self.input.release_owner(owner)
+                if not self.sessions:self.input.disable()
             await pc.close()
 
     async def answer(self, req, desc, servers):
         if len(self.sessions)>=5:raise RuntimeError('Touchpad session limit')
         media=[line.split(' ',1)[0] for line in desc['sdp'].splitlines() if line.startswith('m=')]
         if media!=['m=application']:raise ValueError('Expected a single data transport')
-        pc=RTCPeerConnection(RTCConfiguration(iceServers=servers,bundlePolicy=RTCBundlePolicy.MAX_BUNDLE))
+        fast=desc.get('padProtocol')==2
+        if fast:pc,fixed=await self.take(servers)
+        else:pc,fixed=RTCPeerConnection(RTCConfiguration(iceServers=servers,bundlePolicy=RTCBundlePolicy.MAX_BUNDLE)),None
+        if len(self.sessions)>=5:
+            await pc.close()
+            raise RuntimeError('Touchpad session limit')
         self.sessions[req]=pc
         channel_seen=False
-        @pc.on('datachannel')
-        def on_channel(ch):
+        def bind(ch):
             nonlocal channel_seen
-            if channel_seen or ch.label!='pad' or not ch.ordered:
+            if channel_seen or ch.label!='pad' or (ch is not fixed and (fast or not ch.ordered)):
                 ch.close();return
             channel_seen=True
-            self.input.enabled=True
+            if self.input is None:self.input=RemoteInput()
+            def enable():self.input.enabled=True
+            if ch.readyState=='open':enable()
+            else:ch.on('open',enable)
             def reply(data):
                 if ch.readyState=='open':ch.send(data)
-            protocol=PadInput(self.input,req,reply)
-            ch.on('message',protocol.receive)
+            protocol=UnorderedPadInput(self.input,req,reply,ch.close) if fast else PadInput(self.input,req,reply)
+            def receive(packet):
+                if fast and isinstance(packet,bytes) and len(packet)==TIMING.size and packet[0]==7:
+                    _,elapsed,heartbeat,applied=TIMING.unpack(packet)
+                    if self.timing:self.timing('pad',desc.get('clientKind'),elapsed,heartbeat/10,applied/10)
+                    return
+                protocol.receive(packet)
+            ch.on('message',receive)
             @ch.on('close')
             def closed():
                 asyncio.create_task(self.close(req))
+        pc.on('datachannel',bind)
+        if fixed is not None:bind(fixed)
         @pc.on('connectionstatechange')
         def state():
             if pc.connectionState in ('failed','closed'):asyncio.create_task(self.close(req))
         async def expire():
             await asyncio.sleep(32)
-            if req in self.sessions and not channel_seen:await self.close(req)
+            if req in self.sessions and (not channel_seen or fixed is not None and fixed.readyState!='open'):
+                await self.close(req)
         timeout=asyncio.create_task(expire())
         @pc.on('connectionstatechange')
         def stop_timer():
-            if pc.connectionState in ('connected','closed','failed'):timeout.cancel()
+            if pc.connectionState in ('closed','failed'):timeout.cancel()
         try:
             await pc.setRemoteDescription(RTCSessionDescription(sdp=desc['sdp'],type='offer'))
             await pc.setLocalDescription(await pc.createAnswer())
-            return {'type':'answer','sdp':pc.localDescription.sdp}
+            install_turn_fast_path(pc)
+            return {'type':'answer','sdp':pc.localDescription.sdp,'padProtocol':2}
         except BaseException:
             await self.close(req)
             raise

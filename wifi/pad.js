@@ -6,15 +6,21 @@
   let peer,channel,credential,generation=0,retry,watch,probe,lastReply=0,lastApplied=0,opened=0,usedRelay=false,stopped=false;
   let x=0,y=0,sentX=0,sentY=0,wheel=0,sentWheel=0,sequence=0,lastSample=-Infinity;
   let heart=null,applied=null,route='测量中',pings=new Map(),acks=new Map();
+  let negotiated=false,legacyOnly=false,actionId=0,manualProbe=null,iceGrace;
+  let outageAt=0,readyMs=null,lastTiming=-Infinity;
   const actions=[];
   function render(){el('stats').textContent=route+' · 心跳 '+(heart===null?'—':heart.toFixed(1))+' ms · 操作确认 '+(applied===null?'—':applied.toFixed(1))+' ms';}
-  function remember(relay){usedRelay=relay;try{if(relay)localStorage.setItem('diannow.pad.relay',String(Date.now()+300000));else localStorage.removeItem('diannow.pad.relay');}catch{}}
+  function remember(relay){usedRelay=relay;try{if(relay)localStorage.setItem('diannow.pad.relay',String(Date.now()+86400000));else localStorage.removeItem('diannow.pad.relay');}catch{}}
   function cleanup(){
-    clearTimeout(retry);clearInterval(watch);clearTimeout(probe);
-    if(channel?.readyState==='open'){const b=new ArrayBuffer(8),v=new DataView(b);v.setUint8(0,5);v.setUint32(4,++sequence);try{channel.send(b);}catch{}}
+    clearTimeout(retry);clearInterval(watch);clearTimeout(probe);clearTimeout(iceGrace);
+    clearTimeout(manualProbe?.timer);manualProbe=null;releaseInput();
     if(peer){const old=peer;peer=channel=null;old.close();}
     actions.length=0;pings.clear();acks.clear();x=y=sentX=sentY=wheel=sentWheel=sequence=0;opened=lastApplied=lastReply=0;heart=applied=null;
-    lastSample=-Infinity;gestures.cancel();el('drag').setAttribute('aria-pressed','false');
+    lastSample=lastTiming=-Infinity;readyMs=null;actionId=0;negotiated=false;gestures.cancel();el('drag').setAttribute('aria-pressed','false');
+  }
+  function transmit(packet,seq,map){
+    if(map){map.set(seq,performance.now());if(map.size>40)map.delete(map.keys().next().value);}
+    try{channel.send(packet);return true;}catch{map?.delete(seq);return false;}
   }
   function frame(kind,a=0,b=0,button=0,down=false){
     if(channel?.readyState!=='open')return false;
@@ -26,28 +32,53 @@
     v.setUint8(0,kind);v.setUint32(4,seq);
     if(size>=16){v.setInt32(8,a);v.setInt32(12,b);}
     if(size===18){v.setUint8(16,button);v.setUint8(17,Number(down));}
-    const map=kind===3?pings:kind===4||kind===5||(seq&31)===1?acks:null;
-    if(map){map.set(seq,performance.now());if(map.size>40)map.delete(map.keys().next().value);}
-    try{channel.send(packet);return true;}catch{map?.delete(seq);return false;}
+    const map=kind===3?pings:kind===4||kind===5||kind===6||(seq&31)===1?acks:null;
+    return transmit(packet,seq,map);
+  }
+  function snapshot(px,py,scroll,action=null){
+    if(channel?.readyState!=='open')return false;
+    if(!action&&performance.now()-lastSample>=200){
+      sequence+=(32-sequence%32)%32;lastSample=performance.now();
+    }
+    const seq=++sequence,packet=new ArrayBuffer(action?26:24),v=new DataView(packet);
+    v.setUint8(0,action?18:17);v.setUint32(4,seq);v.setUint32(8,actionId+(action?1:0));
+    v.setInt32(12,px);v.setInt32(16,py);v.setInt32(20,scroll);
+    if(action){v.setUint8(24,action.button);v.setUint8(25,Number(action.down));}
+    const expectsAck=Boolean(action)||(seq&31)===1;
+    if(!transmit(packet,seq,expectsAck?acks:null))return false;
+    if(action)actionId++;
+    return true;
+  }
+  function releaseInput(){
+    if(negotiated)return snapshot(sentX,sentY,sentWheel,{button:255,down:false});
+    return frame(5);
   }
   function flush(){
     if(channel?.readyState!=='open')return;
     while(actions.length&&channel.bufferedAmount<2048){
-      const action=actions.shift();
-      if(!frame(4,action.x,action.y,action.button,action.down))return;
+      const action=actions[0];
+      const sent=negotiated?snapshot(action.x,action.y,action.wheel,action):frame(4,action.x,action.y,action.button,action.down);
+      if(!sent)return;
+      actions.shift();
+      if(negotiated)sentWheel=action.wheel;
       sentX=action.x;sentY=action.y;
     }
     if(actions.length||channel.bufferedAmount>512)return;
     const vx=Math.round(x),vy=Math.round(y),vw=Math.round(wheel);
+    if(negotiated){
+      if((sentX!==vx||sentY!==vy||sentWheel!==vw)&&snapshot(vx,vy,vw)){sentX=vx;sentY=vy;sentWheel=vw;}
+      return;
+    }
     if((sentX!==vx||sentY!==vy)&&frame(1,vx,vy)){sentX=vx;sentY=vy;}
     if(sentWheel!==vw&&frame(2,vw)){sentWheel=vw;}
   }
   function checkWindowsInput(){
     // The existing Windows host acknowledges movement sequence numbers 1, 33, 65, ...
     // Re-send already delivered coordinates, without adding movement or 31 dummy packets.
-    if(channel?.readyState!=='open'||channel.bufferedAmount>512||actions.length)return;
+    if(channel?.readyState!=='open'||channel.bufferedAmount>512||actions.length)return 0;
+    if(negotiated)return frame(6)?sequence:0;
     sequence+=((32-sequence%32)%32);
-    frame(1,sentX,sentY);
+    return frame(1,sentX,sentY)?sequence:0;
   }
   const gestures=new window.DiannowPadGestures({speed:()=>Number(el('speed').value),haptic:()=>{},emit:event=>{
     if(channel?.readyState!=='open')return;
@@ -55,7 +86,7 @@
     if(event.type==='wheel')wheel+=event.delta;
     if(event.type==='button'){
       if(actions.length>=64){reconnect(true);return;}
-      actions.push({x:Math.round(x),y:Math.round(y),button:event.button,down:event.down});
+      actions.push({x:Math.round(x),y:Math.round(y),wheel:Math.round(wheel),button:event.button,down:event.down});
     }
     flush();
   }});
@@ -75,15 +106,26 @@
   el('speed').onchange=()=>{try{localStorage.setItem('diannow.pad.speed',el('speed').value);}catch{}};
   function gather(pc,needsRelay){
     return new Promise(resolve=>{
-      let timer;const end=()=>{clearTimeout(timer);pc.removeEventListener('icecandidate',check);pc.removeEventListener('icegatheringstatechange',check);resolve();};
-      function check(){const sdp=pc.localDescription?.sdp||'',re=needsRelay?/^a=candidate:[^\r\n]+ typ relay\b/im:/^a=candidate:[^\r\n]+ typ (?:srflx|relay)\b/im;if(pc.iceGatheringState==='complete'||re.test(sdp))end();}
+      let timer,settle;
+      const end=()=>{clearTimeout(timer);clearTimeout(settle);pc.removeEventListener('icecandidate',check);pc.removeEventListener('icegatheringstatechange',check);resolve();};
+      function check(){
+        if(pc.iceGatheringState==='complete'){end();return;}
+        const sdp=pc.localDescription?.sdp||'';
+        if(!needsRelay){if(/^a=candidate:[^\r\n]+ typ (?:srflx|relay)\b/im.test(sdp))end();return;}
+        const routes=sdp.match(/^a=candidate:[^\r\n]+ typ relay\b/gim)||[];
+        if(routes.length>=2){end();return;}
+        if(routes.length&&!settle)settle=setTimeout(end,220);
+      }
       timer=setTimeout(end,needsRelay?2600:1250);pc.addEventListener('icecandidate',check);pc.addEventListener('icegatheringstatechange',check);check();
     });
   }
   function reconnect(immediate=false){
-    if(stopped)return;clearTimeout(retry);retry=setTimeout(()=>start(usedRelay),immediate?50:350);
+    if(stopped||navigator.onLine===false)return;
+    if(outageAt===null)outageAt=performance.now();
+    clearTimeout(retry);retry=setTimeout(()=>start(usedRelay),immediate?50:350);
   }
   async function start(needsRelay=false){
+    if(outageAt===null)outageAt=performance.now();
     const gen=++generation;cleanup();stopped=false;
     const current=()=>gen===generation&&!stopped;
     el('status').textContent='正在连接电脑…';
@@ -93,16 +135,42 @@
       if(!credential){el('status').textContent='等待此浏览器获得设备授权';return;}
       const relayServers=window.diannowWifi.padServers(credential);
       relayServers.catch(()=>{});
-      const servers=needsRelay?await relayServers:STUN;
+      let servers=STUN;
+      if(needsRelay)servers=await relayServers;
+      else{
+        const recent=await Promise.race([relayServers.catch(()=>null),new Promise(resolve=>setTimeout(()=>resolve(null),120))]);
+        if(recent?.length)servers=recent;
+      }
       if(!current())return;
       const pc=new RTCPeerConnection({iceServers:servers,bundlePolicy:'max-bundle'});peer=pc;
-      const ch=pc.createDataChannel('pad',{ordered:true});channel=ch;ch.binaryType='arraybuffer';ch.bufferedAmountLowThreshold=256;
+      let transportReadyAt=0;
+      pc.addEventListener('connectionstatechange',()=>{
+        if(pc.connectionState==='connected'&&!transportReadyAt)transportReadyAt=performance.now();
+      });
+      negotiated=!legacyOnly&&window.diannowWifi.padVersion(credential)===2;
+      let ch;
+      if(negotiated){
+        try{ch=pc.createDataChannel('pad',{negotiated:true,id:0,ordered:false});}
+        catch{legacyOnly=true;negotiated=false;}
+      }
+      if(!ch)ch=pc.createDataChannel('pad',{ordered:true});
+      channel=ch;ch.binaryType='arraybuffer';ch.bufferedAmountLowThreshold=256;
       ch.onbufferedamountlow=flush;
       ch.onmessage=e=>{if(!current()||!(e.data instanceof ArrayBuffer)||e.data.byteLength!==8)return;const v=new DataView(e.data),kind=v.getUint8(0),seq=v.getUint32(4),now=performance.now(),map=kind===33?pings:acks;
-        if(!map.has(seq))return;const delay=now-map.get(seq);map.delete(seq);lastReply=now;
+        if(!map.has(seq))return;const sent=map.get(seq),delay=now-sent;map.delete(seq);lastReply=now;
         if(kind===33)heart=delay;
-        else if(kind===32){applied=delay;lastApplied=now;el('status').textContent='已连接 · 单通道触控板';}
+        else if(kind===32){
+          applied=delay;lastApplied=now;
+          if(readyMs===null){readyMs=now-outageAt;outageAt=null;}
+          if(manualProbe&&(manualProbe.seq===seq||sent>=manualProbe.at)){clearTimeout(manualProbe.timer);manualProbe=null;}
+          if(!manualProbe)el('status').textContent='已连接 · 单通道触控板';
+        }
         else if(kind===34)el('status').textContent='电脑未接受本次操作';
+        if(negotiated&&readyMs!==null&&heart!==null&&applied!==null&&now-lastTiming>12000&&ch.bufferedAmount<512){
+          lastTiming=now;const packet=new ArrayBuffer(16),v=new DataView(packet);
+          v.setUint8(0,7);v.setUint32(4,Math.round(readyMs));v.setUint32(8,Math.round(heart*10));v.setUint32(12,Math.round(applied*10));
+          try{ch.send(packet);}catch{}
+        }
         render();};
       ch.onopen=async()=>{
         if(!current())return;clearTimeout(probe);opened=performance.now();el('status').textContent='正在等待电脑确认触控板操作';checkWindowsInput();frame(3);render();
@@ -120,19 +188,48 @@
         }
       };
       ch.onclose=()=>{if(current()&&peer===pc)reconnect(true);};
-      pc.oniceconnectionstatechange=()=>{if(current()&&peer===pc&&['failed','disconnected'].includes(pc.iceConnectionState))reconnect();};
+      pc.oniceconnectionstatechange=()=>{
+        if(!current()||peer!==pc)return;
+        clearTimeout(iceGrace);
+        if(pc.iceConnectionState==='failed'){reconnect(true);return;}
+        if(pc.iceConnectionState==='disconnected'){
+          const lost=performance.now();checkWindowsInput();
+          iceGrace=setTimeout(()=>{
+            if(current()&&pc.iceConnectionState==='disconnected'&&lastApplied<lost)reconnect(true);
+          },Math.max(650,Math.min(1900,2*(heart??350)+200)));
+        }
+      };
       await pc.setLocalDescription(await pc.createOffer());await gather(pc,needsRelay);if(!current())return;
       if(!/^a=candidate:/m.test(pc.localDescription.sdp)&&!needsRelay){return start(true);}
-      const desc=await window.diannowWifi.padAnswer(credential,{type:'offer',mode:'pad',sdp:pc.localDescription.sdp,preferences:{wifiRelay:needsRelay}});
+      const offer=pc.localDescription;
+      const offerHasRelay=/^a=candidate:[^\r\n]+ typ relay\b/im.test(offer.sdp);
+      const desc=await window.diannowWifi.padAnswer(credential,{type:'offer',mode:'pad',clientKind:window.diannowMode.clientKind,padProtocol:negotiated?2:1,sdp:offer.sdp,preferences:{wifiRelay:needsRelay||offerHasRelay}});
+      if(!current())return;
+      window.diannowWifi.padVersion(credential,desc.padProtocol||1);
+      if(negotiated&&desc.padProtocol!==2){legacyOnly=true;return start(needsRelay);}
       if(!current())return;await pc.setRemoteDescription(desc);if(!current()||ch.readyState==='open')return;
-      probe=setTimeout(()=>{if(current()&&!opened)start(!needsRelay);},needsRelay?8200:2800);
+      const fallback=()=>{
+        if(!current()||opened)return;
+        const remaining=transportReadyAt?transportReadyAt+7500-performance.now():0;
+        if(remaining>0){probe=setTimeout(fallback,remaining);return;}
+        start(true);
+      };
+      probe=setTimeout(fallback,needsRelay||offerHasRelay?8200:2800);
     }catch(error){if(current()){el('status').textContent=error.message||'正在重连';usedRelay=!needsRelay;reconnect();}}
   }
-  document.addEventListener('visibilitychange',()=>{if(document.hidden){gestures.cancel();frame(5);}else if(channel?.readyState==='open'){opened=performance.now();lastApplied=lastReply=0;el('status').textContent='正在等待电脑确认触控板操作';checkWindowsInput();frame(3);}else reconnect(true);});
-  window.addEventListener('online',()=>{if(channel?.readyState!=='open')reconnect(true);});
+  document.addEventListener('visibilitychange',()=>{if(document.hidden){gestures.cancel();actions.length=0;releaseInput();}else if(channel?.readyState==='open'){opened=performance.now();lastApplied=lastReply=0;el('status').textContent='正在等待电脑确认触控板操作';checkWindowsInput();frame(3);}else reconnect(true);});
+  window.addEventListener('online',()=>{if(channel?.readyState==='open')verifyCurrent();else reconnect(true);});
   window.addEventListener('pagehide',()=>{stopped=true;generation++;cleanup();});
   window.addEventListener('pageshow',e=>{if(e.persisted&&stopped)start(usedRelay);});
-  el('retry').onclick=()=>start(usedRelay);
+  function verifyCurrent(){
+    if(manualProbe)return;
+    const requested=performance.now(),seq=checkWindowsInput();
+    if(!seq){start(usedRelay);return;}
+    el('status').textContent='正在确认当前操作线路';
+    const delay=Math.min(3200,Math.max(450,2*Math.max(heart??200,applied??200)+250));
+    manualProbe={seq,at:requested,timer:setTimeout(()=>{if(outageAt===null)outageAt=requested;start(usedRelay);},delay)};
+  }
+  el('retry').onclick=verifyCurrent;
   el('desktop').onclick=()=>window.diannowMode.select('desktop');
   start(usedRelay);
 })();
