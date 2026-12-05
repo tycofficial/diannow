@@ -10,7 +10,7 @@
     channel.addEventListener('message', event => {
       let ack;
       try { ack = JSON.parse(event.data); } catch { return; }
-      if (ack.type !== 'inputAck' || !record.pending.has(ack.id)) return;
+      if (!['inputAck','appsReply'].includes(ack.type) || !record.pending.has(ack.id)) return;
       const sent = record.pending.get(ack.id);
       record.pending.delete(ack.id);
       if (ack.error) return;

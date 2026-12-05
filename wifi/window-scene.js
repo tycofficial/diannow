@@ -15,7 +15,8 @@
   paper.append(canvas,widgets);viewport.append(paper);main.append(viewport);
   const ctx=canvas.getContext('2d'),nodes=new Map(),buttons=new Map();
   const info=make('span','window-state');info.id='windowState';$('status').after(info);
-  let token='',selected=null,connection=null,size=null,serial=0,mutation=0,processing=Promise.resolve(),recovering=false;
+  let token='',selected=null,connection=null,renderChannel=null,size=null,serial=0,mutation=0,processing=Promise.resolve(),recovering=false,lastSceneAt=-Infinity;
+  window.diannowWindowAlive=(ch,age)=>ch===connection&&!!token&&performance.now()-lastSceneAt<age;
   let targetPoint=null,flashTimer=null,lastPointer=null;
   function remember(key){try{if(key)sessionStorage.setItem('diannow.selected-window',key);else sessionStorage.removeItem('diannow.selected-window');}catch{}}
   const editor=ui.modal('编辑文本'),field=make('textarea'),commit=make('button','window-return','提交到 Windows');
@@ -36,7 +37,7 @@
   async function act(data){
     const active=token;if(!active)return false;
     const now=performance.now();status('等待 Windows 回执');
-    try{await ui.request('winAct',{window:active,...data});if(token===active)status('Windows 已响应 · '+Math.round(performance.now()-now)+' ms');return token===active;}
+    try{await ui.request('winAct',{window:active,...data});if(token===active){lastSceneAt=performance.now();status('Windows 已响应 · '+Math.round(performance.now()-now)+' ms');}return token===active;}
     catch(e){if(token===active)status(e.message);return false;}
   }
   function place(key,model){
@@ -77,39 +78,46 @@
     return new Promise((resolve,reject)=>{const img=new Image();img.onload=()=>resolve(img);img.onerror=()=>reject(Error('图块读取失败'));img.src='data:image/webp;base64,'+data;});
   }
   async function apply(packet,ch){
-    if(packet.window!==token||ch!==connection||packet.seq<=serial)return;
+    if(packet.window!==token||(ch!==connection&&ch!==renderChannel)||packet.seq<=serial)return;
     if(packet.size){
       size=packet.size;canvas.width=size[0];canvas.height=size[1];fit();
     }
     for(const key of packet.remove||[]){buttons.get(key)?.remove();buttons.delete(key);nodes.delete(key);}
     for(const [key,node] of Object.entries(packet.nodes||{}))place(key,node);
     const pieces=await Promise.all((packet.tiles||[]).map(async ([x,y,w,h,data])=>[x,y,w,h,data.startsWith('#')?data:await tileImage(data)]));
-    if(packet.window!==token||ch!==connection)return;
+    if(packet.window!==token||(ch!==connection&&ch!==renderChannel))return;
     for(const [x,y,w,h,img] of pieces){
       if(typeof img==='string'){ctx.fillStyle=img;ctx.fillRect(x,y,w,h);}else ctx.drawImage(img,x,y,w,h);
     }
     serial=packet.seq;
-    if(ch.readyState==='open')ch.send(JSON.stringify({type:'winConsumed',window:token,seq:serial}));
+    if(connection?.readyState==='open')connection.send(JSON.stringify({type:'winConsumed',window:token,seq:serial}));
     if(!info.textContent||info.textContent==='正在读取窗口…')status(selected?.name||'应用窗口');
   }
   const watched=new WeakSet();
   function observe(ch){
     if(!ch||watched.has(ch))return;watched.add(ch);
+    ch.addEventListener('close',()=>{
+      if(ch===renderChannel&&token&&selected){token='';status('正在恢复窗口图块');}
+    },{once:true});
     ch.addEventListener('message',event=>{
       if(typeof event.data!=='string'||!event.data.includes('"windowDelta"'))return;
       let p;try{p=JSON.parse(event.data);}catch{return;}
-      if(p.type!=='windowDelta'||p.window!==token||ch!==connection)return;
+      if(p.type!=='windowDelta'||p.window!==token||(ch!==connection&&ch!==renderChannel))return;
+      lastSceneAt=performance.now();
       if(p.ended){selected=null;token='';remember(null);clear();status('窗口已关闭，点「应用窗口」可重新选择');return;}
       processing=processing.then(()=>apply(p,ch)).catch(()=>{if(p.window===token){token='';status('窗口内容已变化，正在重新同步');}});
     });
   }
   async function select(item){
     const id=++mutation,ch=window.diannowAppChannel?.();if(!ch){status('等待电脑连接');return;}
-    observe(ch);connection=ch;token='';selected=item;clear();mode(true);status('正在读取窗口…');
+    observe(ch);connection=ch;renderChannel=window.diannowRenderChannel?.();if(renderChannel)observe(renderChannel);
+    token='';selected=item;clear();mode(true);status('正在读取窗口…');
     try{
-      const reply=await ui.request('winSelect',{key:item.key});
+      const reply=await ui.request('winSelect',{key:item.key,renderProtocol:2});
       if(id!==mutation||ch!==connection)return;
-      token=reply.window;item.name=reply.name;remember(item.key);viewport.focus({preventScroll:true});
+      token=reply.window;lastSceneAt=performance.now();item.name=reply.name;remember(item.key);
+      if(ch.readyState==='open')ch.send(JSON.stringify({type:'winConsumed',window:token,seq:0}));
+      viewport.focus({preventScroll:true});
     }catch(e){if(id===mutation){selected=null;remember(null);status(e.message);}}
   }
   back.onclick=async()=>{

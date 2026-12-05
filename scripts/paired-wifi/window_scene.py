@@ -145,17 +145,17 @@ class WindowSession:
         import comtypes
         self.desktop=desktop;self.pool=concurrent.futures.ThreadPoolExecutor(max_workers=1,thread_name_prefix='WindowUI',initializer=comtypes.CoInitialize)
         self.source=None;self.active=False;self.channel=None;self.epoch=0;self.token='';self.seq=0;self.consumed=0
-        self.task=None;self.jobs=set();self.busy=False;self.disposed=False
+        self.task=None;self.jobs=set();self.busy=False;self.disposed=False;self.separate=False;self.render_target=None
 
     async def run(self,func,*args):
         return await asyncio.get_running_loop().run_in_executor(self.pool,func,*args)
 
     def send(self,value):
-        if not self.channel or self.channel.readyState!='open':return
-        self.channel.send(json.dumps(value,ensure_ascii=False,separators=(',',':')))
+        target=self.render_target or self.channel
+        if target and target.readyState=='open':target.send(json.dumps(value,ensure_ascii=False,separators=(',',':')))
 
     def detach(self):
-        self.epoch+=1;self.active=False;self.token=''
+        self.epoch+=1;self.active=False;self.token='';self.render_target=None
         if self.task:self.task.cancel();self.task=None
         source,self.source=self.source,None
         if source and not self.disposed:self.pool.submit(source.close)
@@ -167,8 +167,15 @@ class WindowSession:
 
     async def push(self,epoch):
         try:
+            if self.separate:
+                for _ in range(12):
+                    candidate=getattr(self.desktop,'window_render',None)
+                    if epoch!=self.epoch:return
+                    if candidate and candidate.readyState=='open':self.render_target=candidate;break
+                    await asyncio.sleep(.05)
+            target=self.render_target or self.channel
             while epoch==self.epoch and self.source and self.channel.readyState=='open':
-                if self.seq-self.consumed<2 and self.channel.bufferedAmount<4096:
+                if self.seq-self.consumed<2 and self.channel.bufferedAmount<4096 and target.bufferedAmount<8192:
                     diff=await self.run(self.source.changes)
                     if epoch!=self.epoch:return
                     if diff:
@@ -184,7 +191,9 @@ class WindowSession:
         if channel.label!='input' or self.disposed:return True
         if verb=='winConsumed':
             n=event.get('seq')
-            if channel is self.channel and event.get('window')==self.token and type(n) is int and self.consumed<n<=self.seq:self.consumed=n
+            if channel is self.channel and event.get('window')==self.token and type(n) is int:
+                if n==0 and self.source and not self.task:self.task=asyncio.create_task(self.push(self.epoch))
+                if self.consumed<n<=self.seq:self.consumed=n
             return True
         req=event.get('id')
         if not isinstance(req,str) or not 1<=len(req)<=64:return True
@@ -215,8 +224,9 @@ class WindowSession:
                     src,name=await self.run(select)
                     if epoch!=self.epoch:self.pool.submit(src.close);return
                     self.source=src;self.channel=channel;self.active=True;self.token=secrets.token_hex(8);self.seq=self.consumed=0
+                    self.separate=event.get('renderProtocol')==2
                     self.desktop.set_video_enabled(False);reply(window=self.token,name=name)
-                    self.task=asyncio.create_task(self.push(epoch))
+                    if not self.separate:self.task=asyncio.create_task(self.push(epoch))
                 finally:self.busy=False
             except ValueError as err:reply(error=str(err))
             except Exception:reply(error='Windows 无法完成窗口操作')

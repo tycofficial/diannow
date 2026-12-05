@@ -96,7 +96,10 @@
       const timer=setTimeout(()=>done(Error('电脑应答超时，请重试')),14000);
       function done(error,value){clearTimeout(timer);pending.delete(id);error?reject(error):resolve(value);}
       pending.set(id,{channel:ch,done});
-      try{ch.send(JSON.stringify({type,id,...data}));}catch{done(Error('电脑未连接'));}
+      try{
+        if(type==='winSelect'||type==='winAct')window.diannowInputHealth.track(ch,id);
+        ch.send(JSON.stringify({type,id,...data}));
+      }catch{done(Error('电脑未连接'));}
     });
   }
   const isPad=window.diannowMode.isPad,body=document.body;

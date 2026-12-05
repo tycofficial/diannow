@@ -639,6 +639,9 @@ class DesktopSession:
             if transceiver.kind=='video':transceiver.setCodecPreferences(video_codec_preferences())
         @pc.on('datachannel')
         def on_channel(channel):
+            if channel.label=='window-render':
+                self.window_render=channel
+                return
             loop=asyncio.get_running_loop()
             def input_result(identifier,error):
                 def reply():
