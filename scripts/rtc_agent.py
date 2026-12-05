@@ -676,12 +676,16 @@ class DesktopSession:
         return now-self.created_at>35
     def set_video_enabled(self,enabled):
         enabled=bool(enabled) and not getattr(getattr(self,'window_scene',None),'active',False)
+        track = getattr(self, 'track', None)
         if enabled!=getattr(self,'video_enabled',True):
             self.media_progress=None
             pipeline=getattr(getattr(self,'video_sender',None),'_encoded_pipeline',None)
-            if enabled and pipeline is not None:pipeline.invalidate()
+            # The foreground handshake enables a brand-new track for the first
+            # time. Only a track that already delivered raw frames can have
+            # an encoded picture from before the suspension.
+            if enabled and pipeline is not None and track is not None and track.sent:
+                pipeline.invalidate()
         self.video_enabled=enabled
-        track=getattr(self,'track',None)
         pc=getattr(self,'pc',None)
         owner = getattr(self, 'owner', None)
         if hasattr(owner, 'update_capture_demand'):

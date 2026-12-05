@@ -54,7 +54,7 @@
     form.append(title,label,hint,button);document.body.append(form);
     warmDecoderForFirstDesktop();
     for(const event of ['keydown','keyup'])form.addEventListener(event,e=>e.stopPropagation());
-    return new Promise(resolve=>{form.onsubmit=e=>{e.preventDefault();const answer=input.value;input.value='';form.remove();resolve(answer);};});
+    return new Promise(resolve=>{form.onsubmit=e=>{e.preventDefault();const answer=input.value;input.value='';form.remove();window.dispatchEvent(new Event('diannow-password-submit'));resolve(answer);};});
   }
   async function proofFor(password,challenge,req){
     if(challenge.rounds!==600000||bytes(challenge.salt).length!==24||bytes(challenge.nonce).length!==24)throw Error('电脑给出的验证参数无效');
@@ -95,9 +95,15 @@
     const ua=navigator.userAgent,kind=/iPad/.test(ua)||navigator.platform==='MacIntel'&&navigator.maxTouchPoints>1?'iPad':/iPhone/.test(ua)?'iPhone':/Android/.test(ua)?'Android':/Windows/.test(ua)?'Windows':/Mac/.test(ua)?'Mac':'其他浏览器';
     let pendingProof;
     for(;;){
-      const approval=await window.diannowWifi.requestBrowser(req,kind,pendingProof);
+      const attempt=pendingProof&&!window.diannowMode?.isPad&&typeof AbortController==='function'?new AbortController():null;
+      let approval,granted=false;
+      try{
+        approval=await window.diannowWifi.requestBrowser(req,kind,pendingProof,attempt?.signal);
+        if(approval.approved===true&&approval.device===device.handle){
+          await entry('access',device);granted=true;return device;
+        }
+      }finally{if(!granted)attempt?.abort();}
       pendingProof=undefined;
-      if(approval.approved===true&&approval.device===device.handle){await entry('access',device);return device;}
       if(approval.retryAfter){const s=document.getElementById('status');if(s)s.textContent='尝试次数较多，请稍候再输入密码';await new Promise(r=>setTimeout(r,Math.min(60,Math.max(1,approval.retryAfter))*1000));continue;}
       if(approval.challenge){
         const s=document.getElementById('status');if(s)s.textContent='请输入连接密码';

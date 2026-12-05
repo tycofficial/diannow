@@ -30,6 +30,7 @@ class Track:
     def __init__(self,fps):
         self.fps=fps
         self.streaming=False
+        self.sent=0
     def set_streaming(self,enabled):
         self.streaming=enabled
 
@@ -60,6 +61,8 @@ async def main():
     assert camera.starts==[60] and left.track.streaming and not right.track.streaming
     right.set_video_enabled(True);await settle()
     assert camera.starts==[60,120] and left.track.streaming and right.track.streaming
+    assert right.video_sender._encoded_pipeline.refreshes==0, 'The first enabled IDR is already fresh.'
+    left.track.sent=right.track.sent=1
     left.set_video_enabled(False)
     assert right.track.streaming and not left.track.streaming and camera.stops==0
     right.set_video_enabled(False)
@@ -90,7 +93,7 @@ async def main():
     camera.finish_stop.set();await settle()
     assert right.track.streaming and camera.starts[-1]==120 and camera.stops==2
     for _ in range(5):right.set_video_enabled(True)
-    assert right.video_sender._encoded_pipeline.refreshes==2
+    assert right.video_sender._encoded_pipeline.refreshes==1
     # Display switch owns stop/start while the topology is changing.
     agent.display_changing=True;agent.update_capture_demand()
     assert not right.track.streaming and agent.capture_job is None

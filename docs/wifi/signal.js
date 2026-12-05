@@ -115,6 +115,7 @@
     }
     if(active)active.close();
     const id='dn-ipad-'+hex(random(16));
+    const dialStarted=performance.now();
     const socket=new WebSocket(wsUrl(id));
     const pending=new Map();
     let resolveOpen,rejectOpen,registered=false,heartbeat;
@@ -139,7 +140,7 @@
       try { m=JSON.parse(event.data); } catch { return; }
       if(m.type==='EXPIRE'||m.type==='LEAVE'){const req=pending.get(m.payload?.connectionId);if(req&&req.host===m.src)req.reject(Error('线路未注册'));return;}
       if(m.type==='OPEN'){
-        registered=true;clearTimeout(timeout);resolveOpen();
+        registered=true;state.registrationMs=performance.now()-dialStarted;clearTimeout(timeout);resolveOpen();
         heartbeat=setInterval(()=>{if(socket.readyState===WebSocket.OPEN)socket.send('{"type":"HEARTBEAT"}')},5000);
         return;
       }
@@ -175,7 +176,7 @@
     socket.onclose=settleClose;
     return state;
   }
-  async function exchange(state,offer,expect='answer',destination,timeoutMs) {
+  async function exchange(state,offer,expect='answer',destination,timeoutMs,onSent) {
     const sender=state.secret;
     await state.ready;const k=await state.keyset;
     if(state.closed)throw Error('配对信令已断开，请重新连接');
@@ -198,7 +199,7 @@
       return;
     }
     return new Promise((resolve,reject)=>{
-      const checks=[];
+      const checks=[],sentAt=performance.now();
       let receiver,registeredInbox=false;
       const finish=(fn,value)=>{
         clearTimeout(timer);for(const check of checks)clearTimeout(check);
@@ -206,14 +207,26 @@
         if(expect==='answer'&&fn===reject)state.routeExpiry=0;fn(value);
       };
       const timer=setTimeout(()=>finish(reject,Error('电脑未应答，请检查电脑端和网络连接')),timeoutMs??(expect==='runtime'?3500:24000));
-      state.pending.set(id,{host:destination||k.host,identity:k.host,expect,resolve:v=>finish(resolve,v),reject:e=>finish(reject,e)});
+      state.pending.set(id,{host:destination||k.host,identity:k.host,expect,resolve:v=>{
+        if(['runtime','access','ice-config'].includes(expect)){
+          const elapsed=performance.now()-sentAt;
+          state.setupRtt=Math.max(state.setupRtt||0,elapsed);
+        }
+        finish(resolve,v);
+      },reject:e=>finish(reject,e)});
       try{
         state.socket.send(frame);
+        onSent?.();
         if(canCopy){
           const ask=(viaInbox=false)=>{
             if(state.pending.has(id))exchange(state,{type:'answer-copy',original:id,fingerprint,viaInbox},'answer-copy',destination).catch(()=>{});
           };
-          for(const ms of [1000,2600,4900,6800,8200])checks.push(setTimeout(()=>ask(registeredInbox&&ms!==4900),ms));
+          // Keep the existing request budget. On long round trips, ask for the
+          // authenticated progress / copy early enough to precede a direct inbox.
+          const directInbox=inbox&&!offer.separateControl&&!/\btyp relay\b/.test(offer.sdp);
+          const rttBudget=directInbox?1.35*(state.setupRtt||0):0;
+          const copyAt=Math.max(250,Math.min(1000,2400-rttBudget));
+          for(const ms of [copyAt,2600,4900,6800,8200])checks.push(setTimeout(()=>ask(registeredInbox&&ms!==4900),ms));
           const openInbox=()=>{
             const entry=state.pending.get(id);
             if(receiver||state.closed||!entry||performance.now()-(entry.preparingAt??-Infinity)<2500)return;
@@ -230,7 +243,11 @@
             };
           };
           if(inbox){
-            const first=offer.separateControl||/\btyp relay\b/.test(offer.sdp)?3900:2400;
+            // Give the original authenticated copy probe one measured round trip.
+            // A slow socket registration can overlap this wait only on direct offers.
+            const direct=state.setupRtt>0&&state.registrationMs>0?
+              Math.min(2400,Math.max(1400,2400-state.registrationMs/2,copyAt+rttBudget)):2400;
+            const first=directInbox?direct:3900;
             for(const ms of [first,5600,7350])checks.push(setTimeout(openInbox,ms));
           }
         }
@@ -314,13 +331,16 @@
       if(padConfig?.secret===secret)padConfig=null;
       if(active?.secret===secret){const old=active;active=null;clearTimeout(old.idleTimer);old.close();}
     },
-    async requestBrowser(request,device,proof){
+    async requestBrowser(request,device,proof,signal){
       const state=open(request);
+      let onSent=signal?()=>{window.diannowRecovery?.afterProof?.(signal);}:null;
       try{
         let reply;
         if(proof&&request.accessTarget){
           const address=request.accessTarget;
-          const submit=()=>exchange(state,{type:'request-access',device,proof},'access',address,5000);
+          const submit=()=>exchange(state,{type:'request-access',device,proof},'access',address,5000,()=>{
+            const sent=onSent;onSent=null;try{sent?.();}catch{}
+          });
           const check=async()=>{
             const value=await exchange(state,{type:'request-access',device},'access',address,3500);
             // If the first proof already ran, its grant, rate limit or new nonce
@@ -342,7 +362,7 @@
         }
         return reply.value;
       }
-      finally{idleClose(state);}
+      finally{onSent=null;idleClose(state);}
     },
     async padServers(secret){
       if(padConfig?.secret===secret&&padConfig.until>Date.now())return padConfig.latest||padConfig.promise;
@@ -371,7 +391,7 @@
       return entry.config||entry.ready;
     },
     async api(path,options,secret){
-      if(path==='/api/version')return response({build:44});
+      if(path==='/api/version')return response({build:45});
       if(!secret)return response({},401);
       if(path==='/api/ice'&&window.diannowRoute.directOnly){
         const state=open(secret);

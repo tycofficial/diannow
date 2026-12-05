@@ -14,7 +14,7 @@ async function scenario({answer=0,ice=0,dtls=0,strict=false,relay=false,gather=0
    window:{addEventListener(){},desktopBoot:{stage:(s,detail)=>{if(s==='connection-error'&&detail?.includes('defined'))throw Error(detail);trace.push([s,now]);}},diannowRoute:{directOnly:strict,stun:[{urls:'stun:test'}]},diannowMode:{clientKind:'iPad'},
     diannowWifi:{waitForRelay:async()=>true,resetTransport:()=>trace.push(['socket-reset',now])}},document:{hidden:false,getElementById:()=>({})},navigator:{onLine:true},
    overlay:{},statusEl:{},MediaStream:class{},video:{},desktopAudio:{},VIEWER_BUILD:40,RTCPeerConnection:class{},
-   connecting:false,intentional:false,connected:false,outageAt:null,pc:null,connectionGeneration:0,attemptedMedia:retry,pairingKey:{},
+   connecting:false,intentional:false,connected:false,outageAt:null,frameTimingStart:0,firstFrameMs:null,pc:null,connectionGeneration:0,attemptedMedia:retry,pairingKey:{},
    fullGatherNext:relay,relayNext:false,relayAvailable:!strict,iceServers:[],audioEnabled:false,qualitySelect:{value:'1080'},fpsSelect:{value:'60'},viewerId:'test',desiredDisplay:'original',
    autoRetry:0,recoveryTimer:0,connectionDeadline:0,answerRecoveryTimer:0,bindChannel:noop,usedRelayRecently:()=>false,transportLost:()=>false,
    observeVideoFrames:noop,initialFrameRate:noop,loadIce:async()=>{trace.push(['ice-config',peers+1]);return true;},checkInput:noop,send:noop,applyVideoVisibility:noop,tryDesktopRecovery:noop,
@@ -117,3 +117,20 @@ assert.equal(failed.retries,1);
 assert(failed.waitMs>relayLoss.waitMs&&failed.waitMs>brokenIce.waitMs);
 assert.deepEqual(await silentRoute({direct:true,foreground:false}),{waitMs:null,warm:0,retries:0});
 console.log('A viable direct peer can recover during signaling warmup. A failed path retries, and a hidden page stays idle.');
+
+function verifyFirstPresentation(){
+ let callback,now=2800;
+ const env={frameObserverId:null,frameObserverGeneration:0,frameObserverActive:false,compositorFrames:0,
+  videoWatchStarted:0,lastFrame:0,lastPresentedFrame:0,decoderRecoveryAttempts:0,firstFrameMs:null,frameTimingStart:1000,
+  performance:{now:()=>now},window:{diannowRecovery:{clearStill(){}}},document:{hidden:false},
+  video:{requestVideoFrameCallback(fn){callback=fn;return 1;}},overlay:{textContent:''}};
+ vm.runInNewContext(section('function recordFirstDesktopFrame(', 'function presentationMetrics('),env);
+ env.observeVideoFrames();
+ callback(now,{width:0,height:0});assert.equal(env.firstFrameMs,null);
+ env.document.hidden=true;callback(now,{width:1920,height:1080});assert.equal(env.firstFrameMs,null);
+ env.document.hidden=false;env.frameObserverGeneration++;callback(now,{width:1920,height:1080});assert.equal(env.firstFrameMs,null);
+ env.frameObserverId=null;env.observeVideoFrames();callback(now,{width:1920,height:1080});assert.equal(env.firstFrameMs,1800);
+ now+=700;callback(now,{width:1920,height:1080});assert.equal(env.firstFrameMs,1800);
+}
+verifyFirstPresentation();
+console.log('Only the first visible compositor callback on the current connection records presentation time.');

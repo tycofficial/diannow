@@ -202,7 +202,7 @@ class Service:
         self.apps = DesktopApps()
         self.pad_prep_job = None
         self.last_used = time.monotonic()
-        self.stats = {'registered': False, 'offers': 0, 'answers': 0, 'nativeErrors': 0, 'pid': os.getpid(), 'passwordLogin':bool(self.browsers.password.config), 'mediaBuild':44,'sharedMicrophone':1}
+        self.stats = {'registered': False, 'offers': 0, 'answers': 0, 'nativeErrors': 0, 'pid': os.getpid(), 'passwordLogin':bool(self.browsers.password.config), 'mediaBuild':45,'sharedMicrophone':1}
 
     def status(self, **values):
         self.stats.update(values)
@@ -219,7 +219,7 @@ class Service:
         from shared_microphone import primary_process_alive
         try:
             primary=json.loads((self.state/'status.json').read_text(encoding='utf8'))
-            return (primary.get('registered') is True and primary.get('mediaBuild',0)>=44
+            return (primary.get('registered') is True and primary.get('mediaBuild',0)>=45
                     and 0<=time.time()-primary.get('updated',0)<25
                     and primary_process_alive(self.state,primary.get('pid')))
         except (ValueError,OSError,TypeError,AttributeError):
@@ -236,7 +236,7 @@ class Service:
         item={'at':now,'connectMs':round(connect_ms),'heartbeatMs':round(heartbeat_ms,1),'windowsAckMs':round(applied_ms,1)}
         if type(rendered) in (int,float) and 0<=rendered<=240:item['displayFps']=round(rendered,1)
         if isinstance(action,dict):
-            for name in ('actionPeakMs','actionLocalQueueMs','actionHostApplyMs','actionHostReplyMs','actionSamples'):
+            for name in ('firstFrameMs','actionPeakMs','actionLocalQueueMs','actionHostApplyMs','actionHostReplyMs','actionSamples'):
                 value=action.get(name)
                 if type(value) in (int,float) and 0<=value<=180000:item[name]=round(value,1)
         timings[key]=item
@@ -509,7 +509,7 @@ class Service:
             elif desc['type']=='runtime-query':
                 self.last_used=time.monotonic()
                 if not enrollment_only:self.prime_direct_soon()
-                outcome['value']={'type':'runtime','build':44,'answerCopy':1,'answerInbox':1}
+                outcome['value']={'type':'runtime','build':45,'answerCopy':1,'answerInbox':1}
             elif desc['type']=='enroll':
                 outcome['value']=self.grants.enroll(handle,desc.get('device'))
             elif desc['type'] in ('ice-config','pad-config'):
