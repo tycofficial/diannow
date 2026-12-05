@@ -33,6 +33,24 @@ for(const reason of ['denied','offline','pagehide','hidden','timeout','network']
  assert(x.peers[0].closed,reason);
  x.api.take(stun);assert.equal(x.peers.length,2);
 }
+{
+ const x=setup(),old={},other={};
+ x.api.prepareReconnect(old);x.paint();x.api.prepareReconnect(old);x.paint();
+ assert.equal(x.peers.length,1);assert.equal(x.api.preparedFor(old),true);
+ x.api.cancelReconnect(other);assert(!x.peers[0].closed);
+ const slot=x.api.take(stun,true,false,old);assert.equal(slot.peer,x.peers[0]);
+ x.api.cancelReconnect(old);x.run(6500);assert(!slot.peer.closed);
+}
+for(const reason of ['recovered','switched','expired','other-peer','relay-config','separate','fresh-login']){
+ const x=setup(),old={};x.api.prepareReconnect(old);x.paint();const local=x.peers[0];
+ if(reason==='recovered')x.api.cancelReconnect(old);
+ if(reason==='switched')x.api.discard();
+ if(reason==='expired')x.run(6500);
+ const servers=reason==='relay-config'?[{urls:'turn:local.invalid'}]:stun;
+ const previous=reason==='other-peer'?{}:reason==='fresh-login'?null:old;
+ const slot=x.api.take(servers,true,reason==='separate',previous);
+ assert.notEqual(slot.peer,local,reason);assert(local.closed,reason);
+}
 for(const opts of [{pad:true},{hidden:true}]){
  const x=setup(opts);x.api.afterProof(x.life.signal);x.paint();assert.equal(x.peers.length,0);
 }

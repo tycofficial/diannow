@@ -41,7 +41,7 @@ once('  const offer=active.localDescription;', '''  const offer=active.localDesc
 once("let reply;\n try{reply=await api('/api/ice',{cache:'no-store'})}catch{return}","const reply=await api('/api/ice',{cache:'no-store'});")
 once("viewerRelayTransport:tcpFallback?'tcp':undefined", 'wifiRelay:fullGather')
 once('12.02 · 23</small>','v45 · 远程桌面</small>')
-once('const VIEWER_BUILD=24;','const VIEWER_BUILD=45;')
+once('const VIEWER_BUILD=24;','const VIEWER_BUILD=46;')
 once("const mode=document.getElementById('deviceMode').value;pad.hidden=mode!=='trackpad';",
      """const mode=document.getElementById('deviceMode').value;
  if(mode==='trackpad'){window.diannowRecovery.discard();window.diannowMode.select('pad');return;}
@@ -83,7 +83,7 @@ once('else if(pairCount>1)pair=null;let playbackQuality=null;', 'else if(pairCou
 once('autoRetry=setTimeout(connect,1000)}},12000);','autoRetry=setTimeout(connect,1000)}},fullGather?12000:5500);')
 begin=page.index('pc=new RTCPeerConnection({iceServers:attemptServers')
 end=page.index('active=pc;connectionDeadline',begin)
-page=page[:begin]+"const slot=window.diannowRecovery.take(attemptServers,routeLost,fullGather);pc=slot.peer;"+page[end:]
+page=page[:begin]+"const slot=window.diannowRecovery.take(attemptServers,routeLost,fullGather,retryDirect?previousPeer:null);pc=slot.peer;"+page[end:]
 begin=page.index("  control=pc.createDataChannel('input'")
 end=page.index('remoteStream=new MediaStream();',begin)
 page=page[:begin]+"""  control=slot.input;motion=slot.pointer;stateChannel=slot.state;
@@ -125,7 +125,9 @@ function restartPending(resetSignal=true){
 }
 function waitForLink(peer){
  clearTimeout(recoveryTimer);
- if(document.hidden||navigator.onLine===false)return;
+ if(intentional||document.hidden||navigator.onLine===false)return;
+ window.diannowWifi.warmForReconnect?.(pairingKey);
+ if(observedRoute===false)window.diannowRecovery.prepareReconnect?.(peer);
  recoveryTimer=setTimeout(()=>{
   if(pc!==peer||peer.connectionState!=='disconnected'||intentional||document.hidden||navigator.onLine===false)return;
   relayNext=false;fullGatherNext=observedRoute!==false;connecting=false;connect();
@@ -168,6 +170,11 @@ let outageAt=0,sessionConnectMs=null,frameTimingStart=0,firstFrameMs=null;
 window.addEventListener('diannow-password-submit',()=>{
  if(connecting&&!pairingKey){outageAt=performance.now();frameTimingStart=outageAt;}
 });
+function resetRecoveryInterval(){
+ window.diannowInputHealth.recovery.reset();document.getElementById('lastRecoveryInterval')?.remove();
+}
+document.addEventListener('visibilitychange',resetRecoveryInterval);
+window.addEventListener('pagehide',resetRecoveryInterval);
 function resetInputRepair(){repairStarted=0;repairChannel=null;inputConnectedAt=inputOpenedAt=0;primed=false;}
 let checkingInputPath=null;
 function checkReliablePath(peer,channel,wait){
@@ -201,9 +208,9 @@ function checkInput(){
  const wait=Math.min(2200,Math.max(650,(inputHealth.rtt(control)||pingRtt||360)*1.8+200));
  if(fenced&&primed&&!repairStarted&&inputHealth.missedProbe(control,motion,wait))checkReliablePath(pc,control,wait);
  let confirmed=fenced&&repairStarted?inputHealth.confirmedSince(control,repairStarted):inputHealth.ready(control);
- if(!confirmed&&!repairStarted&&primed&&window.diannowWindowActive&&control?.readyState==='open'){
-  // A static app intentionally has zero video frames. Its authenticated UI
-  // stream and matching action receipts remain live independently of video.
+ if(!fenced&&!confirmed&&!repairStarted&&primed&&window.diannowWindowActive&&control?.readyState==='open'){
+  // Older hosts cannot retire one reliable stream. With supported hosts a
+  // scene update cannot postpone probing the replacement Windows input path.
   const budget=Math.min(14000,Math.max(7800,(pingRtt||0)*3+2000));
   if(inputHealth.recent(control,budget)||window.diannowWindowAlive?.(control,budget)){
    statusEl.textContent='窗口已连 · 等待操作确认';return;
@@ -228,7 +235,7 @@ function checkInput(){
   }
   repairStarted=0;
   if(statusEl.textContent!=='已连接 · 操作可用')statusEl.textContent='已连接 · 操作可用';
-  if(!primed){primed=true;sessionConnectMs=now-(outageAt??now);outageAt=null;syncVideoState(true);}
+  if(!primed){primed=true;sessionConnectMs=now-(outageAt??now);outageAt=null;inputHealth.recovery?.ready();syncVideoState(true);}
   return;
  }
  statusEl.textContent=video.videoWidth?'画面已连 · 等待电脑确认操作':'已连接电脑 · 正在确认操作';
@@ -255,6 +262,7 @@ once("if(connected&&control?.readyState==='open')return true;notice('操作通�
 once("const channel=fast&&motion?.readyState==='open'?motion:control;",
      "const channel=fast&&inputHealth.ready(motion)?motion:control;")
 once("function bindChannel(channel){const peer=pc;", """function bindChannel(channel){const peer=pc;
+ if(channel===control)inputHealth.recovery?.bind(channel);
  channel.addEventListener('diannowinputready',()=>{if(pc===peer&&channel===control)checkInput();});
  channel.addEventListener('diannowinputconfirmed',()=>{if(pc===peer&&channel===control&&repairStarted)checkInput();});
  channel.addEventListener('close',()=>setTimeout(()=>{
@@ -344,13 +352,16 @@ once("if(event.type==='move'||event.type==='button'&&event.x!==undefined){cursor
 once("function observeVideoFrames(){", '''function recordFirstDesktopFrame(metadata){
  if(firstFrameMs!==null||frameTimingStart===null||document.hidden||window.diannowWindowActive)return;
  const width=metadata?.width??video.videoWidth,height=metadata?.height??video.videoHeight;
- if(width>0&&height>0)firstFrameMs=Math.max(0,Math.round(performance.now()-frameTimingStart));
+ if(width>0&&height>0){
+  firstFrameMs=Math.max(0,Math.round(performance.now()-frameTimingStart));
+  window.diannowInputHealth?.recovery?.presented();
+ }
 }
 function observeVideoFrames(){''')
 once("const frame=(now,metadata)=>{if(generation!==frameObserverGeneration)return;frameObserverId=null;",
      "const frame=(now,metadata)=>{if(generation!==frameObserverGeneration)return;recordFirstDesktopFrame(metadata);window.diannowRecovery.clearStill();frameObserverId=null;")
 once('async function closeConnection(){resetInputRepair();','async function closeConnection(){if(!intentional)window.diannowRecovery.holdStill(video);else window.diannowRecovery.clearStill();resetInputRepair();')
-once("document.getElementById('stop').onclick=async()=>{intentional=true;","document.getElementById('stop').onclick=async()=>{intentional=true;window.diannowRecovery.discard();")
+once("document.getElementById('stop').onclick=async()=>{intentional=true;","document.getElementById('stop').onclick=async()=>{intentional=true;resetRecoveryInterval();window.diannowRecovery.discard();")
 once('function writeInput(channel,event){', "window.diannowAppChannel=()=>control?.readyState==='open'?control:null;\nwindow.diannowDistantRoute=()=>observedRoute||(inputHealth.rtt(control)||0)>120||(pingRtt||0)>150;\nfunction writeInput(channel,event){")
 once("window.diannowAppChannel=()=>control?.readyState==='open'?control:null;", """window.diannowAppChannel=()=>control?.readyState==='open'?control:null;
 let windowRenderPeer=null,windowRenderChannel=null;
@@ -503,13 +514,13 @@ once("if(usedRelayRecently())fullGatherNext=true;observedRoute=null;", """if(!pa
   }
   armDeadline(budget);
   if(!retryDirect&&usedRelayRecently())fullGatherNext=true;observedRoute=null;routeDescription='线路测量中';
-  if(retryDirect){window.diannowRecovery.discard();iceServers=window.diannowRoute.stun;}""")
+  if(retryDirect)iceServers=window.diannowRoute.stun;""")
 once("const iceReady=window.diannowRecovery.canTake(routeLost)||await loadIce();",
      "const iceReady=retryDirect||window.diannowRecovery.canTake(routeLost)||await loadIce();")
 once("connecting=true;intentional=false;clearTimeout(autoRetry);\n const generation=",
-     "const retryDirect=!!pc&&routeLost&&observedRoute===false&&!fullGatherNext;connecting=true;intentional=false;clearTimeout(autoRetry);\n const generation=")
+     "const previousPeer=pc;const retryDirect=!!pc&&observedRoute===false&&!fullGatherNext&&(routeLost||window.diannowRecovery.preparedFor?.(pc));connecting=true;intentional=false;clearTimeout(autoRetry);\n const generation=")
 once("relayNext=relayAvailable&&!tcpFallback;fullGatherNext=true;clearTimeout(autoRetry);autoRetry=setTimeout(connect,1000)",
-     "fullGatherNext=!(attemptConnected&&observedRoute===false);relayNext=fullGatherNext&&relayAvailable&&!tcpFallback;clearTimeout(autoRetry);autoRetry=setTimeout(connect,fullGatherNext?1000:100)")
+     "if(attemptConnected)window.diannowWifi.warmForReconnect?.(pairingKey);fullGatherNext=!(attemptConnected&&observedRoute===false);relayNext=fullGatherNext&&relayAvailable&&!tcpFallback;clearTimeout(autoRetry);autoRetry=setTimeout(connect,fullGatherNext?1000:100)")
 once("}catch(error){if(!current())return;window.desktopBoot.stage('connection-error',error.message);",
      "}catch(error){if(!current())return;if(retryDirect&&!window.diannowRoute.directOnly){fullGatherNext=true;relayNext=true;}window.desktopBoot.stage('connection-error',error.message);")
 once("  const response=await api('/api/offer'", "  armDeadline(budget);\n  const response=await api('/api/offer'")
@@ -519,8 +530,8 @@ once("if(active.connectionState==='connected'){active.onconnectionstatechange();
 begin=page.index('  answerRecoveryTimer=setTimeout(()=>{if(current()&&!attemptConnected)')
 end=page.index('\n',begin)
 page=page[:begin]+page[end:]
-once("attemptConnected=true;relayNext=false;", "attemptConnected=true;attemptUntil=0;relayNext=false;")
-once("if(connecting)return;if(outageAt===null)", "if(connecting||document.hidden||navigator.onLine===false)return;if(outageAt===null)")
+once("attemptConnected=true;relayNext=false;", "attemptConnected=true;attemptUntil=0;window.diannowRecovery.cancelReconnect?.(active);relayNext=false;")
+once("if(connecting)return;if(outageAt===null)", "if(connecting||document.hidden||navigator.onLine===false)return;window.diannowInputHealth?.recovery?.begin(control,!!pc&&primed&&!intentional);if(outageAt===null)")
 once("const routeLost=transportLost()", "attemptUntil=0;const routeLost=transportLost()")
 once("Number.isInteger(info.build)&&info.build>VIEWER_BUILD", "Number.isSafeInteger(Number(info.build))&&Number(info.build)>VIEWER_BUILD")
 once("if(!fullGather&&!/^a=candidate:/m.test(offer.sdp)){", "if(!fullGather&&!/^a=candidate:/m.test(offer.sdp)){\n   if(window.diannowRoute.directOnly)throw Error('当前网络尚未找到直连路径');")
@@ -545,7 +556,7 @@ once("else if(value.type==='inputAck'){", """else if(value.type==='inputSupersed
   touchTiming.ack(value);actionFeedback.ack(channel,value);pendingInputTimes.delete(value.id);
  }else if(value.type==='inputAck'){""")
 once('pendingInputTimes.clear();inputAckMs=null;', 'pendingInputTimes.clear();touchTiming.reset();inputAckMs=null;')
-once('receiverReport={connectMs:sessionConnectMs','receiverReport={...touchTiming.report(),firstFrameMs,connectMs:sessionConnectMs')
+once('receiverReport={connectMs:sessionConnectMs','receiverReport={...touchTiming.report(),firstFrameMs,recoveryGapMs:document.hidden?null:inputHealth.recovery.duration,connectMs:sessionConnectMs')
 once("document.getElementById('diagnostics').textContent=statsEl.textContent+", "document.getElementById('diagnostics').textContent=statsEl.textContent+(Number.isFinite(receiverReport.actionPeakMs)?' · 最近 15 秒操作峰值 '+formatMs(receiverReport.actionPeakMs)+' ms（'+receiverReport.actionSamples+' 次采样），其中本地排队 '+formatMs(receiverReport.actionLocalQueueMs)+' ms、主机执行 '+formatMs(receiverReport.actionHostApplyMs)+' ms':'')+")
 once("rememberRoute(pair,report);let playbackQuality=", "rememberRoute(pair,report);const inputAudioRoutes=window.diannowRoute.channelRoutes(statsPeer,report,pair,Boolean(micCapture));let playbackQuality=")
 once("document.getElementById('diagnostics').textContent=statsEl.textContent+", "document.getElementById('diagnostics').textContent=statsEl.textContent+' · '+inputAudioRoutes+")
@@ -565,16 +576,23 @@ once(" const stale=Date.now()-Math.max(lastPong||0,lastPresentedFrame||0)>5500;\
  silenceProbe=peer;
  window.diannowWifi.warmForReconnect?.(pairingKey);
  const direct=observedRoute===false&&ch?.readyState==='open'&&['connected','completed'].includes(peer.iceConnectionState);
+ if(direct)window.diannowRecovery.prepareReconnect?.(peer);
  // A brief Wi-Fi interruption can stop media and input together while ICE is
  // viable. A Windows receipt can end this wait as soon as the path returns.
  const wait=direct?2300:Math.min(1300,Math.max(500,(pingRtt||120)*2+260));
  inputHealth.confirm(ch,wait).then(ok=>{
   if(silenceProbe===peer)silenceProbe=null;
+  if(pc===peer&&!connecting&&(ok||!silent()))window.diannowRecovery.cancelReconnect?.(peer);
   if(!ok&&pc===peer&&control===ch&&connected&&!connecting&&!document.hidden&&silent())queueReconnect();
  });''')
 once("}previousStats=inbound;", """if(!document.hidden&&Number.isFinite(firstFrameMs)&&Number.isFinite(sessionConnectMs)){
     const seconds=ms=>(ms/1000).toFixed(2)+' 秒';
     statsEl.textContent+=' · 本次连接：首帧 '+seconds(firstFrameMs)+'，操作就绪 '+seconds(sessionConnectMs);
+    const gap=inputHealth.recovery.duration;
+    if(Number.isFinite(gap)){
+     const span=document.createElement('span');span.id='lastRecoveryInterval';
+     span.textContent=' · 上次操作回执至恢复 '+seconds(gap);statsEl.append(span);
+    }
    }
   }previousStats=inbound;""")
 if 'chatgpt.site' in page:
@@ -616,12 +634,12 @@ for name in ('event','e'):
     once(f"pendingWheel={{...{name},delta:Math.max(-1200,Math.min(1200,(pendingWheel?.delta||0)+{name}.delta))}}",f"queueWheel({name})")
 gesture_source=gestures[gestures.index('export class TrackpadGestures '):].replace('export class TrackpadGestures','window.DiannowPadGestures=class TrackpadGestures',1)
 (root/'wifi'/'pad-gestures.js').write_text(gesture_source,encoding='utf8',newline='\n')
-once('</head>','<meta name="apple-mobile-web-app-capable" content="yes"><meta name="mobile-web-app-capable" content="yes"><link rel="stylesheet" href="./glass.css?v=45"><script defer src="./glass.js?v=45"></script><script defer src="./window-scene.js?v=45"></script></head>')
-page=re.sub(r'(<script src="\./[a-z-]+\.js)"',r'\1?v=45"',page)
+once('</head>','<meta name="apple-mobile-web-app-capable" content="yes"><meta name="mobile-web-app-capable" content="yes"><link rel="stylesheet" href="./glass.css?v=46"><script defer src="./glass.js?v=46"></script><script defer src="./window-scene.js?v=46"></script></head>')
+page=re.sub(r'(<script src="\./[a-z-]+\.js)"',r'\1?v=46"',page)
 for folder in (root/'wifi',root/'docs'/'wifi'):
     folder.mkdir(parents=True,exist_ok=True)
     (folder/'index.html').write_text(page,encoding='utf8',newline='\n')
-    (folder/'version.json').write_text('{"build":45}\n',encoding='utf8',newline='\n')
+    (folder/'version.json').write_text('{"build":46}\n',encoding='utf8',newline='\n')
     if folder != root/'wifi':
         for asset in ('signal.js','access.js','input-health.js','recovery.js','mode.js','pad.js','pad-gestures.js','host-directory.json','glass.js','glass.css','window-scene.js'):
             (folder/asset).write_bytes((root/'wifi'/asset).read_bytes())

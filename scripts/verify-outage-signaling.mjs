@@ -1,0 +1,142 @@
+import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
+import vm from 'node:vm';
+import {webcrypto} from 'node:crypto';
+import {resolve} from 'node:path';
+
+const root=resolve(process.argv[2]||'.'),baseline=process.argv.includes('--baseline');
+const read=name=>readFileSync(resolve(root,name),'utf8');
+const html=read('wifi/index.html'),pad=read('wifi/pad.js'),rtt=240;
+const pause=ms=>new Promise(done=>setTimeout(done,ms));
+const enc=new TextEncoder(),dec=new TextDecoder();
+const b64=b=>Buffer.from(b).toString('base64url');
+const from=s=>Buffer.from(s,'base64url');
+const aad=(direction,from,to,id)=>enc.encode(['DIANNOW/1',direction,from,to,id].join('|'));
+function deferred(){
+  let resolve;
+  const promise=new Promise(done=>{resolve=done;});
+  return {promise,resolve};
+}
+function holdDiscovery(f){
+  const gate={entered:deferred(),release:deferred(),answered:deferred()};
+  f.route.gate=gate;
+  return gate;
+}
+async function fixture(){
+  const host='test-host',rolling=host+'-media41',secret={host,handle:'d-fixture',
+    key:await webcrypto.subtle.generateKey({name:'HMAC',hash:'SHA-256'},false,['sign'])};
+  const derive=async(name,usage)=>webcrypto.subtle.importKey('raw',
+    await webcrypto.subtle.sign('HMAC',secret.key,enc.encode('DIANNOW/1/'+name)),'AES-GCM',false,[usage]);
+  const offerKey=await derive('offer','decrypt'),answerKey=await derive('answer','encrypt');
+  const events=[],listeners=new Map(),sockets=[],route={target:rolling},clock={now:100,order:0};
+  class WS{
+    static OPEN=1;
+    constructor(url){
+      this.id=new URL(url).searchParams.get('id');this.readyState=0;sockets.push(this);
+      setImmediate(()=>{if(this.readyState===0){this.readyState=1;this.deliver({type:'OPEN'});}});
+    }
+    close(){this.readyState=3;this.onclose?.();}
+    deliver(msg){if(this.readyState===1)return this.onmessage?.({data:JSON.stringify(msg)});}
+    send(raw){
+      const packet=JSON.parse(raw);
+      if(packet.type==='OFFER')this.answer(packet,++clock.order).catch(e=>{throw e;});
+    }
+    async answer(packet,order){
+      const {connectionId:id,metadata:m}=packet.payload,dst=packet.dst;
+      const bytes=await webcrypto.subtle.decrypt({name:'AES-GCM',iv:from(m.iv),additionalData:aad('OFFER',this.id,host,id)},offerKey,from(m.box));
+      const {value}=JSON.parse(dec.decode(bytes));
+      events.push({type:value.type,dst,time:performance.now(),order});
+      if(dst!==route.target){this.deliver({type:'EXPIRE',src:dst,payload:{connectionId:id}});return;}
+      const gate=value.type==='runtime-query'?route.gate:null;
+      if(gate){gate.entered.resolve(order);await gate.release.promise;}
+      const reply=value.type==='runtime-query'?{type:'runtime',build:45}:{type:'answer',sdp:'v=0\r\n'};
+      const iv=webcrypto.getRandomValues(new Uint8Array(12));
+      const box=await webcrypto.subtle.encrypt({name:'AES-GCM',iv,additionalData:aad('ANSWER',host,this.id,id)},answerKey,enc.encode(JSON.stringify({at:Date.now(),value:reply})));
+      await this.deliver({type:'ANSWER',src:dst,payload:{connectionId:id,metadata:{v:1,iv:b64(iv),box:b64(box)}}});
+      if(gate){await new Promise(setImmediate);gate.answered.resolve();}
+    }
+  }
+  // The scenarios advance lease time and release the ICE grace explicitly.
+  // Event-loop load must not fire independent signal retry / idle timers.
+  const env=vm.createContext({TextEncoder,TextDecoder,atob,btoa,URL,URLSearchParams,console,WebSocket:WS,crypto:webcrypto,
+    Response,Date,performance:{now:()=>clock.now}, setTimeout:()=>({}),
+    setInterval:(fn,ms)=>setInterval(fn,ms).unref(),clearTimeout,clearInterval,document:{hidden:false},navigator:{onLine:true},
+    window:{diannowRoute:{stun:[],directOnly:true,description:d=>d},diannowRecovery:{},addEventListener:(k,v)=>listeners.set(k,v)}});
+  vm.runInContext(read('wifi/signal.js'),env);
+  return {env,secret,route,clock,events,sockets,host,rolling,listeners,api:env.window.diannowWifi};
+}
+function armLoss(f,mode,connect){
+  const {env}=f;
+  const schedule=env.setTimeout;
+  let finishGrace;
+  env.setTimeout=callback=>{assert.equal(finishGrace,undefined);finishGrace=callback;return {};};
+  if(mode==='desktop'){
+    Object.assign(env,{intentional:false,pc:{connectionState:'disconnected'},pairingKey:f.secret,observedRoute:false,connect,recoveryTimer:0,connecting:false,relayNext:false,fullGatherNext:false});
+    const a=html.indexOf('function waitForLink(peer){'),b=html.indexOf('function checkNetwork(',a);
+    vm.runInContext(html.slice(a,b)+'\nwaitForLink(pc);',env);
+  }else{
+    Object.assign(env,{iceGrace:0,opened:1,credential:f.secret,pc:{iceConnectionState:'disconnected'},heart:10,
+      current:()=>true,checkWindowsInput(){},lastApplied:0,retryClosed:connect});env.peer=env.pc;
+    const a=pad.indexOf('pc.oniceconnectionstatechange=()=>{'),b=pad.indexOf('await pc.setLocalDescription',a);
+    vm.runInContext(pad.slice(a,b)+'\npc.oniceconnectionstatechange();',env);
+  }
+  env.setTimeout=schedule;
+  assert.equal(typeof finishGrace,'function');
+  return finishGrace;
+}
+async function run(mode){
+  const f=await fixture(),desc={type:'offer',sdp:'v=0\r\n'};
+  const submit=()=>mode==='desktop'?f.api.api('/api/offer',{method:'POST',body:JSON.stringify(desc)},f.secret):f.api.padAnswer(f.secret,desc);
+  await submit();f.events.length=0;f.clock.now+=20000;
+  f.route.target=f.host;
+  const discovery=holdDiscovery(f);
+  let picked,graceOrder,submission;
+  const finishGrace=armLoss(f,mode,()=>{graceOrder=++f.clock.order;picked=performance.now();submission=submit();});
+  if(baseline)finishGrace();
+  // A successful preflight must reach and authenticate the newly active host
+  // while the original media peer is still within its grace window.
+  const lookupOrder=await discovery.entered.promise;
+  if(!baseline)assert.equal(submission,undefined);
+  await pause(rtt);
+  discovery.release.resolve();
+  await discovery.answered.promise;
+  if(!baseline)finishGrace();
+  await submission;
+  const offers=f.events.filter(x=>x.type==='offer'),queries=f.events.filter(x=>x.type==='runtime-query');
+  assert.equal(offers.length,1);assert.equal(offers[0].dst,f.host);assert.equal(f.sockets.length,1);
+  const lag=offers[0].time-picked;
+  assert(baseline?lookupOrder>graceOrder:lookupOrder<graceOrder);
+  assert(offers[0].order>graceOrder);
+  assert(queries.every(q=>baseline?q.order>graceOrder:q.order<graceOrder));
+  assert.equal(queries.length,2); // one idempotent request to each published address
+  f.api.resetTransport(f.secret);
+  console.log(mode,baseline?'baseline':'candidate','SDP dispatched',Math.round(lag),'ms after grace, authenticated broker RTT',rtt,'ms');
+}
+async function edges(){
+  const f=await fixture(),send=()=>f.api.padAnswer(f.secret,{type:'offer',sdp:'v=0\r\n'});
+  await send();f.events.length=0;
+  f.api.warmForReconnect(f.secret);await send();
+  assert.deepEqual(f.events.map(e=>e.type),['offer']);f.events.length=0;
+  f.clock.now+=11100;
+  f.env.document.hidden=true;f.api.warmForReconnect(f.secret);await send();
+  assert.deepEqual(f.events.map(e=>e.type),['offer']);f.events.length=0;
+  f.env.document.hidden=false;
+  const refresh=holdDiscovery(f);
+  f.api.warmForReconnect(f.secret);f.api.warmForReconnect(f.secret);
+  await refresh.entered.promise;
+  // This offer must finish while the fresh route answer is deliberately held.
+  await send();
+  refresh.release.resolve();await refresh.answered.promise;
+  assert.equal(f.events.filter(e=>e.type==='runtime-query').length,2);assert.equal(f.events.filter(e=>e.type==='offer').length,1);
+  f.clock.now+=21000;const old=holdDiscovery(f);
+  f.api.warmForReconnect(f.secret);await old.entered.promise;
+  f.listeners.get('diannow-network-change')();f.route.target=f.host;f.route.gate=null;
+  await send();assert.equal(f.sockets.length,2);assert.equal(f.events.at(-1).dst,f.host);
+  old.release.resolve();await old.answered.promise;
+  f.api.resetTransport(f.secret);
+  console.log('Fresh lease, imminent expiry, concurrent read-only refresh, foreground guard and network retirement passed.');
+}
+const pending=Promise.all([run('desktop'),run('pad'),...(!baseline?[edges()]:[])]);
+let timeout;
+const deadlock=new Promise((_,reject)=>{timeout=setTimeout(()=>reject(Error('Signaling fixture stalled before its expected protocol event')),20000);});
+try{await Promise.race([pending,deadlock]);}finally{clearTimeout(timeout);}

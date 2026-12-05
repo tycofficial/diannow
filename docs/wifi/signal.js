@@ -204,7 +204,7 @@
       const finish=(fn,value)=>{
         clearTimeout(timer);for(const check of checks)clearTimeout(check);
         state.pending.delete(id);if(receiver)try{receiver.close();}catch{}
-        if(expect==='answer'&&fn===reject)state.routeExpiry=0;fn(value);
+        if(expect==='answer'&&fn===reject){state.mediaRoute=null;state.routeExpiry=0;}fn(value);
       };
       const timer=setTimeout(()=>finish(reject,Error('电脑未应答，请检查电脑端和网络连接')),timeoutMs??(expect==='runtime'?3500:24000));
       state.pending.set(id,{host:destination||k.host,identity:k.host,expect,resolve:v=>{
@@ -254,14 +254,22 @@
       }catch(e){finish(reject,e);}
     });
   }
-  function runtimeDestination(state,host){
-    if(!state.mediaRoute||performance.now()>state.routeExpiry){
-      state.routeExpiry=performance.now()+12000;
-      const query=()=>Promise.any([host,host+'-media41'].map(address=>exchange(state,{type:'runtime-query'},'runtime',address,2500)));
-      // Only discovery is repeated. An SDP can create a session and is sent once.
-      state.mediaRoute=withBackup(query(),query,1000).catch(()=>{state.routeExpiry=0;return host;});
-    }
-    return state.mediaRoute;
+  function runtimeDestination(state,host,minValidity=0){
+    const now=performance.now(),cached=state.mediaRoute;
+    if(cached&&state.routeExpiry-now>minValidity)return cached;
+    if(state.routeLookup)return state.routeLookup;
+    const query=()=>Promise.any([host,host+'-media41'].map(address=>exchange(state,{type:'runtime-query'},'runtime',address,2500)));
+    // Keep the current route usable during a speculative refresh. Repeat
+    // only the read-only lookup. A media offer is submitted exactly once.
+    const lookup=withBackup(query(),query,1000).then(address=>{
+      if(!state.closed&&state.mediaRoute===cached){
+        state.mediaRoute=Promise.resolve(address);
+        state.routeExpiry=performance.now()+12000;
+      }
+      return state.mediaRoute&&state.routeExpiry>performance.now()?state.mediaRoute:address;
+    },()=>host).finally(()=>{if(state.routeLookup===lookup)state.routeLookup=null;});
+    state.routeLookup=lookup;
+    return lookup;
   }
   function withBackup(first,runBackup,delay){
     // A delayed original reply can still win after the alternate has started.
@@ -318,11 +326,11 @@
     warmForReconnect(secret){
       if(!secret||document.hidden||navigator.onLine===false)return;
       const state=open(secret),now=performance.now();
-      if(state.reconnectWarmUntil>now){idleClose(state);return;}
+      if(state.reconnectWarmUntil>now||state.mediaRoute&&state.routeExpiry-now>3500){idleClose(state);return;}
       state.reconnectWarmUntil=now+9000;
       // Re-register after an idle WebSocket and discover the current host while
       // the existing peer still has time to recover. No media offer is sent.
-      state.keyset.then(k=>runtimeDestination(state,k.host)).catch(()=>{}).finally(()=>idleClose(state));
+      state.keyset.then(k=>runtimeDestination(state,k.host,3500)).catch(()=>{}).finally(()=>idleClose(state));
     },
     padVersion,
     resetTransport(secret){
@@ -391,7 +399,7 @@
       return entry.config||entry.ready;
     },
     async api(path,options,secret){
-      if(path==='/api/version')return response({build:45});
+      if(path==='/api/version')return response({build:46});
       if(!secret)return response({},401);
       if(path==='/api/ice'&&window.diannowRoute.directOnly){
         const state=open(secret);

@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="zh-CN"><head><meta name="referrer" content="no-referrer"><script src="./mode.js?v=45"></script><script src="./signal.js?v=45"></script><script src="./access.js?v=45"></script><script src="./input-health.js?v=45"></script><script src="./recovery.js?v=45"></script><script src="./pad-gestures.js?v=45" defer></script><script src="./pad.js?v=45" defer></script><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><meta name="color-scheme" content="dark"><title>远程电脑</title><style id="desktopStyle">
+<html lang="zh-CN"><head><meta name="referrer" content="no-referrer"><script src="./mode.js?v=46"></script><script src="./signal.js?v=46"></script><script src="./access.js?v=46"></script><script src="./input-health.js?v=46"></script><script src="./recovery.js?v=46"></script><script src="./pad-gestures.js?v=46" defer></script><script src="./pad.js?v=46" defer></script><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><meta name="color-scheme" content="dark"><title>远程电脑</title><style id="desktopStyle">
 *{box-sizing:border-box}html,body{margin:0;height:100%;font-family:system-ui,-apple-system,"Segoe UI",sans-serif;background:#080b11;color:#edf2ff}body{height:100dvh;display:flex;flex-direction:column;overflow:hidden}header{display:flex;justify-content:space-between;align-items:center;gap:12px;padding:11px 14px;background:#151b28;flex:none}h1{font-size:15px;margin:0;font-weight:600}.status{font-size:11px;color:#aab8ce;margin-top:4px}button{font:inherit;font-size:12px;line-height:1.3;color:#e5edfc;background:#252e42;border:1px solid #3d4b68;border-radius:7px;padding:9px 11px;white-space:nowrap;cursor:pointer}button:disabled{opacity:.5;cursor:default}button[aria-pressed=true]{background:#3269be;border-color:#82afff}button:focus-visible,textarea:focus-visible{outline:2px solid #88b7ff;outline-offset:2px}#stop{color:#ffbec5;background:#39212c;border-color:#6e3d4e}nav{display:flex;gap:6px}main{flex:1;min-height:0;position:relative;display:flex;align-items:center;justify-content:center;overflow:hidden}video{width:100%;height:100%;object-fit:contain;display:block;touch-action:none;user-select:none}#overlay{position:absolute;inset:0;display:flex;justify-content:center;align-items:center;text-align:center;background:rgba(8,11,17,.85);padding:24px;font-size:14px;line-height:1.8;pointer-events:none}#overlay:empty{display:none}#stats{padding:6px 12px;font-size:11px;color:#acbbd2;background:#101521;flex:none;font-variant-numeric:tabular-nums;min-height:25px}footer{background:#151b28;padding:8px 10px max(8px,env(safe-area-inset-bottom));flex:none}#tools{display:flex;gap:6px;overflow:auto}#tools button{min-width:43px}#keyboard{background:#3065b7;border-color:#6498ea}#keyboardbox{padding-top:8px;display:none}#keyboardbox.open{display:block}textarea{width:100%;min-height:52px;max-height:100px;border:1px solid #596b8e;border-radius:7px;background:#0c121e;color:#edf2ff;padding:9px;font-family:inherit;font-size:16px;resize:none}#keys{display:none;gap:6px;flex-wrap:wrap;padding-top:8px}#keys.open{display:flex}#inputHint{color:#aab8ce;font-size:11px;margin:6px 0 0}@media(max-width:400px){header{padding:8px 10px;gap:6px}button{padding:8px}h1{font-size:14px}}body:fullscreen header{display:none}body:fullscreen #stats{opacity:.8}
 main,video{min-width:0;min-height:0}
 button,textarea{border-radius:0!important;box-shadow:none!important}
@@ -29,7 +29,7 @@ body{height:var(--app-height,100dvh);display:grid;grid-template-columns:minmax(0
 #oskPanel{position:fixed;bottom:env(safe-area-inset-bottom);left:0;right:0;z-index:8;max-height:56%;overflow:auto;padding:6px;background:#1b1d20;border-top:1px solid #737880;touch-action:manipulation}#oskPanel[hidden]{display:none}.oskRow{display:flex;gap:3px;margin-top:4px}.oskRow button{flex:1;min-width:0;padding:8px 2px;font-size:14px;min-height:37px}.oskRow button.wide{flex:1.6}.oskRow button.space{flex:5}.oskRow button.down{background:#63748c}#oskPanel .panelTitle{font-size:11px;min-height:28px}#oskPanel .panelTitle button{padding:4px 12px;min-height:28px}@media(orientation:landscape) and (max-height:500px){#oskPanel{max-height:67%}.oskRow button{min-height:29px;padding:4px 2px;font-size:12px}}
 .oskRow:last-child{flex-wrap:wrap}.oskRow:last-child button{flex:1 0 7%;min-width:26px}
 #pairBox{position:fixed;inset:0;z-index:20;display:grid;place-content:center;background:rgba(8,11,17,.95);padding:1rem}#pairBox[hidden]{display:none}#pairBox label{display:grid;gap:.5rem}#pairBox input{font:inherit;padding:.6rem}#pairBox button{margin-top:.75rem}
-</style><meta name="apple-mobile-web-app-capable" content="yes"><meta name="mobile-web-app-capable" content="yes"><link rel="stylesheet" href="./glass.css?v=45"><script defer src="./glass.js?v=45"></script><script defer src="./window-scene.js?v=45"></script></head><body>
+</style><meta name="apple-mobile-web-app-capable" content="yes"><meta name="mobile-web-app-capable" content="yes"><link rel="stylesheet" href="./glass.css?v=46"><script defer src="./glass.js?v=46"></script><script defer src="./window-scene.js?v=46"></script></head><body>
 
 <aside id="leftRail"><header><div><h1>远程电脑 <small style="font-size:9px;color:#999">v45 · 远程桌面</small></h1><div id="status" class="status" role="status">正在连接</div></div><nav><button id="audio">开启声音</button><button id="fullscreen">全屏</button><button id="connect">重连</button><button id="settings">设置</button><button id="compact">收起工具</button></nav></header><div id="qualitybar"><label>清晰度 <select id="quality"><option value="auto">自动 · 优先低延迟</option><option value="2160">4K · 待检测</option><option value="1080" selected>高清1080P · 未测</option><option value="720">720P · 未测</option><option value="480">流畅480P · 未测</option></select></label> <label>帧率 <select id="framerate"><option>60</option><option>30</option><option>120</option></select> fps</label><label>网络线路 <select id="routePolicy"><option value="auto">优先直连 · 自动回退</option><option value="direct">仅直连</option></select></label><label>麦克风收音 <select id="micMode"><option value="speech">语音增强</option><option value="original">原声收音</option></select></label><p id="micInfo" role="status" aria-live="polite">麦克风 · 已关闭</p><label>声音播放 <select id="audioMode"><option value="low">低延迟</option><option value="compatible">兼容</option></select></label><label>本设备 <select id="deviceMode"><option value="desktop">桌面与操作</option><option value="trackpad">触控板</option><option value="keyboard">实体键盘</option></select></label><label>触控 <select id="touchMode"><option value="scroll" selected>单指滚动 · 轻点点击</option><option value="drag">拖动窗口与选字</option><option value="native">Windows 原生触摸</option></select></label><span id="qualityhint">目标 1080P · 60 fps</span></div><div id="stats">接收 — fps · 网络往返 — ms · 画面缓冲 — ms</div></aside>
 <main><video id="screen" autoplay playsinline muted aria-label="远程电脑完整桌面，支持点击和拖动"></video><audio id="desktopAudio" autoplay muted hidden></audio><div id="desktopInput" tabindex="0" role="application"></div><div id="remoteCursor" hidden style="position:absolute;pointer-events:none;z-index:3;width:9px;height:13px;filter:drop-shadow(1px 1px 1px #000);transform:translate(-2px,-1px)"><svg viewBox="0 0 16 23" width="100%" height="100%"><path d="M1 1v18l4-4 3 7 3-1-3-7h6z" fill="white" stroke="#111" stroke-width="1.5"/></svg></div><div id="overlay">正在建立视频连接…</div><div id="trackpad" hidden><div>触控板</div><small>轻点点击 · 双指右键／滚动</small></div><div id="notice" role="status"></div></main>
@@ -45,7 +45,7 @@ a{color:#9fc9ff}button,select{padding:9px 12px;border:1px solid #414d5b;backgrou
 #surface{position:relative;flex:1;min-height:110px;background:#1b252f;border:1px solid #49586a;border-radius:14px;touch-action:none;user-select:none;-webkit-user-select:none;display:grid;place-items:center;color:#aebac9;text-align:center;padding:16px}
 nav{flex-wrap:wrap}nav button{flex:1}button[aria-pressed=true]{background:#286492}small{font-size:12px;color:#aebac9}footer{flex-wrap:wrap;justify-content:space-between}
 #status{font-size:14px}#stats{font-variant-numeric:tabular-nums}#retry{font-size:14px}
-</style><header><h1>手机触控板 <small>v45</small></h1><button type="button" id="desktop">桌面模式</button></header>
+</style><header><h1>手机触控板 <small>v46</small></h1><button type="button" id="desktop">桌面模式</button></header>
 <div role="status" id="status">正在连接电脑…</div>
 <div id="surface" role="application" aria-label="远程触控板">单指移动或轻点，双指滚动或轻点右键</div>
 <nav aria-label="鼠标按钮"><button id="left">左键</button><button id="drag" aria-pressed="false">拖动锁定</button><button id="right">右键</button></nav>
@@ -243,7 +243,7 @@ class SessionStateSync {
   }
 }
 
-const VIEWER_BUILD=45;
+const VIEWER_BUILD=46;
 const video=document.getElementById('screen'),desktopAudio=document.getElementById('desktopAudio'),statusEl=document.getElementById('status'),overlay=document.getElementById('overlay'),statsEl=document.getElementById('stats'),typing=document.getElementById('typing');
 let pc,control,motion,stateChannel,sessionId,connected=false,intentional=false,connecting=false,connectionGeneration=0,previousStats=null,lastFrame=0,pingRtt=null,sourceFps=null,held=new Set(),pointers=new Map(),mouseDown=false,lastY=0,composing=false,lastPoint={x:.5,y:.5},pendingMove=null,autoRetry,recoveryTimer,answerRecoveryTimer,lastPong=0,lastVideoRecovery=0;
 let mouseControlActive=false;
@@ -261,7 +261,10 @@ function resetVideoProgress(){frameObserverGeneration++;try{if(frameObserverId!=
 function recordFirstDesktopFrame(metadata){
  if(firstFrameMs!==null||frameTimingStart===null||document.hidden||window.diannowWindowActive)return;
  const width=metadata?.width??video.videoWidth,height=metadata?.height??video.videoHeight;
- if(width>0&&height>0)firstFrameMs=Math.max(0,Math.round(performance.now()-frameTimingStart));
+ if(width>0&&height>0){
+  firstFrameMs=Math.max(0,Math.round(performance.now()-frameTimingStart));
+  window.diannowInputHealth?.recovery?.presented();
+ }
 }
 function observeVideoFrames(){
  if(frameObserverId!==null||typeof video.requestVideoFrameCallback!=='function')return;
@@ -629,6 +632,11 @@ let outageAt=0,sessionConnectMs=null,frameTimingStart=0,firstFrameMs=null;
 window.addEventListener('diannow-password-submit',()=>{
  if(connecting&&!pairingKey){outageAt=performance.now();frameTimingStart=outageAt;}
 });
+function resetRecoveryInterval(){
+ window.diannowInputHealth.recovery.reset();document.getElementById('lastRecoveryInterval')?.remove();
+}
+document.addEventListener('visibilitychange',resetRecoveryInterval);
+window.addEventListener('pagehide',resetRecoveryInterval);
 function resetInputRepair(){actionFeedback.reset();repairStarted=0;repairChannel=null;inputConnectedAt=inputOpenedAt=0;primed=false;}
 let checkingInputPath=null;
 function checkReliablePath(peer,channel,wait){
@@ -662,9 +670,9 @@ function checkInput(){
  const wait=Math.min(2200,Math.max(650,(inputHealth.rtt(control)||pingRtt||360)*1.8+200));
  if(fenced&&primed&&!repairStarted&&inputHealth.missedProbe(control,motion,wait))checkReliablePath(pc,control,wait);
  let confirmed=fenced&&repairStarted?inputHealth.confirmedSince(control,repairStarted):inputHealth.ready(control);
- if(!confirmed&&!repairStarted&&primed&&window.diannowWindowActive&&control?.readyState==='open'){
-  // A static app intentionally has zero video frames. Its authenticated UI
-  // stream and matching action receipts remain live independently of video.
+ if(!fenced&&!confirmed&&!repairStarted&&primed&&window.diannowWindowActive&&control?.readyState==='open'){
+  // Older hosts cannot retire one reliable stream. With supported hosts a
+  // scene update cannot postpone probing the replacement Windows input path.
   const budget=Math.min(14000,Math.max(7800,(pingRtt||0)*3+2000));
   if(inputHealth.recent(control,budget)||window.diannowWindowAlive?.(control,budget)){
    statusEl.textContent='窗口已连 · 等待操作确认';return;
@@ -689,7 +697,7 @@ function checkInput(){
   }
   repairStarted=0;
   if(statusEl.textContent!=='已连接 · 操作可用')statusEl.textContent='已连接 · 操作可用';
-  if(!primed){primed=true;paintCursor(remoteCursorPoint);sessionConnectMs=now-(outageAt??now);outageAt=null;syncVideoState(true);}
+  if(!primed){primed=true;paintCursor(remoteCursorPoint);sessionConnectMs=now-(outageAt??now);outageAt=null;inputHealth.recovery?.ready();syncVideoState(true);}
   return;
  }
  statusEl.textContent=video.videoWidth?'画面已连 · 等待电脑确认操作':'已连接电脑 · 正在确认操作';
@@ -701,6 +709,7 @@ function checkInput(){
 }
 async function closeConnection(){if(!intentional)window.diannowRecovery.holdStill(video);else window.diannowRecovery.clearStill();resetInputRepair();clearTimeout(connectionDeadline);clearTimeout(recoveryTimer);clearTimeout(answerRecoveryTimer);lastPong=0;send({type:'audioState',enabled:false});send({type:'microphoneState',enabled:false});send({type:'disconnect'});release();sessionStates.reset();resetDisplayConnection();motionQueue?.reset();connected=false;document.getElementById('remoteCursor').hidden=true;resetAudioOutput();resetMicrophone();resetVideoProgress();lastVideoStateSent=null;lastVideoStateSentAt=0;videoPlaybackBlocked=false;video.srcObject=null;desktopAudio.srcObject=null;for(const stream of [remoteStream,remoteAudioStream])stream?.getTracks().forEach(track=>track.stop());remoteStream=null;remoteAudioStream=null;desktopAudioAvailable=false;previousStats=null;previousAudioStats=null;previousPlayoutStats=null;previousPlaybackQuality=null;pendingInputTimes.clear();touchTiming.reset();inputAckMs=null;inputAckAt=null;receiverReport=null;lastReceiverReport=0;sourceFps=null;pingRtt=null;statsEl.textContent='等待接收统计';document.getElementById('diagnostics').textContent='等待接收统计';if(pc){const old=pc;pc=null;await old.close()}resetInputQueue();control=null;motion=null;stateChannel=null;backendFeatures=[]}
 function bindChannel(channel){const peer=pc;
+ if(channel===control)inputHealth.recovery?.bind(channel);
  channel.addEventListener('diannowinputready',()=>{if(pc===peer&&channel===control)checkInput();});
  channel.addEventListener('diannowinputconfirmed',()=>{if(pc===peer&&channel===control&&repairStarted)checkInput();});
  channel.addEventListener('close',()=>setTimeout(()=>{
@@ -743,7 +752,9 @@ function restartPending(resetSignal=true){
 }
 function waitForLink(peer){
  clearTimeout(recoveryTimer);
- if(document.hidden||navigator.onLine===false)return;
+ if(intentional||document.hidden||navigator.onLine===false)return;
+ window.diannowWifi.warmForReconnect?.(pairingKey);
+ if(observedRoute===false)window.diannowRecovery.prepareReconnect?.(peer);
  recoveryTimer=setTimeout(()=>{
   if(pc!==peer||peer.connectionState!=='disconnected'||intentional||document.hidden||navigator.onLine===false)return;
   relayNext=false;fullGatherNext=observedRoute!==false;connecting=false;connect();
@@ -777,16 +788,18 @@ setInterval(()=>{
  silenceProbe=peer;
  window.diannowWifi.warmForReconnect?.(pairingKey);
  const direct=observedRoute===false&&ch?.readyState==='open'&&['connected','completed'].includes(peer.iceConnectionState);
+ if(direct)window.diannowRecovery.prepareReconnect?.(peer);
  // A brief Wi-Fi interruption can stop media and input together while ICE is
  // viable. A Windows receipt can end this wait as soon as the path returns.
  const wait=direct?2300:Math.min(1300,Math.max(500,(pingRtt||120)*2+260));
  inputHealth.confirm(ch,wait).then(ok=>{
   if(silenceProbe===peer)silenceProbe=null;
+  if(pc===peer&&!connecting&&(ok||!silent()))window.diannowRecovery.cancelReconnect?.(peer);
   if(!ok&&pc===peer&&control===ch&&connected&&!connecting&&!document.hidden&&silent())queueReconnect();
  });
 },400);
 async function connect(){
- if(connecting||document.hidden||navigator.onLine===false)return;if(outageAt===null)outageAt=performance.now();frameTimingStart=outageAt;firstFrameMs=null;sessionConnectMs=null;attemptUntil=0;const routeLost=transportLost()||!!pc&&!inputHealth.ready(control);const retryDirect=!!pc&&routeLost&&observedRoute===false&&!fullGatherNext;connecting=true;intentional=false;clearTimeout(autoRetry);
+ if(connecting||document.hidden||navigator.onLine===false)return;window.diannowInputHealth?.recovery?.begin(control,!!pc&&primed&&!intentional);if(outageAt===null)outageAt=performance.now();frameTimingStart=outageAt;firstFrameMs=null;sessionConnectMs=null;attemptUntil=0;const routeLost=transportLost()||!!pc&&!inputHealth.ready(control);const previousPeer=pc;const retryDirect=!!pc&&observedRoute===false&&!fullGatherNext&&(routeLost||window.diannowRecovery.preparedFor?.(pc));connecting=true;intentional=false;clearTimeout(autoRetry);
  const generation=++connectionGeneration;let active,attemptConnected=false;const current=()=>generation===connectionGeneration&&!intentional&&(!active||pc===active);
  try{
   await closeConnection();if(!current())return;window.desktopBoot.stage('connecting');overlay.textContent='正在建立加密视频连接…';statusEl.textContent='正在连接电脑…';
@@ -807,18 +820,18 @@ async function connect(){
   }
   armDeadline(budget);
   if(!retryDirect&&usedRelayRecently())fullGatherNext=true;observedRoute=null;routeDescription='线路测量中';
-  if(retryDirect){window.diannowRecovery.discard();iceServers=window.diannowRoute.stun;}
+  if(retryDirect)iceServers=window.diannowRoute.stun;
   const iceReady=retryDirect||window.diannowRecovery.canTake(routeLost)||await loadIce();if(!current())return;if(iceReady===false){connecting=false;return}
   const fullGather=Boolean(relayAvailable&&fullGatherNext);const tcpFallback=relayNext&&relayAvailable;
   initialFrameRate(fullGather);
-  const attemptServers=iceServers;const slot=window.diannowRecovery.take(attemptServers,routeLost,fullGather);pc=slot.peer;active=pc;
+  const attemptServers=iceServers;const slot=window.diannowRecovery.take(attemptServers,routeLost,fullGather,retryDirect?previousPeer:null);pc=slot.peer;active=pc;
   control=slot.input;motion=slot.pointer;stateChannel=slot.state;
   bindChannel(control);bindChannel(motion);bindChannel(stateChannel);microphoneSender=slot.audio;
   remoteStream=new MediaStream();remoteAudioStream=new MediaStream();video.srcObject=remoteStream;desktopAudio.srcObject=remoteAudioStream;videoWatchStarted=Date.now();if(!document.hidden)observeVideoFrames();
   pc.ontrack=event=>{if(!current())return;for(const hint of ['jitterBufferTarget','playoutDelayHint']){try{if(hint in event.receiver)event.receiver[hint]=0}catch{}}if(event.track.kind==='video'){try{if('contentHint' in event.track)event.track.contentHint='detail'}catch{};remoteStream.addTrack(event.track);if(!document.hidden){observeVideoFrames();resumeVideoPlayback()}else{try{video.pause?.()}catch{}}}else if(event.track.kind==='audio'){remoteAudioStream.addTrack(event.track);if(audioEnabled)enableAudio(false)}};
   pc.onconnectionstatechange=()=>{
    if(!current())return;const state=active.connectionState;connected=state==='connected';
-   if(connected){attemptConnected=true;attemptUntil=0;relayNext=false;fullGatherNext=false;window.desktopBoot.stage('connected');clearTimeout(connectionDeadline);clearTimeout(answerRecoveryTimer);inputConnectedAt=performance.now();sampleStart=Date.now();clearTimeout(recoveryTimer);clearTimeout(autoRetry);lastFrame=Date.now();statusEl.textContent=inputHealth.ready(control)?'已连接 · 操作可用':'画面已连 · 等待电脑确认操作';checkInput();overlay.textContent='';connecting=false;send({type:'release'});applyVideoVisibility();if(document.getElementById('deviceMode').value==='keyboard')focusHardware();tryDesktopRecovery();if(audioEnabled&&audioTracksReady())enableAudio(false)}
+   if(connected){attemptConnected=true;attemptUntil=0;window.diannowRecovery.cancelReconnect?.(active);relayNext=false;fullGatherNext=false;window.desktopBoot.stage('connected');clearTimeout(connectionDeadline);clearTimeout(answerRecoveryTimer);inputConnectedAt=performance.now();sampleStart=Date.now();clearTimeout(recoveryTimer);clearTimeout(autoRetry);lastFrame=Date.now();statusEl.textContent=inputHealth.ready(control)?'已连接 · 操作可用':'画面已连 · 等待电脑确认操作';checkInput();overlay.textContent='';connecting=false;send({type:'release'});applyVideoVisibility();if(document.getElementById('deviceMode').value==='keyboard')focusHardware();tryDesktopRecovery();if(audioEnabled&&audioTracksReady())enableAudio(false)}
    else if(state==='disconnected'){
     window.desktopBoot.stage('connection-error','RTC disconnected; ICE '+active.iceConnectionState);
     release();statusEl.textContent='网络短时波动，正在恢复';
@@ -826,7 +839,7 @@ async function connect(){
    }else if(['failed','closed'].includes(state)){
     if(!intentional)window.desktopBoot.stage('connection-error','RTC '+state+'; ICE '+active.iceConnectionState);
     clearTimeout(recoveryTimer);release();statusEl.textContent='连接已断开';overlay.textContent=intentional?'连接已断开':'连接中断，正在重试…';connecting=false;
-    if(!intentional){fullGatherNext=!(attemptConnected&&observedRoute===false);relayNext=fullGatherNext&&relayAvailable&&!tcpFallback;clearTimeout(autoRetry);autoRetry=setTimeout(connect,fullGatherNext?1000:100)}
+    if(!intentional){if(attemptConnected)window.diannowWifi.warmForReconnect?.(pairingKey);fullGatherNext=!(attemptConnected&&observedRoute===false);relayNext=fullGatherNext&&relayAvailable&&!tcpFallback;clearTimeout(autoRetry);autoRetry=setTimeout(connect,fullGatherNext?1000:100)}
    }
   };
   if(slot.negotiated){
@@ -1189,7 +1202,7 @@ document.getElementById('connect').onclick=async()=>{
   }
   connect();
  }finally{manualCheck=false;}
-};document.getElementById('stop').onclick=async()=>{intentional=true;window.diannowRecovery.discard();connectionGeneration++;clearTimeout(autoRetry);send({type:'disconnect'});await closeConnection();connecting=false;overlay.textContent='连接已断开';statusEl.textContent='已断开 · 重新连接可恢复'};
+};document.getElementById('stop').onclick=async()=>{intentional=true;resetRecoveryInterval();window.diannowRecovery.discard();connectionGeneration++;clearTimeout(autoRetry);send({type:'disconnect'});await closeConnection();connecting=false;overlay.textContent='连接已断开';statusEl.textContent='已断开 · 重新连接可恢复'};
 setInterval(async()=>{
  if(!pc||!connected)return;syncVideoState();const ping={type:'ping',time:performance.now()},reportTime=Date.now();if(receiverReport&&reportTime-lastReceiverReport>=2000)ping.receiverReport=receiverReport;if(send(ping)&&ping.receiverReport)lastReceiverReport=reportTime;
  if(statsPendingPeer===pc){recoverVideo();return}const pollPeer=pc;statsPendingPeer=pollPeer;
@@ -1201,11 +1214,16 @@ setInterval(async()=>{
    const rtt=Number.isFinite(pair?.currentRoundTripTime)&&pair.currentRoundTripTime>=0?pair.currentRoundTripTime*1000:null,received=validInterval?delta(inbound,previousStats,'bytesReceived'):null,mbps=received!==null?8*received/elapsed/1e6:null,lost=validInterval?delta(inbound,previousStats,'packetsLost'):null,decodeTime=validInterval?delta(inbound,previousStats,'totalDecodeTime'):null;
    const videoReceived=validInterval?delta(inbound,previousStats,'framesReceived'):null,presentation=presentationMetrics(playbackQuality);
    const audioEnergy=delta(audioInbound,previousAudioStats,'totalAudioEnergy'),audioDuration=delta(audioInbound,previousAudioStats,'totalSamplesDuration'),audioEmitted=delta(audioInbound,previousAudioStats,'jitterBufferEmittedCount'),audioDelay=delta(audioInbound,previousAudioStats,'jitterBufferDelay'),playoutCount=delta(audioPlayout,previousPlayoutStats,'totalSamplesCount'),playoutDelay=delta(audioPlayout,previousPlayoutStats,'totalPlayoutDelay');
-   receiverReport={...touchTiming.report(),firstFrameMs,connectMs:sessionConnectMs,heartbeatMs:pingRtt,controlAckMs:inputHealth.rtt(control),receivedFps:videoReceived!==null?rounded(videoReceived/elapsed):null,presentedFps:rounded(presentation.fps),videoReceivedDelta:videoReceived,videoPresentedDelta:presentation.delta,videoPresentationSource:presentation.source,videoPresentationAgeMs:rounded(presentation.age),viewerVisible:document.hidden?0:1,videoRequestedEnabled:document.hidden?0:1,videoPaused:typeof video.paused==='boolean'?Number(video.paused):null,audioRms:audioEnergy!==null&&audioDuration>0?Math.round(Math.sqrt(audioEnergy/audioDuration)*1e6)/1e6:null,audioEnabled:audioEnabled?1:0,audioContextState:audioContext?({running:1,suspended:2,interrupted:3,closed:4}[audioContext.state]??null):null,audioOutputMode:({off:0,webaudio:1,element:2,'webaudio-suspended':3}[audioOutputMode]??null),audioElementMuted:desktopAudio.muted?1:0,fps:rounded(frames),bufferMs:rounded(buffer),lossDelta:rounded(lost),decodeMs:decoded>0&&decodeTime!==null?rounded(1000*decodeTime/decoded):null,mbps:rounded(mbps),inputAckMs:rounded(inputAckMs),inputAckAgeMs:inputAckAt!==null?rounded(performance.now()-inputAckAt):null,audioBufferMs:audioEmitted>0&&audioDelay!==null?rounded(1000*audioDelay/audioEmitted):null,audioTotalSamplesDuration:rounded(audioInbound?.totalSamplesDuration),audioTotalSamplesReceived:rounded(audioInbound?.totalSamplesReceived),audioConcealedSamplesDelta:delta(audioInbound,previousAudioStats,'concealedSamples'),audioPlayoutSamplesDuration:rounded(audioPlayout?.totalSamplesDuration),audioTotalPlayoutDelay:rounded(audioPlayout?.totalPlayoutDelay),audioTotalSamplesCount:rounded(audioPlayout?.totalSamplesCount),audioPlayoutMs:playoutCount>0&&playoutDelay!==null?rounded(1000*playoutDelay/playoutCount):null,audioBaseLatencyMs:audioOutputMode==='webaudio'&&Number.isFinite(audioContext?.baseLatency)?rounded(audioContext.baseLatency*1000):null,audioOutputLatencyMs:audioOutputMode==='webaudio'&&Number.isFinite(audioContext?.outputLatency)?rounded(audioContext.outputLatency*1000):null,videoDecodedDelta:decoded,videoKeyFramesDelta:delta(inbound,previousStats,'keyFramesDecoded'),videoPliDelta:delta(inbound,previousStats,'pliCount'),videoNackDelta:delta(inbound,previousStats,'nackCount'),videoFreezeDelta:delta(inbound,previousStats,'freezeCount'),videoDroppedDelta:validInterval?delta(inbound,previousStats,'framesDropped'):null,playbackFramesDelta:delta(playbackQuality,previousPlaybackQuality,'totalVideoFrames'),playbackDroppedDelta:delta(playbackQuality,previousPlaybackQuality,'droppedVideoFrames')};
+   receiverReport={...touchTiming.report(),firstFrameMs,recoveryGapMs:document.hidden?null:inputHealth.recovery.duration,connectMs:sessionConnectMs,heartbeatMs:pingRtt,controlAckMs:inputHealth.rtt(control),receivedFps:videoReceived!==null?rounded(videoReceived/elapsed):null,presentedFps:rounded(presentation.fps),videoReceivedDelta:videoReceived,videoPresentedDelta:presentation.delta,videoPresentationSource:presentation.source,videoPresentationAgeMs:rounded(presentation.age),viewerVisible:document.hidden?0:1,videoRequestedEnabled:document.hidden?0:1,videoPaused:typeof video.paused==='boolean'?Number(video.paused):null,audioRms:audioEnergy!==null&&audioDuration>0?Math.round(Math.sqrt(audioEnergy/audioDuration)*1e6)/1e6:null,audioEnabled:audioEnabled?1:0,audioContextState:audioContext?({running:1,suspended:2,interrupted:3,closed:4}[audioContext.state]??null):null,audioOutputMode:({off:0,webaudio:1,element:2,'webaudio-suspended':3}[audioOutputMode]??null),audioElementMuted:desktopAudio.muted?1:0,fps:rounded(frames),bufferMs:rounded(buffer),lossDelta:rounded(lost),decodeMs:decoded>0&&decodeTime!==null?rounded(1000*decodeTime/decoded):null,mbps:rounded(mbps),inputAckMs:rounded(inputAckMs),inputAckAgeMs:inputAckAt!==null?rounded(performance.now()-inputAckAt):null,audioBufferMs:audioEmitted>0&&audioDelay!==null?rounded(1000*audioDelay/audioEmitted):null,audioTotalSamplesDuration:rounded(audioInbound?.totalSamplesDuration),audioTotalSamplesReceived:rounded(audioInbound?.totalSamplesReceived),audioConcealedSamplesDelta:delta(audioInbound,previousAudioStats,'concealedSamples'),audioPlayoutSamplesDuration:rounded(audioPlayout?.totalSamplesDuration),audioTotalPlayoutDelay:rounded(audioPlayout?.totalPlayoutDelay),audioTotalSamplesCount:rounded(audioPlayout?.totalSamplesCount),audioPlayoutMs:playoutCount>0&&playoutDelay!==null?rounded(1000*playoutDelay/playoutCount):null,audioBaseLatencyMs:audioOutputMode==='webaudio'&&Number.isFinite(audioContext?.baseLatency)?rounded(audioContext.baseLatency*1000):null,audioOutputLatencyMs:audioOutputMode==='webaudio'&&Number.isFinite(audioContext?.outputLatency)?rounded(audioContext.outputLatency*1000):null,videoDecodedDelta:decoded,videoKeyFramesDelta:delta(inbound,previousStats,'keyFramesDecoded'),videoPliDelta:delta(inbound,previousStats,'pliCount'),videoNackDelta:delta(inbound,previousStats,'nackCount'),videoFreezeDelta:delta(inbound,previousStats,'freezeCount'),videoDroppedDelta:validInterval?delta(inbound,previousStats,'framesDropped'):null,playbackFramesDelta:delta(playbackQuality,previousPlaybackQuality,'totalVideoFrames'),playbackDroppedDelta:delta(playbackQuality,previousPlaybackQuality,'droppedVideoFrames')};
    if(frames!==null)recordQuality(frames,elapsed);window.diannowRecovery.tuneReceiver(statsPeer,inbound,receiverReport,observedRoute);statsEl.textContent=routeDescription+' · '+(video.videoWidth?video.videoWidth+' × '+video.videoHeight+' · ':'')+'解码 '+(frames===null?'—':frames.toFixed(0))+' fps · 发送 '+(sourceFps===null?'—':sourceFps.toFixed(0))+' fps · 显示 '+(presentation.fps===null?'—':presentation.fps.toFixed(0))+' fps · 心跳往返 '+formatMs(Date.now()-lastPong<=5000?pingRtt:null)+' ms · 操作通道往返 '+formatMs(inputHealth.rtt(control))+' ms · 最近操作确认 '+formatMs(inputAckMs)+' ms · ICE 网络往返 '+formatMs(rtt)+' ms · 本秒丢帧 '+(receiverReport.videoDroppedDelta??'—')+' · 画面缓冲 '+formatMs(buffer)+' ms'+(audioEnabled?' · 音频接收缓冲 '+formatMs(receiverReport.audioBufferMs)+' ms':' · 声音关闭')+' · '+(mbps===null?'—':mbps.toFixed(1))+' Mbps';document.getElementById('diagnostics').textContent=statsEl.textContent+' · '+inputAudioRoutes+(Number.isFinite(receiverReport.actionPeakMs)?' · 最近 15 秒操作峰值 '+formatMs(receiverReport.actionPeakMs)+' ms（'+receiverReport.actionSamples+' 次采样），其中本地排队 '+formatMs(receiverReport.actionLocalQueueMs)+' ms、主机执行 '+formatMs(receiverReport.actionHostApplyMs)+' ms':'')+(inputAckAt===null?'':' · 操作确认采样于 '+Math.floor((performance.now()-inputAckAt)/1000)+' 秒前')+(inputAckAt!==null&&lastHostApply!==null?' · 主机接收到执行 '+formatMs(lastHostApply)+' ms · 执行到发回 '+formatMs(lastHostDispatch)+' ms':'')+' · 接收完整帧 '+(receiverReport.receivedFps??'未提供')+' fps · 显示停留 '+(receiverReport.videoPresentationAgeMs??'未提供')+' ms · 音频输出设备延迟 '+(receiverReport.audioOutputLatencyMs??'未提供')+' ms';if(videoReceived>0)lastReceivedFrame=Date.now();if(frames>0){lastFrame=Date.now();decoderRecoveryAttempts=0;if(!presentationKnown||presentation.fps>0)overlay.textContent=''}if(lastFrame&&Date.now()-lastFrame>7000){overlay.textContent='视频暂时中断，正在恢复…'}
   if(!document.hidden&&Number.isFinite(firstFrameMs)&&Number.isFinite(sessionConnectMs)){
     const seconds=ms=>(ms/1000).toFixed(2)+' 秒';
     statsEl.textContent+=' · 本次连接：首帧 '+seconds(firstFrameMs)+'，操作就绪 '+seconds(sessionConnectMs);
+    const gap=inputHealth.recovery.duration;
+    if(Number.isFinite(gap)){
+     const span=document.createElement('span');span.id='lastRecoveryInterval';
+     span.textContent=' · 上次操作回执至恢复 '+seconds(gap);statsEl.append(span);
+    }
    }
   }previousStats=inbound;previousAudioStats=audioInbound||null;previousPlayoutStats=audioPlayout||null;previousPlaybackQuality=playbackQuality;if(document.hidden)statsEl.textContent='后台画面已暂停 · 声音与操作连接保留';recoverVideo();
  }catch{if(pc===pollPeer&&connected)recoverVideo()}finally{if(statsPendingPeer===pollPeer)statsPendingPeer=null}

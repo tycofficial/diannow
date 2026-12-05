@@ -1,7 +1,7 @@
 /* Gather the next connection's candidates in advance, without a second media stream. */
 (() => {
   'use strict';
-  let spare=null,epoch=0,preparing=null,enrollment=null;
+  let spare=null,epoch=0,preparing=null,directPreparation=null;
   function newPeer(iceServers,separate){
     return new RTCPeerConnection({iceServers,iceTransportPolicy:'all',bundlePolicy:separate?'balanced':'max-bundle'});
   }
@@ -27,40 +27,44 @@
     slot.peer.close();
   }
   function discard(){
-    enrollment?.finish();
+    directPreparation?.finish();
     epoch++;preparing=null;
     if(spare){dispose(spare);spare=null;}
   }
-  function afterProof(signal){
-    if(enrollment||spare||preparing!==null||signal.aborted||document.hidden||navigator.onLine===false||
+  function prepareDirect(signal,previous){
+    if(directPreparation||spare||preparing!==null||signal?.aborted||document.hidden||navigator.onLine===false||
        window.diannowMode?.isPad||typeof RTCPeerConnection!=='function')return;
     const servers=window.diannowRoute.stun;
     const urls=servers.flatMap(s=>s.urls);
     if(!urls.length||urls.some(url=>!/^stuns?:/i.test(url)))return;
-    const entry={urls,slot:null,frame:0,work:0,timer:0};
+    const entry={urls,previous,slot:null,frame:0,work:0,timer:0};
     function cancel(){finish();}
     function onVisibility(){if(document.hidden)finish();}
     function finish(keep=false){
-      if(enrollment!==entry)return null;
-      enrollment=null;cancelAnimationFrame(entry.frame);clearTimeout(entry.work);clearTimeout(entry.timer);
-      signal.removeEventListener('abort',cancel);
+      if(directPreparation!==entry)return null;
+      directPreparation=null;cancelAnimationFrame(entry.frame);clearTimeout(entry.work);clearTimeout(entry.timer);
+      signal?.removeEventListener('abort',cancel);
       window.removeEventListener('pagehide',cancel);window.removeEventListener('offline',cancel);
       document.removeEventListener('visibilitychange',onVisibility);
       if(!keep&&entry.slot)dispose(entry.slot);
       return keep?entry.slot:null;
     }
-    enrollment=entry;entry.finish=finish;
-    signal.addEventListener('abort',cancel,{once:true});
+    directPreparation=entry;entry.finish=finish;
+    signal?.addEventListener('abort',cancel,{once:true});
     window.addEventListener('pagehide',cancel);window.addEventListener('offline',cancel);
     document.addEventListener('visibilitychange',onVisibility);
     entry.timer=setTimeout(cancel,6500);
     entry.frame=requestAnimationFrame(()=>{entry.work=setTimeout(()=>{
-      if(enrollment!==entry||document.hidden||navigator.onLine===false){finish();return;}
+      if(directPreparation!==entry||document.hidden||navigator.onLine===false){finish();return;}
       let peer;
       try{peer=newPeer(servers,false);entry.slot=create(servers,false,peer);entry.slot.local.catch(cancel);}
       catch{peer?.close();finish();}
     },0);});
   }
+  function afterProof(signal){prepareDirect(signal,null);}
+  function prepareReconnect(peer){if(peer)prepareDirect(null,peer);}
+  function preparedFor(peer){return Boolean(peer&&directPreparation?.previous===peer);}
+  function cancelReconnect(peer){if(preparedFor(peer))directPreparation.finish();}
   function healthy(){
     return spare?.peer.connectionState==='connected'&&window.diannowInputHealth.ready(spare.input);
   }
@@ -69,13 +73,15 @@
       (Date.now()-spare.at<14000||window.diannowInputHealth.recent(spare.input,10000))&&
       !['failed','closed','disconnected'].includes(spare.peer.connectionState));
   }
-  function take(servers,routeLost=false,separate=false){
-    if(enrollment){
+  function take(servers,routeLost=false,separate=false,previous=null){
+    if(directPreparation){
       const urls=servers.flatMap(s=>s.urls);
-      const match=!routeLost&&!separate&&enrollment.slot&&urls.length===enrollment.urls.length&&urls.every((url,i)=>url===enrollment.urls[i]);
-      const local=enrollment.finish(match);if(local)return local;
+      const entry=directPreparation;
+      const sameAttempt=previous?entry.previous===previous:entry.previous===null&&!routeLost;
+      const match=sameAttempt&&!separate&&entry.slot&&urls.length===entry.urls.length&&urls.every((url,i)=>url===entry.urls[i]);
+      const local=entry.finish(match);if(local)return local;
     }
-    if(canTake(routeLost)){
+    if(!previous&&canTake(routeLost)){
       const current=spare;spare=null;epoch++;stopBeacon(current);return current;
     }
     discard();return create(servers,separate);
@@ -173,7 +179,7 @@
       }catch{/* A browser without pair statistics uses the normal ICE deadline. */}
     },empty?1200:2200);
   }
-  window.diannowRecovery={take,canTake,prime,gather,tuneReceiver,discard,healthy,holdStill,clearStill,watchHandshake,afterProof};
+  window.diannowRecovery={take,canTake,prime,gather,tuneReceiver,discard,healthy,holdStill,clearStill,watchHandshake,afterProof,prepareReconnect,preparedFor,cancelReconnect};
   window.addEventListener('pagehide',discard);
   window.addEventListener('offline',discard);
 })();

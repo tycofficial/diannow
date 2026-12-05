@@ -225,18 +225,26 @@
           if(++routeTick%4===0)updateRoute();
           const now=performance.now();
           if(now-(lastReply||opened)>1800&&now-(lastApplied||opened)>1800)window.diannowWifi.warmForReconnect?.(credential);
-          if(now-(lastReply||opened)>4800||now-(lastApplied||opened)>5200){if(!manualProbe)verifyCurrent();return;}
+          // A measured slow path already gets a longer confirmation deadline.
+          // Start that confirmation earlier when neither kind of reply arrives.
+          const quietLimit=Math.max(3200,4800-(heart??0));
+          if(now-(lastReply||opened)>quietLimit||now-(lastApplied||opened)>5200){
+            if(!manualProbe)verifyCurrent();
+            else if(now-manualProbe.at>=1000)checkWindowsInput();
+            return;
+          }
           if(now-lastApplied>1800)checkWindowsInput();
           frame(3);
         },1000);
       };
-      function retryClosed(){if(retryDirect&&!lastApplied&&!strict)usedRelay=true;reconnect(true);}
+      function retryClosed(){if(opened)window.diannowWifi.warmForReconnect?.(credential);if(retryDirect&&!lastApplied&&!strict)usedRelay=true;reconnect(true);}
       ch.onclose=()=>{if(current()&&peer===pc)retryClosed();};
       pc.oniceconnectionstatechange=()=>{
         if(!current()||peer!==pc)return;
         clearTimeout(iceGrace);
         if(pc.iceConnectionState==='failed'){retryClosed();return;}
         if(pc.iceConnectionState==='disconnected'){
+          if(opened)window.diannowWifi.warmForReconnect?.(credential);
           const lost=performance.now();checkWindowsInput();
           iceGrace=setTimeout(()=>{
             if(current()&&pc.iceConnectionState==='disconnected'&&lastApplied<lost)retryClosed();

@@ -3,6 +3,39 @@
   'use strict';
   const streams = new WeakMap();
   let sequence = 0;
+  // Only matched Windows input acknowledgements count. App replies and
+  // heartbeat packets can arrive while Windows input is unavailable.
+  function recoveryTiming(){
+    let visibleFrom=0,origin=null,attempt=0,channel=null;
+    let frameAt=null,readyAt=null,ackAt=null,duration=null;
+    function complete(){
+      if(origin!==null&&frameAt!==null&&readyAt!==null&&ackAt!==null&&duration===null)
+        duration=Math.max(frameAt,readyAt,ackAt)-origin;
+    }
+    return {
+      reset(){
+        visibleFrom=performance.now();origin=null;channel=null;duration=null;
+        frameAt=readyAt=ackAt=null;
+      },
+      begin(previous,established){
+        if(origin===null||duration!==null){
+          const receipt=established&&streams.get(previous)?.lastWindows;
+          origin=receipt&&receipt.sent>=visibleFrom?receipt.at:null;
+        }
+        attempt=performance.now();channel=null;duration=null;frameAt=readyAt=ackAt=null;
+      },
+      bind(next){channel=next;},
+      receipt(source,sent,at){
+        if(sent<visibleFrom)return;
+        streams.get(source).lastWindows={sent,at};
+        if(origin!==null&&source===channel&&sent>=attempt&&ackAt===null){ackAt=at;complete();}
+      },
+      presented(){if(origin!==null&&frameAt===null){frameAt=performance.now();complete();}},
+      ready(){if(origin!==null&&readyAt===null){readyAt=performance.now();complete();}},
+      get duration(){return duration;}
+    };
+  }
+  const recovery=recoveryTiming();
   function observe(channel) {
     if (!channel || streams.has(channel)) return;
     const record = {lastSent: -Infinity, confirmed: -Infinity, confirmedSent: -Infinity, rtt: null, pending: new Map()};
@@ -14,6 +47,9 @@
       if (!['inputAck','appsReply'].includes(ack.type) || !record.pending.has(ack.id)) return;
       const sent = record.pending.get(ack.id);
       record.pending.delete(ack.id);
+      if(!ack.error&&ack.type==='inputAck'){
+        recovery.receipt(channel,sent,performance.now());
+      }
       if (ack.error || sent < record.confirmedSent) return;
       const wasReady = ready(channel);
       record.confirmed = performance.now();
@@ -195,5 +231,5 @@
       ack(channel,reply){channels.get(channel)?.delete(reply.id);}
     };
   }
-  window.diannowInputHealth = {gestureReceipts, actionTiming, ready, recent, confirmedSince, missedProbe, probe, confirm, track, actionFeedback, rtt: channel => ready(channel) ? streams.get(channel).rtt : null};
+  window.diannowInputHealth = {gestureReceipts, actionTiming, recovery, ready, recent, confirmedSince, missedProbe, probe, confirm, track, actionFeedback, rtt: channel => ready(channel) ? streams.get(channel).rtt : null};
 })();

@@ -21,7 +21,7 @@ async function scenario({answer=0,ice=0,dtls=0,strict=false,relay=false,gather=0
    inputHealth:{ready:()=>false,confirm:async()=>true},resumeProbe:0,release:noop,addEventListener:noop,windowRenderPeer:null};
  env.closeConnection=async()=>{if(env.pc){trace.push(['closed',now]);env.pc.connectionState='closed';env.pc=null;}env.connected=false;for(const id of [env.connectionDeadline,env.answerRecoveryTimer,env.recoveryTimer])timers.delete(id);};
  vm.createContext(env);vm.runInContext(fs.readFileSync('wifi/recovery.js','utf8'),env);
- Object.assign(env.window.diannowRecovery,{canTake:()=>false,take:()=>{
+ Object.assign(env.window.diannowRecovery,{prepareReconnect:()=>trace.push(['prepare-direct',now]),canTake:()=>false,take:()=>{
    const n=++peers;
    const p={connectionState:'new',iceConnectionState:'new',iceGatheringState:'complete',localDescription:{sdp:noCandidates&&n===2?'v=0':'a=candidate:1',type:'offer'},_listeners:{},addEventListener(name,cb){this._listeners[name]=cb;},
     async getStats(){return new Map(pair?[['pair',{type:'candidate-pair',state:pair}]]:[]);},
@@ -99,7 +99,8 @@ async function silentRoute({direct,iceState='connected',recovered=false,foregrou
   checkInput(){},control:channel,motion:{},pc:peer,observedRoute:direct?false:true,pairingKey:credential,
   performance:{now:()=>7000},Date:{now:()=>7000},inputConnectedAt:0,lastPong:1,lastPresentedFrame:1,pingRtt:10,
   setInterval(f){tick=f;},queueReconnect(){retries++;},
-  window:{diannowWifi:{warmForReconnect(key){assert.equal(key,credential);warm++;}}},
+  window:{diannowWifi:{warmForReconnect(key){assert.equal(key,credential);warm++;}},
+    diannowRecovery:{prepareReconnect(old){assert.equal(old,peer);assert(direct);},cancelReconnect(old){assert.equal(old,peer);}}},
   inputHealth:{recent:()=>false,confirm(ch,delay){assert.equal(ch,channel);waitMs=delay;return new Promise(resolve=>{complete=resolve;});}}
  };
  vm.runInNewContext(section('let silenceProbe=null;', 'async function connect(){'),context);
