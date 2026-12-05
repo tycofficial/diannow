@@ -1,0 +1,56 @@
+import asyncio, json, sys, textwrap, time
+from pathlib import Path
+from types import SimpleNamespace
+source=(Path(sys.argv[1]) if len(sys.argv)>1 else Path(__file__).with_name('rtc_agent.py')).read_text(encoding='utf-8')
+start=source.index('        from weakref import WeakSet\n',source.index('def on_track(') if 'def on_track(' in source else 0)
+end=source.index("        @pc.on('connectionstatechange')",start)
+snippet=source[start:end]
+class Emitter:
+    def __init__(self):self.callbacks={}
+    def on(self,name):
+        def register(fn):self.callbacks[name]=fn;return fn
+        return register
+class Channel(Emitter):
+    def __init__(self,owner,id,ordered=True,label='input'):
+        super().__init__();self.id=id;self.ordered=ordered;self.label=label;self.readyState='open';self.sent=[]
+        owner.callbacks['datachannel'](self)
+    def close(self):self.readyState='closing'
+    def closed(self):self.readyState='closed';self.callbacks['close']()
+    def msg(self,kind,**args):self.callbacks['message'](json.dumps({'type':kind,**args}))
+    def send(self,raw):self.sent.append(json.loads(raw))
+class Input:
+    def __init__(self):self.held={};self.calls=[];self.releases=[]
+    def submit(self,e,callback):
+        owner=e['_owner'];self.calls.append((owner,e['type']))
+        if e['type']=='button':self.held[owner]=e['down']
+        if e['type']=='release':self.release_owner(owner)
+    def release_owner(self,owner):self.held[owner]=False;self.releases.append(owner)
+class Session:
+    def __init__(self,owner,inp):
+        self.session_id=owner;self.input=inp;self.owner=SimpleNamespace(audio_router=SimpleNamespace(set_microphone=lambda *args:None));self.state_gate=SimpleNamespace(allows_legacy=lambda _:True)
+        self.pc=Emitter();self.last_activity=0;self.move_sequence=0
+        env=dict(pc=self.pc,self=self,asyncio=asyncio,json=json,time=time,SessionStateGate=SimpleNamespace(TYPES=set()),MOTION_SUPERSEDED=object())
+        exec(textwrap.dedent(snippet),env)
+async def main():
+    inp=Input();a=Session('one',inp);b=Session('two',inp)
+    old,other,candidate,motion=Channel(a.pc,1),Channel(b.pc,1),Channel(a.pc,3),Channel(a.pc,5,False,'pointer')
+    other.msg('button',down=True);old.msg('button',down=True)
+    for supplied in [True,'1',-1,999,3,5]:
+        candidate.msg('retireInputStream',previousId=supplied)
+    motion.msg('retireInputStream',previousId=1)
+    assert all(ch.readyState=='open' for ch in [old,other,candidate,motion])
+    candidate.msg('retireInputStream',previousId=1)
+    assert old.readyState=='closing' and other.readyState==candidate.readyState=='open'
+    candidate.msg('release');candidate.msg('button',down=True)
+    n=len(inp.calls);old.msg('button',down=False);old.msg('release');old.msg('retireInputStream',previousId=3)
+    old.closed()
+    assert len(inp.calls)==n and inp.held=={'one':True,'two':True} and candidate.readyState=='open'
+    candidate.msg('retireInputStream',previousId=1)
+    candidate.closed()
+    assert inp.held=={'one':False,'two':True}
+    print('PASS: covered held, fence, duplicate, late old messages and close, invalid/self/foreign id, non-ordered and two owners')
+    old,candidate=Channel(a.pc,7),Channel(a.pc,9)
+    old.msg('button',down=True);candidate.msg('relative',dx=0,dy=0,id='probe');candidate.closed()
+    assert inp.held['one'], 'closing an unpromoted candidate released the still-active original channel'
+    print('PASS: unused candidate closure preserved held primary and second-session buttons')
+asyncio.run(main())

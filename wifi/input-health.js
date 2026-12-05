@@ -19,12 +19,20 @@
       record.confirmed = performance.now();
       record.confirmedSent = Math.max(record.confirmedSent, sent);
       record.rtt = record.confirmed - sent;
+      channel.dispatchEvent(new Event('diannowinputconfirmed'));
       if (!wasReady) channel.dispatchEvent(new Event('diannowinputready'));
     });
     channel.addEventListener('close', () => record.pending.clear(), {once: true});
   }
   function recent(channel, milliseconds) {
     return channel?.readyState === 'open' && performance.now() - (streams.get(channel)?.confirmed ?? -Infinity) < milliseconds;
+  }
+  function confirmedSince(channel,since) {
+    return channel?.readyState==='open' && (streams.get(channel)?.confirmedSent??-Infinity)>=since;
+  }
+  function missedProbe(channel,other,wait) {
+    const mine=streams.get(channel), peer=streams.get(other);
+    return mine&&peer&&mine.pending.has(mine.probeId)&&performance.now()-mine.lastSent>=wait&&peer.confirmedSent>=mine.lastSent;
   }
   function ready(channel) { return recent(channel, 5200); }
   function probe(channel, force=false) {
@@ -33,7 +41,7 @@
     const record = streams.get(channel), now = performance.now();
     if (!force && now - record.lastSent < (ready(channel) ? 1800 : 700)) return;
     const id = 'input-probe-' + (++sequence);
-    record.lastSent = now;
+    record.lastSent = now;record.probeId=id;
     track(channel,id);
     try { channel.send(JSON.stringify({type: 'relative', dx: 0, dy: 0, id})); return id; }
     catch { record.pending.delete(id); }
@@ -187,5 +195,5 @@
       ack(channel,reply){channels.get(channel)?.delete(reply.id);}
     };
   }
-  window.diannowInputHealth = {gestureReceipts, actionTiming, ready, recent, probe, confirm, track, actionFeedback, rtt: channel => ready(channel) ? streams.get(channel).rtt : null};
+  window.diannowInputHealth = {gestureReceipts, actionTiming, ready, recent, confirmedSince, missedProbe, probe, confirm, track, actionFeedback, rtt: channel => ready(channel) ? streams.get(channel).rtt : null};
 })();

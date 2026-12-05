@@ -6,14 +6,14 @@
   let peer,channel,credential,generation=0,retry,watch,lastReply=0,lastApplied=0,opened=0,usedRelay=false,stopped=false;
   let x=0,y=0,sentX=0,sentY=0,wheel=0,sentWheel=0,sequence=0;
   let heart=null,applied=null,route='测量中',confirmedRelay=null,pings=new Map(),acks=new Map();
-  let negotiated=false,legacyOnly=false,actionId=0,manualProbe=null,iceGrace,attemptTimer,attemptedMedia=false;
+  let negotiated=false,legacyOnly=false,actionId=0,manualProbe=null,iceGrace,attemptTimer,attemptUntil=0,attemptedMedia=false;
   let outageAt=0,readyMs=null,lastTiming=-Infinity;
   const actions=[],motionInFlight=new Set();
   let nextMotionAt=0,motionTimer=null,lastActionSeq=0;
   function render(){el('stats').textContent=route+' · 心跳 '+(heart===null?'—':heart.toFixed(1))+' ms · 操作确认 '+(applied===null?'—':applied.toFixed(1))+' ms';}
   function remember(relay){confirmedRelay=usedRelay=relay;try{if(relay)localStorage.setItem('diannow.pad.relay',String(Date.now()+600000));else localStorage.removeItem('diannow.pad.relay');}catch{}}
   function cleanup(){
-    clearTimeout(retry);clearInterval(watch);clearTimeout(iceGrace);clearTimeout(attemptTimer);
+    clearTimeout(retry);clearInterval(watch);clearTimeout(iceGrace);clearTimeout(attemptTimer);attemptUntil=0;
     clearTimeout(motionTimer);motionTimer=null;nextMotionAt=0;lastActionSeq=0;motionInFlight.clear();
     clearTimeout(manualProbe?.timer);manualProbe=null;releaseInput();
     if(peer){const old=peer;peer=channel=null;old.close();}
@@ -135,6 +135,7 @@
     clearTimeout(retry);retry=setTimeout(()=>start(usedRelay),immediate?50:350);
   }
   async function start(needsRelay=false){
+    if(document.hidden||navigator.onLine===false)return;
     if(outageAt===null)outageAt=performance.now();
     const retryDirect=!needsRelay&&confirmedRelay===false&&lastApplied>0;confirmedRelay=null;
     const gen=++generation;cleanup();stopped=false;
@@ -152,7 +153,7 @@
         start(!needsRelay);
       }
       function armDeadline(ms,resetSignal=true){
-        clearTimeout(attemptTimer);attemptTimer=setTimeout(()=>retryStage(resetSignal),ms);
+        clearTimeout(attemptTimer);attemptUntil=performance.now()+ms;attemptTimer=setTimeout(()=>retryStage(resetSignal),ms);
       }
       armDeadline(budget);
       let servers=STUN;
@@ -223,6 +224,7 @@
           if(!current()||document.hidden)return;
           if(++routeTick%4===0)updateRoute();
           const now=performance.now();
+          if(now-(lastReply||opened)>1800&&now-(lastApplied||opened)>1800)window.diannowWifi.warmForReconnect?.(credential);
           if(now-(lastReply||opened)>4800||now-(lastApplied||opened)>5200){if(!manualProbe)verifyCurrent();return;}
           if(now-lastApplied>1800)checkWindowsInput();
           frame(3);
@@ -256,20 +258,30 @@
       await pc.setRemoteDescription(desc);
     }catch(error){if(current()){el('status').textContent=error.message||'正在重连';usedRelay=!needsRelay;reconnect();}}
   }
-  document.addEventListener('visibilitychange',()=>{if(document.hidden){gestures.cancel();actions.length=0;releaseInput();}else if(channel?.readyState==='open'){opened=performance.now();lastApplied=lastReply=0;el('status').textContent='正在等待电脑确认触控板操作';checkWindowsInput();frame(3);}else reconnect(true);});
-  window.addEventListener('online',()=>{if(channel?.readyState==='open')verifyCurrent();else reconnect(true);});
+  function resumeLink(){
+    if(stopped||document.hidden||navigator.onLine===false)return;
+    if(channel?.readyState==='open'){
+      clearTimeout(iceGrace);clearTimeout(manualProbe?.timer);manualProbe=null;
+      verifyCurrent(true);
+      return;
+    }
+    if(peer?.remoteDescription&&!opened&&attemptUntil>performance.now()&&
+       !['closed','failed','disconnected'].includes(peer.connectionState))return;
+    reconnect(true);
+  }
+  document.addEventListener('visibilitychange',()=>{if(document.hidden){gestures.cancel();actions.length=0;releaseInput();}else resumeLink();});
   window.addEventListener('pagehide',()=>{stopped=true;generation++;cleanup();});
-  window.addEventListener('pageshow',e=>{if(e.persisted&&stopped)start(usedRelay);});
-  function verifyCurrent(){
+  window.addEventListener('pageshow',e=>{if(e.persisted&&stopped){stopped=false;start(usedRelay);}});
+  function verifyCurrent(handoff=false){
     if(manualProbe)return;
     if(channel?.readyState!=='open'){start(usedRelay);return;}
     const requested=performance.now(),seq=checkWindowsInput();
     el('status').textContent='正在确认当前操作线路';
-    const delay=Math.min(3200,Math.max(450,2*Math.max(heart??200,applied??200)+250));
-    manualProbe={seq,at:requested,timer:setTimeout(()=>{if(outageAt===null)outageAt=requested;start(usedRelay);},delay)};
+    const delay=Math.min(3200,Math.max(handoff?1200:450,2*Math.max(heart??200,applied??200)+250));
+    manualProbe={seq,at:requested,timer:setTimeout(()=>{manualProbe=null;if(document.hidden||navigator.onLine===false)return;if(outageAt===null)outageAt=requested;start(usedRelay);},delay)};
   }
-  el('retry').onclick=verifyCurrent;
+  el('retry').onclick=()=>verifyCurrent();
   el('desktop').onclick=()=>window.diannowMode.select('desktop');
-  window.addEventListener('diannow-network-change',()=>{confirmedRelay=null;usedRelay=false;if(channel?.readyState!=='open')reconnect(true);else verifyCurrent();});
+  window.addEventListener('diannow-network-change',()=>{confirmedRelay=null;usedRelay=false;resumeLink();});
   start(usedRelay);
 })();

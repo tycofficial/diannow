@@ -344,10 +344,12 @@ class SharedFrameSource:
         self.video_profiles=SharedVideoProfiles()
         self.grabs=0;self.conversions=0;self.hardware=hardware;self.conversion_locks={};self.local=threading.local()
         self.condition=threading.Condition();self.reader=None;self.generation=0;self.reader_error=None
+        self.capture_epoch = 0
     def _capture(self):
         while not self.closed:
             if not self.camera.is_capturing:time.sleep(.025);continue
             try:
+                with self.condition:epoch=self.capture_epoch
                 # DXcam already paces its producer and blocks this call until
                 # the next buffered frame. A second sleep drifts below 60Hz
                 # under normal Windows sleep overshoot, then skips frames.
@@ -355,6 +357,7 @@ class SharedFrameSource:
                 if image is None:time.sleep(.01);continue
                 image.setflags(write=False)
                 with self.condition:
+                    if epoch != self.capture_epoch:continue
                     self.raw=image;self.captured_at=self.clock();self.generation+=1;self.grabs+=1;self.reader_error=None;self.condition.notify_all()
             except Exception as error:
                 with self.condition:self.reader_error=str(error);self.condition.notify_all()
@@ -412,7 +415,10 @@ class SharedFrameSource:
         # Prevent a concurrent grab() from falling through to DXGI's one-shot
         # path after capture stops. Frame workers only read the ring buffer.
         with self.lock:
-            self.camera.stop();self.raw=None;self.tick=None;self.converted.clear()
+            self.camera.stop()
+            with self.condition:
+                self.capture_epoch+=1;self.raw=None;self.captured_at=None
+            self.tick=None;self.converted.clear()
 
 class DesktopTrack(VideoStreamTrack):
     frame_timeout=8
@@ -420,8 +426,15 @@ class DesktopTrack(VideoStreamTrack):
         super().__init__();self.camera=camera;self.width=width;self.height=height;self.fps=fps;self.fixed_profile=bool(fixed_profile);self.session_id=session_id;self.delivery=DeliveryPolicy(fps,fixed=self.fixed_profile);self.last_delivery=0;self.first=None;self.sent=0;self.frame_samples=deque(maxlen=1024);self.frame_source=frame_source or SharedFrameSource(camera,max(60,fps));self.owns_frame_source=frame_source is None;self.capture_pool=concurrent.futures.ThreadPoolExecutor(max_workers=1,thread_name_prefix='FrameRead')
         self.streaming=asyncio.Event();self.streaming.set()
     def set_streaming(self,enabled):
-        if enabled:self.streaming.set()
-        else:self.streaming.clear()
+        if enabled:
+            self.streaming.set()
+        elif self.streaming.is_set():
+            self.streaming.clear()
+            self.stream_epoch = getattr(self, 'stream_epoch', 0) + 1
+            pending = getattr(self, 'prefetch', None)
+            self.prefetch = None
+            if pending is not None:
+                pending.add_done_callback(lambda f: None if f.cancelled() else f.exception())
     def delivery_diagnostics(self,now=None):
         now=time.perf_counter() if now is None else now
         samples=[sample for sample in list(self.frame_samples) if sample[0]>=now-5]
@@ -442,6 +455,19 @@ class DesktopTrack(VideoStreamTrack):
         if self.read_frames%300==0:print(json.dumps({'sessionId':self.session_id,'width':self.width,'height':self.height,'targetFps':self.fps,'sentFrames':self.sent,'sourceFps':round(self.sent/max(.01,now-self.first),1),'captureWaitMs':round(1000*self.read_total/self.read_frames,2),'convertMs':round(1000*self.convert_total/self.read_frames,2),'sharedGrabs':self.frame_source.grabs,'sharedConversions':self.frame_source.conversions,**self.delivery_diagnostics(now)}),flush=True)
         return frame
     async def recv(self):
+        while True:
+            await self.streaming.wait()
+            epoch = getattr(self, 'stream_epoch', 0)
+            try:
+                frame = await self._read_streaming(epoch)
+            except RuntimeError:
+                if epoch == getattr(self, 'stream_epoch', 0):
+                    raise
+                continue
+            if frame is not None and epoch == getattr(self, 'stream_epoch', 0):
+                return frame
+
+    async def _read_streaming(self, epoch):
         if self.readyState!='live':raise MediaStreamError
         # A video ICE transport may finish before control/audio do. Until the
         # whole peer connects, do not allocate/convert/encode throwaway frames.
@@ -449,6 +475,7 @@ class DesktopTrack(VideoStreamTrack):
         if self.readyState!='live':raise MediaStreamError
         loop=asyncio.get_running_loop()
         if getattr(self,'prefetch',None) is None:self.prefetch=loop.run_in_executor(self.capture_pool,self.read_frame)
+        pending = self.prefetch
         interval=1/self.delivery.fps;deadline=self.last_delivery+interval;now=time.perf_counter()
         # Pace frame starts. Conversion and encoding consume this frame's
         # budget instead of being added after a full frame interval.
@@ -456,8 +483,10 @@ class DesktopTrack(VideoStreamTrack):
         pause=deadline-now
         if pause>0:await asyncio.sleep(pause)
         self.last_delivery=deadline
-        try:frame=await asyncio.wait_for(asyncio.shield(self.prefetch),self.frame_timeout)
+        if epoch != getattr(self, 'stream_epoch', 0):return None
+        try:frame=await asyncio.wait_for(asyncio.shield(pending),self.frame_timeout)
         except asyncio.TimeoutError:raise RuntimeError('Desktop frame preparation stalled; reconnecting.') from None
+        if epoch != getattr(self, 'stream_epoch', 0):return None
         prepared=getattr(frame,'opaque',None)
         if isinstance(prepared,dict) and (frame.width!=self.width or frame.height!=self.height or time.perf_counter()-prepared.get('capturedAt',prepared.get('preparedAt',time.perf_counter()))>max(.045,2/self.delivery.fps)):
             self.prefetch=loop.run_in_executor(self.capture_pool,self.read_frame)
@@ -466,7 +495,8 @@ class DesktopTrack(VideoStreamTrack):
         self.sent+=1;self.frame_samples.append((time.perf_counter(),self.sent))
         # A single prepared frame overlaps conversion with the previous
         # frame's AMF encoder. Never accumulate a queue under CPU load.
-        self.prefetch=loop.run_in_executor(self.capture_pool,self.read_frame)
+        if epoch == getattr(self, 'stream_epoch', 0):
+            self.prefetch=loop.run_in_executor(self.capture_pool,self.read_frame)
         return frame
     def stop(self):
         super().stop()
@@ -572,7 +602,7 @@ class DesktopSession:
                'microphoneRouteDeferred':bool(getattr(getattr(self.owner.audio_router,'shared_microphone',None),'deferred',False)),
                'audioIndependent':bool(self.audio_track and self.audio_track.independent and self.owner.audio_router.ready),
                'audioRouteError':self.owner.audio_router.error,
-               'inputFeatures':['keyState','nativeTouch','relativePointer','cooperativeViewers'],
+               'inputFeatures':['keyState','nativeTouch','relativePointer','cooperativeViewers','inputStreamRetirement'],
                'microphoneReady':bool((getattr(self,'wifi_audio',None) or self.mic_sink and self.mic_sink.device) and self.owner.audio_router.microphone_ready)}
         if self.owner.display.get('mirrored'):
             value['display'].update(mirrored=True,mirrorHz=self.owner.display['mirrorHz'],sourceHz=self.owner.display['sourceHz'])
@@ -653,7 +683,11 @@ class DesktopSession:
         self.video_enabled=enabled
         track=getattr(self,'track',None)
         pc=getattr(self,'pc',None)
-        if track is not None:track.set_streaming(enabled and pc is not None and pc.connectionState=='connected')
+        owner = getattr(self, 'owner', None)
+        if hasattr(owner, 'update_capture_demand'):
+            owner.update_capture_demand()
+        elif track is not None:
+            track.set_streaming(enabled and pc is not None and pc.connectionState=='connected')
     def apply_state(self,event):
         kind=event['type']
         if kind=='settings':
@@ -662,7 +696,10 @@ class DesktopSession:
             track.fps=max(15,min(120,self.refresh,int(event.get('fps',60))))
             track.fixed_profile=event.get('fixedProfile',track.fixed_profile) is True
             track.delivery=DeliveryPolicy(track.fps,fixed=track.fixed_profile)
-            self.owner.ensure_capture_rate(track.fps)
+            if hasattr(self.owner, 'update_capture_demand'):
+                self.owner.update_capture_demand()
+            else:
+                self.owner.ensure_capture_rate(track.fps)
         elif kind=='videoState' and isinstance(event.get('enabled'),bool):self.set_video_enabled(event['enabled'])
         elif kind=='microphoneState':
             enabled=bool(event.get('enabled'))
@@ -716,7 +753,12 @@ class DesktopSession:
         self.video_enabled=preferences.get('videoEnabled') is not False
         fps=max(15,min(120,self.refresh,int(preferences.get('fps',60))))
         width,height=stream_dimensions(self.source_width,self.source_height,preferences.get('quality','1080' if offer.get('wifiFast') else '480'))
-        self.owner.ensure_capture_rate(fps)
+        self.starting_capture_fps = fps
+        if getattr(self.owner, 'display_changing', False):
+            raise RuntimeError('显示器切换中，请等待新画面')
+        capture_job = self.owner.update_capture_demand()
+        if self.video_enabled and capture_job is not None:
+            await asyncio.shield(capture_job)
         servers=session_ice_servers(self.owner,preferences)
         factory=getattr(self.owner,'wifi_peer_factory',None) if offer.get('wifiFast') else None
         self.pc=pc=await factory(servers) if factory else RTCPeerConnection(RTCConfiguration(iceServers=servers))
@@ -764,6 +806,8 @@ class DesktopSession:
                 elif self.mic_sink:self.mic_task=asyncio.create_task(self.mic_sink.consume(remote_track))
         for transceiver in pc.getTransceivers():
             if transceiver.kind=='video':transceiver.setCodecPreferences(video_codec_preferences())
+        from weakref import WeakSet
+        retired_inputs=WeakSet()
         @pc.on('datachannel')
         def on_channel(channel):
             if channel.label=='window-render':
@@ -772,6 +816,8 @@ class DesktopSession:
             if channel.label=='input':
                 if not hasattr(self,'input_channels'):self.input_channels=set()
                 self.input_channels.add(channel)
+                if getattr(getattr(self,'primary_input',None),'readyState',None)!='open':
+                    self.primary_input=channel
             loop=asyncio.get_running_loop()
             def input_result(identifier,error,received_at=None):
                 applied_at=time.perf_counter()
@@ -790,7 +836,20 @@ class DesktopSession:
             def on_message(message):
                 received_at=time.perf_counter()
                 try:
+                    if channel in retired_inputs:return
                     event=json.loads(message)
+                    if event.get('type')=='retireInputStream':
+                        if channel.label!='input' or not channel.ordered:return
+                        previous_id=event.get('previousId')
+                        if type(previous_id) is not int:return
+                        old=next((c for c in self.input_channels if c is not channel and c.id==previous_id and c.ordered),None)
+                        if old is not None:
+                            retired_inputs.add(old)
+                            self.primary_input=channel
+                            old.close()
+                        return
+                    if channel.label=='input' and event.get('type') in ('button','key','keyState','text','touch','release'):
+                        self.primary_input=channel
                     self.last_activity=time.monotonic()
                     apps=getattr(self.owner,'wifi_apps',None)
                     if apps and channel.label=='input' and event.get('type') in ('winList','winSelect','winEnd','winAct','winConsumed'):
@@ -847,8 +906,9 @@ class DesktopSession:
             def on_close():
                 scene=getattr(self,'window_scene',None)
                 if scene and scene.channel is channel:scene.detach()
-                try:self.input.release_owner(self.session_id)
-                except OSError as error:print(json.dumps({'releaseInputError':str(error)}),flush=True)
+                if channel not in retired_inputs and (channel.label!='input' or channel is self.primary_input or not any(c is not channel and c.readyState=='open' for c in self.input_channels)):
+                    try:self.input.release_owner(self.session_id)
+                    except OSError as error:print(json.dumps({'releaseInputError':str(error)}),flush=True)
                 if channel.label=='input':
                     self.input_channels.discard(channel)
                     if not any(ch.readyState=='open' for ch in self.input_channels):
@@ -864,7 +924,7 @@ class DesktopSession:
                 if pc.connectionState=='connected' and offer.get('wifiFast') and self.video_sender:
                     primary=self.video_sender.transport.transport._connection._nominated.values()
                     self.track.wifi_relay_video=any('relay' in (p.local_candidate.type,p.remote_candidate.type) for p in primary)
-                self.track.set_streaming(pc.connectionState=='connected' and self.video_enabled)
+                self.owner.update_capture_demand()
             if pc.connectionState=='connected':self.last_activity=time.monotonic()
             self.owner.update_input_state()
             if pc.connectionState in ['failed','closed']:asyncio.create_task(self.close('transport-'+pc.connectionState))
@@ -907,6 +967,10 @@ class DesktopSession:
     async def _close(self):
         if self.closed:return
         self.closed=True
+        if hasattr(self.owner, 'update_capture_demand'):
+            # Native audio/ICE shutdown can wait on another thread. The last
+            # desktop consumer has already left, even if teardown is pending.
+            self.owner.update_capture_demand(immediate=True)
         if getattr(self,'window_scene',None):self.window_scene.close()
         self.owner.audio_router.set_microphone(self.session_id,False)
         try:self.input.release_owner(self.session_id)
@@ -935,7 +999,12 @@ class DesktopSession:
         debug('peer-closed')
         if self in self.owner.sessions:self.owner.sessions.remove(self)
         self.owner.update_input_state()
-        if not self.owner.sessions and self.camera.is_capturing:self.owner.frame_source.stop_capture()
+        if hasattr(self.owner, 'update_capture_demand'):
+            job = self.owner.update_capture_demand(immediate=not self.owner.sessions)
+            if not self.owner.sessions and job is not None:
+                await asyncio.shield(job)
+        elif not self.owner.sessions and self.camera.is_capturing:
+            self.owner.frame_source.stop_capture()
         debug('session-stopped')
 
 class DesktopAgent:
@@ -954,8 +1023,6 @@ class DesktopAgent:
             fitting=mode=='virtual' and resolution in FIT_SIZES
             switching=fitting or mode=='virtual' or adaptive_preference()
             reconfigure=switching and (changed if fitting else not (await asyncio.to_thread(describe))['mirrored'])
-            paused=reconfigure and self.camera.is_capturing
-            if reconfigure:self.display_changing=True
             def apply():
                 from display_clone import ensure_clone, paths, restore
                 snapshot=paths() if switching else None
@@ -973,13 +1040,10 @@ class DesktopAgent:
                 except Exception:
                     if snapshot is not None:restore(snapshot)
                     raise
-            try:
-                if paused:await asyncio.to_thread(self.frame_source.stop_capture)
+            if reconfigure:
+                target,output=await self.reconfigure_display_capture(apply)
+            else:
                 target,output=await asyncio.to_thread(apply)
-            except BaseException:
-                self.display_changing=False
-                if paused:await asyncio.to_thread(self.camera.start,target_fps=self.capture_rate,video_mode=True)
-                raise
             if reconfigure or output!=self.capture_output or tuple(target['bounds'])!=tuple(self.display['bounds']):return True
             self.display=target
             self.refresh=max(30,min(240,target.get('refresh') or 60))
@@ -1001,13 +1065,97 @@ class DesktopAgent:
         self.media_devices=MediaDevices()
         self.audio_router=AudioRouter()
         self.capture_rate=0
+        self.capture_ready_rate=0
+        self.capture_job=None
+        self.capture_idle_timer=None
+
+    async def reconfigure_display_capture(self, apply):
+        """Drain an already admitted hardware operation before changing outputs."""
+        self.display_changing = True
+        try:
+            self.update_capture_demand()
+            if self.capture_job is not None:
+                await asyncio.shield(self.capture_job)
+            self.capture_ready_rate = 0
+            def change():
+                if self.camera.is_capturing:
+                    self.frame_source.stop_capture()
+                return apply()
+            # A canceled caller must not allow capture to restart while Win32
+            # is still switching/restoring the physical display topology.
+            operation = asyncio.create_task(asyncio.to_thread(change))
+            try:
+                return await asyncio.shield(operation)
+            except asyncio.CancelledError:
+                await asyncio.gather(operation, return_exceptions=True)
+                raise
+        except BaseException:
+            self.display_changing = False
+            self.update_capture_demand()
+            raise
+
+    def wanted_capture_rate(self):
+        wanted = max((getattr(s.track, 'fps', 0) or getattr(s, 'starting_capture_fps', 0)
+                      for s in self.sessions if not s.closed and s.video_enabled
+                      and getattr(s.pc, 'connectionState', None) not in ('disconnected', 'failed', 'closed')), default=0)
+        return min(120, self.refresh, wanted)
+
+    def update_capture_tracks(self):
+        ready = self.capture_ready_rate > 0 and not self.closed and not getattr(self, 'display_changing', False)
+        for session in self.sessions:
+            if session.track is not None:
+                active = session.pc is not None and session.pc.connectionState == 'connected'
+                session.track.set_streaming(ready and not session.closed and session.video_enabled and active)
+
+    def update_capture_demand(self, *, immediate=False):
+        """Serialize hardware changes; audio, input and window capture stay independent."""
+        wanted = self.wanted_capture_rate()
+        if self.capture_idle_timer is not None:
+            if not wanted and not immediate and not self.closed and not getattr(self, 'display_changing', False):
+                self.update_capture_tracks()
+                return self.capture_job
+            self.capture_idle_timer.cancel()
+            self.capture_idle_timer = None
+        self.update_capture_tracks()
+        if self.closed or getattr(self, 'display_changing', False) or self.capture_job is not None:
+            return self.capture_job
+        if (wanted and wanted <= self.capture_ready_rate) or (not wanted and not self.capture_ready_rate):
+            return None
+        if not wanted and not immediate:
+            # Avoid restarting DXGI during a quick switch between Safari tabs.
+            self.capture_idle_timer = asyncio.get_running_loop().call_later(
+                .4, lambda: self.update_capture_demand(immediate=True))
+            return None
+        self.capture_job = asyncio.create_task(self.reconcile_capture())
+        self.capture_job.add_done_callback(lambda f: None if f.cancelled() else f.exception())
+        return self.capture_job
+
+    async def reconcile_capture(self):
+        try:
+            while not self.closed and not getattr(self, 'display_changing', False):
+                wanted = self.wanted_capture_rate()
+                if wanted > self.capture_ready_rate:
+                    await asyncio.to_thread(self.ensure_capture_rate, wanted)
+                    self.capture_ready_rate = self.capture_rate
+                elif not wanted and self.capture_ready_rate:
+                    self.capture_ready_rate = 0
+                    self.update_capture_tracks()
+                    await asyncio.to_thread(self.frame_source.stop_capture)
+                else:
+                    break
+                self.update_capture_tracks()
+        except Exception as error:
+            self.capture_ready_rate = self.capture_rate if self.camera.is_capturing else 0
+            print(json.dumps({'captureTransitionError':type(error).__name__}),flush=True)
+            raise
+        finally:
+            self.capture_job = None
     def ensure_capture_rate(self, requested):
-        if getattr(self,'display_changing',False):raise RuntimeError('显示器切换中，请等待新画面')
         # A 120Hz virtual monitor does not require 120 full CPU readbacks for
         # a 60fps stream. Keep one shared producer at the highest requested
         # viewer rate. Never lower it during an active session or restart it
         # because of network feedback; a new session after idle starts fresh.
-        rate=min(120,self.refresh,max([int(requested),*(getattr(session.track,'fps',0) for session in self.sessions if not session.closed and session.track is not None)]))
+        rate=min(120,self.refresh,max([int(requested),*(getattr(session.track,'fps',0) for session in self.sessions if not session.closed and getattr(session,'video_enabled',True) and session.track is not None)]))
         if self.camera.is_capturing and rate<=getattr(self,'capture_rate',0):return
         self.camera.start(target_fps=rate,video_mode=True)
         self.capture_rate=rate
@@ -1038,6 +1186,9 @@ class DesktopAgent:
             asyncio.create_task(session.close());raise
     async def close(self):
         self.closed=True
+        self.update_capture_demand()
+        if self.capture_job is not None:
+            await asyncio.gather(asyncio.shield(self.capture_job),return_exceptions=True)
         for session in list(self.sessions):await session.close()
         await self.media_devices.close()
         await asyncio.to_thread(self.audio_router.close)

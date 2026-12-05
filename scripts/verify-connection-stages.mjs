@@ -4,8 +4,8 @@ import vm from 'node:vm';
 
 const html=fs.readFileSync(process.argv[2]||'wifi/index.html','utf8');
 const section=(a,b)=>html.slice(html.indexOf(a),html.indexOf(b,html.indexOf(a)));
-const main=section('async function connect(){','function point(event)'),restart=section('function restartPending(','function checkNetwork(');
-async function scenario({answer=0,ice=0,dtls=0,strict=false,relay=false,gather=0,retry=false,silent=false,empty=false,pair='in-progress',loss,measured=false,secondFails=false,noCandidates=false},duration=26000){
+const main=section('async function connect(){','function point(event)'),restart=section('function restartPending(',"window.addEventListener('pagehide'"),queue=section('function queueReconnect(){','let attemptUntil=');
+async function scenario({answer=0,ice=0,dtls=0,strict=false,relay=false,gather=0,retry=false,silent=false,empty=false,pair='in-progress',loss,measured=false,secondFails=false,noCandidates=false,handoff},duration=26000){
  let now=0,seq=0,peers=0;const timers=new Map(),trace=[];
  const defer=(callback,delay)=>{const id=++seq;timers.set(id,{at:now+delay,callback});return id;};
  const delay=ms=>new Promise(resolve=>defer(resolve,ms));
@@ -18,7 +18,7 @@ async function scenario({answer=0,ice=0,dtls=0,strict=false,relay=false,gather=0
    fullGatherNext:relay,relayNext:false,relayAvailable:!strict,iceServers:[],audioEnabled:false,qualitySelect:{value:'1080'},fpsSelect:{value:'60'},viewerId:'test',desiredDisplay:'original',
    autoRetry:0,recoveryTimer:0,connectionDeadline:0,answerRecoveryTimer:0,bindChannel:noop,usedRelayRecently:()=>false,transportLost:()=>false,
    observeVideoFrames:noop,initialFrameRate:noop,loadIce:async()=>{trace.push(['ice-config',peers+1]);return true;},checkInput:noop,send:noop,applyVideoVisibility:noop,tryDesktopRecovery:noop,
-   inputHealth:{ready:()=>false},release:noop,addEventListener:noop,windowRenderPeer:null};
+   inputHealth:{ready:()=>false,confirm:async()=>true},resumeProbe:0,release:noop,addEventListener:noop,windowRenderPeer:null};
  env.closeConnection=async()=>{if(env.pc){trace.push(['closed',now]);env.pc.connectionState='closed';env.pc=null;}env.connected=false;for(const id of [env.connectionDeadline,env.answerRecoveryTimer,env.recoveryTimer])timers.delete(id);};
  vm.createContext(env);vm.runInContext(fs.readFileSync('wifi/recovery.js','utf8'),env);
  Object.assign(env.window.diannowRecovery,{canTake:()=>false,take:()=>{
@@ -28,15 +28,34 @@ async function scenario({answer=0,ice=0,dtls=0,strict=false,relay=false,gather=0
     async setRemoteDescription(d){this.remoteDescription=d;trace.push(['answerApplied',now]);this.connectionState='connecting';this.iceConnectionState='checking';if(silent||n===2&&secondFails)return;
       defer(()=>{if(this.connectionState==='closed')return;this.iceConnectionState='connected';this.oniceconnectionstatechange?.();this._listeners.iceconnectionstatechange?.();},ice);
       defer(()=>{if(this.connectionState==='closed')return;this.connectionState='connected';this.onconnectionstatechange();},ice+dtls);
+      if(n===1&&handoff){
+        if(handoff==='checking'){
+          defer(()=>{env.checkNetwork(true);env.checkNetwork(false);},50);
+        }else{
+          defer(()=>{env.observedRoute=false;env.navigator.onLine=false;this.connectionState='disconnected';this.onconnectionstatechange();},100);
+          const resume=handoff==='offline'?2400:230;
+          defer(()=>{env.navigator.onLine=true;env.checkNetwork(true);env.checkNetwork(false);},resume);
+          if(handoff!=='permanent')defer(()=>{if(env.pc===this){this.connectionState='connected';this.onconnectionstatechange();}},resume+550);
+        }
+      }
       if(loss&&n===1)defer(()=>{env.observedRoute=measured;this.connectionState=loss;this.onconnectionstatechange();},ice+dtls+60);
     }};
    return {peer:p,input:{readyState:'open'},pointer:{},state:{},audio:{}};
  },gather:()=>delay(gather)});
  env.api=async(_path,options)=>{trace.push(['offer',now,JSON.parse(options.body).preferences.wifiRelay]);await delay(answer);return {ok:true,status:200,json:async()=>({type:'answer',sdp:(empty?'':'a=candidate:1\r\n')+'a=end-of-candidates\r\n'})};};
- vm.runInContext(restart+main,env);env.connect();
+ vm.runInContext(queue+restart+main,env);env.connect();
  async function drain(){for(let i=0;i<24;i++)await Promise.resolve();}
  while(now<=duration){await drain();const next=[...timers].sort((a,b)=>a[1].at-b[1].at)[0];if(!next||next[1].at>duration)break;now=next[1].at;timers.delete(next[0]);next[1].callback();}
  await drain();return trace;
+}
+for(const handoff of ['checking','short','offline','permanent']){
+ const trace=await scenario({handoff,ice:handoff==='checking'?3200:20},7000);
+ const offers=trace.filter(e=>e[0]==='offer').map(e=>e[1]);
+ console.log('handoff',handoff,offers);
+ if(process.argv.includes('--observe-handoff'))continue;
+ if(handoff==='permanent'){assert.equal(offers.length,2);assert(offers[1]>=1130&&offers[1]<1650);}
+ else assert.deepEqual(offers,[0],handoff);
+ assert(trace.some(e=>e[0]==='connected'));
 }
 for(const [cfg,policies,configCalls] of [
  [{loss:'closed'},[false,false],[1]],
@@ -71,3 +90,30 @@ for(const [name,cfg,wanted,firstRetry] of cases){
  if(wanted!==null){assert.equal(done,wanted);assert.equal(offers.length,1);}
  else{assert(offers.length>=2);assert(offers[1]-offers[0]<10000);if(firstRetry)assert.equal(offers[1],firstRetry);}
 }
+
+async function silentRoute({direct,iceState='connected',recovered=false,foreground=true}){
+ const channel={readyState:'open'},peer={iceConnectionState:iceState},credential={};
+ let tick,complete,waitMs=null,warm=0,retries=0;
+ const context={
+  connected:true,connecting:false,intentional:false,document:{hidden:!foreground},navigator:{onLine:true},
+  checkInput(){},control:channel,motion:{},pc:peer,observedRoute:direct?false:true,pairingKey:credential,
+  performance:{now:()=>7000},Date:{now:()=>7000},inputConnectedAt:0,lastPong:1,lastPresentedFrame:1,pingRtt:10,
+  setInterval(f){tick=f;},queueReconnect(){retries++;},
+  window:{diannowWifi:{warmForReconnect(key){assert.equal(key,credential);warm++;}}},
+  inputHealth:{recent:()=>false,confirm(ch,delay){assert.equal(ch,channel);waitMs=delay;return new Promise(resolve=>{complete=resolve;});}}
+ };
+ vm.runInNewContext(section('let silenceProbe=null;', 'async function connect(){'),context);
+ tick();tick();
+ if(complete){complete(recovered);await Promise.resolve();await Promise.resolve();}
+ return {waitMs,warm,retries};
+}
+const recovered=await silentRoute({direct:true,recovered:true});
+const failed=await silentRoute({direct:true});
+const relayLoss=await silentRoute({direct:false});
+const brokenIce=await silentRoute({direct:true,iceState:'failed'});
+assert.equal(recovered.warm,1);
+assert.equal(recovered.retries,0);
+assert.equal(failed.retries,1);
+assert(failed.waitMs>relayLoss.waitMs&&failed.waitMs>brokenIce.waitMs);
+assert.deepEqual(await silentRoute({direct:true,foreground:false}),{waitMs:null,warm:0,retries:0});
+console.log('A viable direct peer can recover during signaling warmup. A failed path retries, and a hidden page stays idle.');

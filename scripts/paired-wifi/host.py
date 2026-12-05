@@ -202,7 +202,7 @@ class Service:
         self.apps = DesktopApps()
         self.pad_prep_job = None
         self.last_used = time.monotonic()
-        self.stats = {'registered': False, 'offers': 0, 'answers': 0, 'nativeErrors': 0, 'pid': os.getpid(), 'passwordLogin':bool(self.browsers.password.config), 'mediaBuild':43,'sharedMicrophone':1}
+        self.stats = {'registered': False, 'offers': 0, 'answers': 0, 'nativeErrors': 0, 'pid': os.getpid(), 'passwordLogin':bool(self.browsers.password.config), 'mediaBuild':44,'sharedMicrophone':1}
 
     def status(self, **values):
         self.stats.update(values)
@@ -219,7 +219,7 @@ class Service:
         from shared_microphone import primary_process_alive
         try:
             primary=json.loads((self.state/'status.json').read_text(encoding='utf8'))
-            return (primary.get('registered') is True and primary.get('mediaBuild',0)>=43
+            return (primary.get('registered') is True and primary.get('mediaBuild',0)>=44
                     and 0<=time.time()-primary.get('updated',0)<25
                     and primary_process_alive(self.state,primary.get('pid')))
         except (ValueError,OSError,TypeError,AttributeError):
@@ -509,7 +509,7 @@ class Service:
             elif desc['type']=='runtime-query':
                 self.last_used=time.monotonic()
                 if not enrollment_only:self.prime_direct_soon()
-                outcome['value']={'type':'runtime','build':43,'answerCopy':1,'answerInbox':1}
+                outcome['value']={'type':'runtime','build':44,'answerCopy':1,'answerInbox':1}
             elif desc['type']=='enroll':
                 outcome['value']=self.grants.enroll(handle,desc.get('device'))
             elif desc['type'] in ('ice-config','pad-config'):
@@ -609,6 +609,12 @@ class Service:
                             copies.close()
                             ping.cancel()
                             await asyncio.gather(ping, return_exceptions=True)
+                        if not self.drained:
+                            error = ws.exception()
+                            reason = type(error).__name__ if error is not None else None
+                            self.stats['lastBrokerClose'] = {'at': int(time.time()), 'code': ws.close_code, 'error': reason}
+                            if reason is not None:
+                                self.stats['lastTransportError'] = reason
                 except (aiohttp.ClientError, OSError, ValueError, asyncio.TimeoutError, TypeError) as error:
                     if isinstance(error,asyncio.TimeoutError):
                         registration_seconds = min(12,registration_seconds * 1.6)

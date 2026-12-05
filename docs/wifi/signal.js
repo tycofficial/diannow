@@ -298,6 +298,15 @@
   }
   window.diannowWifi={
     signalStats:()=>({...answerSignals}),
+    warmForReconnect(secret){
+      if(!secret||document.hidden||navigator.onLine===false)return;
+      const state=open(secret),now=performance.now();
+      if(state.reconnectWarmUntil>now){idleClose(state);return;}
+      state.reconnectWarmUntil=now+9000;
+      // Re-register after an idle WebSocket and discover the current host while
+      // the existing peer still has time to recover. No media offer is sent.
+      state.keyset.then(k=>runtimeDestination(state,k.host)).catch(()=>{}).finally(()=>idleClose(state));
+    },
     padVersion,
     resetTransport(secret){
       if(!secret)return;
@@ -362,7 +371,7 @@
       return entry.config||entry.ready;
     },
     async api(path,options,secret){
-      if(path==='/api/version')return response({build:43});
+      if(path==='/api/version')return response({build:44});
       if(!secret)return response({},401);
       if(path==='/api/ice'&&window.diannowRoute.directOnly){
         const state=open(secret);
