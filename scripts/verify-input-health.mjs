@@ -29,6 +29,11 @@ channel.ack(channel.last, 'input was released');
 assert.equal(await result, false);
 
 const other = new Channel();
+health.track(other, 71);
+channel.ack(71);
+assert.equal(health.ready(other), false, 'An action acknowledgement must belong to its channel');
+other.ack(71);
+assert.equal(health.ready(other), true, 'A delivered user action also confirms the input path');
 result = health.confirm(channel, 25);
 health.probe(other, true);
 other.ack(other.last);

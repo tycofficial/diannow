@@ -33,18 +33,48 @@
     });
     observer.observe(button,{childList:true});
   }
+  const pane=make('section','glass-pane');pane.id='glassPane';pane.hidden=true;
+  pane.setAttribute('aria-label','操作面板');
+  let activePanel=null;
+  function paneVisible(value){
+    pane.hidden=!value;$('glassWorkspace')?.classList.toggle('with-panel',value);
+  }
+  function closePanel(){
+    const active=activePanel;if(!active)return;
+    activePanel=null;
+    if(active.tagName==='DIALOG'){if(active.open)active.close();}
+    else if(active.id==='keyboardbox'){
+      if(active.classList.contains('open'))$('keyboard').click();
+    }else if(active.id==='oskPanel')$('closeOsk').click();
+    else active.hidden=true;
+    paneVisible(!!activePanel);
+  }
+  function selectPanel(panel){
+    if(activePanel!==panel)closePanel();
+    activePanel=panel;paneVisible(true);
+  }
+  function collapse(panel){
+    if(activePanel!==panel)return;
+    activePanel=null;paneVisible(false);
+  }
+  function openDialog(dialog){
+    if(dialog.open){closePanel();return false;}
+    selectPanel(dialog);dialog.show();return true;
+  }
   function modal(title){
     const dialog=make('dialog','glass-dialog');
     const heading=make('div','glass-heading'),h=make('h2','',title),close=make('button','glass-close');
-    h.id='glass-title-'+document.querySelectorAll('.glass-dialog').length;dialog.setAttribute('aria-labelledby',h.id);
-    close.type='button';decorate(close,'close','关闭');close.onclick=()=>dialog.close();
-    heading.append(h,close);dialog.append(heading);document.body.append(dialog);
-    dialog.addEventListener('click',e=>{if(e.target===dialog){
-      const a=dialog.getBoundingClientRect();if(e.clientX<a.left||e.clientX>a.right||e.clientY<a.top||e.clientY>a.bottom)dialog.close();
-    }});
-    for(const event of ['keydown','keyup'])dialog.addEventListener(event,e=>e.stopPropagation());
+    h.id='glass-title-'+pane.querySelectorAll('.glass-dialog').length;dialog.setAttribute('aria-labelledby',h.id);
+    close.type='button';decorate(close,'close','关闭',true);close.onclick=()=>dialog.close();
+    heading.append(h,close);dialog.append(heading);pane.append(dialog);
+    dialog.addEventListener('close',()=>collapse(dialog));
     return dialog;
   }
+  pane.addEventListener('keydown',e=>{
+    if(e.key==='Escape'&&!e.isComposing){e.preventDefault();closePanel();}
+    e.stopPropagation();
+  });
+  pane.addEventListener('keyup',e=>e.stopPropagation());
   function logo(){const block=make('span','glass-logo');block.setAttribute('aria-hidden','true');block.append(icon('logo'));return block;}
   const pending=new Map(),observed=new WeakSet();let seq=0;
   function request(type,data={}){
@@ -82,35 +112,64 @@
     },{passive:true});
   }
   const side=make('nav','glass-side');side.setAttribute('aria-label','快捷操作');
-  const appsButton=make('button');appsButton.type='button';appsButton.id='quickApps';decorate(appsButton,'apps','应用',true);
+  const appsButton=make('button');appsButton.type='button';appsButton.id='quickApps';decorate(appsButton,'apps','打开应用',true);
   side.append(appsButton);body.append(side);
   if(!isPad){
-    const video=$('screen'),main=video.closest('main'),emblem=make('div','glass-wait-mark');
-    emblem.append(icon('screen'));emblem.setAttribute('aria-hidden','true');main.append(emblem);main.classList.add('glass-wait');
-    const presented=()=>main.classList.remove('glass-wait');
-    if(video.requestVideoFrameCallback)video.requestVideoFrameCallback(presented);
-    else video.addEventListener('loadeddata',presented,{once:true});
-    const b=$('leftRail').querySelector('header>div'),title=b.querySelector('h1'),wrap=make('div');
-    title.textContent='DIANNOW';wrap.append(title,$('status'));b.classList.add('glass-brand');b.replaceChildren(logo(),wrap);
-    const spot=$('status'),online=()=>{spot.dataset.ready=String(spot.textContent.includes('操作可用'));};
-    new MutationObserver(online).observe(spot,{subtree:true,childList:true,characterData:true});online();
-    for(const [id,label] of [['audio','声音'],['fullscreen','全屏'],['connect','重连'],['settings','设置'],['compact','收起工具']])decorate($(id),id,label);
-    for(const [id,key,label] of [['keyboard','keyboard','键盘'],['microphone','microphone','麦克风'],['right','pointer','右键'],['more','more','更多']])decorate($(id),key,label,true);
-    const extra=modal('更多操作'),actions=make('div','glass-other');extra.append(actions);
-    for(const el of Array.from($('tools').children)){
-      if(!['keyboard','microphone','right','more'].includes(el.id))actions.append(el);
-    }
-    $('more').onclick=()=>extra.showModal();
-    actions.addEventListener('click',e=>{const target=e.target.closest('button');if(target&&!target.hasAttribute('data-mod'))extra.close();});
-    $('tools').classList.add('glass-dock');
+    const main=$('screen').closest('main'),header=$('leftRail').querySelector('header'),nav=header.querySelector('nav');
+    const workspace=make('div');workspace.id='glassWorkspace';main.id='glassScreen';
+    const top=make('header','glass-top'),brand=make('div','glass-brand'),summary=make('div','glass-summary');
+    const title=header.querySelector('h1');title.textContent='DIANNOW';brand.append(logo(),title);
+    const status=$('status'),overlay=$('overlay');summary.append(status,overlay,$('notice'));
+    const online=()=>{status.dataset.ready=String(status.textContent.includes('操作可用'));};
+    new MutationObserver(online).observe(status,{subtree:true,childList:true,characterData:true});online();
+    top.append(brand,summary);body.prepend(workspace);
+    const right=$('tools');right.className='glass-rail';right.setAttribute('role','toolbar');right.setAttribute('aria-label','鼠标和键盘');
+    nav.className='glass-rail';nav.setAttribute('aria-label','桌面工具');nav.id='workspaceTools';
+    const left=$('leftRail'),foot=right.closest('footer'),keys=$('keys');foot.id='glassFooter';
+    const restore=$('restoreTools');decorate(restore,'tools','展开工具',true);
+    workspace.append(top,left,main,foot,pane,restore);
     const settings=$('settingsPanel');settings.insertBefore($('qualitybar'),settings.querySelector('label'));settings.append($('stats'));
-    const displayButton=make('button');displayButton.type='button';decorate(displayButton,'screen','屏幕',true);
-    displayButton.onclick=()=>{$('settings').click();$('displayMode').focus();};side.append(displayButton);
-    const cursor=$('remoteCursor').querySelector('path');
-    if(cursor){cursor.setAttribute('d','M2.6 1.8c-.6-.4-1.2.1-1.1.8l3.3 17.1c.1.8 1.1 1 1.5.3l3.1-5.3 5.4-.7c.8-.1 1.1-1 .4-1.5Z');cursor.setAttribute('fill','#242830');cursor.setAttribute('stroke','#fff');cursor.setAttribute('stroke-width','1.2');cursor.setAttribute('stroke-linejoin','round');}
+    const osk=$('oskPanel'),typing=$('keyboardbox');pane.append(settings,osk,typing);
+    left.replaceChildren(nav);foot.replaceChildren(right);side.remove();
+    const display=make('button');display.type='button';decorate(display,'screen','显示器',true);
+    display.onclick=()=>{if(settings.hidden)$('settings').click();$('displayMode').focus();};
+    nav.prepend(appsButton,display);
+    for(const [id,label] of [['audio','声音'],['fullscreen','全屏'],['connect','重新连接'],['settings','设置'],['compact','收起工具']])decorate($(id),id,label,true);
+    for(const [id,key,label] of [['pointerMode','pad',$('pointerMode').textContent],['right','pointer','鼠标右键'],['keyboard','keyboard','输入文字'],['webKeyboard','keyboard','屏幕键盘'],['microphone','microphone','麦克风'],['more','more','更多操作']])decorate($(id),key,label,true);
+    const extra=modal('更多操作'),actions=make('div','glass-other');extra.append(actions);
+    for(const el of Array.from(right.children)){
+      if(!['pointerMode','right','keyboard','webKeyboard','microphone','more'].includes(el.id))actions.append(el);
+    }
+    if(keys){keys.classList.add('glass-extra-keys');actions.append(keys);}
+    // Keep every original button node, including its input handler.
+    for(const id of ['pointerMode','right','keyboard','webKeyboard','microphone','more'])right.append($(id));
+    $('more').onclick=()=>openDialog(extra);
+    function panelButton(button,panel,isOpen){
+      const run=button.onclick;
+      button.onclick=event=>{
+        const open=isOpen();
+        if(!open)selectPanel(panel);
+        run.call(button,event);
+        if(isOpen())selectPanel(panel);else collapse(panel);
+      };
+      new MutationObserver(()=>{if(!isOpen())collapse(panel);}).observe(panel,{attributes:true,attributeFilter:['class','hidden']});
+    }
+    panelButton($('settings'),settings,()=>!settings.hidden);
+    panelButton($('webKeyboard'),osk,()=>!osk.hidden);
+    panelButton($('keyboard'),typing,()=>typing.classList.contains('open'));
+    $('compact').addEventListener('click',()=>{if(body.classList.contains('focusMode'))closePanel();});
+    for(const el of [settings,osk,typing])el.classList.add('glass-panel');
+    // The native soft keyboard must be requested inside the original tap.
+    const done=make('button','typing-close','收起输入');done.type='button';done.onclick=()=>$('keyboard').click();$('typingControls').append(done);
+    const path=$('remoteCursor').querySelector('path');if(path){
+      path.remove();const svg=$('remoteCursor').querySelector('svg');svg.setAttribute('viewBox','0 0 24 24');
+      const ring=document.createElementNS(svg.namespaceURI,'circle');ring.setAttribute('cx','12');ring.setAttribute('cy','12');ring.setAttribute('r','8.3');svg.append(ring);
+    }
+    installGlassOptics(body,[nav,right,pane,restore]);
   }else{
     const h=body.querySelector('header h1'),brand=make('div','glass-brand');h.before(brand);h.textContent='触控板';brand.append(logo(),h);
-    decorate($('desktop'),'screen','桌面',true);
+    const bar=body.querySelector('header');bar.append(side,$('desktop'));$('surface').after(pane);
+    decorate($('desktop'),'screen','桌面',true);installGlassOptics(body,[side,body.querySelector('nav[aria-label="鼠标按钮"]'),pane]);
   }
   const dialog=modal('快速打开应用');dialog.id='appPicker';
   const searchLabel=make('label','glass-search'),search=make('input');search.type='search';search.placeholder='搜索电脑上的应用';search.setAttribute('aria-label','搜索电脑上的应用');search.autocomplete='off';
@@ -118,14 +177,17 @@
   hint.setAttribute('role','status');grid.setAttribute('aria-label','电脑应用');dialog.append(searchLabel,hint,grid);
   let apps=[],loadedAt=0,loading=null,launching=false,iconsInFlight=0,retryTimer,attempts=0;
   const icons=new Map(),queued=new Map();
-  function showIcon(el,name,img){const node=make('img');node.alt='';node.src='data:image/png;base64,'+img;el.replaceChildren(node);}
+  function showIcon(el,name,img){const node=make('img');node.alt='';node.src=(img.startsWith('UklGR')?'data:image/webp;base64,':'data:image/png;base64,')+img;el.replaceChildren(node);}
   async function drain(){
     if(!dialog.open||loading)return;
-    while(iconsInFlight<2&&queued.size){const batch=[];
-      for(const [key,el] of queued){queued.delete(key);if(el.isConnected)batch.push([key,el]);if(batch.length===4)break;}
+    const distant=window.diannowDistantRoute?.();
+    while(iconsInFlight<(distant?1:2)&&queued.size){const batch=[];
+      for(const [key,el] of queued){queued.delete(key);if(el.isConnected)batch.push([key,el]);if(batch.length===(distant?1:4))break;}
       if(!batch.length)continue;
       iconsInFlight++;
-      request('appIcons',{keys:batch.map(item=>item[0])}).then(r=>{
+      const next=distant?request('appIcon',{key:batch[0][0],small:true}).then(r=>({icons:{[batch[0][0]]:r.icon}})):
+        request('appIcons',{keys:batch.map(item=>item[0])});
+      next.then(r=>{
         for(const [key,el] of batch){
           if(!Object.hasOwn(r.icons||{},key)){if(el.isConnected)queued.set(key,el);continue;}
           const value=r.icons[key],img=typeof value==='string'&&value.length<=32000?value:null;icons.set(key,img);
@@ -188,6 +250,69 @@
   }
   dialog.addEventListener('close',()=>{clearTimeout(retryTimer);attempts=0;visible.disconnect();queued.clear();appsButton.focus({preventScroll:true});});
   search.oninput=render;
-  appsButton.onclick=()=>{dialog.showModal();search.value='';search.focus({preventScroll:true});
+  appsButton.onclick=()=>{if(!openDialog(dialog))return;search.value='';if(!matchMedia('(pointer:coarse)').matches)search.focus({preventScroll:true});
     if(apps.length)render();if(Date.now()-loadedAt>90000||!apps.length)load();};
+  function installGlassOptics(host,surfaces){
+    const canvas=document.createElement('canvas'),source=document.createElement('canvas');
+    const ctx=canvas.getContext('2d'),bg=source.getContext('2d');
+    if(!ctx||!bg||!ctx.roundRect)return;
+    canvas.id='glassOptics';canvas.setAttribute('aria-hidden','true');host.prepend(canvas);
+    let width=0,height=0,scale=0,frame=0,previous='';
+    function backdrop(w,h,dpr){
+      source.width=Math.ceil(w*dpr);source.height=Math.ceil(h*dpr);bg.setTransform(dpr,0,0,dpr,0,0);
+      const base=bg.createLinearGradient(0,0,w,h);base.addColorStop(0,'#122634');base.addColorStop(.53,'#0c1723');base.addColorStop(1,'#273044');
+      bg.fillStyle=base;bg.fillRect(0,0,w,h);
+      function ribbon(y,lift,color,breadth){
+        bg.save();bg.scale(w,h);bg.beginPath();bg.moveTo(-.12,y);
+        bg.bezierCurveTo(.14,y-lift,.43,y+lift,.65,y-.12);bg.bezierCurveTo(.84,y-.35,.91,y+.28,1.14,y+.04);
+        bg.lineWidth=breadth;bg.strokeStyle=color;bg.stroke();bg.restore();
+      }
+      for(const [y,arc,color] of [[.40,.37,'81,181,195'],[.69,-.26,'131,146,211']]){
+        ribbon(y,arc,'rgba('+color+',.055)',.15);
+        ribbon(y,arc,'rgba('+color+',.09)',.055);
+        ribbon(y,arc,'rgba('+color+',.21)',.005);
+        ribbon(y+.012,arc,'rgba('+color+',.12)',.002);
+      }
+    }
+    function draw(){
+      frame=0;
+      const outer=canvas.getBoundingClientRect(),w=outer.width,h=outer.height,dpr=Math.min(1.5,window.devicePixelRatio||1);
+      if(!w||!h)return;
+      const rects=surfaces.filter(el=>el&&el.getClientRects().length).map(el=>{
+        const r=el.getBoundingClientRect();
+        return [r.x-outer.x,r.y-outer.y,r.width,r.height,parseFloat(getComputedStyle(el).borderTopLeftRadius)||16];
+      });
+      const signature=[w,h,dpr,...rects.flat()].join(',');
+      if(signature===previous)return;previous=signature;
+      if(w!==width||h!==height||dpr!==scale){
+        width=w;height=h;scale=dpr;canvas.width=Math.ceil(w*dpr);canvas.height=Math.ceil(h*dpr);backdrop(w,h,dpr);
+      }
+      ctx.setTransform(dpr,0,0,dpr,0,0);ctx.drawImage(source,0,0,w,h);
+      // Sample the same artwork underneath each rounded edge, with a larger
+      // displacement on the steep part of the bevel. No remote frame is read.
+      for(const [x,y,rw,rh,radius] of rects){
+        if(rw<8||rh<8)continue;
+        const edge=Math.min(8,radius*.55);
+        for(let i=0;i<8;i++){
+          const inset=i*edge/8,iw=rw-2*inset,ih=rh-2*inset;if(iw<2||ih<2)break;
+          ctx.save();ctx.beginPath();ctx.roundRect(x+inset,y+inset,iw,ih,Math.max(1,radius-inset));
+          if(i<7){
+            const inner=(i+1)*edge/8;
+            ctx.roundRect(x+inner,y+inner,Math.max(1,rw-2*inner),Math.max(1,rh-2*inner),Math.max(1,radius-inner));
+          }
+          ctx.clip('evenodd');
+          const bend=(i===7?.7:Math.sin((i+.5)*Math.PI/8)*8);
+          const bx=Math.min(bend,rw*.12),by=Math.min(bend,rh*.12);
+          ctx.drawImage(source,(x+bx)*dpr,(y+by)*dpr,(rw-2*bx)*dpr,(rh-2*by)*dpr,x,y,rw,rh);
+          ctx.restore();
+        }
+      }
+      host.dataset.glassOptics='refraction';
+    }
+    function schedule(){if(!frame)frame=requestAnimationFrame(draw);}
+    const observer=new ResizeObserver(schedule);observer.observe(host);
+    for(const surface of surfaces)if(surface)observer.observe(surface);
+    new MutationObserver(schedule).observe(host,{attributes:true,attributeFilter:['class']});
+    window.addEventListener('resize',schedule,{passive:true});schedule();
+  }
 })();

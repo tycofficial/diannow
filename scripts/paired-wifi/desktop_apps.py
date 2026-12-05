@@ -63,6 +63,17 @@ def icon_png(key, side=48):
             return struct.pack('!I',len(data))+kind+data+struct.pack('!I',zlib.crc32(kind+data))
         png=b'\x89PNG\r\n\x1a\n'+chunk(b'IHDR',struct.pack('!IIBBBBB',width,height,8,6,0,0,0))
         png+=chunk(b'IDAT',zlib.compress(rows,5))+chunk(b'IEND',b'')
+        if side<=32:
+            try:
+                import cv2
+                import numpy
+            except ImportError:pass
+            else:
+                try:
+                    rgba=numpy.frombuffer(rows,dtype=numpy.uint8).reshape(height,width*4+1)[:,1:].reshape(height,width,4)
+                    ok,webp=cv2.imencode('.webp',cv2.cvtColor(rgba,cv2.COLOR_RGBA2BGRA),[cv2.IMWRITE_WEBP_QUALITY,72])
+                    if ok and len(webp)<len(png):png=webp.tobytes()
+                except (cv2.error,ValueError,RuntimeError):pass
         return base64.b64encode(png).decode('ascii')
     finally:
         if dc:gdi.DeleteDC(dc)
@@ -111,7 +122,7 @@ class DesktopApps:
             if time.monotonic()>=self.expires:
                 self.catalog=with_folder(collect)
                 self.expires=time.monotonic()+90
-                self.icons={k:v for k,v in self.icons.items() if k in self.catalog}
+                self.icons={k:v for k,v in self.icons.items() if k[0] in self.catalog}
             return self.catalog
 
     def run(self,event):
@@ -136,11 +147,13 @@ class DesktopApps:
         if not isinstance(handle,str) or handle not in catalog:raise ValueError()
         key,title=catalog[handle]
         if verb=='appIcon':
-            if handle not in self.icons:
+            size=28 if event.get('small') is True else 48
+            cache=(handle,size)
+            if cache not in self.icons:
                 with apartment():
-                    try:self.icons[handle]=icon_png(key)
-                    except (OSError,ValueError):self.icons[handle]=None
-            return {'icon':self.icons[handle]}
+                    try:self.icons[cache]=icon_png(key,size)
+                    except (OSError,ValueError):self.icons[cache]=None
+            return {'icon':self.icons[cache]}
         def launch(folder):
             try:item=folder.ParseName(key)
             except OSError:item=None

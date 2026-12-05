@@ -156,7 +156,8 @@
       if(!ch)ch=pc.createDataChannel('pad',{ordered:true});
       channel=ch;ch.binaryType='arraybuffer';ch.bufferedAmountLowThreshold=256;
       window.diannowAppChannel=()=>ch.readyState==='open'?ch:null;
-      ch.onbufferedamountlow=flush;
+      window.diannowDistantRoute=()=>usedRelay||(heart||0)>120||(applied||0)>150;
+      ch.onbufferedamountlow=()=>{flush();if(manualProbe&&!manualProbe.seq)manualProbe.seq=checkWindowsInput();};
       ch.onmessage=e=>{if(!current()||!(e.data instanceof ArrayBuffer)||e.data.byteLength!==8)return;const v=new DataView(e.data),kind=v.getUint8(0),seq=v.getUint32(4),now=performance.now(),map=kind===33?pings:acks;
         if(!map.has(seq))return;const sent=map.get(seq),delay=now-sent;map.delete(seq);lastReply=now;
         if(kind===33)heart=delay;
@@ -178,7 +179,7 @@
         watch=setInterval(()=>{
           if(!current()||document.hidden)return;
           const now=performance.now();
-          if(now-(lastReply||opened)>4800||now-(lastApplied||opened)>5200){el('status').textContent='电脑确认中断，正在恢复';reconnect(true);return;}
+          if(now-(lastReply||opened)>4800||now-(lastApplied||opened)>5200){if(!manualProbe)verifyCurrent();return;}
           if(now-lastApplied>1800)checkWindowsInput();
           frame(3);
         },1000);
@@ -224,8 +225,8 @@
   window.addEventListener('pageshow',e=>{if(e.persisted&&stopped)start(usedRelay);});
   function verifyCurrent(){
     if(manualProbe)return;
+    if(channel?.readyState!=='open'){start(usedRelay);return;}
     const requested=performance.now(),seq=checkWindowsInput();
-    if(!seq){start(usedRelay);return;}
     el('status').textContent='正在确认当前操作线路';
     const delay=Math.min(3200,Math.max(450,2*Math.max(heart??200,applied??200)+250));
     manualProbe={seq,at:requested,timer:setTimeout(()=>{if(outageAt===null)outageAt=requested;start(usedRelay);},delay)};

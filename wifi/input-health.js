@@ -33,8 +33,7 @@
     if (!force && now - record.lastSent < (ready(channel) ? 1800 : 700)) return;
     const id = 'input-probe-' + (++sequence);
     record.lastSent = now;
-    record.pending.set(id, now);
-    for (const [key, at] of record.pending) if (now - at > 8000) record.pending.delete(key);
+    track(channel,id);
     try { channel.send(JSON.stringify({type: 'relative', dx: 0, dy: 0, id})); return id; }
     catch { record.pending.delete(id); }
   }
@@ -65,5 +64,14 @@
       if(!id)finish(false);
     });
   }
-  window.diannowInputHealth = {ready, recent, probe, confirm, rtt: channel => ready(channel) ? streams.get(channel).rtt : null};
+  function track(channel,id) {
+    observe(channel);
+    const pending=streams.get(channel).pending, now=performance.now();
+    pending.set(id,now);
+    for(const [key,at] of pending){
+      if(now-at<=10000&&pending.size<=256)break;
+      pending.delete(key);
+    }
+  }
+  window.diannowInputHealth = {ready, recent, probe, confirm, track, rtt: channel => ready(channel) ? streams.get(channel).rtt : null};
 })();

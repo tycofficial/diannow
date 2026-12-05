@@ -40,8 +40,8 @@ once('  const offer=active.localDescription;', '''  const offer=active.localDesc
   }''')
 once("let reply;\n try{reply=await api('/api/ice',{cache:'no-store'})}catch{return}","const reply=await api('/api/ice',{cache:'no-store'});")
 once("viewerRelayTransport:tcpFallback?'tcp':undefined", 'wifiRelay:fullGather')
-once('12.02 · 23</small>','v32 · 跨 Wi-Fi</small>')
-once('const VIEWER_BUILD=24;','const VIEWER_BUILD=32;')
+once('12.02 · 23</small>','v33 · 跨 Wi-Fi</small>')
+once('const VIEWER_BUILD=24;','const VIEWER_BUILD=33;')
 once("const mode=document.getElementById('deviceMode').value;pad.hidden=mode!=='trackpad';",
      """const mode=document.getElementById('deviceMode').value;
  if(mode==='trackpad'){window.diannowRecovery.discard();window.diannowMode.select('pad');return;}
@@ -192,7 +192,7 @@ once("statusEl.textContent=control?.readyState==='open'?'已连接 · 操作可�
      "statusEl.textContent=inputHealth.ready(control)?'已连接 · 操作可用':'画面已连 · 等待电脑确认操作';checkInput();")
 once('if(!pc||!connected)return;repairClosedInput();','if(!pc||!connected)return;')
 once("if(connected&&control?.readyState==='open')return true;notice('操作通道正在恢复，请稍候');",
-     "if(connected&&inputHealth.ready(control))return true;checkInput();notice('正在等待电脑确认操作，请稍候');")
+     "if(connected&&inputHealth.recent(control,10000))return true;checkInput();notice('正在等待 Windows 确认操作');")
 once("const channel=fast&&motion?.readyState==='open'?motion:control;",
      "const channel=fast&&inputHealth.ready(motion)?motion:control;")
 once("function bindChannel(channel){const peer=pc;", """function bindChannel(channel){const peer=pc;
@@ -271,7 +271,35 @@ once("const frame=(now,metadata)=>{if(generation!==frameObserverGeneration)retur
      "const frame=(now,metadata)=>{if(generation!==frameObserverGeneration)return;window.diannowRecovery.clearStill();frameObserverId=null;")
 once('async function closeConnection(){resetInputRepair();','async function closeConnection(){if(!intentional)window.diannowRecovery.holdStill(video);else window.diannowRecovery.clearStill();resetInputRepair();')
 once("document.getElementById('stop').onclick=async()=>{intentional=true;","document.getElementById('stop').onclick=async()=>{intentional=true;window.diannowRecovery.discard();")
-once('function writeInput(channel,event){', "window.diannowAppChannel=()=>control?.readyState==='open'?control:null;\nfunction writeInput(channel,event){")
+once('function writeInput(channel,event){', "window.diannowAppChannel=()=>control?.readyState==='open'?control:null;\nwindow.diannowDistantRoute=()=>observedRoute||(inputHealth.rtt(control)||0)>120||(pingRtt||0)>150;\nfunction writeInput(channel,event){")
+once("if(event.id){pendingInputTimes.set(event.id,performance.now());",
+     "if(event.id){inputHealth.track(channel,event.id);pendingInputTimes.set(event.id,performance.now());")
+once("if(!backendFeatures.includes('keyState')&&event.type==='keyState')",
+     "if(backendFeatures.length&&!backendFeatures.includes('keyState')&&event.type==='keyState')")
+once("target&&target!==hardwareInput&&(['INPUT','TEXTAREA','SELECT','BUTTON'].includes(target.tagName)||target.isContentEditable)",
+     "target&&target!==hardwareInput&&(['INPUT','TEXTAREA','SELECT'].includes(target.tagName)||target.isContentEditable||target.closest?.('#glassPane')||target.closest?.('button')&&['Space','Enter','Tab'].includes(e.code))")
+once("let remoteCursorPoint={x:.5,y:.5},cursorMovedAt=0;",
+     "let remoteCursorPoint={x:.5,y:.5},cursorMovedAt=0,sourceWidth=0;")
+once("sourceHeight=value.source?.height||sourceHeight;",
+     "sourceWidth=value.source?.width||sourceWidth;sourceHeight=value.source?.height||sourceHeight;")
+once("originalEvent.dx/(video.videoWidth||1280)", "originalEvent.dx/(sourceWidth||video.videoWidth||1280)")
+once("originalEvent.dy/(video.videoHeight||720)", "originalEvent.dy/(sourceHeight||video.videoHeight||720)")
+once('<div id="remoteCursor"', '<div id="desktopInput" tabindex="0" role="application"></div><div id="remoteCursor"')
+once('<button id="keyboard">','<button type="button" id="pointerMode">直接指向</button><button id="keyboard">')
+once('<option value="native">自动手势</option><option value="drag">直接拖动</option>',
+     '<option value="drag" selected>鼠标点击与拖动</option><option value="native">Windows 原生触摸</option>')
+begin=page.index('video.onpointerdown=event=>')
+end=page.index('let lastRelativeCheckpoint=',begin)
+page=page[:begin]+(root/'scripts/paired-wifi/viewer-pointer.js').read_text(encoding='utf8')+'\n'+page[end:]
+once("if(Number.isFinite(value.x)&&Number.isFinite(value.y))remoteCursorPoint={x:value.x,y:value.y};if(value.visible===false||",
+     "if(value.visible!==false&&Number.isFinite(value.x)&&Number.isFinite(value.y))remoteCursorPoint={x:value.x,y:value.y};if(")
+once("if(performance.now()-cursorMovedAt>150)paintCursor(value.cursor);",
+     "if(performance.now()-cursorMovedAt>Math.max(180,(pingRtt||0)*1.5))paintCursor(value.cursor);")
+once("if(performance.now()-cursorMovedAt>100)paintCursor(value.cursor)",
+     "if(performance.now()-cursorMovedAt>Math.max(180,(pingRtt||0)*1.5))paintCursor(value.cursor)")
+once("if(!primed){primed=true;sessionConnectMs=", "if(!primed){primed=true;paintCursor(remoteCursorPoint);sessionConnectMs=")
+once("document.getElementById('right').onclick=()=>{send({type:'move',...lastPoint});send({type:'button',button:2,down:true});",
+     "document.getElementById('right').onclick=()=>{if(!requireInput())return;send({type:'button',button:2,down:true,...remoteCursorPoint});")
 once('<option value="virtual">虚拟桌面 · 1080P / 120Hz</option><option value="virtual4k">虚拟桌面 · 4K / 120Hz</option>',
      '<option value="virtual">虚拟显示器 · 复制原屏幕</option>')
 once('虚拟桌面是独立屏幕，已有窗口不会自动移入；看不到窗口时点击“原电脑桌面”。','复制模式中，两台显示器显示同一个 Windows 桌面。')
@@ -303,12 +331,12 @@ if(window.diannowMode.isPad&&!window.diannowMode.alias){
 gestures=(root/'web/gestures.mjs').read_text(encoding='utf8')
 gesture_source=gestures[gestures.index('export class TrackpadGestures '):].replace('export class TrackpadGestures','window.DiannowPadGestures=class TrackpadGestures',1)
 (root/'wifi'/'pad-gestures.js').write_text(gesture_source,encoding='utf8',newline='\n')
-once('</head>','<link rel="stylesheet" href="./glass.css?v=32"><script defer src="./glass.js?v=32"></script></head>')
-page=re.sub(r'(<script src="\./[a-z-]+\.js)"',r'\1?v=32"',page)
+once('</head>','<link rel="stylesheet" href="./glass.css?v=33"><script defer src="./glass.js?v=33"></script></head>')
+page=re.sub(r'(<script src="\./[a-z-]+\.js)"',r'\1?v=33"',page)
 for folder in (root/'wifi',root/'docs'/'wifi'):
     folder.mkdir(parents=True,exist_ok=True)
     (folder/'index.html').write_text(page,encoding='utf8',newline='\n')
-    (folder/'version.json').write_text('{"build":32}\n',encoding='utf8',newline='\n')
+    (folder/'version.json').write_text('{"build":33}\n',encoding='utf8',newline='\n')
     if folder != root/'wifi':
         for asset in ('signal.js','access.js','input-health.js','recovery.js','mode.js','pad.js','pad-gestures.js','host-directory.json','glass.js','glass.css'):
             (folder/asset).write_bytes((root/'wifi'/asset).read_bytes())

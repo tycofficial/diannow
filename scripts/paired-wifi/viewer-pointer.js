@@ -1,0 +1,64 @@
+// Keep WebKit's inline video controls and compositing layer out of hit testing.
+const inputSurface=document.getElementById('desktopInput');
+const pointerModeButton=document.getElementById('pointerMode');
+let relativeMode=false;
+try{relativeMode=localStorage.getItem('diannow.desktop.relative')==='1';}catch{}
+function showPointerMode(){
+ pointerModeButton.setAttribute('aria-pressed',String(relativeMode));
+ pointerModeButton.textContent=relativeMode?'触控板模式':'直接指向';
+ inputSurface.setAttribute('aria-label',relativeMode?'远程触控板，单指移动，轻点鼠标左键':'远程桌面，轻点点击，按住拖动');
+}
+pointerModeButton.onclick=()=>{
+ release();relativeMode=!relativeMode;showPointerMode();
+ try{localStorage.setItem('diannow.desktop.relative',relativeMode?'1':'0');}catch{}
+ inputSurface.focus({preventScroll:true});
+};
+showPointerMode();
+function previewPointer(p){cursorMovedAt=performance.now();paintCursor(p);}
+function touchHandler(){return relativeMode?padGestures:touchGestures;}
+inputSurface.onpointerdown=e=>{
+ if(!requireInput())return;
+ e.preventDefault();typing.blur();inputSurface.focus({preventScroll:true});capturePointer(inputSurface,e);
+ pendingMove=null;
+ if(e.pointerType==='touch'){
+  if(!relativeMode){lastPoint=point(e);previewPointer(lastPoint);}
+  touchHandler().down(e);return;
+ }
+ lastPoint=point(e);previewPointer(lastPoint);mouseControlActive=true;
+ const button=e.button===2?2:e.button===1?1:0;
+ pointers.set(e.pointerId,button);mouseDown=true;send({type:'button',button,down:true,...lastPoint});
+};
+inputSurface.onpointermove=e=>{
+ if(!connected)return;
+ if(e.pointerType==='touch'){
+  const gestures=touchHandler();if(!gestures.pointers.has(e.pointerId))return;
+  e.preventDefault();
+  if(!relativeMode&&gestures.pointers.size===1){lastPoint=point(e);previewPointer(lastPoint);}
+  gestures.move(e);return;
+ }
+ lastPoint=point(e);previewPointer(lastPoint);
+ if(!mouseControlActive&&!pointers.has(e.pointerId))return;
+ e.preventDefault();pendingMove={type:'move',...lastPoint};
+};
+inputSurface.onpointerup=e=>{
+ if(e.pointerType==='touch'){
+  touchHandler().up(e);if(relativeMode)motionQueue.checkpointRelative();return;
+ }
+ if(!pointers.has(e.pointerId))return;
+ pendingMove=null;send({type:'button',button:pointers.get(e.pointerId),down:false,...point(e)});
+ pointers.delete(e.pointerId);mouseDown=!!pointers.size;
+};
+function captured(id){return pointers.has(id)||touchGestures.pointers.has(id)||padGestures.pointers.has(id);}
+inputSurface.onpointercancel=e=>{if(captured(e.pointerId))release();};
+inputSurface.onlostpointercapture=inputSurface.onpointercancel;
+inputSurface.oncontextmenu=e=>e.preventDefault();
+inputSurface.onwheel=e=>{
+ e.preventDefault();const scale=e.deltaMode===1?16:e.deltaMode===2?video.clientHeight:1;
+ pendingWheel={type:'wheel',delta:Math.max(-1200,Math.min(1200,(pendingWheel?.delta||0)-e.deltaY*scale)),...point(e)};
+};
+for(const type of ['pointerup','pointermove','pointercancel']){
+ window.addEventListener(type,e=>{
+  if(e.target!==inputSurface&&captured(e.pointerId)&&!pad.contains(e.target))inputSurface['on'+type](e);
+ });
+}
+new ResizeObserver(()=>{if(connected)paintCursor(remoteCursorPoint);}).observe(inputSurface);
