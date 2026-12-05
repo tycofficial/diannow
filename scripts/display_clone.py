@@ -108,7 +108,7 @@ def describe():
         topology = 0
     both = any(x['virtual'] for x in targets) and any(not x['virtual'] for x in targets)
     shared = len({t['source'] for t in targets}) == 1
-    return {'mirrored':both and (topology == CLONE or shared), 'topology':topology, 'targets':targets}
+    return {'mirrored':both and shared, 'topology':topology, 'targets':targets}
 
 
 def restore(snapshot):

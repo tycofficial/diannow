@@ -189,7 +189,7 @@ def virtual_microphone_device(audio):
 class MicrophoneSink:
     def __init__(self):
         self.audio=None;self.device=None;self.stream=None;self.closed=False;self.error=None;self.recoveries=0
-        self.frames=LatestAudioFrames(3);self.playback=None;self.retry_at=0;self.retry_delay=.1;self.last_frame_time=None
+        self.frames=LatestAudioFrames(2);self.playback=None;self.retry_at=0;self.retry_delay=.1;self.last_frame_time=None
         self.output_generation=0;self.last_callback=0;self.callback_stalls=0;self.callback_statuses=0
         # All resampling and PortAudio ownership stays on one dedicated
         # thread. A slow device cannot stall the receiver or video executor.
@@ -206,7 +206,7 @@ class MicrophoneSink:
         self.audio=pyaudio.PyAudio();self.device=virtual_microphone_device(self.audio)
         if not self.device:raise RuntimeError('No virtual microphone playback endpoint is available')
         self.rate=int(self.device['defaultSampleRate']);self.channels=min(2,int(self.device['maxOutputChannels']))
-        self.playback=PcmPlaybackBuffer(round(self.rate*.04)*self.channels*2,self.channels*2)
+        self.playback=PcmPlaybackBuffer(round(self.rate*.03)*self.channels*2,self.channels*2)
         self.resampler=av.AudioResampler(format='s16',layout='stereo' if self.channels==2 else 'mono',rate=self.rate)
         self.last_frame_time=None
         self.output_generation+=1;generation=self.output_generation

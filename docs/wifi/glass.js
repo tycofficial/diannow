@@ -130,7 +130,7 @@
     const right=$('tools');right.className='glass-rail';right.setAttribute('role','toolbar');right.setAttribute('aria-label','鼠标和键盘');
     nav.className='glass-rail';nav.setAttribute('aria-label','桌面工具');nav.id='workspaceTools';
     const left=$('leftRail'),foot=right.closest('footer'),keys=$('keys');foot.id='glassFooter';
-    const restore=$('restoreTools');decorate(restore,'tools','展开工具',true);
+    const restore=$('restoreTools');decorate(restore,'close','退出无干扰');
     workspace.append(top,left,main,foot,pane,restore);
     const settings=$('settingsPanel');settings.insertBefore($('qualitybar'),settings.querySelector('label'));settings.append($('stats'));
     const osk=$('oskPanel'),typing=$('keyboardbox');pane.append(settings,osk,typing);
@@ -138,7 +138,7 @@
     const display=make('button');display.type='button';decorate(display,'screen','显示器',true);
     display.onclick=()=>{if(settings.hidden)$('settings').click();$('displayMode').focus();};
     nav.prepend(appsButton,display);
-    for(const [id,label] of [['audio','声音'],['fullscreen','全屏'],['connect','重新连接'],['settings','设置'],['compact','收起工具']])decorate($(id),id,label,true);
+    for(const [id,label] of [['audio','声音'],['fullscreen','浏览器全屏'],['connect','重新连接'],['settings','设置'],['compact','无干扰']])decorate($(id),id,label,true);
     for(const [id,key,label] of [['pointerMode','pad',$('pointerMode').textContent],['right','pointer','鼠标右键'],['keyboard','keyboard','输入文字'],['webKeyboard','keyboard','屏幕键盘'],['microphone','microphone','麦克风'],['more','more','更多操作']])decorate($(id),key,label,true);
     const extra=modal('更多操作'),actions=make('div','glass-other');extra.append(actions);
     for(const el of Array.from(right.children)){
@@ -161,7 +161,25 @@
     panelButton($('settings'),settings,()=>!settings.hidden);
     panelButton($('webKeyboard'),osk,()=>!osk.hidden);
     panelButton($('keyboard'),typing,()=>typing.classList.contains('open'));
-    $('compact').addEventListener('click',()=>{if(body.classList.contains('focusMode'))closePanel();});
+    const compact=$('compact'),full=$('fullscreen');
+    compact.setAttribute('aria-pressed','false');
+    compact.onclick=()=>{closePanel();body.classList.add('focusMode');compact.setAttribute('aria-pressed','true');restore.focus({preventScroll:true});};
+    restore.onclick=()=>{body.classList.remove('focusMode');compact.setAttribute('aria-pressed','false');compact.focus({preventScroll:true});};
+    const fullElement=()=>document.fullscreenElement||document.webkitFullscreenElement;
+    function showFull(){
+      const active=Boolean(fullElement());full.setAttribute('aria-pressed',String(active));
+      full.textContent=active?'退出全屏':'浏览器全屏';
+    }
+    full.onclick=async()=>{
+      try{
+        if(fullElement())await (document.exitFullscreen||document.webkitExitFullscreen).call(document);
+        else if(document.documentElement.requestFullscreen)await document.documentElement.requestFullscreen({navigationUI:'hide'});
+        else if(document.documentElement.webkitRequestFullscreen)await document.documentElement.webkitRequestFullscreen();
+        else $('notice').textContent='此浏览器未提供网页全屏。可选“无干扰”，或在 Safari 中添加到主屏幕。';
+      }catch{$('notice').textContent='浏览器未进入全屏，可再次点按或选择“无干扰”。';}
+      showFull();
+    };
+    document.addEventListener('fullscreenchange',showFull);document.addEventListener('webkitfullscreenchange',showFull);showFull();
     for(const el of [settings,osk,typing])el.classList.add('glass-panel');
     // The native soft keyboard must be requested inside the original tap.
     const done=make('button','typing-close','收起输入');done.type='button';done.onclick=()=>$('keyboard').click();$('typingControls').append(done);

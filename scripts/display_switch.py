@@ -9,6 +9,9 @@ import asyncio
 from collections import OrderedDict
 
 
+FIT_SIZES = {'fit1080l':(1920,1080),'fit1080p':(1080,1920),'fit2160l':(3840,2160),'fit2160p':(2160,3840)}
+
+
 class DisplaySwitchCoordinator:
     def __init__(self, *, refresh, apply, limit=32):
         if type(limit) is not int or not 1 <= limit <= 32:
@@ -63,7 +66,9 @@ class DisplaySwitchCoordinator:
         if bool(current.get('virtual')) != (mode == 'virtual'):
             return False
         current_size = tuple(current.get('bounds', ()))[2:4]
-        target_size = (3840, 2160) if resolution == '2160' else (1920, 1080)
+        target_size = FIT_SIZES.get(resolution, (3840, 2160) if resolution == '2160' else (1920, 1080))
+        if resolution in FIT_SIZES and (current.get('mirrored') or target.get('mirrored')):
+            return False
         if mode == 'original':
             target_size = tuple(target.get('bounds', ()))[2:4]
         elif tuple(target.get('bounds', ()))[2:4] != target_size:
@@ -107,7 +112,7 @@ class DisplaySwitchCoordinator:
         if owner not in self.latest and len(self.latest) >= self.limit:
             return {**reply, 'error': 'Too many display request owners'}
         self.latest[owner] = request_id
-        if mode not in ('original', 'virtual') or resolution not in ('1080', '2160'):
+        if mode not in ('original', 'virtual') or not (resolution in ('1080', '2160') or mode == 'virtual' and resolution in FIT_SIZES):
             return self._remember(key, signature, {**reply, 'error': 'Invalid display target'})
         if self.pending is not None or self.restarting is not None:
             return self._remember(key, signature, {**reply, 'error': 'Another display switch is pending; retry with a new request ID'})

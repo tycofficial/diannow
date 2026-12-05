@@ -44,10 +44,29 @@
     });
   }
   const browserSeed=()=>rememberGenerated('seed',()=>importKey(crypto.getRandomValues(new Uint8Array(32))));
+  function askPassword(message){
+    const form=document.createElement('form');form.id='devicePassword';form.setAttribute('aria-label','连接密码');
+    const title=document.createElement('h2');title.textContent='连接这台电脑';
+    const label=document.createElement('label');label.textContent='连接密码';
+    const input=document.createElement('input');input.name='password';input.type='password';input.autocomplete='current-password';input.required=true;
+    label.append(input);const hint=document.createElement('p');hint.setAttribute('role','status');hint.textContent=message||'此浏览器首次连接时输入一次即可。';
+    const button=document.createElement('button');button.type='submit';button.textContent='连接电脑';
+    form.append(title,label,hint,button);document.body.append(form);
+    for(const event of ['keydown','keyup'])form.addEventListener(event,e=>e.stopPropagation());
+    return new Promise(resolve=>{form.onsubmit=e=>{e.preventDefault();const answer=input.value;input.value='';form.remove();resolve(answer);};});
+  }
+  async function proofFor(password,challenge,req){
+    if(challenge.rounds!==600000||bytes(challenge.salt).length!==24||bytes(challenge.nonce).length!==24)throw Error('电脑给出的验证参数无效');
+    const material=await crypto.subtle.importKey('raw',utf8.encode(password),'PBKDF2',false,['deriveBits']);
+    const salted=await crypto.subtle.deriveBits({name:'PBKDF2',hash:'SHA-256',iterations:challenge.rounds,salt:bytes(challenge.salt)},material,256);
+    const client=await sign(await importKey(salted),'Client Key'),stored=await crypto.subtle.digest('SHA-256',client);
+    const signature=await sign(await importKey(stored),['DIANNOW/password/1',req.host,req.handle,req.pub,challenge.nonce].join('|'));
+    return {nonce:challenge.nonce,proof:b64(client.map((v,i)=>v^signature[i]))};
+  }
   async function ordinaryAccess(){
     const response=await fetch(directoryUrl,{cache:'no-cache',credentials:'omit',referrerPolicy:'no-referrer'});
     if(!response.ok)throw Error('主入口暂时无法取得电脑地址');
-    const {host,publicKey}=await response.json();
+    const {host,publicKey,passwordUpgrade}=await response.json();
     if(!/^dn24-[0-9a-f]{32}$/.test(host)||typeof publicKey!=='string')throw Error('主入口配置无效');
     const params={name:'ECDH',namedCurve:'P-256'};
     const browser=await rememberGenerated('browser-ecdh-v1',()=>crypto.subtle.generateKey(params,false,['deriveBits']));
@@ -56,12 +75,20 @@
     const raw=await crypto.subtle.deriveBits({name:'ECDH',public:pinned},browser.privateKey,256);
     const key=await importKey(await sign(await importKey(raw),'DIANNOW/3/open/'+host+'/'+pub));
     const digest=new Uint8Array(await crypto.subtle.digest('SHA-256',pubBytes));
-    const req={host,key,pub,handle:'r-'+Array.from(digest.slice(0,16),n=>n.toString(16).padStart(2,'0')).join('')};
+    const req={host,key,pub,passwordUpgrade:passwordUpgrade===true,handle:'r-'+Array.from(digest.slice(0,16),n=>n.toString(16).padStart(2,'0')).join('')};
     const device={host,key,handle:await handle('d',key)};
     const ua=navigator.userAgent,kind=/iPad/.test(ua)||navigator.platform==='MacIntel'&&navigator.maxTouchPoints>1?'iPad':/iPhone/.test(ua)?'iPhone':/Android/.test(ua)?'Android':/Windows/.test(ua)?'Windows':/Mac/.test(ua)?'Mac':'其他浏览器';
+    let pendingProof;
     for(;;){
-      const approval=await window.diannowWifi.requestBrowser(req,kind);
+      const approval=await window.diannowWifi.requestBrowser(req,kind,pendingProof);
+      pendingProof=undefined;
       if(approval.approved===true&&approval.device===device.handle){await entry('access',device);return device;}
+      if(approval.retryAfter){const s=document.getElementById('status');if(s)s.textContent='尝试次数较多，请稍候再输入密码';await new Promise(r=>setTimeout(r,Math.min(60,Math.max(1,approval.retryAfter))*1000));continue;}
+      if(approval.challenge){
+        const s=document.getElementById('status');if(s)s.textContent='请输入连接密码';
+        const answer=await askPassword(approval.incorrect?'密码不正确，请重新输入。':null);
+        pendingProof=await proofFor(answer,approval.challenge,req);if(s)s.textContent='正在验证密码';continue;
+      }
       const notice='首次使用此浏览器，设备请求已发到电脑。确认后，本页会自动连接。';
       const status=document.getElementById('status'),overlay=document.getElementById('overlay');
       if(status)status.textContent='等待确认这台'+(kind==='其他浏览器'?'设备':kind);

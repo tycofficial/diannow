@@ -12,11 +12,14 @@ from stream_profile import stream_bitrate, stream_dimensions
 
 for source_width, source_height in [(1920, 1080), (3840, 2160), (1080, 1920), (640, 360)]:
     width, height = stream_dimensions(source_width, source_height, "480")
-    assert 0 < width <= min(854, source_width)
-    assert 0 < height <= min(480, source_height)
+    max_width,max_height=(480,854) if source_height>source_width else (854,480)
+    assert 0 < width <= min(max_width, source_width)
+    assert 0 < height <= min(max_height, source_height)
     assert width % 2 == height % 2 == 0
     assert abs(width / height - source_width / source_height) < 0.02
 
+assert stream_dimensions(2160, 3840, "2160") == (2160, 3840)
+assert stream_dimensions(2160, 3840, "1080") == (1080, 1920)
 assert stream_dimensions(1920, 1080, "720") == (1280, 720)
 assert stream_dimensions(1920, 1080, "native") == (1920, 1080)
 assert stream_bitrate(852, 480, 60) == 1_500_000

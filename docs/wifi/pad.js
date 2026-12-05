@@ -10,7 +10,7 @@
   let outageAt=0,readyMs=null,lastTiming=-Infinity;
   const actions=[];
   function render(){el('stats').textContent=route+' · 心跳 '+(heart===null?'—':heart.toFixed(1))+' ms · 操作确认 '+(applied===null?'—':applied.toFixed(1))+' ms';}
-  function remember(relay){usedRelay=relay;try{if(relay)localStorage.setItem('diannow.pad.relay',String(Date.now()+86400000));else localStorage.removeItem('diannow.pad.relay');}catch{}}
+  function remember(relay){usedRelay=relay;try{if(relay)localStorage.setItem('diannow.pad.relay',String(Date.now()+600000));else localStorage.removeItem('diannow.pad.relay');}catch{}}
   function cleanup(){
     clearTimeout(retry);clearInterval(watch);clearTimeout(probe);clearTimeout(iceGrace);
     clearTimeout(manualProbe?.timer);manualProbe=null;releaseInput();
@@ -114,7 +114,7 @@
         if(!needsRelay){if(/^a=candidate:[^\r\n]+ typ (?:srflx|relay)\b/im.test(sdp))end();return;}
         const routes=sdp.match(/^a=candidate:[^\r\n]+ typ relay\b/gim)||[];
         if(routes.length>=2){end();return;}
-        if(routes.length&&!settle)settle=setTimeout(end,220);
+        if(routes.length&&!settle)settle=setTimeout(end,100);
       }
       timer=setTimeout(end,needsRelay?2600:1250);pc.addEventListener('icecandidate',check);pc.addEventListener('icegatheringstatechange',check);check();
     });
@@ -142,7 +142,7 @@
         if(recent?.length)servers=recent;
       }
       if(!current())return;
-      const pc=new RTCPeerConnection({iceServers:servers,bundlePolicy:'max-bundle'});peer=pc;
+      const pc=new RTCPeerConnection({iceServers:servers,iceTransportPolicy:'all',bundlePolicy:'max-bundle'});peer=pc;
       let transportReadyAt=0;
       pc.addEventListener('connectionstatechange',()=>{
         if(pc.connectionState==='connected'&&!transportReadyAt)transportReadyAt=performance.now();

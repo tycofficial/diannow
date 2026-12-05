@@ -49,7 +49,7 @@ def activate_virtual(width=1920,height=1080,refresh=120):
     ensure_clone(refresh)
     return displays()
 
-def set_preference(mode):
+def set_preference(mode,layout='clone'):
     if mode not in ['original','virtual']:raise ValueError('Unknown display preference')
     with PREFERENCE_LOCK:
         STATE.mkdir(parents=True,exist_ok=True);path=STATE/'display-preference.json';temporary=None
@@ -57,10 +57,14 @@ def set_preference(mode):
             # Concurrent viewers must not replace/delete each other's temporary
             # file. The final preference is still one complete atomic document.
             with tempfile.NamedTemporaryFile(mode='w',encoding='utf-8',dir=STATE,prefix='display-preference-',suffix='.tmp',delete=False) as output:
-                temporary=Path(output.name);json.dump({'mode':mode},output)
+                temporary=Path(output.name);json.dump({'mode':mode,'layout':layout},output)
             temporary.replace(path)
         finally:
             if temporary:temporary.unlink(missing_ok=True)
+
+def adaptive_preference():
+    try:return json.loads((STATE/'display-preference.json').read_text(encoding='utf-8')).get('layout')=='adaptive'
+    except (OSError,ValueError,AttributeError):return False
 
 def get_preference():
     with PREFERENCE_LOCK:

@@ -3,7 +3,7 @@
   'use strict';
   let spare=null,epoch=0,preparing=null;
   function create(iceServers){
-    const peer=new RTCPeerConnection({iceServers,bundlePolicy:'max-bundle'});
+    const peer=new RTCPeerConnection({iceServers,iceTransportPolicy:'all',bundlePolicy:'max-bundle'});
     const input=peer.createDataChannel('input',{ordered:true});
     const pointer=peer.createDataChannel('pointer',{ordered:false,maxRetransmits:0});
     const state=peer.createDataChannel('state',{ordered:false,maxRetransmits:0});
@@ -72,11 +72,29 @@
         if(pc.iceGatheringState==='complete'||pc.signalingState==='closed'){finish();return;}
         const media=(pc.localDescription?.sdp||'').split(/^m=/m).slice(1);
         const used=slot.separate?media.filter((m,i)=>i===0||m.startsWith('application ')):media.slice(0,1);
-        if(used.length&&used.every(section=>pattern.test(section))&&!settle)settle=setTimeout(finish,relay?240:50);
+        if(used.length&&used.every(section=>pattern.test(section))&&!settle)settle=setTimeout(finish,relay?110:40);
       };
-      timer=setTimeout(finish,relay?4600:1700);
+      timer=setTimeout(finish,relay?3400:1350);
       pc.addEventListener('icecandidate',check);pc.addEventListener('icegatheringstatechange',check);pc.addEventListener('signalingstatechange',check);check();
     });
+  }
+  const jitterTargets=new WeakMap();
+  function tuneReceiver(peer,inbound,stats,relay){
+    if(!Number.isFinite(inbound.jitter))return;
+    const receiver=peer.getReceivers().find(r=>r.track?.kind==='video');
+    if(!receiver)return;
+    const previous=jitterTargets.get(receiver)||0;
+    const frameMs=1000/Math.max(24,stats.receivedFps||60);
+    const jitterMs=1000*inbound.jitter;
+    const late=stats.videoDroppedDelta>0||stats.videoFreezeDelta>0;
+    const desired=Math.round(Math.min(relay?35:20,Math.max(0,jitterMs*1.25-2)+(late&&jitterMs>2?frameMs*.35:0)));
+    const target=desired>=previous?desired:Math.max(desired,previous-2);
+    if(target===previous)return;
+    try{
+      if('jitterBufferTarget' in receiver)receiver.jitterBufferTarget=target;
+      else if('playoutDelayHint' in receiver)receiver.playoutDelayHint=target/1000;
+      jitterTargets.set(receiver,target);
+    }catch{}
   }
   let still;
   function clearStill(){if(still){still.remove();still=null;}}
@@ -89,7 +107,7 @@
       canvas.setAttribute('aria-hidden','true');video.after(canvas);still=canvas;
     }catch{}
   }
-  window.diannowRecovery={take,canTake,prime,gather,discard,healthy,holdStill,clearStill};
+  window.diannowRecovery={take,canTake,prime,gather,tuneReceiver,discard,healthy,holdStill,clearStill};
   window.addEventListener('pagehide',discard);
   window.addEventListener('offline',discard);
 })();

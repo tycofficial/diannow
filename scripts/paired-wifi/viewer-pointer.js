@@ -15,6 +15,19 @@ pointerModeButton.onclick=()=>{
 };
 showPointerMode();
 function previewPointer(p){cursorMovedAt=performance.now();paintCursor(p);}
+// Send the first input immediately. Coalesce only bursts within a 4 ms interval.
+let lastMotionFlush=-Infinity,motionTimer=0;
+function flushMotion(){
+ motionTimer=0;lastMotionFlush=performance.now();
+ motionQueue.flush();
+ if(pendingMove&&send(pendingMove,true))pendingMove=null;
+ if(pendingWheel&&send(pendingWheel))pendingWheel=null;
+}
+function scheduleMotion(){
+ if(motionTimer)return;
+ const remaining=4-(performance.now()-lastMotionFlush);
+ if(remaining<=0)flushMotion();else motionTimer=setTimeout(flushMotion,remaining);
+}
 function touchHandler(){return relativeMode?padGestures:touchGestures;}
 inputSurface.onpointerdown=e=>{
  if(!requireInput())return;
@@ -34,11 +47,11 @@ inputSurface.onpointermove=e=>{
   const gestures=touchHandler();if(!gestures.pointers.has(e.pointerId))return;
   e.preventDefault();
   if(!relativeMode&&gestures.pointers.size===1){lastPoint=point(e);previewPointer(lastPoint);}
-  gestures.move(e);return;
+  gestures.move(e);scheduleMotion();return;
  }
  lastPoint=point(e);previewPointer(lastPoint);
  if(!mouseControlActive&&!pointers.has(e.pointerId))return;
- e.preventDefault();pendingMove={type:'move',...lastPoint};
+ e.preventDefault();pendingMove={type:'move',...lastPoint};scheduleMotion();
 };
 inputSurface.onpointerup=e=>{
  if(e.pointerType==='touch'){
@@ -54,7 +67,7 @@ inputSurface.onlostpointercapture=inputSurface.onpointercancel;
 inputSurface.oncontextmenu=e=>e.preventDefault();
 inputSurface.onwheel=e=>{
  e.preventDefault();const scale=e.deltaMode===1?16:e.deltaMode===2?video.clientHeight:1;
- pendingWheel={type:'wheel',delta:Math.max(-1200,Math.min(1200,(pendingWheel?.delta||0)-e.deltaY*scale)),...point(e)};
+ pendingWheel={type:'wheel',delta:Math.max(-1200,Math.min(1200,(pendingWheel?.delta||0)-e.deltaY*scale)),...point(e)};scheduleMotion();
 };
 for(const type of ['pointerup','pointermove','pointercancel']){
  window.addEventListener(type,e=>{

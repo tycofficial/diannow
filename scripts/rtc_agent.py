@@ -344,7 +344,7 @@ class DesktopTrack(VideoStreamTrack):
         try:frame=await asyncio.wait_for(asyncio.shield(self.prefetch),self.frame_timeout)
         except asyncio.TimeoutError:raise RuntimeError('Desktop frame preparation stalled; reconnecting.') from None
         prepared=getattr(frame,'opaque',None)
-        if isinstance(prepared,dict) and (frame.width!=self.width or frame.height!=self.height or time.perf_counter()-prepared.get('capturedAt',prepared.get('preparedAt',time.perf_counter()))>min(.05,2/self.fps)):
+        if isinstance(prepared,dict) and (frame.width!=self.width or frame.height!=self.height or time.perf_counter()-prepared.get('capturedAt',prepared.get('preparedAt',time.perf_counter()))>max(.045,2/self.delivery.fps)):
             self.prefetch=loop.run_in_executor(self.capture_pool,self.read_frame)
             try:frame=await asyncio.wait_for(asyncio.shield(self.prefetch),self.frame_timeout)
             except asyncio.TimeoutError:raise RuntimeError('Desktop frame refresh stalled; reconnecting.') from None
@@ -446,7 +446,8 @@ class DesktopSession:
                'inputError':self.input.error,'touchInputMode':'native' if self.input.native_touch else 'compatible',
                'cursor':self.input.cursor(),'display':{'virtual':bool(self.owner.display.get('virtual')),
                    'mode':'virtual' if self.owner.display.get('virtual') else 'original',
-                   'width':self.source_width,'height':self.source_height,'name':self.owner.display.get('name')},
+                   'width':self.source_width,'height':self.source_height,'name':self.owner.display.get('name'),
+                   'adaptive':bool(self.owner.display.get('virtual') and not self.owner.display.get('mirrored'))},
                'source':{'width':self.source_width,'height':self.source_height,'refresh':self.refresh},
                'stream':{'width':track.width,'height':track.height,'fps':track.fps},
                'audio':self.audio_track is not None,
@@ -591,7 +592,7 @@ class DesktopSession:
         preferences=offer.get('preferences',{})
         self.video_enabled=preferences.get('videoEnabled') is not False
         fps=max(15,min(120,self.refresh,int(preferences.get('fps',60))))
-        width,height=stream_dimensions(self.source_width,self.source_height,preferences.get('quality','480'))
+        width,height=stream_dimensions(self.source_width,self.source_height,preferences.get('quality','1080' if offer.get('wifiFast') else '480'))
         self.owner.ensure_capture_rate(fps)
         servers=session_ice_servers(self.owner,preferences)
         factory=getattr(self.owner,'wifi_peer_factory',None) if offer.get('wifiFast') else None
@@ -792,12 +793,26 @@ class DesktopAgent:
         async def refresh_displays():return await asyncio.to_thread(displays)
         async def apply_display(mode,resolution,changed):
             def apply():
-                if mode=='virtual':
-                    from display_clone import ensure_clone
-                    ensure_clone(120)
-                target,adapter,output=capture_target(mode)
-                set_preference(mode)
-                return target,(adapter,output)
+                from display_switch import FIT_SIZES
+                from display_clone import ensure_clone, paths, restore
+                from display_target import adaptive_preference
+                fitting=mode=='virtual' and resolution in FIT_SIZES
+                switching=fitting or mode=='virtual' or adaptive_preference()
+                snapshot=paths() if switching else None
+                try:
+                    if fitting:
+                        from display_adaptive import ensure_adaptive
+                        ensure_adaptive(*FIT_SIZES[resolution])
+                    elif switching:
+                        ensure_clone(120)
+                    target,adapter,output=capture_target(mode)
+                    if mode=='virtual' and not target.get('virtual'):
+                        raise RuntimeError('虚拟屏幕未就绪')
+                    set_preference(mode,'adaptive' if fitting else 'clone')
+                    return target,(adapter,output)
+                except Exception:
+                    if snapshot is not None:restore(snapshot)
+                    raise
             target,output=await asyncio.to_thread(apply)
             if output!=self.capture_output or tuple(target['bounds'])!=tuple(self.display['bounds']):return True
             self.display=target

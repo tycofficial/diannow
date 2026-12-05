@@ -8,6 +8,7 @@ import time
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 from access_grants import label
+from password_access import PasswordAccess
 
 P256_ORDER=int('ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551',16)
 REQUEST=re.compile(r'r-[0-9a-f]{32}\Z')
@@ -20,6 +21,7 @@ class BrowserAccess:
         self.host,self.grants,self.encode,self.decode=host,grants,encode,decode
         self.pending=state/'browser-requests'
         self.pending.mkdir(exist_ok=True)
+        self.password=PasswordAccess(state,grants.protect,host)
 
     def directory(self):
         pub=self.private.public_key().public_bytes(Encoding.X962,PublicFormat.UncompressedPoint)
@@ -47,10 +49,17 @@ class BrowserAccess:
             except (OSError,ValueError,KeyError):continue
         return found
 
-    def request(self, handle, pub, info):
+    def request(self, handle, pub, info, proof=None):
         key=self.key(handle,pub);device=label('d',key)
         if (self.grants.directory/device).is_file():
             return {'type':'access','approved':True,'device':device}
+        if self.password.config:
+            result=self.password.verify(handle,pub,proof)
+            if result.get('verified'):
+                self.grants.write(device,{'key':self.encode(key)})
+                (self.pending/handle).unlink(missing_ok=True)
+                return {'type':'access','approved':True,'device':device}
+            return {'type':'access','approved':False,**result}
         rows=dict((file.name,item) for file,item in self.outstanding())
         if len(rows)>=32 and handle not in rows:raise ValueError('too many pending browsers')
         now=int(time.time())

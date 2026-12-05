@@ -3,6 +3,7 @@ import argparse
 import asyncio
 import base64
 import contextlib
+import gzip
 import ctypes
 from ctypes import wintypes
 import hashlib
@@ -122,7 +123,7 @@ class Service:
         self.pad_prep_job = None
         self.desktop_last_used = 0
         self.last_used = 0
-        self.stats = {'registered': False, 'offers': 0, 'answers': 0, 'nativeErrors': 0, 'pid': os.getpid()}
+        self.stats = {'registered': False, 'offers': 0, 'answers': 0, 'nativeErrors': 0, 'pid': os.getpid(), 'passwordLogin':bool(self.browsers.password.config)}
 
     def status(self, **values):
         self.stats.update(values)
@@ -233,7 +234,7 @@ class Service:
         from warm_transport import WarmTransport
         if self.warm is None:self.warm=WarmTransport()
         await self.relay_configuration()
-        config=await self.selected_ice
+        config=self.selected_ice.result() if self.selected_ice.done() else self.ice
         native=await self.warming
         if self.warm.peer is not None and time.monotonic()-self.warm.created>100:
             await self.warm.close()
@@ -315,11 +316,13 @@ class Service:
                         lastOfferCandidates=candidate_types(desc['sdp']),lastAnswerCandidates=candidate_types(ans['sdp']))
             return {'sdp':ans['sdp'],'type':ans['type']}
 
-    async def respond(self, ws, src, req, desc, handle, answer_key, public=None):
+    async def respond(self, ws, src, req, desc, handle, answer_key, public=None, enrollment_only=False):
         outcome={}
         try:
             if desc['type']=='request-access':
-                outcome['value']=self.browsers.request(handle,public,desc.get('device'))
+                outcome['value']=self.browsers.request(handle,public,desc.get('device'),desc.get('proof'))
+                if not enrollment_only and outcome['value'].get('approved'):
+                    self.desktop_last_used=time.monotonic();self.prime_soon()
             elif desc['type']=='enroll':
                 outcome['value']=self.grants.enroll(handle,desc.get('device'))
             elif desc['type'] in ('ice-config','pad-config'):
@@ -335,11 +338,15 @@ class Service:
                 outcome['value']=await self.create_answer(req,desc)
                 self.status(answers=self.stats['answers']+1,lastNativeError=None,lastAnswer=int(time.time()))
         except Exception as error:
-            self.status(nativeErrors=self.stats['nativeErrors']+1, lastNativeError=type(error).__name__)
+            if not enrollment_only:self.status(nativeErrors=self.stats['nativeErrors']+1, lastNativeError=type(error).__name__)
             outcome['error'] = 'media-unavailable'
         outcome['at'] = int(time.time()*1000)
         iv = secrets.token_bytes(12)
-        box = answer_key.encrypt(iv, json.dumps(outcome, separators=(',', ':')).encode(), aad('ANSWER', self.host, src, req))
+        body=json.dumps(outcome,separators=(',',':')).encode()
+        if desc.get('acceptGzip') is True and len(body)>1800:
+            compressed=b'DZ\x01'+gzip.compress(body,compresslevel=1,mtime=0)
+            if len(compressed)<len(body):body=compressed
+        box = answer_key.encrypt(iv, body, aad('ANSWER', self.host, src, req))
         frame = {'type':'ANSWER','dst':src,'payload':{'type':'media','connectionId':req,
                  'sdp':{'type':'answer','sdp':'v=0\r\n'},'metadata':{'v':1,'iv':enc(iv),'box':enc(box)}}}
         if not ws.closed:
@@ -413,8 +420,12 @@ if __name__ == '__main__':
     args.add_argument('--directory',action='store_true',help='Print only public host discovery information')
     args.add_argument('--list-requests',action='store_true')
     args.add_argument('--approve-browser',metavar='REQUEST_ID')
+    args.add_argument('--password-upgrade',type=int,metavar='PREVIOUS_PID',help='Serve password enrollment while a previous running host drains')
     opt = args.parse_args()
-    if opt.directory or opt.list_requests or opt.approve_browser:
+    if opt.password_upgrade:
+        from password_upgrade import serve
+        asyncio.run(serve(Service(opt.state),opt.password_upgrade))
+    elif opt.directory or opt.list_requests or opt.approve_browser:
         access=Service(opt.state).browsers
         if opt.directory:print(json.dumps(access.directory()))
         elif opt.list_requests:print(json.dumps([{'request':p.name,'device':v['device'],'first':v['first'],'seen':v['seen']} for p,v in access.outstanding()],ensure_ascii=False))

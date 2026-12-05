@@ -26,6 +26,21 @@
     return {host:secret.host||'dn24-'+hex(new Uint8Array(await derive('host')).slice(0,16)),
       offer:await aes('offer','encrypt'),answer:await aes('answer','decrypt')};
   }
+  async function answerContents(plaintext){
+    let body=new Uint8Array(plaintext);
+    if(body[0]===68&&body[1]===90&&body[2]===1){
+      const reader=new Blob([body.subarray(3)]).stream().pipeThrough(new DecompressionStream('gzip')).getReader();
+      const chunks=[];let length=0;
+      for(;;){
+        const {value,done}=await reader.read();if(done)break;
+        length+=value.byteLength;if(length>160000){await reader.cancel();throw Error('应答过大');}
+        chunks.push(value);
+      }
+      body=new Uint8Array(length);let offset=0;
+      for(const chunk of chunks){body.set(chunk,offset);offset+=chunk.byteLength;}
+    }
+    return JSON.parse(decoder.decode(body));
+  }
   function wsUrl(id) {
     const u=new URL(endpoint);
     u.search=new URLSearchParams({key:'peerjs',id,token:hex(random(24)),version:'1.5.5'}).toString();
@@ -90,6 +105,12 @@
   }
   function open(secret) {
     if(active&&active.secret===secret&&active.socket.readyState<=WebSocket.OPEN){clearTimeout(active.idleTimer);return active;}
+    // The bootstrap public key and the remembered device share the same ECDH key.
+    // Keep the already registered WebSocket when this specific device is enrolled.
+    if(active?.socket.readyState===WebSocket.OPEN&&!active.pending.size&&active.secret.host===secret.host&&
+       active.secret.key===secret.key&&active.secret.handle?.startsWith('r-')&&secret.handle?.startsWith('d-')){
+      clearTimeout(active.idleTimer);active.secret=secret;return active;
+    }
     if(active)active.close();
     const id='dn-ipad-'+hex(random(16));
     const socket=new WebSocket(wsUrl(id));
@@ -117,8 +138,8 @@
       try{
         const packet=m.payload.metadata, k=await keyset;
         if(packet?.v!==1||typeof packet.box!=='string')return;
-        const plain=await crypto.subtle.decrypt({name:'AES-GCM',iv:decode(packet.iv),additionalData:aad('ANSWER',m.src,id,req)},k.answer,decode(packet.box));
-        const value=JSON.parse(decoder.decode(plain));if(!Number.isFinite(value.at)||Math.abs(Date.now()-value.at)>120000)return;
+        const plain=await crypto.subtle.decrypt({name:'AES-GCM',iv:decode(packet.iv),additionalData:aad('ANSWER',entry.identity,id,req)},k.answer,decode(packet.box));
+        const value=await answerContents(plain);if(!Number.isFinite(value.at)||Math.abs(Date.now()-value.at)>120000)return;
         if(value.error){entry.reject(Error('电脑端暂时无法建立视频连接，请稍后重试'));return;}
         if(entry.expect==='ice-config'&&value.value?.type==='ice-config'&&Array.isArray(value.value.iceServers))entry.resolve(value.value);
         if(entry.expect==='answer'&&value.value?.type==='answer'&&typeof value.value.sdp==='string')entry.resolve(value.value);
@@ -135,17 +156,18 @@
     };
     return state;
   }
-  async function exchange(state,offer,expect='answer') {
+  async function exchange(state,offer,expect='answer',destination) {
     await state.ready;const k=await state.keyset;
     const id='mc_'+hex(random(16)),iv=random(12);
-    const body=encoder.encode(JSON.stringify({at:Date.now(),value:offer}));
+    const value=offer.type==='offer'&&typeof DecompressionStream==='function'?{...offer,acceptGzip:true}:offer;
+    const body=encoder.encode(JSON.stringify({at:Date.now(),value}));
     const box=await crypto.subtle.encrypt({name:'AES-GCM',iv,additionalData:aad('OFFER',state.id,k.host,id)},k.offer,body);
     return new Promise((resolve,reject)=>{
       const finish=(fn,value)=>{clearTimeout(timer);state.pending.delete(id);fn(value);};
       const timer=setTimeout(()=>finish(reject,Error('电脑未应答，请检查电脑端和网络连接')),24000);
-      state.pending.set(id,{host:k.host,expect,resolve:v=>finish(resolve,v),reject:e=>finish(reject,e)});
+      state.pending.set(id,{host:destination||k.host,identity:k.host,expect,resolve:v=>finish(resolve,v),reject:e=>finish(reject,e)});
       try{
-        state.socket.send(JSON.stringify({type:'OFFER',dst:k.host,payload:{type:'media',browser:'DIANNOW',connectionId:id,
+        state.socket.send(JSON.stringify({type:'OFFER',dst:destination||k.host,payload:{type:'media',browser:'DIANNOW',connectionId:id,
           sdp:{type:'offer',sdp:'v=0\r\n'},metadata:{v:1,key:state.secret.handle,pub:state.secret.pub,iv:encode(iv),box:encode(new Uint8Array(box))}}}));
       }catch(e){finish(reject,e);}
     });
@@ -163,9 +185,20 @@
   }
   window.diannowWifi={
     padVersion,
-    async requestBrowser(request,device){
+    async requestBrowser(request,device,proof){
       const state=open(request);
-      try{return await exchange(state,{type:'request-access',device},'access');}
+      try{
+        const message={type:'request-access',device,proof};
+        if(request.upgrading){
+          try{return await exchange(state,message,'access',request.host+'-login');}
+          catch{request.upgrading=false;}
+        }
+        const result=await exchange(state,message,'access');
+        if(request.passwordUpgrade&&result.approved===false&&!result.challenge&&!result.retryAfter){
+          request.upgrading=true;return await exchange(state,message,'access',request.host+'-login');
+        }
+        return result;
+      }
       finally{idleClose(state);}
     },
     async padServers(secret){
@@ -195,7 +228,7 @@
       return entry.config||entry.ready;
     },
     async api(path,options,secret){
-      if(path==='/api/version')return response({build:36});
+      if(path==='/api/version')return response({build:37});
       if(!secret)return response({},401);
       if(path==='/api/ice'){
         const state=open(secret);
