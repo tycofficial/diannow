@@ -18,6 +18,11 @@ const call=(path,method='GET',role=null,body=null,origin=null)=>{
  return worker.fetch(new Request('https://screen.example'+path,{method,headers,...(body?{body:JSON.stringify(body)}:{})}),env);
 };
 assert.equal((await call('/')).status,200);
+for(const stage of ['video-recover','video-playback-recover','video-stall-reconnect','video-playback-blocked','video-hidden','video-resume']){
+ assert.equal((await call('/api/client-report','POST',null,{stage})).status,204);
+}
+assert.equal((await call('/api/client-report','POST',null,{stage:'unrecognized'})).status,400);
+assert.equal((await worker.fetch(new Request('https://screen.example/api/client-report',{method:'POST',body:'null'}),env)).status,400);
 assert.equal((await (await call('/api/ice','GET','viewer')).json()).relayAvailable,false);
 env.TURN_ICE_SERVERS_JSON=JSON.stringify([{urls:['turn:relay.example:3478?transport=tcp'],username:'test',credential:'test'}]);
 assert.equal((await (await call('/api/ice','GET','viewer',null,'https://tycofficial.github.io')).json()).relayAvailable,true);
