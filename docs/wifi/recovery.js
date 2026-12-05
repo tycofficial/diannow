@@ -31,8 +31,10 @@
   function healthy(){
     return spare?.peer.connectionState==='connected'&&window.diannowInputHealth.ready(spare.input);
   }
-  function take(servers){
-    if(healthy()){
+  function take(servers,routeLost=false){
+    const finishing=routeLost&&spare?.peer.remoteDescription&&Date.now()-spare.at<14000&&
+      !['failed','closed','disconnected'].includes(spare.peer.connectionState);
+    if(healthy()||finishing){
       const current=spare;spare=null;epoch++;stopBeacon(current);return current;
     }
     discard();return create(servers);
