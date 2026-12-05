@@ -40,8 +40,8 @@ once('  const offer=active.localDescription;', '''  const offer=active.localDesc
   }''')
 once("let reply;\n try{reply=await api('/api/ice',{cache:'no-store'})}catch{return}","const reply=await api('/api/ice',{cache:'no-store'});")
 once("viewerRelayTransport:tcpFallback?'tcp':undefined", 'wifiRelay:fullGather')
-once('12.02 · 23</small>','v33 · 跨 Wi-Fi</small>')
-once('const VIEWER_BUILD=24;','const VIEWER_BUILD=33;')
+once('12.02 · 23</small>','v34 · 跨 Wi-Fi</small>')
+once('const VIEWER_BUILD=24;','const VIEWER_BUILD=34;')
 once("const mode=document.getElementById('deviceMode').value;pad.hidden=mode!=='trackpad';",
      """const mode=document.getElementById('deviceMode').value;
  if(mode==='trackpad'){window.diannowRecovery.discard();window.diannowMode.select('pad');return;}
@@ -273,7 +273,19 @@ once('async function closeConnection(){resetInputRepair();','async function clos
 once("document.getElementById('stop').onclick=async()=>{intentional=true;","document.getElementById('stop').onclick=async()=>{intentional=true;window.diannowRecovery.discard();")
 once('function writeInput(channel,event){', "window.diannowAppChannel=()=>control?.readyState==='open'?control:null;\nwindow.diannowDistantRoute=()=>observedRoute||(inputHealth.rtt(control)||0)>120||(pingRtt||0)>150;\nfunction writeInput(channel,event){")
 once("if(event.id){pendingInputTimes.set(event.id,performance.now());",
-     "if(event.id){inputHealth.track(channel,event.id);pendingInputTimes.set(event.id,performance.now());")
+     "if(event.id){inputHealth.track(channel,event.id);actionFeedback.sent(channel,event);pendingInputTimes.set(event.id,performance.now());")
+once("const inputHealth=window.diannowInputHealth;", """const inputHealth=window.diannowInputHealth;
+const actionFeedback=inputHealth.actionFeedback((state,detail)=>{
+ const el=document.getElementById('actionReceipt');if(!el)return;
+ const text=state==='applied'?'Windows 已响应 · '+detail+' ms':state==='waiting'?'等待 Windows 操作回执':state==='unconfirmed'?'本次操作尚未确认':state==='error'?'Windows 未执行本次操作':'';
+ el.dataset.state=state;el.textContent=text;el.title=state==='error'?detail:'最近一次鼠标或键盘操作的 Windows 回执';
+},async channel=>{
+ const peer=pc;if(!peer||channel!==control||document.hidden||intentional)return;
+ const wait=Math.min(2200,Math.max(650,(inputHealth.rtt(channel)||pingRtt||360)*1.8+200));
+ if(!await inputHealth.confirm(channel,wait)&&pc===peer&&control===channel&&!intentional&&!connecting&&connected)startInputRepair(performance.now());
+});""")
+once("else if(value.type==='inputAck'){const sentAt=", "else if(value.type==='inputAck'){actionFeedback.ack(channel,value);const sentAt=")
+once("function resetInputRepair(){repairStarted=0;", "function resetInputRepair(){actionFeedback.reset();repairStarted=0;")
 once("if(!backendFeatures.includes('keyState')&&event.type==='keyState')",
      "if(backendFeatures.length&&!backendFeatures.includes('keyState')&&event.type==='keyState')")
 once("target&&target!==hardwareInput&&(['INPUT','TEXTAREA','SELECT','BUTTON'].includes(target.tagName)||target.isContentEditable)",
@@ -331,12 +343,12 @@ if(window.diannowMode.isPad&&!window.diannowMode.alias){
 gestures=(root/'web/gestures.mjs').read_text(encoding='utf8')
 gesture_source=gestures[gestures.index('export class TrackpadGestures '):].replace('export class TrackpadGestures','window.DiannowPadGestures=class TrackpadGestures',1)
 (root/'wifi'/'pad-gestures.js').write_text(gesture_source,encoding='utf8',newline='\n')
-once('</head>','<link rel="stylesheet" href="./glass.css?v=33"><script defer src="./glass.js?v=33"></script></head>')
-page=re.sub(r'(<script src="\./[a-z-]+\.js)"',r'\1?v=33"',page)
+once('</head>','<link rel="stylesheet" href="./glass.css?v=34"><script defer src="./glass.js?v=34"></script></head>')
+page=re.sub(r'(<script src="\./[a-z-]+\.js)"',r'\1?v=34"',page)
 for folder in (root/'wifi',root/'docs'/'wifi'):
     folder.mkdir(parents=True,exist_ok=True)
     (folder/'index.html').write_text(page,encoding='utf8',newline='\n')
-    (folder/'version.json').write_text('{"build":33}\n',encoding='utf8',newline='\n')
+    (folder/'version.json').write_text('{"build":34}\n',encoding='utf8',newline='\n')
     if folder != root/'wifi':
         for asset in ('signal.js','access.js','input-health.js','recovery.js','mode.js','pad.js','pad-gestures.js','host-directory.json','glass.js','glass.css'):
             (folder/asset).write_bytes((root/'wifi'/asset).read_bytes())

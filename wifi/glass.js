@@ -119,7 +119,8 @@
     const workspace=make('div');workspace.id='glassWorkspace';main.id='glassScreen';
     const top=make('header','glass-top'),brand=make('div','glass-brand'),summary=make('div','glass-summary');
     const title=header.querySelector('h1');title.textContent='DIANNOW';brand.append(logo(),title);
-    const status=$('status'),overlay=$('overlay');summary.append(status,overlay,$('notice'));
+    const status=$('status'),overlay=$('overlay'),receipt=make('span');
+    receipt.id='actionReceipt';summary.append(status,receipt,overlay,$('notice'));
     const online=()=>{status.dataset.ready=String(status.textContent.includes('操作可用'));};
     new MutationObserver(online).observe(status,{subtree:true,childList:true,characterData:true});online();
     top.append(brand,summary);body.prepend(workspace);

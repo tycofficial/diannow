@@ -73,5 +73,50 @@
       pending.delete(key);
     }
   }
-  window.diannowInputHealth = {ready, recent, probe, confirm, track, rtt: channel => ready(channel) ? streams.get(channel).rtt : null};
+  function actionFeedback(display,checkPath) {
+    const pending=new Map();
+    let timer=null,lastPaint=-Infinity,lastState='',lastCheck=-Infinity;
+    function paint(state,detail){
+      const now=performance.now();
+      if(state===lastState&&(state!=='applied'||now-lastPaint<450))return;
+      lastState=state;lastPaint=now;display(state,detail);
+    }
+    function inspect(){
+      const now=performance.now();
+      for(const [id,p] of pending){
+        if(now-p.at>9000){
+          pending.delete(id);
+          if(p.reliable)paint('unconfirmed');
+        }
+      }
+      const outstanding=Array.from(pending.values()).find(p=>p.reliable);
+      if(!outstanding){clearInterval(timer);timer=null;return;}
+      const age=now-outstanding.at;
+      if(age>650)paint('waiting');
+      if(age>1600&&now-lastCheck>3500){
+        lastCheck=now;checkPath(outstanding.channel);
+      }
+    }
+    return {
+      sent(channel,event){
+        if(!Number.isInteger(event.id)||!['key','keyState','text','button','touch','move','relative','wheel'].includes(event.type))return;
+        if(event.type==='relative'&&!event.dx&&!event.dy)return;
+        const reliable=channel.ordered!==false&&(['key','keyState','text','button','wheel'].includes(event.type)||event.type==='touch'&&event.phase!=='move');
+        pending.set(event.id,{channel,reliable,at:performance.now()});
+        if(pending.size>192)pending.delete(pending.keys().next().value);
+        if(reliable&&timer===null)timer=setInterval(inspect,250);
+      },
+      ack(channel,reply){
+        const p=pending.get(reply.id);if(!p||p.channel!==channel)return;
+        pending.delete(reply.id);
+        if(reply.error)paint('error',String(reply.error));
+        else paint('applied',Math.round(performance.now()-p.at));
+        if(!pending.size&&timer!==null){clearInterval(timer);timer=null;}
+      },
+      reset(){
+        clearInterval(timer);timer=null;pending.clear();lastCheck=-Infinity;paint('');
+      }
+    };
+  }
+  window.diannowInputHealth = {ready, recent, probe, confirm, track, actionFeedback, rtt: channel => ready(channel) ? streams.get(channel).rtt : null};
 })();

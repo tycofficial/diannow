@@ -13,6 +13,8 @@ body.glass-desktop,body.glass-pad{position:relative;isolation:isolate;margin:0;c
 .glass-icon{width:21px;height:21px;display:block;fill:none;stroke:currentColor;stroke-width:1.65;stroke-linecap:round;stroke-linejoin:round;flex:none;pointer-events:none}
 .glass-logo .glass-icon{width:20px;height:20px}
 .glass-summary{display:flex;align-items:center;justify-content:flex-end;flex-wrap:wrap;gap:2px 12px;min-width:0;text-align:right}
+#actionReceipt{font-size:12px;color:#ade2d3;font-variant-numeric:tabular-nums}
+#actionReceipt[data-state=waiting],#actionReceipt[data-state=unconfirmed],#actionReceipt[data-state=error]{color:#f0c28f}
 #glassWorkspace .glass-summary>:is(#status,#notice,#overlay){position:static!important;inset:auto!important;display:block;transform:none!important;max-width:100%;margin:0;padding:0;border:0;background:none;color:var(--muted);font-size:12px;line-height:1.4;letter-spacing:.015em;overflow-wrap:anywhere}
 #glassWorkspace .glass-summary>:empty{display:none!important}
 #glassWorkspace #status{color:#eef8ff}
