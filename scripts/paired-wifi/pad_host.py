@@ -3,12 +3,12 @@ import asyncio
 import json
 import struct
 from aiortc import RTCBundlePolicy, RTCConfiguration, RTCPeerConnection, RTCSessionDescription
-from remote_input import RemoteInput
+from remote_input import RemoteInput, MOTION_SUPERSEDED
 from turn_fast_path import install_turn_fast_path
 
 MOVE, WHEEL, PING, BUTTON, RELEASE = 1, 2, 3, 4, 5
 CHECK = 6
-ACK, PONG, ERROR = 32, 33, 34
+ACK, PONG, ERROR, SUPERSEDED = 32, 33, 34, 35
 POINT=struct.Struct('!B3xIii')
 SHORT=struct.Struct('!B3xI')
 BUTTON_EVENT=struct.Struct('!B3xIiiBB')
@@ -27,7 +27,8 @@ class PadInput:
         self.loop=asyncio.get_running_loop()
 
     def complete(self, seq, error):
-        self.loop.call_soon_threadsafe(self.reply,SHORT.pack(ERROR if error else ACK,seq))
+        code=SUPERSEDED if error is MOTION_SUPERSEDED else ERROR if error else ACK
+        self.loop.call_soon_threadsafe(self.reply,SHORT.pack(code,seq))
 
     def receive(self, packet):
         if not isinstance(packet,bytes) or len(packet) not in (SHORT.size,POINT.size,BUTTON_EVENT.size):return
@@ -38,7 +39,7 @@ class PadInput:
             return
         _,_,x,y=POINT.unpack_from(packet)
         if kind==MOVE and len(packet)==POINT.size:
-            event={'type':'relative','totalX':x,'totalY':y,'seq':seq}
+            event={'type':'relative','totalX':x,'totalY':y,'seq':seq,'motionSample':True}
         elif kind==WHEEL and len(packet)==POINT.size:
             delta=x-self.wheel_total;self.wheel_total=x
             event={'type':'wheel','delta':max(-1200,min(1200,delta))}
@@ -63,16 +64,18 @@ class UnorderedPadInput(PadInput):
         self.sequence = 0
         self.actions = {}
         self.motion = {}
+        self.sample_ids = {}
 
     def snapshot(self, seq, x, y, wheel, acknowledge):
         if seq <= self.sequence:
+            if acknowledge:self.complete(seq,MOTION_SUPERSEDED)
             return
         self.sequence = seq
         delta = wheel - self.wheel_total
         self.wheel_total = wheel
         identifier = seq if acknowledge else 0
         self.output.submit({'type':'relative', '_owner':self.owner, 'totalX':x, 'totalY':y,
-                            'seq':seq, 'id':0 if delta else identifier}, self.complete)
+                            'seq':seq, 'id':0 if delta else identifier,'motionSample':acknowledge}, self.complete)
         if delta:
             self.output.submit({'type':'wheel', '_owner':self.owner, 'delta':max(-1200,min(1200,delta)),
                                 'id':identifier}, self.complete)
@@ -92,7 +95,14 @@ class UnorderedPadInput(PadInput):
         kind,seq,barrier,x,y,wheel=MOTION_V2.unpack_from(packet)
         if not seq or any(abs(value)>1_000_000_000 for value in (x,y,wheel)):
             return
+        if kind==SNAPSHOT and len(packet)==MOTION_V2.size and (seq&31)==1:
+            # A retransmitted sample must not retire an id that the Windows
+            # worker still owns. Other packets never enter this small history.
+            if seq in self.sample_ids:return
+            self.sample_ids[seq]=None
+            if len(self.sample_ids)>512:del self.sample_ids[next(iter(self.sample_ids))]
         if barrier<self.action:
+            if kind==SNAPSHOT and (seq&31)==1:self.complete(seq,MOTION_SUPERSEDED)
             return
         if barrier-self.action>64:
             self.close()
@@ -101,8 +111,13 @@ class UnorderedPadInput(PadInput):
             sample=(seq,x,y,wheel,(seq&31)==1)
             if barrier==self.action:
                 self.snapshot(*sample)
-            elif barrier not in self.motion or seq>self.motion[barrier][0]:
-                self.motion[barrier]=sample
+            else:
+                previous=self.motion.get(barrier)
+                if previous is None or seq>previous[0]:
+                    self.motion[barrier]=sample
+                    if previous and previous[-1]:self.complete(previous[0],MOTION_SUPERSEDED)
+                elif seq<previous[0] and sample[-1]:
+                    self.complete(seq,MOTION_SUPERSEDED)
             return
         if kind!=ACTION or len(packet)!=ACTION_V2.size or barrier==self.action:
             return

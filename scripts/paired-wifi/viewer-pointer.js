@@ -17,17 +17,25 @@ pointerModeButton.onclick=()=>{
 };
 showPointerMode();
 function previewPointer(p){cursorMovedAt=performance.now();paintCursor(p);}
-// Send the first input immediately. Coalesce only bursts within a 4 ms interval.
+// Send the first sample immediately. Keep the latest coordinates locally
+// between updates, including on high-rate touchscreens and slow routes.
 let lastMotionFlush=-Infinity,motionTimer=0;
 function flushMotion(){
  motionTimer=0;lastMotionFlush=performance.now();
  motionQueue.flush();
  if(pendingMove&&send(pendingMove,true))pendingMove=null;
- if(pendingWheel&&send(pendingWheel))pendingWheel=null;
+ if(pendingWheel){
+  if(performance.now()-pendingWheel.at>400||send(pendingWheel))pendingWheel=null;
+ }
+}
+function queueWheel(event){
+ const at=performance.now(),previous=pendingWheel&&at-pendingWheel.at<=400?pendingWheel.delta:0;
+ pendingWheel={...event,delta:Math.max(-1200,Math.min(1200,previous+event.delta)),at};
 }
 function scheduleMotion(){
  if(motionTimer)return;
- const remaining=4-(performance.now()-lastMotionFlush);
+ const interval=(inputHealth.rtt(motion)||inputHealth.rtt(control)||0)>120?32:12;
+ const remaining=interval-(performance.now()-lastMotionFlush);
  if(remaining<=0)flushMotion();else motionTimer=setTimeout(flushMotion,remaining);
 }
 function touchHandler(){return relativeMode?padGestures:touchGestures;}
@@ -48,8 +56,11 @@ inputSurface.onpointermove=e=>{
  if(e.pointerType==='touch'){
   const gestures=touchHandler();if(!gestures.pointers.has(e.pointerId))return;
   e.preventDefault();
-  if(!relativeMode&&gestures.pointers.size===1){lastPoint=point(e);previewPointer(lastPoint);}
-  gestures.move(e);scheduleMotion();return;
+  gestures.move(e);
+  if(!relativeMode&&gestures.pointers.size===1&&(gestures.gesture?.mode==='native'||gestures.gesture?.mode==='drag'&&gestures.gesture.moved)){
+   lastPoint=point(e);previewPointer(lastPoint);
+  }
+  scheduleMotion();return;
  }
  lastPoint=point(e);previewPointer(lastPoint);
  if(!mouseControlActive&&!pointers.has(e.pointerId))return;
@@ -69,7 +80,7 @@ inputSurface.onlostpointercapture=inputSurface.onpointercancel;
 inputSurface.oncontextmenu=e=>e.preventDefault();
 inputSurface.onwheel=e=>{
  e.preventDefault();const scale=e.deltaMode===1?16:e.deltaMode===2?video.clientHeight:1;
- pendingWheel={type:'wheel',delta:Math.max(-1200,Math.min(1200,(pendingWheel?.delta||0)-e.deltaY*scale)),...point(e)};scheduleMotion();
+ queueWheel({type:'wheel',delta:-e.deltaY*scale,...point(e)});scheduleMotion();
 };
 for(const type of ['pointerup','pointermove','pointercancel']){
  window.addEventListener(type,e=>{

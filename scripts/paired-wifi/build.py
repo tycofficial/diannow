@@ -40,8 +40,8 @@ once('  const offer=active.localDescription;', '''  const offer=active.localDesc
   }''')
 once("let reply;\n try{reply=await api('/api/ice',{cache:'no-store'})}catch{return}","const reply=await api('/api/ice',{cache:'no-store'});")
 once("viewerRelayTransport:tcpFallback?'tcp':undefined", 'wifiRelay:fullGather')
-once('12.02 · 23</small>','v39 · 远程桌面</small>')
-once('const VIEWER_BUILD=24;','const VIEWER_BUILD=39;')
+once('12.02 · 23</small>','v40 · 远程桌面</small>')
+once('const VIEWER_BUILD=24;','const VIEWER_BUILD=40;')
 once("const mode=document.getElementById('deviceMode').value;pad.hidden=mode!=='trackpad';",
      """const mode=document.getElementById('deviceMode').value;
  if(mode==='trackpad'){window.diannowRecovery.discard();window.diannowMode.select('pad');return;}
@@ -299,6 +299,7 @@ once("if(!backendFeatures.includes('relativePointer')&&event.type==='relative')"
 once("if(!event.id&&(['key','text','button','wheel','keyState'].includes(event.type)",
      """if(!event.id&&['move','relative','touch'].includes(event.type)&&performance.now()-lastMotionSample>=200){
   lastMotionSample=performance.now();event.id=++inputId;
+  if(fast&&!event.checkpoint&&(event.type!=='touch'||event.phase==='move'))event.motionSample=true;
  }
  if(!event.id&&(['key','text','button','wheel','keyState'].includes(event.type)""")
 once("if(event.type==='move'||event.type==='button'&&event.x!==undefined){cursorMovedAt",
@@ -446,6 +447,39 @@ once("sessionStates.acknowledge(value);if(value.error)notice(value.error)", """c
  if(accepted&&value.stateType==='microphoneState'&&micCapture){micEnabledAck=sessionStates.desired.get('microphoneState')?.state.enabled===true;micFeedback();}
  if(value.error)notice(value.error)""")
 once("microphoneReady=Boolean(value.microphoneReady);", "microphoneReady=Boolean(value.microphoneReady);micFeedback(value);")
+once('const pendingInputTimes=new Map();','const pendingInputTimes=new Map();const touchTiming=window.diannowInputHealth.actionTiming();')
+once('function send(event,fast=false,legacyState=false){','function send(event,fast=false,legacyState=false){\n touchTiming.start(event);')
+once('reliableInputs.push({event:{...event},queuedAt:performance.now()});','reliableInputs.push({event:touchTiming.copy(event),queuedAt:performance.now()});')
+once('inputHealth.track(channel,event.id);actionFeedback.sent(channel,event);','touchTiming.sent(event);inputHealth.track(channel,event.id);actionFeedback.sent(channel,event);')
+once('actionFeedback.ack(channel,value);const sentAt=', 'touchTiming.ack(value);actionFeedback.ack(channel,value);const sentAt=')
+once("try{channel.send(JSON.stringify(event));if(event.id)", "try{if(channel!==motion&&event.motionSample)delete event.motionSample;channel.send(JSON.stringify(event));if(event.id)")
+once("else if(value.type==='inputAck'){", """else if(value.type==='inputSuperseded'){
+  touchTiming.ack(value);actionFeedback.ack(channel,value);pendingInputTimes.delete(value.id);
+ }else if(value.type==='inputAck'){""")
+once('pendingInputTimes.clear();inputAckMs=null;', 'pendingInputTimes.clear();touchTiming.reset();inputAckMs=null;')
+once('receiverReport={connectMs:sessionConnectMs','receiverReport={...touchTiming.report(),connectMs:sessionConnectMs')
+once("document.getElementById('diagnostics').textContent=statsEl.textContent+", "document.getElementById('diagnostics').textContent=statsEl.textContent+(Number.isFinite(receiverReport.actionPeakMs)?' · 最近 15 秒操作峰值 '+formatMs(receiverReport.actionPeakMs)+' ms（'+receiverReport.actionSamples+' 次采样），其中本地排队 '+formatMs(receiverReport.actionLocalQueueMs)+' ms、主机执行 '+formatMs(receiverReport.actionHostApplyMs)+' ms':'')+")
+once("rememberRoute(pair,report);let playbackQuality=", "rememberRoute(pair,report);const inputAudioRoutes=window.diannowRoute.channelRoutes(statsPeer,report,pair,Boolean(micCapture));let playbackQuality=")
+once("document.getElementById('diagnostics').textContent=statsEl.textContent+", "document.getElementById('diagnostics').textContent=statsEl.textContent+' · '+inputAudioRoutes+")
+once("if(request&&actual===request.value&&(!adaptiveMode(actual)||request.event.resolution===lastFitMode)&&(!request.accepted||request.stage==='applied'||request.peer!==pc)){", '''if(request&&adaptiveMode(actual)&&actual===request.value&&request.event.resolution===lastFitMode){
+  if(window.diannowWindowActive){window.diannowReturnToDesktop?.();}
+  const quality=actual==='adaptive4k'?'2160':'1080';
+  if(qualitySelect.value!==quality){qualitySelect.value=quality;applyQuality();}
+  if(lastPresentedFrame<request.started||video.videoWidth!==w||video.videoHeight!==h){renderDisplay();return;}
+ }
+ if(request&&actual===request.value&&(!adaptiveMode(actual)||request.event.resolution===lastFitMode)&&(!request.accepted||request.stage==='applied'||request.peer!==pc)){''')
+once("setInterval(()=>{\n if(!connected||connecting||intentional||document.hidden||navigator.onLine===false)return;\n checkInput();","let silenceProbe=null;\nsetInterval(()=>{\n if(!connected||connecting||intentional||document.hidden||navigator.onLine===false)return;\n checkInput();")
+once(" const stale=Date.now()-Math.max(lastPong||0,lastPresentedFrame||0)>5500;\n if(stale&&performance.now()-inputConnectedAt>5500&&!inputHealth.ready(control)\n    &&!window.diannowWindowAlive?.(control,5500))queueReconnect();",''' const ch=control,peer=pc;
+ const budget=Math.max(1850,Math.min(4200,(pingRtt||100)*3+1200));
+ const silent=()=>Date.now()-Math.max(lastPong||0,lastPresentedFrame||0)>budget&&
+  !inputHealth.recent(ch,budget)&&!inputHealth.recent(motion,budget)&&!window.diannowWindowAlive?.(ch,budget);
+ if(silenceProbe===peer||performance.now()-inputConnectedAt<budget||!silent())return;
+ silenceProbe=peer;
+ const wait=Math.min(1300,Math.max(500,(pingRtt||120)*2+260));
+ inputHealth.confirm(ch,wait).then(ok=>{
+  if(silenceProbe===peer)silenceProbe=null;
+  if(!ok&&pc===peer&&control===ch&&connected&&!connecting&&!document.hidden&&silent())queueReconnect();
+ });''')
 if 'chatgpt.site' in page:
     raise ValueError('Legacy signaling origin is present')
 pad=(root/'web'/'trackpad.html').read_text(encoding='utf8')
@@ -466,14 +500,31 @@ if(window.diannowMode.isPad&&!window.diannowMode.alias){
 }
 </script>\n"""+page[pos:]
 gestures=(root/'web/gestures.mjs').read_text(encoding='utf8')
+begin=page.index('class MotionQueue {')
+end=page.index('class SessionStateSync {',begin)
+page=page[:begin]+gestures.replace('export class ','class ')+'\n'+page[end:]
+once("const channel=fast&&inputHealth.ready(motion)?motion:control;", """const channel=fast&&inputHealth.ready(motion)?motion:control;
+ if(fast&&(!channel||channel.readyState!=='open'||channel.bufferedAmount>256))return false;
+ const fallbackMotion=fast&&channel===control;
+ if(fallbackMotion){if(!gestureReceipts.canSend(channel,'fallbackMotion'))return false;if(!event.id)event.id=++inputId;}
+ if((event.type==='wheel'||event.type==='relative'&&event.checkpoint)&&!gestureReceipts.canSend(channel,event.type))return false;""")
+once("&&writeInput(channel,event))return accepted();", "&&writeInput(channel,event)){if(fallbackMotion)gestureReceipts.sent(channel,event,'fallbackMotion');return accepted();}")
+once("const actionFeedback=inputHealth.actionFeedback", "const gestureReceipts=inputHealth.gestureReceipts();\nconst actionFeedback=inputHealth.actionFeedback")
+once("actionFeedback.sent(channel,event);", "gestureReceipts.sent(channel,event);actionFeedback.sent(channel,event);")
+page=page.replace('touchTiming.ack(value);actionFeedback.ack(channel,value);','touchTiming.ack(value);gestureReceipts.ack(channel,value);actionFeedback.ack(channel,value);')
+once("if(!event.id&&['move','relative','touch']", "if(!event.id&&event.type==='relative'&&event.checkpoint)event.id=++inputId;\n if(!event.id&&['move','relative','touch']")
+once("if(critical&&control?.readyState==='open'){", "if(event.type==='relative'&&event.checkpoint)return false;\n if(critical&&control?.readyState==='open'){")
+once("channel?.bufferedAmount<(fast?(channel===motion?1536:512):critical?8192:65536)", "channel?.bufferedAmount<(fast?384:event.type==='wheel'||event.checkpoint?512:critical?8192:65536)")
+for name in ('event','e'):
+    once(f"pendingWheel={{...{name},delta:Math.max(-1200,Math.min(1200,(pendingWheel?.delta||0)+{name}.delta))}}",f"queueWheel({name})")
 gesture_source=gestures[gestures.index('export class TrackpadGestures '):].replace('export class TrackpadGestures','window.DiannowPadGestures=class TrackpadGestures',1)
 (root/'wifi'/'pad-gestures.js').write_text(gesture_source,encoding='utf8',newline='\n')
-once('</head>','<meta name="apple-mobile-web-app-capable" content="yes"><meta name="mobile-web-app-capable" content="yes"><link rel="stylesheet" href="./glass.css?v=39"><script defer src="./glass.js?v=39"></script><script defer src="./window-scene.js?v=39"></script></head>')
-page=re.sub(r'(<script src="\./[a-z-]+\.js)"',r'\1?v=39"',page)
+once('</head>','<meta name="apple-mobile-web-app-capable" content="yes"><meta name="mobile-web-app-capable" content="yes"><link rel="stylesheet" href="./glass.css?v=40"><script defer src="./glass.js?v=40"></script><script defer src="./window-scene.js?v=40"></script></head>')
+page=re.sub(r'(<script src="\./[a-z-]+\.js)"',r'\1?v=40"',page)
 for folder in (root/'wifi',root/'docs'/'wifi'):
     folder.mkdir(parents=True,exist_ok=True)
     (folder/'index.html').write_text(page,encoding='utf8',newline='\n')
-    (folder/'version.json').write_text('{"build":39}\n',encoding='utf8',newline='\n')
+    (folder/'version.json').write_text('{"build":40}\n',encoding='utf8',newline='\n')
     if folder != root/'wifi':
         for asset in ('signal.js','access.js','input-health.js','recovery.js','mode.js','pad.js','pad-gestures.js','host-directory.json','glass.js','glass.css','window-scene.js'):
             (folder/asset).write_bytes((root/'wifi'/asset).read_bytes())

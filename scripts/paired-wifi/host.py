@@ -125,7 +125,7 @@ class Service:
         self.pad_prep_job = None
         self.desktop_last_used = 0
         self.last_used = time.monotonic()
-        self.stats = {'registered': False, 'offers': 0, 'answers': 0, 'nativeErrors': 0, 'pid': os.getpid(), 'passwordLogin':bool(self.browsers.password.config), 'mediaBuild':39,'sharedMicrophone':1}
+        self.stats = {'registered': False, 'offers': 0, 'answers': 0, 'nativeErrors': 0, 'pid': os.getpid(), 'passwordLogin':bool(self.browsers.password.config), 'mediaBuild':40,'sharedMicrophone':1}
 
     def status(self, **values):
         self.stats.update(values)
@@ -139,13 +139,13 @@ class Service:
         from shared_microphone import primary_process_alive
         try:
             primary=json.loads((self.state/'status.json').read_text(encoding='utf8'))
-            return (primary.get('registered') is True and primary.get('mediaBuild',0)>=39
+            return (primary.get('registered') is True and primary.get('mediaBuild',0)>=40
                     and 0<=time.time()-primary.get('updated',0)<25
                     and primary_process_alive(self.state,primary.get('pid')))
         except (ValueError,OSError,TypeError,AttributeError):
             return False
 
-    def input_timing(self, mode, client, connect_ms, heartbeat_ms, applied_ms, rendered=None):
+    def input_timing(self, mode, client, connect_ms, heartbeat_ms, applied_ms, rendered=None, action=None):
         # Keep one recent measurement per device class locally. Input contents never enter this record.
         if client not in ('iPad','phone','desktop'):return
         values=(connect_ms,heartbeat_ms,applied_ms)
@@ -155,6 +155,10 @@ class Service:
         if now-timings.get(key,{}).get('at',0)<8:return
         item={'at':now,'connectMs':round(connect_ms),'heartbeatMs':round(heartbeat_ms,1),'windowsAckMs':round(applied_ms,1)}
         if type(rendered) in (int,float) and 0<=rendered<=240:item['displayFps']=round(rendered,1)
+        if isinstance(action,dict):
+            for name in ('actionPeakMs','actionLocalQueueMs','actionHostApplyMs','actionHostReplyMs','actionSamples'):
+                value=action.get(name)
+                if type(value) in (int,float) and 0<=value<=180000:item[name]=round(value,1)
         timings[key]=item
         with contextlib.suppress(OSError):self.status()
 
@@ -344,7 +348,7 @@ class Service:
                     self.desktop_last_used=time.monotonic();self.prime_soon()
             elif desc['type']=='runtime-query':
                 self.last_used=time.monotonic()
-                outcome['value']={'type':'runtime','build':39}
+                outcome['value']={'type':'runtime','build':40}
             elif desc['type']=='enroll':
                 outcome['value']=self.grants.enroll(handle,desc.get('device'))
             elif desc['type'] in ('ice-config','pad-config'):
@@ -412,7 +416,7 @@ class Service:
         async with aiohttp.ClientSession(trust_env=False) as client:
             while True:
                 try:
-                    params = {'key':'peerjs','id':self.host+('-media39' if self.rolling else ''),'token':self.token,'version':'1.5.5'}
+                    params = {'key':'peerjs','id':self.host+('-media40' if self.rolling else ''),'token':self.token,'version':'1.5.5'}
                     async with client.ws_connect(BROKER, params=params, heartbeat=25, max_msg_size=180000) as ws:
                         first = await asyncio.wait_for(ws.receive_json(), 10)
                         if first.get('type') != 'OPEN':

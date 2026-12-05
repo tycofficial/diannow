@@ -4,58 +4,61 @@
   const el=id=>document.getElementById(id),surface=el('surface');
   const STUN=window.diannowRoute.stun;
   let peer,channel,credential,generation=0,retry,watch,probe,lastReply=0,lastApplied=0,opened=0,usedRelay=false,stopped=false;
-  let x=0,y=0,sentX=0,sentY=0,wheel=0,sentWheel=0,sequence=0,lastSample=-Infinity;
+  let x=0,y=0,sentX=0,sentY=0,wheel=0,sentWheel=0,sequence=0;
   let heart=null,applied=null,route='测量中',pings=new Map(),acks=new Map();
   let negotiated=false,legacyOnly=false,actionId=0,manualProbe=null,iceGrace,attemptTimer,attemptedMedia=false;
   let outageAt=0,readyMs=null,lastTiming=-Infinity;
-  const actions=[];
+  const actions=[],motionInFlight=new Set();
+  let nextMotionAt=0,motionTimer=null,lastActionSeq=0;
   function render(){el('stats').textContent=route+' · 心跳 '+(heart===null?'—':heart.toFixed(1))+' ms · 操作确认 '+(applied===null?'—':applied.toFixed(1))+' ms';}
   function remember(relay){usedRelay=relay;try{if(relay)localStorage.setItem('diannow.pad.relay',String(Date.now()+600000));else localStorage.removeItem('diannow.pad.relay');}catch{}}
   function cleanup(){
     clearTimeout(retry);clearInterval(watch);clearTimeout(probe);clearTimeout(iceGrace);clearTimeout(attemptTimer);
+    clearTimeout(motionTimer);motionTimer=null;nextMotionAt=0;lastActionSeq=0;motionInFlight.clear();
     clearTimeout(manualProbe?.timer);manualProbe=null;releaseInput();
     if(peer){const old=peer;peer=channel=null;old.close();}
     actions.length=0;pings.clear();acks.clear();x=y=sentX=sentY=wheel=sentWheel=sequence=0;opened=lastApplied=lastReply=0;heart=applied=null;
-    route='测量中';lastSample=lastTiming=-Infinity;readyMs=null;actionId=0;negotiated=false;gestures.cancel();el('drag').setAttribute('aria-pressed','false');
+    route='测量中';lastTiming=-Infinity;readyMs=null;actionId=0;negotiated=false;gestures.cancel();el('drag').setAttribute('aria-pressed','false');
   }
   function transmit(packet,seq,map){
     if(map){map.set(seq,performance.now());if(map.size>40)map.delete(map.keys().next().value);}
     try{channel.send(packet);return true;}catch{map?.delete(seq);return false;}
   }
-  function frame(kind,a=0,b=0,button=0,down=false){
+  function frame(kind,a=0,b=0,button=0,down=false,probeOnly=false){
     if(channel?.readyState!=='open')return false;
-    if((kind===1||kind===2)&&performance.now()-lastSample>=200){
-      sequence+=(32-sequence%32)%32;lastSample=performance.now();
-    }
+    if(kind===1||kind===2)sequence+=(32-sequence%32)%32;
     const size=kind===4?18:kind===1||kind===2?16:8;
     const packet=new ArrayBuffer(size),v=new DataView(packet),seq=++sequence>>>0;
     v.setUint8(0,kind);v.setUint32(4,seq);
     if(size>=16){v.setInt32(8,a);v.setInt32(12,b);}
     if(size===18){v.setUint8(16,button);v.setUint8(17,Number(down));}
     const map=kind===3?pings:kind===4||kind===5||kind===6||(seq&31)===1?acks:null;
-    return transmit(packet,seq,map);
+    const sent=transmit(packet,seq,map);
+    if(sent&&!probeOnly&&(kind===1||kind===2))motionInFlight.add(seq);
+    if(sent&&(kind===4||kind===5))lastActionSeq=seq;
+    return sent;
   }
   function snapshot(px,py,scroll,action=null){
     if(channel?.readyState!=='open')return false;
-    if(!action&&performance.now()-lastSample>=200){
-      sequence+=(32-sequence%32)%32;lastSample=performance.now();
-    }
+    if(!action)sequence+=(32-sequence%32)%32;
     const seq=++sequence,packet=new ArrayBuffer(action?26:24),v=new DataView(packet);
     v.setUint8(0,action?18:17);v.setUint32(4,seq);v.setUint32(8,actionId+(action?1:0));
     v.setInt32(12,px);v.setInt32(16,py);v.setInt32(20,scroll);
     if(action){v.setUint8(24,action.button);v.setUint8(25,Number(action.down));}
     const expectsAck=Boolean(action)||(seq&31)===1;
     if(!transmit(packet,seq,expectsAck?acks:null))return false;
-    if(action)actionId++;
+    if(action){actionId++;lastActionSeq=seq;}else motionInFlight.add(seq);
     return true;
   }
   function releaseInput(){
-    if(negotiated)return snapshot(sentX,sentY,sentWheel,{button:255,down:false});
+    if(negotiated)return snapshot(Math.round(x),Math.round(y),Math.round(wheel),{button:255,down:false});
     return frame(5);
   }
   function flush(){
     if(channel?.readyState!=='open')return;
-    while(actions.length&&channel.bufferedAmount<2048){
+    // The button packet carries its own position and barrier. Keep button
+    // boundaries independent of credits for ordinary motion.
+    while(actions.length){
       const action=actions[0];
       const sent=negotiated?snapshot(action.x,action.y,action.wheel,action):frame(4,action.x,action.y,action.button,action.down);
       if(!sent)return;
@@ -63,14 +66,21 @@
       if(negotiated)sentWheel=action.wheel;
       sentX=action.x;sentY=action.y;
     }
-    if(actions.length||channel.bufferedAmount>512)return;
     const vx=Math.round(x),vy=Math.round(y),vw=Math.round(wheel);
+    if(sentX===vx&&sentY===vy&&sentWheel===vw)return;
+    if(channel.bufferedAmount>256||motionInFlight.size>=4)return;
+    const now=performance.now();
+    if(now<nextMotionAt){
+      if(motionTimer===null)motionTimer=setTimeout(()=>{motionTimer=null;flush();},Math.ceil(nextMotionAt-now));
+      return;
+    }
+    nextMotionAt=now+((applied||heart||0)>120?24:8);
     if(negotiated){
       if((sentX!==vx||sentY!==vy||sentWheel!==vw)&&snapshot(vx,vy,vw)){sentX=vx;sentY=vy;sentWheel=vw;}
       return;
     }
     if((sentX!==vx||sentY!==vy)&&frame(1,vx,vy)){sentX=vx;sentY=vy;}
-    if(sentWheel!==vw&&frame(2,vw)){sentWheel=vw;}
+    if(sentWheel!==vw&&motionInFlight.size<4&&frame(2,vw)){sentWheel=vw;}
   }
   function checkWindowsInput(){
     // The existing Windows host acknowledges movement sequence numbers 1, 33, 65, ...
@@ -78,7 +88,7 @@
     if(channel?.readyState!=='open'||channel.bufferedAmount>512||actions.length)return 0;
     if(negotiated)return frame(6)?sequence:0;
     sequence+=((32-sequence%32)%32);
-    return frame(1,sentX,sentY)?sequence:0;
+    return frame(1,sentX,sentY,0,false,true)?sequence:0;
   }
   const gestures=new window.DiannowPadGestures({speed:()=>Number(el('speed').value),haptic:()=>{},emit:event=>{
     if(channel?.readyState!=='open')return;
@@ -95,11 +105,11 @@
     e.preventDefault();
     const samples=e.getCoalescedEvents?.(),point=samples?.length?samples[samples.length-1]:e;
     const previous=gestures.pointers.get(point.pointerId);
-    if(previous&&point.timeStamp>=previous.timeStamp)gestures.move(point);
+    if(previous&&point.timeStamp>=previous.timeStamp&&(point.clientX!==previous.clientX||point.clientY!==previous.clientY))gestures.move(point);
   };
   surface.addEventListener('pointermove',move,{passive:false});
   if('onpointerrawupdate' in surface)surface.addEventListener('pointerrawupdate',move,{passive:false});
-  surface.onpointerup=e=>{e.preventDefault();gestures.up(e);};surface.onpointercancel=()=>gestures.cancel();
+  surface.onpointerup=e=>{e.preventDefault();const last=gestures.pointers.get(e.pointerId);gestures.up(last&&last.timeStamp>e.timeStamp?last:e);flush();};surface.onpointercancel=()=>gestures.cancel();
   surface.oncontextmenu=e=>e.preventDefault();
   el('left').onclick=()=>gestures.click(0);el('right').onclick=()=>gestures.click(2);el('drag').onclick=()=>el('drag').setAttribute('aria-pressed',String(gestures.toggleDrag()));
   try{const s=localStorage.getItem('diannow.pad.speed');if(['1','1.5','2','3'].includes(s))el('speed').value=s;usedRelay=Number(localStorage.getItem('diannow.pad.relay'))>Date.now();}catch{}
@@ -165,7 +175,13 @@
       window.diannowDistantRoute=()=>usedRelay||(heart||0)>120||(applied||0)>150;
       ch.onbufferedamountlow=()=>{flush();if(manualProbe&&!manualProbe.seq)manualProbe.seq=checkWindowsInput();};
       ch.onmessage=e=>{if(!current()||!(e.data instanceof ArrayBuffer)||e.data.byteLength!==8)return;const v=new DataView(e.data),kind=v.getUint8(0),seq=v.getUint32(4),now=performance.now(),map=kind===33?pings:acks;
-        if(!map.has(seq))return;const sent=map.get(seq),delay=now-sent;map.delete(seq);lastReply=now;
+        if(((kind===32||kind===34||kind===35)&&motionInFlight.has(seq))||(kind===32&&seq===lastActionSeq)){
+          for(const old of motionInFlight)if(old<=seq)motionInFlight.delete(old);
+          flush();
+        }
+        if(!map.has(seq))return;const sent=map.get(seq),delay=now-sent;map.delete(seq);
+        if(kind===35)return;
+        lastReply=now;
         if(kind===33)heart=delay;
         else if(kind===32){
           applied=delay;lastApplied=now;

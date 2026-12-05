@@ -36,6 +36,63 @@ assert pending.qsize()==1 and pending.get_nowait()[0]['totalX']==100
 for sequence in range(1,1001):pending.put_latest(({'type':'touch','phase':'move','gesture':1,'touchSeq':sequence},None))
 assert pending.qsize()==1 and pending.get_nowait()[0]['touchSeq']==1000
 
+# A blocked worker must retain at most one snapshot per viewer and notify each
+# displaced measurement exactly once, without calling it a Windows operation.
+from collections import Counter
+for kind in ('move','relative','touch'):
+    dispatched=[]
+    result=[]
+    enter=threading.Event()
+    unblock=threading.Event()
+    finished=threading.Event()
+    stream=module.RemoteInput();stream.enabled=True
+    def dispatch(event):
+        if event['type']=='gate':
+            enter.set();assert unblock.wait(3)
+        else:dispatched.append(event)
+    stream.apply=dispatch
+    def receipt(identifier,reason):
+        result.append((identifier,reason))
+        if identifier=='end':finished.set()
+    def motion(seq,owner):
+        return {'type':kind,'_owner':owner,'seq':seq,'touchSeq':seq,'phase':'move','gesture':1,
+                'motionSample':True,'id':f'{owner}-{seq}','totalX':seq,'totalY':seq}
+    stream.submit({'type':'gate'})
+    assert enter.wait(1)
+    try:
+        for seq in range(1,151):
+            for sender in ('one','two'):
+                stream.submit(motion(seq,sender),receipt)
+        stream.submit({**motion(149,'one'),'id':'late'},receipt)
+        assert stream.events.qsize()==2
+        assert len(result)==299 and all(status is module.MOTION_SUPERSEDED for _,status in result)
+        barriers=[{'type':'button','down':True},{'type':'button','down':False},
+                  {'type':'keyState','code':'KeyA','down':True},{'type':'release'},
+                  {'type':'relative','totalX':4,'totalY':2,'checkpoint':True},
+                  {'type':'touch','phase':'up','gesture':1},{'type':'touch','phase':'down','gesture':2}]
+        for i,boundary in enumerate(barriers):
+            stream.submit({**boundary,'id':f'b-{i}','_owner':'one'},receipt)
+            stream.submit(motion(151+i,'one'),receipt)
+        # Pre-opt-in and reliable-channel IDs always remain individual events.
+        stream.submit({**motion(158,'one'),'id':'must-apply','motionSample':False},receipt)
+        stream.submit(motion(159,'one'),receipt)
+        stream.submit({'type':'end','id':'end'},receipt)
+        assert stream.events.qsize()==2+2*len(barriers)+3
+    finally:unblock.set()
+    assert finished.wait(1)
+    assert len(set(i for i,_ in result))==len(result)
+    assert [e['id'] for e in dispatched]==[i for i,r in result if r is None]
+    assert [e['id'] for e in dispatched[:2]]==['one-150','two-150']
+    assert [e['id'] for e in dispatched if e['id'].startswith('b-')]==[f'b-{i}' for i in range(len(barriers))]
+    assert Counter(status is module.MOTION_SUPERSEDED for _,status in result)[True]==299
+
+fenced=module.MotionInputQueue()
+for gesture,epoch in [(1,0),(2,0),(1,1)]:
+    for seq in (1,2):
+        fenced.put_latest(({'type':'touch','phase':'move','gesture':gesture,'touchSeq':seq,
+                            'motionSample':True,'id':seq,'_owner':'same','_ownerEpoch':epoch},None))
+assert [(e['gesture'],e['_ownerEpoch']) for e,_ in fenced.queue]==[(1,0),(2,0),(1,1)]
+
 module.emit=lambda events:len(events)
 remote=module.RemoteInput();remote.enabled=True;remote.events.maxsize=2
 released=threading.Event();replies=[]

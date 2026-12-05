@@ -100,6 +100,7 @@
     return savedRelay(state.secret).catch(()=>null).then(local=>local||fresh);
   }
   function idleClose(state) {
+    if(state.closed)return;
     clearTimeout(state.idleTimer);
     state.idleTimer=setTimeout(()=>{if(!state.pending.size)state.close();},90000);
   }
@@ -119,11 +120,20 @@
     const ready=new Promise((resolve,reject)=>{resolveOpen=resolve;rejectOpen=reject});
     ready.catch(()=>{});
     const keyset=keys(secret);keyset.catch(()=>{});
-    const close=()=>{try{socket.close()}catch{}};
+    function settleClose(){
+      if(state.closed)return;
+      state.closed=true;
+      clearTimeout(timeout);clearInterval(heartbeat);clearTimeout(state.idleTimer);
+      const error=Error(registered?'配对信令已断开，请重新连接':'无法连接配对信令，请检查 Wi-Fi');
+      rejectOpen(error);for(const entry of pending.values())entry.reject(error);pending.clear();
+      if(active===state)active=null;
+    }
+    function close(){settleClose();try{socket.close();}catch{}}
+    const state={id,socket,secret,ready,keyset,pending,close,closed:false};
     const timeout=setTimeout(close,10000);
-    const state={id,socket,secret,ready,keyset,pending,close};
     active=state;
     socket.onmessage=async event=>{
+      if(state.closed)return;
       let m;
       try { m=JSON.parse(event.data); } catch { return; }
       if(m.type==='EXPIRE'||m.type==='LEAVE'){const req=pending.get(m.payload?.connectionId);if(req&&req.host===m.src)req.reject(Error('线路未注册'));return;}
@@ -143,28 +153,25 @@
         const value=await answerContents(plain);if(!Number.isFinite(value.at)||Math.abs(Date.now()-value.at)>120000)return;
         if(value.error){entry.reject(Error('电脑端暂时无法建立视频连接，请稍后重试'));return;}
         if(entry.expect==='ice-config'&&value.value?.type==='ice-config'&&Array.isArray(value.value.iceServers))entry.resolve(value.value);
-        if(entry.expect==='runtime'&&value.value?.type==='runtime'&&value.value.build>=39)entry.resolve(entry.host);
+        if(entry.expect==='runtime'&&value.value?.type==='runtime'&&value.value.build>=40)entry.resolve(entry.host);
         if(entry.expect==='answer'&&value.value?.type==='answer'&&typeof value.value.sdp==='string')entry.resolve(value.value);
         if(entry.expect==='enrolled'&&value.value?.type==='enrolled')entry.resolve(value.value);
         if(entry.expect==='access'&&value.value?.type==='access')entry.resolve(value.value);
       }catch{/* Ignore replies that do not authenticate under this pairing. */}
     };
     socket.onerror=close;
-    socket.onclose=()=>{
-      clearTimeout(timeout);clearInterval(heartbeat);clearTimeout(state.idleTimer);
-      const error=Error(registered?'配对信令已断开，请重新连接':'无法连接配对信令，请检查 Wi-Fi');
-      rejectOpen(error);for(const entry of pending.values())entry.reject(error);pending.clear();
-      if(active===state)active=null;
-    };
+    socket.onclose=settleClose;
     return state;
   }
   async function exchange(state,offer,expect='answer',destination) {
     await state.ready;const k=await state.keyset;
+    if(state.closed)throw Error('配对信令已断开，请重新连接');
     if(!destination&&['offer','ice-config','pad-config'].includes(offer.type))destination=await runtimeDestination(state,k.host);
     const id='mc_'+hex(random(16)),iv=random(12);
     const value=offer.type==='offer'&&typeof DecompressionStream==='function'?{...offer,acceptGzip:true}:offer;
     const body=encoder.encode(JSON.stringify({at:Date.now(),value}));
     const box=await crypto.subtle.encrypt({name:'AES-GCM',iv,additionalData:aad('OFFER',state.id,k.host,id)},k.offer,body);
+    if(state.closed||state.socket.readyState!==WebSocket.OPEN)throw Error('配对信令已断开，请重新连接');
     return new Promise((resolve,reject)=>{
       const finish=(fn,value)=>{clearTimeout(timer);state.pending.delete(id);if(expect==='answer'&&fn===reject)state.routeExpiry=0;fn(value);};
       const timer=setTimeout(()=>finish(reject,Error('电脑未应答，请检查电脑端和网络连接')),expect==='runtime'?3500:24000);
@@ -180,11 +187,16 @@
       state.routeExpiry=performance.now()+12000;
       const query=destination=>exchange(state,{type:'runtime-query'},'runtime',destination);
       // One authenticated, media-free probe per address; submit the SDP just once.
-      state.mediaRoute=Promise.any([query(host),query(host+'-media39')]).catch(()=>{state.routeExpiry=0;return host;});
+      state.mediaRoute=Promise.any([query(host),query(host+'-media40')]).catch(()=>{state.routeExpiry=0;return host;});
     }
     return state.mediaRoute;
   }
-  window.addEventListener('diannow-network-change',()=>{if(active)active.routeExpiry=0;});
+  function retireTransport(){
+    prepared=null;padConfig=null;
+    active?.close();
+  }
+  window.addEventListener('offline',retireTransport);
+  window.addEventListener('diannow-network-change',retireTransport);
   function response(value,status=200){return new Response(JSON.stringify(value),{status,headers:{'Content-Type':'application/json'}});}
   function prepareRelay(state) {
     if(prepared?.secret===state.secret&&prepared.expires>Date.now())return prepared;
@@ -247,7 +259,7 @@
       return entry.config||entry.ready;
     },
     async api(path,options,secret){
-      if(path==='/api/version')return response({build:39});
+      if(path==='/api/version')return response({build:40});
       if(!secret)return response({},401);
       if(path==='/api/ice'&&window.diannowRoute.directOnly)return response({iceServers:window.diannowRoute.stun,relayAvailable:false});
       if(path==='/api/ice'){

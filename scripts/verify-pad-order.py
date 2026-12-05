@@ -5,7 +5,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / 'paired-wifi'))
-from pad_host import ACK, ACTION, ACTION_V2, CHECK, MOTION_V2, PING, PONG, SHORT, SNAPSHOT, UnorderedPadInput
+from pad_host import ACK, ACTION, ACTION_V2, CHECK, MOTION_V2, PING, PONG, SHORT, SNAPSHOT, SUPERSEDED, UnorderedPadInput
 
 
 class Cursor:
@@ -54,6 +54,15 @@ async def main():
         assert sink.edges[-1] == ('release', 14, 22)
         protocol.receive(MOTION_V2.pack(SNAPSHOT, 7, 72, 999, 0, 0))
         assert closed == [True] and sink.x == 14
+    sink,replies=Cursor(),[]
+    pad=UnorderedPadInput(sink,'test',lambda data:replies.append(SHORT.unpack(data)),lambda:None)
+    for seq in (1,33,33,1,65):
+        pad.receive(MOTION_V2.pack(SNAPSHOT,seq,1,seq,0,0))
+    pad.receive(ACTION_V2.pack(ACTION,2,1,0,0,0,0,1))
+    await asyncio.sleep(0)
+    assert replies.count((SUPERSEDED,1))==replies.count((SUPERSEDED,33))==1
+    assert (ACK,1) not in replies and (ACK,33) not in replies
+    assert replies.count((ACK,65))==replies.count((ACK,2))==1
     print('120 drag delivery orders passed with duplicate packets, independent heartbeats, releases and bounded buffering.')
 
 

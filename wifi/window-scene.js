@@ -42,6 +42,7 @@
     remember(null);mode(false);clear();status(message);
     ui.request('winEnd').catch(()=>{});$('desktopInput').focus({preventScroll:true});
   }
+  window.diannowReturnToDesktop=desktop;
   async function act(data){
     const active=token;if(!active)return false;
     const now=performance.now();status('等待 Windows 回执');

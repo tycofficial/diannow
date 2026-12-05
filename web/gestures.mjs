@@ -43,12 +43,11 @@ export class TouchGestures {
     if(this.pointers.size===1){
       const start=this.point(event);this.gesture={mode:this.mode(),started:this.clock(),start,startClientX:event.clientX,startClientY:event.clientY,last:event,multi:false,moved:false,lastY:event.clientY};
       if(this.gesture.mode==='native')this.emit({type:'touch',phase:'down',...start});
-      else if(this.gesture.mode==='drag')this.emit({type:'button',button:0,down:true,...start});
     }else if(this.gesture){
       const g=this.gesture;
       if(!g.multi){
         if(g.mode==='native')this.emit({type:'touch',phase:'cancel',...this.point(g.last)});
-        if(g.mode==='drag')this.emit({type:'button',button:0,down:false,...this.point(g.last)});
+        if(g.mode==='drag'&&g.dragStarted)this.emit({type:'button',button:0,down:false,...this.point(g.last)});
         const pair=[...this.pointers.values()];g.mid=this.point({clientX:(pair[0].clientX+pair[1].clientX)/2,clientY:(pair[0].clientY+pair[1].clientY)/2});
         g.origins=new Map(pair.map(p=>[p.pointerId,{x:p.clientX,y:p.clientY}]));g.lastY=this.averageY();g.multi=true;
       }
@@ -64,11 +63,17 @@ export class TouchGestures {
       const origin=g.origins.get(event.pointerId);if(origin&&Math.hypot(event.clientX-origin.x,event.clientY-origin.y)>8)g.moved=true;
       if(this.pointers.size===2){const y=this.averageY(),delta=(y-g.lastY)*3;if(g.moved&&delta)this.emit({type:'wheel',delta:Math.round(delta),...g.mid});g.lastY=y}
     }else{
-      if(Math.hypot(event.clientX-g.startClientX,event.clientY-g.startClientY)>6)g.moved=true;
+      if(Math.hypot(event.clientX-g.startClientX,event.clientY-g.startClientY)>8)g.moved=true;
       if(Math.hypot(event.clientX-g.last.clientX,event.clientY-g.last.clientY)>0){
         if(g.mode==='native')this.emit({type:'touch',phase:'move',...this.point(event)});
-        else if(g.mode==='drag')this.emit({type:'move',...this.point(event)});
-        else {const delta=(event.clientY-g.lastY)*3;if(Math.hypot(event.clientX-g.startClientX,event.clientY-g.startClientY)>6)g.moved=true;if(g.moved&&delta)this.emit({type:'wheel',delta:Math.round(delta),...g.start})}
+        else if(g.mode==='drag'&&g.moved){
+          if(!g.dragStarted){g.dragStarted=true;this.emit({type:'button',button:0,down:true,...g.start});}
+          this.emit({type:'move',...this.point(event)});
+        }
+        else if(g.mode==='scroll'&&g.moved){
+          const delta=(event.clientY-(g.scrolled?g.lastY:g.startClientY))*3;g.scrolled=true;
+          if(delta)this.emit({type:'wheel',delta:Math.round(delta),...g.start});
+        }
       }
       g.last=event;g.lastY=event.clientY;
     }
@@ -77,7 +82,7 @@ export class TouchGestures {
     if(!this.pointers.has(event.pointerId))return;this.move(event);const g=this.gesture;
     if(g&&!g.multi){
       if(g.mode==='native')this.emit({type:'touch',phase:'up',...this.point(event)});
-      else if(g.mode==='drag')this.emit({type:'button',button:0,down:false,...this.point(event)});
+      else if(g.mode==='drag'&&g.dragStarted)this.emit({type:'button',button:0,down:false,...this.point(event)});
       else if(!g.moved){this.emit({type:'button',button:0,down:true,...g.start});this.emit({type:'button',button:0,down:false,...g.start})}
     }
     this.pointers.delete(event.pointerId);
@@ -86,7 +91,7 @@ export class TouchGestures {
       this.gesture=null;
     }
   }
-  cancel(){const g=this.gesture;if(g&&!g.multi){if(g.mode==='native')this.emit({type:'touch',phase:'cancel',...this.point(g.last)});if(g.mode==='drag')this.emit({type:'button',button:0,down:false,...this.point(g.last)})}this.pointers.clear();this.gesture=null}
+  cancel(){const g=this.gesture;if(g&&!g.multi){if(g.mode==='native')this.emit({type:'touch',phase:'cancel',...this.point(g.last)});if(g.mode==='drag'&&g.dragStarted)this.emit({type:'button',button:0,down:false,...this.point(g.last)})}this.pointers.clear();this.gesture=null}
 }
 
 export class TrackpadGestures {
@@ -100,9 +105,9 @@ export class TrackpadGestures {
   averageY(){return [...this.pointers.values()].reduce((sum,e)=>sum+e.clientY,0)/this.pointers.size}
   move(event){
     if(!this.pointers.has(event.pointerId)||!this.gesture)return;this.pointers.set(event.pointerId,event);const g=this.gesture,origin=g.origins.get(event.pointerId);
-    if(origin&&Math.hypot(event.clientX-origin.x,event.clientY-origin.y)>5)g.moved=true;
+    if(origin&&Math.hypot(event.clientX-origin.x,event.clientY-origin.y)>(g.multi?5:8))g.moved=true;
     if(g.multi){if(this.pointers.size===2){const y=this.averageY(),delta=(y-g.lastY)*3;if(g.moved&&delta)this.emit({type:'wheel',delta:Math.round(delta)});g.lastY=y}}
-    else{const dx=(event.clientX-g.lastX)*this.speed(),dy=(event.clientY-g.lastY)*this.speed();if(dx||dy)this.emit({type:'relative',dx,dy});g.lastX=event.clientX;g.lastY=event.clientY}
+    else if(g.moved){const dx=(event.clientX-g.lastX)*this.speed(),dy=(event.clientY-g.lastY)*this.speed();if(dx||dy)this.emit({type:'relative',dx,dy});g.lastX=event.clientX;g.lastY=event.clientY}
   }
   click(button=0){this.emit({type:'button',button,down:true});this.emit({type:'button',button,down:false});this.haptic()}
   up(event){if(!this.pointers.has(event.pointerId))return;this.move(event);this.pointers.delete(event.pointerId);if(!this.pointers.size){const g=this.gesture;if(g&&!g.moved&&!this.dragging&&this.clock()-g.started<400)this.click(g.multi?2:0);this.gesture=null}}

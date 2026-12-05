@@ -10,10 +10,11 @@
     channel.addEventListener('message', event => {
       let ack;
       try { ack = JSON.parse(event.data); } catch { return; }
+      if (ack.type==='inputSuperseded'){record.pending.delete(ack.id);return;}
       if (!['inputAck','appsReply'].includes(ack.type) || !record.pending.has(ack.id)) return;
       const sent = record.pending.get(ack.id);
       record.pending.delete(ack.id);
-      if (ack.error) return;
+      if (ack.error || sent < record.confirmedSent) return;
       const wasReady = ready(channel);
       record.confirmed = performance.now();
       record.confirmedSent = Math.max(record.confirmedSent, sent);
@@ -75,7 +76,7 @@
   }
   function actionFeedback(display,checkPath) {
     const pending=new Map();
-    let timer=null,lastPaint=-Infinity,lastState='',lastCheck=-Infinity;
+    let timer=null,lastPaint=-Infinity,lastState='',lastCheck=-Infinity,lastCritical=-Infinity;
     function paint(state,detail){
       const now=performance.now();
       if(state===lastState&&(state!=='applied'||now-lastPaint<450))return;
@@ -102,21 +103,89 @@
         if(!Number.isInteger(event.id)||!['key','keyState','text','button','touch','move','relative','wheel'].includes(event.type))return;
         if(event.type==='relative'&&!event.dx&&!event.dy)return;
         const reliable=channel.ordered!==false&&(['key','keyState','text','button','wheel'].includes(event.type)||event.type==='touch'&&event.phase!=='move');
-        pending.set(event.id,{channel,reliable,at:performance.now()});
+        const at=performance.now();
+        if(reliable)lastCritical=at;
+        pending.set(event.id,{channel,reliable,at});
         if(pending.size>192)pending.delete(pending.keys().next().value);
         if(reliable&&timer===null)timer=setInterval(inspect,250);
       },
       ack(channel,reply){
         const p=pending.get(reply.id);if(!p||p.channel!==channel)return;
         pending.delete(reply.id);
+        if(reply.superseded)return;
         if(reply.error)paint('error',String(reply.error));
-        else paint('applied',Math.round(performance.now()-p.at));
+        else if(p.at>=lastCritical)paint('applied',Math.round(performance.now()-p.at));
         if(!pending.size&&timer!==null){clearInterval(timer);timer=null;}
       },
       reset(){
-        clearInterval(timer);timer=null;pending.clear();lastCheck=-Infinity;paint('');
+        clearInterval(timer);timer=null;pending.clear();lastCheck=lastCritical=-Infinity;paint('');
       }
     };
   }
-  window.diannowInputHealth = {ready, recent, probe, confirm, track, actionFeedback, rtt: channel => ready(channel) ? streams.get(channel).rtt : null};
+  function actionTiming(now=()=>performance.now()){
+    let origins=new WeakMap();
+    const pending=new Map(), buckets=new Map();
+    function start(event){
+      if(!origins.has(event))origins.set(event,now());
+    }
+    function copy(event){
+      const copy={...event};
+      origins.set(copy,origins.get(event)??now());
+      return copy;
+    }
+    function sent(event){
+      if(!Number.isInteger(event.id)||!['button','wheel','move','relative','touch','key','keyState','text'].includes(event.type))return;
+      const sentAt=now();
+      pending.set(event.id,{sentAt,at:origins.get(event)??sentAt});
+      if(pending.size>256)pending.delete(pending.keys().next().value);
+    }
+    function ack(reply){
+      const mark=pending.get(reply.id);if(!mark)return;
+      pending.delete(reply.id);if(reply.error||reply.type==='inputSuperseded')return;
+      const at=now(),second=Math.floor(at/1000);
+      const bucket=buckets.get(second)||{count:0,peak:null};
+      bucket.count++;
+      const elapsed=at-mark.at;
+      if(!bucket.peak||elapsed>bucket.peak.actionPeakMs){
+        bucket.peak={actionPeakMs:elapsed,actionLocalQueueMs:mark.sentAt-mark.at};
+        if(Number.isFinite(reply.hostQueueApplyMs))bucket.peak.actionHostApplyMs=reply.hostQueueApplyMs;
+        if(Number.isFinite(reply.hostReplyWaitMs))bucket.peak.actionHostReplyMs=reply.hostReplyWaitMs;
+      }
+      buckets.set(second,bucket);
+      for(const key of buckets.keys())if(key<second-14)buckets.delete(key);
+    }
+    function report(){
+      const at=now(),first=Math.floor(at/1000)-14;
+      let peak,count=0;
+      for(const [second,bucket] of buckets){
+        if(second<first){buckets.delete(second);continue;}
+        count+=bucket.count;
+        if(!peak||bucket.peak.actionPeakMs>peak.actionPeakMs)peak=bucket.peak;
+      }
+      if(!peak)return {};
+      return {...peak,actionSamples:count};
+    }
+    function reset(){origins=new WeakMap();pending.clear();buckets.clear();}
+    return {start,copy,sent,ack,report,reset};
+  }
+  function gestureReceipts(){
+    const channels=new WeakMap();
+    return {
+      canSend(channel,kind){
+        const pending=channels.get(channel);
+        if(!pending)return true;
+        let count=0;
+        for(const value of pending.values())if(value===kind)count++;
+        return count<(kind==='wheel'?2:1);
+      },
+      sent(channel,event,kind=event.type){
+        if(!event.id||!(kind==='fallbackMotion'||kind==='wheel'||kind==='relative'&&event.checkpoint))return;
+        let pending=channels.get(channel);
+        if(!pending){pending=new Map();channels.set(channel,pending);}
+        pending.set(event.id,kind);
+      },
+      ack(channel,reply){channels.get(channel)?.delete(reply.id);}
+    };
+  }
+  window.diannowInputHealth = {gestureReceipts, actionTiming, ready, recent, probe, confirm, track, actionFeedback, rtt: channel => ready(channel) ? streams.get(channel).rtt : null};
 })();

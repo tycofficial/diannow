@@ -82,12 +82,14 @@ def key(vk,up=False):
     return INPUT(type=1,ki=KEYBDINPUT(wVk=0,wScan=scan&0xff,dwFlags=8|(2 if up else 0)|(1 if extended else 0)))
 def mouse(flags,data=0,x=0,y=0): return INPUT(type=0,mi=MOUSEINPUT(dx=x,dy=y,mouseData=data & 0xffffffff,dwFlags=flags))
 
+MOTION_SUPERSEDED=object()
+
 class MotionInputQueue(queue.Queue):
     """Replace unsent motion while preserving every key/contact boundary."""
     @staticmethod
     def motion_key(item):
         event=item[0]
-        if event.get('id'):return None
+        if event.get('checkpoint') or (event.get('id') and event.get('motionSample') is not True):return None
         kind=event.get('type')
         if kind=='move' or kind=='relative' and 'totalX' in event and 'totalY' in event:
             return (event.get('_owner','legacy'),kind,event.get('_inputEpoch'),event.get('_ownerEpoch'))
@@ -97,22 +99,21 @@ class MotionInputQueue(queue.Queue):
     def put_latest(self,item):
         with self.not_full:
             motion=self.motion_key(item)
-            if motion is not None and self.queue and self.motion_key(self.queue[-1])==motion:
-                previous=self.queue[-1][0];sequence='touchSeq' if item[0].get('type')=='touch' else 'seq'
-                if item[0].get(sequence,0)<previous.get(sequence,0):return
-                self.queue[-1]=item;return
-            if motion is not None and motion[1]=='move':
-                # Interleaved absolute positions from multiple viewers still
-                # supersede their own previous positions. Preserve the order
-                # of the latest positions and stop at every action boundary.
+            if motion is not None:
+                sequence='touchSeq' if motion[1]=='touch' else 'seq'
                 for index in range(len(self.queue)-1,-1,-1):
-                    previous=self.motion_key(self.queue[index])
-                    if previous is None or previous[1]!='move':break
+                    prior=self.queue[index]
+                    previous=self.motion_key(prior)
                     if previous==motion:
-                        if item[0].get('seq',0)<self.queue[index][0].get('seq',0):return
+                        if item[0].get(sequence,0)<prior[0].get(sequence,0):return item
                         del self.queue[index]
                         self.queue.append(item)
-                        return
+                        return prior
+                    # Only cross another owner's snapshots of the same kind in
+                    # this input epoch. Keep clicks, checkpoints, gesture and
+                    # per-owner generation changes in their exact FIFO slots.
+                    if (previous is None or previous[1]!=motion[1] or previous[0]==motion[0]
+                            or prior[0].get('_inputEpoch')!=item[0].get('_inputEpoch')):break
             if self.maxsize>0 and self._qsize()>=self.maxsize:raise queue.Full
             self._put(item);self.unfinished_tasks+=1;self.not_empty.notify()
 
@@ -136,7 +137,8 @@ class RemoteInput:
             if not self.enabled:return
             owner=event.get('_owner','legacy')
             event={**event,'_inputEpoch':self.input_epoch,'_ownerEpoch':self.owner_epochs.get(owner,0)}
-            try:self.events.put_latest((event,callback))
+            superseded=None
+            try:superseded=self.events.put_latest((event,callback))
             except queue.Full:
                 # Releasing alone is unsafe: old DOWNs in the FIFO would press
                 # the same buttons again after the reset.
@@ -146,6 +148,9 @@ class RemoteInput:
                     except queue.Empty:break
                 discarded.append((event,callback))
                 self.events.put_latest(({'type':self._reset_queue,'_inputEpoch':self.input_epoch},None))
+        if superseded:
+            previous,reply=superseded
+            if reply and previous.get('id'):reply(previous['id'],MOTION_SUPERSEDED)
         for dropped,reply in discarded:
             if reply and dropped.get('id'):reply(dropped['id'],'Input queue overflow; controls were released. Please repeat the action.')
     def release_all(self):
@@ -192,11 +197,11 @@ class RemoteInput:
                     if not self.enabled:raise OSError('The desktop input channel is not connected.')
                     if event.get('_inputEpoch',self.input_epoch)!=self.input_epoch or event.get('_ownerEpoch',self.owner_epochs.get(event.get('_owner','legacy'),0))!=self.owner_epochs.get(event.get('_owner','legacy'),0):
                         raise OSError('The input session was released before this action was applied.')
-                    self.apply(event)
+                    result=self.apply(event)
                 # Pointer movement and an empty release do not prove that the
                 # user's failed click or key reached its target program.
                 if event.get('type') in ['button','wheel','key','text','touch','keyState']:self.error=None
-                if on_result and event.get('id'):on_result(event['id'],None)
+                if on_result and event.get('id'):on_result(event['id'],result)
             except Exception as error:
                 self.error=str(error)
                 print(json.dumps({'remoteInputError':str(error),'eventType':event.get('type')}),flush=True)
@@ -211,7 +216,7 @@ class RemoteInput:
             emit([key(value,True) for value in reversed(down)])
             self.pressed.difference_update(down)
     def apply(self,event):
-        with self.state_lock:self._apply(event)
+        with self.state_lock:return self._apply(event)
     def _touch_failed(self,error):
         # A failed UPDATE can leave the injected Windows contact held. Cancel
         # it before falling back to mouse input, while its state is available.
@@ -295,7 +300,8 @@ class RemoteInput:
                 if phase=='down':
                     if gesture<=state.get('lastTouchGesture',-1):return
                     state['lastTouchGesture']=gesture;state['touchGesture']=gesture;state['touchSeq']=0
-                if gesture!=state.get('touchGesture') or sequence<=state.get('touchSeq',0):return
+                if gesture!=state.get('touchGesture') or sequence<=state.get('touchSeq',0):
+                    return MOTION_SUPERSEDED if event.get('motionSample') else None
                 state['touchSeq']=sequence
                 if phase in ['up','cancel']:state['touchGesture']=None
             if event.get('phase')=='down':
@@ -311,10 +317,12 @@ class RemoteInput:
                         if event.get('phase')!='down':self._compatible_touch(event,owner)
                 else:self._compatible_touch(event,owner)
                 if event.get('phase') in ['up','cancel']:self.touch_owner=None
+            elif event.get('motionSample'):return MOTION_SUPERSEDED
         elif kind=='relative':
             if 'totalX' in event and 'totalY' in event:
                 sequence=int(event.get('seq',0))
-                if sequence<=state.get('relativeSeq',0):return
+                if sequence<=state.get('relativeSeq',0):
+                    return MOTION_SUPERSEDED if event.get('motionSample') else None
                 total_x=float(event['totalX']);total_y=float(event['totalY'])
                 if not all(-1e9<value<1e9 for value in [total_x,total_y]):return
                 previous_total=state.get('relativeTotals',(0,0));dx=total_x-previous_total[0];dy=total_y-previous_total[1]
@@ -339,9 +347,9 @@ class RemoteInput:
                 state['keys'].discard(vk)
                 if not any(vk in value['keys'] for value in self.owners.values()):emit([key(vk,True)]);self.pressed.discard(vk)
         elif kind=='move':
-            if not state.get('pointerArmed',False):return
+            if not state.get('pointerArmed',False):return MOTION_SUPERSEDED if event.get('motionSample') else None
             sequence=int(event.get('seq',0))
-            if sequence and sequence<=state.get('moveSeq',0):return
+            if sequence and sequence<=state.get('moveSeq',0):return MOTION_SUPERSEDED if event.get('motionSample') else None
             if sequence:state['moveSeq']=sequence
             x=max(0,min(1,float(event.get('x',0))));y=max(0,min(1,float(event.get('y',0))))
             if self.bounds:

@@ -14,7 +14,7 @@ from aiohttp import web
 from aiortc import RTCPeerConnection, RTCSessionDescription, RTCConfiguration, RTCIceServer, RTCRtpSender, VideoStreamTrack, MediaStreamTrack, MediaStreamError, sdp
 from aiortc.codecs.h264 import H264Encoder
 import aiortc.codecs, aiortc.rtcrtpsender
-from remote_input import RemoteInput
+from remote_input import RemoteInput, MOTION_SUPERSEDED
 from desktop_audio import DesktopAudioTrack, MicrophoneSink, TimelineOpusEncoder
 from audio_receiver import install_audio_receive_buffers
 from audio_routing import AudioRouter
@@ -530,7 +530,7 @@ class DesktopSession:
             self.last_report_log=now
             timing=getattr(self,'wifi_timing',None)
             if timing and values.get('viewerVisible')==1:
-                timing('desktop',self.wifi_client,report.get('connectMs'),report.get('heartbeatMs'),report.get('controlAckMs'),values.get('presentedFps'))
+                timing('desktop',self.wifi_client,report.get('connectMs'),report.get('heartbeatMs'),report.get('controlAckMs'),values.get('presentedFps'),report)
             diagnostics=self.track.delivery_diagnostics() if getattr(self,'track',None) else {}
             print(json.dumps({'wallTime':round(time.time(),3),'sessionId':self.session_id,'receiverReport':values,'videoDiagnostics':self.video_diagnostics(),**diagnostics}),flush=True)
     def video_diagnostics(self):
@@ -559,7 +559,7 @@ class DesktopSession:
         send_time=getattr(sender,'_desktop_rtp_send_time',None)
         if send_time is not None:result['sendTime']=dict(send_time.state)
         flow=getattr(self,'turn_flow',None)
-        if flow is not None:result['pacing']={key:flow.get(key) for key in ('pacingBitsPerSecond','waits','maxQueuedBytes','skippedStaleRetransmits','primaryWireBytes','repairWireBytes','repairWireBitsPerSecond','repairHeadroomBitsPerSecond','repairHeadroomBlocked','repairBlockReason')}
+        if flow is not None:result['pacing']={key:flow.get(key) for key in ('pacingBitsPerSecond','waits','maxQueuedBytes','udpWaits','udpWaitMs','maxUdpQueuedBytes','skippedStaleRetransmits','primaryWireBytes','repairWireBytes','repairWireBitsPerSecond','repairHeadroomBitsPerSecond','repairHeadroomBlocked','repairBlockReason')}
         rtt=getattr(sender,'_RTCRtpSender__rtt',None)
         if isinstance(rtt,(int,float)):result['videoRttMs']=round(rtt*1000,2)
         return result
@@ -706,6 +706,9 @@ class DesktopSession:
                 applied_at=time.perf_counter()
                 def reply():
                     if channel.readyState!='open':return
+                    if error is MOTION_SUPERSEDED:
+                        channel.send(json.dumps({'type':'inputSuperseded','id':identifier,'superseded':True},separators=(',',':')))
+                        return
                     result={'type':'inputAck','id':identifier,'error':error}
                     if received_at is not None:
                         result['hostQueueApplyMs']=round((applied_at-received_at)*1000,2)
@@ -759,7 +762,9 @@ class DesktopSession:
                                 input_result(event.get('id'),'请在当前应用窗口内操作');return
                         if event.get('type') in ['move','button'] and event.get('seq'):
                             sequence=int(event['seq'])
-                            if event['type']=='move' and sequence<=self.move_sequence:return
+                            if event['type']=='move' and sequence<=self.move_sequence:
+                                if event.get('motionSample') and event.get('id'):input_result(event['id'],MOTION_SUPERSEDED)
+                                return
                             self.move_sequence=max(self.move_sequence,sequence)
                         event['_owner']=self.session_id
                         callback=(lambda identifier,error:input_result(identifier,error,received_at)) if event.get('id') else None
@@ -868,12 +873,19 @@ class DesktopAgent:
         print(json.dumps({'captureDisplay':self.display,'captureDevice':device_index,'captureOutput':output_index}),flush=True)
         async def refresh_displays():return await asyncio.to_thread(displays)
         async def apply_display(mode,resolution,changed):
+            # A DXGI thread following an output that Windows just removed can
+            # enter output-loss recovery while teardown waits for it to join.
+            # Stop an active producer while its old output is still available.
+            from display_clone import describe
+            from display_switch import FIT_SIZES
+            from display_target import adaptive_preference
+            fitting=mode=='virtual' and resolution in FIT_SIZES
+            switching=fitting or mode=='virtual' or adaptive_preference()
+            reconfigure=switching and (changed if fitting else not (await asyncio.to_thread(describe))['mirrored'])
+            paused=reconfigure and self.camera.is_capturing
+            if reconfigure:self.display_changing=True
             def apply():
-                from display_switch import FIT_SIZES
                 from display_clone import ensure_clone, paths, restore
-                from display_target import adaptive_preference
-                fitting=mode=='virtual' and resolution in FIT_SIZES
-                switching=fitting or mode=='virtual' or adaptive_preference()
                 snapshot=paths() if switching else None
                 try:
                     if fitting:
@@ -889,8 +901,14 @@ class DesktopAgent:
                 except Exception:
                     if snapshot is not None:restore(snapshot)
                     raise
-            target,output=await asyncio.to_thread(apply)
-            if output!=self.capture_output or tuple(target['bounds'])!=tuple(self.display['bounds']):return True
+            try:
+                if paused:await asyncio.to_thread(self.frame_source.stop_capture)
+                target,output=await asyncio.to_thread(apply)
+            except BaseException:
+                self.display_changing=False
+                if paused:await asyncio.to_thread(self.camera.start,target_fps=self.capture_rate,video_mode=True)
+                raise
+            if reconfigure or output!=self.capture_output or tuple(target['bounds'])!=tuple(self.display['bounds']):return True
             self.display=target
             self.refresh=max(30,min(240,target.get('refresh') or 60))
             for session in self.sessions:session.refresh=self.refresh
@@ -912,6 +930,7 @@ class DesktopAgent:
         self.audio_router=AudioRouter()
         self.capture_rate=0
     def ensure_capture_rate(self, requested):
+        if getattr(self,'display_changing',False):raise RuntimeError('显示器切换中，请等待新画面')
         # A 120Hz virtual monitor does not require 120 full CPU readbacks for
         # a 60fps stream. Keep one shared producer at the highest requested
         # viewer rate. Never lower it during an active session or restart it

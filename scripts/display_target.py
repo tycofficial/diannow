@@ -1,5 +1,6 @@
 """Select a real DXGI desktop; never interpolate a 60Hz source into fake 120fps."""
 import ctypes as c,json,os,tempfile,threading
+from contextlib import contextmanager
 from ctypes import wintypes as w
 from pathlib import Path
 
@@ -101,19 +102,46 @@ def live_output(target):
                 return device_index,output_index,adapter,output
     raise RuntimeError('The selected monitor is not available to DXGI capture.')
 
+@contextmanager
+def physical_pixels():
+    # A system-DPI-aware process can receive virtualized monitor coordinates
+    # when the physical and virtual outputs use different scale factors.
+    select = c.windll.user32.SetThreadDpiAwarenessContext
+    select.argtypes, select.restype = [c.c_void_p], c.c_void_p
+    previous = select(c.c_void_p(-4))
+    try:
+        yield
+    finally:
+        if previous:
+            select(previous)
+
 def capture_target(preference=None):
     target=select_capture_display(displays(),preference or get_preference())
     device_index,output_index,_,_=live_output(target)
     return target,device_index,output_index
 
 def open_capture(target):
+    with physical_pixels():
+        return _open_capture(target)
+
+def _open_capture(target):
     # DXcam's public factory snapshots its output list at import time. After
     # a topology change construct the camera from the matching live handles.
     from dxcam import DXCamera
     from dxcam.core.device import Device
     from dxcam.core.output import Output
-    _,_,adapter,output=live_output(target)
-    return DXCamera(output=Output(output),device=Device(adapter),region=None,
+    import time
+    expected = tuple(target['bounds'][2:4])
+    deadline = time.monotonic()+1.5
+    while True:
+        _,_,adapter,output=live_output(target)
+        selected = Output(output)
+        if selected.resolution == expected:
+            break
+        if time.monotonic() >= deadline:
+            raise RuntimeError(f'Windows capture dimensions {selected.resolution} do not yet match the selected monitor {expected}')
+        time.sleep(.08)
+    return DXCamera(output=selected,device=Device(adapter),region=None,
                     output_color='BGRA',max_buffer_len=2,processor_backend='numpy')
 
 if __name__=='__main__':

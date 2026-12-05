@@ -1,7 +1,26 @@
-"""Bound TURN/TCP video backlog while leaving control and audio responsive."""
+"""Bound video backlog on the selected ICE transport while preserving control."""
 import asyncio,socket,time,json
 from rtp_scheduling import PacketPacer
 from repair_headroom import RepairHeadroom
+
+# The underlying datagram transport can queue writes on Windows even with
+# direct UDP ICE. Reserve room for DTLS (SCTP input receipts), RTCP and audio.
+# At the 8 Mbps default a full 16 KiB FIFO represents about 16 ms of data.
+UDP_VIDEO_HIGH = 16 * 1024
+UDP_VIDEO_LOW = 4 * 1024
+
+
+def nominated_datagram_writer(connection):
+    pair = connection._nominated.get(1)
+    if pair is None:
+        return None
+    writer = pair.protocol.transport
+    inner = getattr(writer, '_TurnTransport__inner_protocol', None)
+    if inner is not None:
+        writer = inner.transport
+    if isinstance(writer, asyncio.DatagramTransport):
+        return writer
+    return None
 
 def install_turn_flow_control(dtls,video_payload_types,high_water=8192,video_sender=None):
     existing=getattr(dtls,'_turn_video_flow',None)
@@ -13,18 +32,48 @@ def install_turn_flow_control(dtls,video_payload_types,high_water=8192,video_sen
     # This wrapper already keeps congestion active for ten seconds. Do not
     # append a second ten-second hold after that window in the repair policy.
     dtls._turn_video_flow=state;original=dtls._send_rtp;pacer=PacketPacer();headroom=RepairHeadroom(clock=time.monotonic,hold_seconds=0)
-    state.update(primaryWireBytes=0,repairWireBytes=0,repairBlockReason='no-feedback')
+    state.update(primaryWireBytes=0,repairWireBytes=0,repairBlockReason='no-feedback',
+                 udpWaits=0,udpWaitMs=0.0,maxUdpQueuedBytes=0)
+    async def await_datagram_room(size):
+        connection = dtls.transport._connection
+        writer = nominated_datagram_writer(connection)
+        waiting_on = None
+        began = None
+        try:
+            while writer is not None:
+                if dtls.state in ('closed', 'failed') or connection._closed or writer.is_closing():
+                    raise ConnectionError('Selected datagram transport closed')
+                queued = writer.get_write_buffer_size()
+                state['maxUdpQueuedBytes'] = max(state['maxUdpQueuedBytes'], queued)
+                # Preserve every fragment, including the rest of an IDR. Admit
+                # new video only after a backed-up writer drains to low water.
+                if writer is waiting_on:
+                    if queued <= UDP_VIDEO_LOW:
+                        return
+                elif not queued or queued + size <= UDP_VIDEO_HIGH:
+                    return
+                waiting_on = writer
+                if began is None:
+                    state['udpWaits'] += 1
+                    began = time.perf_counter()
+                await asyncio.sleep(.002)
+                writer = nominated_datagram_writer(connection)
+            if dtls.state in ('closed', 'failed') or connection._closed:
+                raise ConnectionError('ICE transport closed')
+        finally:
+            if began is not None:
+                state['udpWaitMs'] += (time.perf_counter() - began) * 1000
     def queue_size():
         queued=0
         for pair in dtls.transport._connection._nominated.values():
-            state['relayed']=state['relayed'] or any(getattr(getattr(pair,name,None),'type',None)=='relay' for name in ['local_candidate','remote_candidate'])
+            state['relayed']=any(getattr(getattr(pair,name,None),'type',None)=='relay' for name in ['local_candidate','remote_candidate'])
             inner=getattr(pair.protocol.transport,'_TurnTransport__inner_protocol',None)
             # UDP has no TCP stream backlog or head-of-line queue. On Windows
             # its asynchronous datagram writer may briefly report pending
             # bytes; applying the 8KB TCP gate adds 5ms stalls to paced UDP.
-            if getattr(dtls.transport._connection,'turn_transport',None)=='udp':continue
             writer=getattr(inner,'transport',None)
             if writer is None or not hasattr(writer,'get_write_buffer_size'):continue
+            if isinstance(writer,asyncio.DatagramTransport) or getattr(dtls.transport._connection,'turn_transport',None)=='udp':continue
             if id(writer) not in state['configuredWriters']:
                 stream=writer.get_extra_info('socket')
                 if stream is not None:
@@ -51,7 +100,7 @@ def install_turn_flow_control(dtls,video_payload_types,high_water=8192,video_sen
                 if now-state['lastLog']>5:
                     state['lastLog']=now;print(json.dumps({'turnVideoBackpressure':True,'queuedBytes':queue_size(),'maxQueuedBytes':state['maxQueuedBytes']}),flush=True)
                 await asyncio.sleep(.005)
-            if (primary or repair) and (state['configuredWriters'] or state['relayed']):
+            if (primary or repair) and state['relayed']:
                 # The relay's outgoing queue is beyond our local TCP socket.
                 # Respect receiver bandwidth feedback as well as local drain.
                 encoder=getattr(video_sender,'_RTCRtpSender__encoder',None) if video_sender else None
@@ -87,6 +136,10 @@ def install_turn_flow_control(dtls,video_payload_types,high_water=8192,video_sen
                 state['pacingBitsPerSecond']=round(budget)
                 await pacer.wait(len(data)+64,budget)
                 state['nextPacketAt']=pacer.next_at
+            # Only the sender and independent RTX worker may wait here. Socket
+            # selection and free space must be checked *after* any pacer sleep.
+            if primary or repair:
+                await await_datagram_room(len(data)+64)
         await original(data)
         if is_video:
             wire_bytes=len(data)+64
