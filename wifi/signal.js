@@ -33,8 +33,13 @@
   }
 
   let active=null;
+  let prepared=null;
+  function idleClose(state) {
+    clearTimeout(state.idleTimer);
+    state.idleTimer=setTimeout(()=>{if(!state.pending.size)state.close();},8000);
+  }
   function open(secret) {
-    if(active&&active.secret===secret&&active.socket.readyState<=WebSocket.OPEN)return active;
+    if(active&&active.secret===secret&&active.socket.readyState<=WebSocket.OPEN){clearTimeout(active.idleTimer);return active;}
     if(active)active.close();
     const id='dn-ipad-'+hex(random(16));
     const socket=new WebSocket(wsUrl(id));
@@ -71,7 +76,7 @@
     };
     socket.onerror=close;
     socket.onclose=()=>{
-      clearTimeout(timeout);clearInterval(heartbeat);
+      clearTimeout(timeout);clearInterval(heartbeat);clearTimeout(state.idleTimer);
       const error=Error(registered?'配对信令已断开，请重新连接':'无法连接配对信令，请检查 Wi-Fi');
       rejectOpen(error);for(const entry of pending.values())entry.reject(error);pending.clear();
       if(active===state)active=null;
@@ -94,19 +99,39 @@
     });
   }
   function response(value,status=200){return new Response(JSON.stringify(value),{status,headers:{'Content-Type':'application/json'}});}
+  function prepareRelay(state) {
+    if(prepared?.secret===state.secret&&prepared.expires>Date.now())return prepared;
+    const entry={secret:state.secret,expires:Date.now()+45000,config:null,ready:null};
+    prepared=entry;
+    entry.ready=exchange(state,{type:'ice-config'},'ice-config')
+      .then(config=>{entry.config=config;return config;})
+      .catch(()=>{entry.expires=0;return null;})
+      .finally(()=>idleClose(state));
+    return entry;
+  }
   window.diannowWifi={
+    async waitForRelay(secret) {
+      if(!/^[A-Za-z0-9_-]{43}$/.test(secret))return null;
+      const entry=prepareRelay(open(secret));
+      return entry.config||entry.ready;
+    },
     async api(path,options,secret){
       if(path==='/api/version')return response({build:24});
       if(!/^[A-Za-z0-9_-]{43}$/.test(secret))return response({},401);
       if(path==='/api/ice'){
         const state=open(secret);
-        if(options.relayAttempt)return response(await exchange(state,{type:'ice-config'},'ice-config'));
-        return response(ice);
+        const entry=prepareRelay(state);
+        if(options.relayAttempt){
+          const config=entry.config||await entry.ready;
+          if(!config)throw Error('中继线路暂时不可用，请稍后重试');
+          return response(config);
+        }
+        return response(entry.config||ice);
       }
       if(path==='/api/offer'&&options.method==='POST'){
         const state=open(secret);
         try{return response(await exchange(state,JSON.parse(options.body)));}
-        finally{state.close();}
+        finally{idleClose(state);}
       }
       return response({},404);
     }

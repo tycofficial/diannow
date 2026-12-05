@@ -1,5 +1,4 @@
 """Build the independent /wifi/ entry from an already built DIANNOW v24 viewer."""
-import json
 import subprocess
 from pathlib import Path
 root = Path(__file__).resolve().parents[2]
@@ -38,8 +37,45 @@ begin = page.index('  const attemptServers=tcpFallback?')
 end = page.index('pc=new RTCPeerConnection', begin)
 page = page[:begin] + '  const attemptServers=iceServers;' + page[end:]
 once('await gatherForOffer(active,relayAvailable,!fullGather);','await gatherForOffer(active,relayAvailable&&fullGather,true);')
-once("try{reply=await api('/api/ice',{cache:'no-store'})}catch{return}","try{reply=await api('/api/ice',{cache:'no-store'})}catch(error){throw error}")
+once('  const offer=active.localDescription;', '''  const offer=active.localDescription;
+  if(!fullGather&&!/^a=candidate:/m.test(offer.sdp)){
+   const relay=await window.diannowWifi.waitForRelay(pairingKey);if(!current())return;
+   if(relay){fullGatherNext=true;relayNext=true;connecting=false;return connect();}
+  }''')
+once("let reply;\n try{reply=await api('/api/ice',{cache:'no-store'})}catch{return}","const reply=await api('/api/ice',{cache:'no-store'});")
 once("viewerRelayTransport:tcpFallback?'tcp':undefined", 'wifiRelay:fullGather')
+once('12.02 · 23</small>','跨 Wi-Fi</small>')
+once('function updateQualityLabels(){', '''let pickedFps=false,observedRoute=null;
+try{
+ const choice=sessionStorage.getItem('diannow.wifi.fps');
+ if(['30','60','120'].includes(choice)){fpsSelect.value=choice;pickedFps=true;}
+}catch{}
+fpsSelect.addEventListener('change',()=>{
+ pickedFps=true;try{sessionStorage.setItem('diannow.wifi.fps',fpsSelect.value)}catch{}
+});
+function usedRelayRecently(){
+ try{return Number(sessionStorage.getItem('diannow.wifi.relayUntil'))>Date.now();}catch{return false;}
+}
+function rememberRoute(pair,report){
+ if(!pair)return;
+ const local=report.get(pair.localCandidateId),remote=report.get(pair.remoteCandidateId);
+ if(!local||!remote)return;
+ const isRelay=[local.candidateType,remote.candidateType].includes('relay');
+ if(observedRoute===isRelay)return;observedRoute=isRelay;
+ try{
+  if(isRelay)sessionStorage.setItem('diannow.wifi.relayUntil',String(Date.now()+600000));
+  else sessionStorage.removeItem('diannow.wifi.relayUntil');
+ }catch{}
+}
+function initialFrameRate(relay){
+ if(pickedFps)return;
+ fpsSelect.value=relay?'30':'60';
+ if(qualitySelect.value!=='auto')document.getElementById('qualityhint').textContent='固定目标 '+qualitySelect.value+'P / '+fpsSelect.value+'fps';
+}
+function updateQualityLabels(){''')
+once('  const iceReady=await loadIce();','  if(usedRelayRecently())fullGatherNext=true;observedRoute=null;\n  const iceReady=await loadIce();')
+once('  const attemptServers=iceServers;', '  initialFrameRate(fullGather);\n  const attemptServers=iceServers;')
+once('else if(pairCount>1)pair=null;let playbackQuality=null;', 'else if(pairCount>1)pair=null;rememberRoute(pair,report);let playbackQuality=null;')
 once('autoRetry=setTimeout(connect,1000)}},12000);','autoRetry=setTimeout(connect,1000)}},fullGather?12000:5500);')
 if 'chatgpt.site' in page:
     raise ValueError('Legacy signaling origin is present')

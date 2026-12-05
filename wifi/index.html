@@ -31,7 +31,7 @@ body{height:var(--app-height,100dvh);display:grid;grid-template-columns:minmax(0
 #pairBox{position:fixed;inset:0;z-index:20;display:grid;place-content:center;background:rgba(8,11,17,.95);padding:1rem}#pairBox[hidden]{display:none}#pairBox label{display:grid;gap:.5rem}#pairBox input{font:inherit;padding:.6rem}#pairBox button{margin-top:.75rem}
 </style></head><body>
 <form id="pairBox" hidden><label>输入这台电脑的远程配对密钥<input id="pairKey" type="password" autocomplete="off" autocapitalize="none" spellcheck="false" maxlength="512" required></label><button type="submit">配对并连接</button></form>
-<aside id="leftRail"><header><div><h1>远程电脑 <small style="font-size:9px;color:#999">12.02 · 23</small></h1><div id="status" class="status" role="status">正在连接</div></div><nav><button id="audio">开启声音</button><button id="fullscreen">全屏</button><button id="connect">重连</button><button id="settings">设置</button><button id="compact">收起工具</button></nav></header><div id="qualitybar"><label>清晰度 <select id="quality"><option value="auto">自动 · 优先低延迟</option><option value="2160">4K · 待检测</option><option value="1080">高清1080P · 未测</option><option value="720">720P · 未测</option><option value="480" selected>流畅480P · 未测</option></select></label> <label>帧率 <select id="framerate"><option>60</option><option>30</option><option>120</option></select> fps</label><label>声音播放 <select id="audioMode"><option value="low">低延迟</option><option value="compatible">兼容</option></select></label><label>本设备 <select id="deviceMode"><option value="desktop">桌面与操作</option><option value="trackpad">触控板</option><option value="keyboard">实体键盘</option></select></label><label>触控 <select id="touchMode"><option value="native">自动手势</option><option value="drag">直接拖动</option><option value="scroll">滑动滚动</option></select></label><span id="qualityhint">固定目标 480P / 60fps</span></div><div id="stats">接收 — fps · 网络往返 — ms · 画面缓冲 — ms</div></aside>
+<aside id="leftRail"><header><div><h1>远程电脑 <small style="font-size:9px;color:#999">跨 Wi-Fi</small></h1><div id="status" class="status" role="status">正在连接</div></div><nav><button id="audio">开启声音</button><button id="fullscreen">全屏</button><button id="connect">重连</button><button id="settings">设置</button><button id="compact">收起工具</button></nav></header><div id="qualitybar"><label>清晰度 <select id="quality"><option value="auto">自动 · 优先低延迟</option><option value="2160">4K · 待检测</option><option value="1080">高清1080P · 未测</option><option value="720">720P · 未测</option><option value="480" selected>流畅480P · 未测</option></select></label> <label>帧率 <select id="framerate"><option>60</option><option>30</option><option>120</option></select> fps</label><label>声音播放 <select id="audioMode"><option value="low">低延迟</option><option value="compatible">兼容</option></select></label><label>本设备 <select id="deviceMode"><option value="desktop">桌面与操作</option><option value="trackpad">触控板</option><option value="keyboard">实体键盘</option></select></label><label>触控 <select id="touchMode"><option value="native">自动手势</option><option value="drag">直接拖动</option><option value="scroll">滑动滚动</option></select></label><span id="qualityhint">固定目标 480P / 60fps</span></div><div id="stats">接收 — fps · 网络往返 — ms · 画面缓冲 — ms</div></aside>
 <main><video id="screen" autoplay playsinline muted aria-label="远程电脑完整桌面，支持点击和拖动"></video><audio id="desktopAudio" autoplay muted hidden></audio><div id="remoteCursor" hidden style="position:absolute;pointer-events:none;z-index:3;width:9px;height:13px;filter:drop-shadow(1px 1px 1px #000);transform:translate(-2px,-1px)"><svg viewBox="0 0 16 23" width="100%" height="100%"><path d="M1 1v18l4-4 3 7 3-1-3-7h6z" fill="white" stroke="#111" stroke-width="1.5"/></svg></div><div id="overlay">正在建立视频连接…</div><div id="trackpad" hidden><div>触控板</div><small>轻点点击 · 双指右键／滚动</small></div><div id="notice" role="status"></div></main>
 
 <footer><div id="tools"><button id="keyboard">系统键盘</button><button id="webKeyboard">网页键盘</button><button id="microphone">麦克风</button><button id="escape">Esc</button><button id="taskManager">任务管理器</button><button id="originalDesktop">原电脑桌面</button><button id="moveWindow">窗口换屏</button><button data-mod="Control" aria-pressed="false">Ctrl</button><button data-mod="Alt" aria-pressed="false">Alt</button><button data-mod="Shift" aria-pressed="false">Shift</button><button data-mod="Meta" aria-pressed="false">Win</button><button id="right">右键</button><button id="dragLock">拖动</button><button id="more">更多</button><button id="stop">断开</button></div>
@@ -297,6 +297,33 @@ async function enableAudio(fromGesture){
   catch{if(!current())return;audioFallbackPreferred=false;audioEnabled=false;send({type:'audioState',enabled:false});desktopAudio.muted=true;audioOutputMode='off';document.getElementById('audio').textContent='开启声音';notice('请再次点击开启声音，允许浏览器播放')}
  }
 }
+let pickedFps=false,observedRoute=null;
+try{
+ const choice=sessionStorage.getItem('diannow.wifi.fps');
+ if(['30','60','120'].includes(choice)){fpsSelect.value=choice;pickedFps=true;}
+}catch{}
+fpsSelect.addEventListener('change',()=>{
+ pickedFps=true;try{sessionStorage.setItem('diannow.wifi.fps',fpsSelect.value)}catch{}
+});
+function usedRelayRecently(){
+ try{return Number(sessionStorage.getItem('diannow.wifi.relayUntil'))>Date.now();}catch{return false;}
+}
+function rememberRoute(pair,report){
+ if(!pair)return;
+ const local=report.get(pair.localCandidateId),remote=report.get(pair.remoteCandidateId);
+ if(!local||!remote)return;
+ const isRelay=[local.candidateType,remote.candidateType].includes('relay');
+ if(observedRoute===isRelay)return;observedRoute=isRelay;
+ try{
+  if(isRelay)sessionStorage.setItem('diannow.wifi.relayUntil',String(Date.now()+600000));
+  else sessionStorage.removeItem('diannow.wifi.relayUntil');
+ }catch{}
+}
+function initialFrameRate(relay){
+ if(pickedFps)return;
+ fpsSelect.value=relay?'30':'60';
+ if(qualitySelect.value!=='auto')document.getElementById('qualityhint').textContent='固定目标 '+qualitySelect.value+'P / '+fpsSelect.value+'fps';
+}
 function updateQualityLabels(){for(const option of qualitySelect.options){if(option.value==='auto')continue;const h=Number(option.value),v=qualitySamples[h];option.disabled=Boolean(sourceHeight&&h>sourceHeight);option.textContent=(h===2160?'4K':h===1080?'高清1080P':h===480?'流畅480P':'720P')+' · '+(option.disabled?'源屏幕不支持':v?('平均 '+(v.total/v.seconds).toFixed(1)+' fps'):'未测');}for(const option of fpsSelect.options)option.disabled=Number(option.value)>sourceRefresh;}
 function applyQuality(){activeQuality=qualitySelect.value==='auto'?'480':qualitySelect.value;autoTried=false;qualityBadSamples=0;qualityGoodSeconds=0;qualityHoldUntil=Date.now()+60000;sampleStart=Date.now();send({type:'settings',quality:activeQuality,fps:Number(fpsSelect.value),fixedProfile:qualitySelect.value!=='auto'});document.getElementById('qualityhint').textContent=qualitySelect.value==='auto'?'从480P起步，持续稳定后再提高画质':'固定目标 '+activeQuality+'P / '+fpsSelect.value+'fps';}
 qualitySelect.onchange=applyQuality;fpsSelect.onchange=()=>{if(qualitySelect.value==='auto')qualitySelect.value=activeQuality;applyQuality()};
@@ -351,8 +378,7 @@ function normalizeIceServers(servers){
  });
 }
 async function loadIce(){
- let reply;
- try{reply=await api('/api/ice',{cache:'no-store'})}catch(error){throw error}
+ const reply=await api('/api/ice',{cache:'no-store'});
  if(reply.status===401){showPairing();return false}
  if(reply.ok){const config=await reply.json();if(Array.isArray(config.iceServers))iceServers=normalizeIceServers(config.iceServers);relayAvailable=!!config.relayAvailable}
  return true;
@@ -523,8 +549,10 @@ async function connect(){
  try{
   await closeConnection();if(!current())return;window.desktopBoot.stage('connecting');overlay.textContent='正在建立加密视频连接…';statusEl.textContent='正在连接电脑…';
   if(typeof RTCPeerConnection!=='function')throw new Error('当前浏览器没有提供实时桌面所需的视频连接功能');
+  if(usedRelayRecently())fullGatherNext=true;observedRoute=null;
   const iceReady=await loadIce();if(!current())return;if(iceReady===false){connecting=false;return}
   const fullGather=fullGatherNext;const tcpFallback=relayNext&&relayAvailable;
+  initialFrameRate(fullGather);
   const attemptServers=iceServers;pc=new RTCPeerConnection({iceServers:attemptServers.length?attemptServers:iceServers,iceTransportPolicy:tcpFallback?'relay':'all',bundlePolicy:'balanced'});active=pc;connectionDeadline=setTimeout(()=>{if(current()&&!attemptConnected){relayNext=relayAvailable&&!tcpFallback;fullGatherNext=true;connectionGeneration++;connecting=false;closeConnection();statusEl.textContent='连接超时，正在重试';autoRetry=setTimeout(connect,1000)}},30000);
   control=pc.createDataChannel('input',{ordered:true});motion=pc.createDataChannel('pointer',{ordered:false,maxRetransmits:0});stateChannel=pc.createDataChannel('state',{ordered:false,maxRetransmits:0});bindChannel(control);bindChannel(motion);bindChannel(stateChannel);
   pc.addTransceiver('video',{direction:'recvonly'});
@@ -548,6 +576,10 @@ async function connect(){
   await gatherForOffer(active,relayAvailable&&fullGather,true);
   if(!current())return;
   const offer=active.localDescription;
+  if(!fullGather&&!/^a=candidate:/m.test(offer.sdp)){
+   const relay=await window.diannowWifi.waitForRelay(pairingKey);if(!current())return;
+   if(relay){fullGatherNext=true;relayNext=true;connecting=false;return connect();}
+  }
   const response=await api('/api/offer',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({viewerId,viewerVersion:'12.02.'+VIEWER_BUILD,separateControl:true,sdp:offer.sdp,type:offer.type,preferences:{display:desiredDisplay,quality:qualitySelect.value==='auto'?'480':qualitySelect.value,fps:Number(fpsSelect.value),fixedProfile:qualitySelect.value!=='auto',videoEnabled:!document.hidden,wifiRelay:fullGather}})});
   if(!current())return;
   if(response.status===401){await closeConnection();connecting=false;showPairing();return}
@@ -692,7 +724,7 @@ document.getElementById('connect').onclick=connect;document.getElementById('stop
 setInterval(async()=>{
  if(!pc||!connected)return;repairClosedInput();syncVideoState();const ping={type:'ping',time:performance.now()},reportTime=Date.now();if(receiverReport&&reportTime-lastReceiverReport>=2000)ping.receiverReport=receiverReport;if(send(ping)&&ping.receiverReport)lastReceiverReport=reportTime;
  if(statsPendingPeer===pc){recoverVideo();return}const pollPeer=pc;statsPendingPeer=pollPeer;
- try{const statsPeer=pc,report=await statsPeer.getStats();if(pc!==statsPeer||!connected)return;let inbound,audioInbound,audioPlayout,pair,pairCount=0;report.forEach(value=>{const kind=value.kind||value.mediaType;if(value.type==='inbound-rtp'&&kind==='video')inbound=value;if(value.type==='inbound-rtp'&&kind==='audio')audioInbound=value;if(value.type==='media-playout'&&kind==='audio')audioPlayout=value;if(value.type==='candidate-pair'&&value.state==='succeeded'&&value.nominated){pair=value;pairCount++}});if(!inbound){recoverVideo();return}const videoTransport=inbound.transportId?report.get(inbound.transportId):null,videoPair=videoTransport?.selectedCandidatePairId?report.get(videoTransport.selectedCandidatePairId):null;if(videoPair?.type==='candidate-pair')pair=videoPair;else if(pairCount>1)pair=null;let playbackQuality=null;try{if(typeof video.getVideoPlaybackQuality==='function'){const quality=video.getVideoPlaybackQuality();playbackQuality={totalVideoFrames:quality.totalVideoFrames,droppedVideoFrames:quality.droppedVideoFrames}}}catch{}
+ try{const statsPeer=pc,report=await statsPeer.getStats();if(pc!==statsPeer||!connected)return;let inbound,audioInbound,audioPlayout,pair,pairCount=0;report.forEach(value=>{const kind=value.kind||value.mediaType;if(value.type==='inbound-rtp'&&kind==='video')inbound=value;if(value.type==='inbound-rtp'&&kind==='audio')audioInbound=value;if(value.type==='media-playout'&&kind==='audio')audioPlayout=value;if(value.type==='candidate-pair'&&value.state==='succeeded'&&value.nominated){pair=value;pairCount++}});if(!inbound){recoverVideo();return}const videoTransport=inbound.transportId?report.get(inbound.transportId):null,videoPair=videoTransport?.selectedCandidatePairId?report.get(videoTransport.selectedCandidatePairId):null;if(videoPair?.type==='candidate-pair')pair=videoPair;else if(pairCount>1)pair=null;rememberRoute(pair,report);let playbackQuality=null;try{if(typeof video.getVideoPlaybackQuality==='function'){const quality=video.getVideoPlaybackQuality();playbackQuality={totalVideoFrames:quality.totalVideoFrames,droppedVideoFrames:quality.droppedVideoFrames}}}catch{}
   if(previousStats){
    const rounded=value=>Number.isFinite(value)&&value>=0?Math.round(value*100)/100:null;const sameStream=(current,previous)=>current&&previous&&!(current.id!==undefined&&previous.id!==undefined&&current.id!==previous.id)&&!(current.ssrc!==undefined&&previous.ssrc!==undefined&&current.ssrc!==previous.ssrc);const delta=(current,previous,name)=>{if(!sameStream(current,previous))return null;const change=current[name]-previous[name];return Number.isFinite(current[name])&&Number.isFinite(previous[name])&&change>=0?change:null};
    const elapsed=sameStream(inbound,previousStats)&&Number.isFinite(inbound.timestamp)&&Number.isFinite(previousStats.timestamp)?(inbound.timestamp-previousStats.timestamp)/1000:null,validInterval=elapsed!==null&&elapsed>0;

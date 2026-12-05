@@ -123,6 +123,7 @@ class Service:
         self.warming = None
         self.clock = None
         self.ice = None
+        self.selected_ice = None
         self.ice_until = 0
         self.ice_lock = asyncio.Lock()
         self.agent = None
@@ -177,9 +178,12 @@ class Service:
             if cfg.get('token'):headers['OAI-Sites-Authorization']='Bearer '+cfg['token']
             async with aiohttp.ClientSession(headers=headers,trust_env=False,cookie_jar=aiohttp.DummyCookieJar(),
                                              timeout=aiohttp.ClientTimeout(total=5)) as client:
-                for route in (None,'http://127.0.0.1:7890'):
+                proxy='http://127.0.0.1:7890'
+                routes=((proxy,4),(None,5)) if self.stats.get('lastRelayConfigRoute')=='desktop-proxy' else ((None,1.5),(proxy,4),(None,5))
+                for route,timeout in routes:
                     try:
-                        async with client.get(origin+'/api/ice',proxy=route,allow_redirects=False) as reply:
+                        async with client.get(origin+'/api/ice',proxy=route,allow_redirects=False,
+                                              timeout=aiohttp.ClientTimeout(total=timeout)) as reply:
                             reply.raise_for_status()
                             conf=await reply.json()
                         servers=[STUN]
@@ -191,12 +195,20 @@ class Service:
                                 servers.append({'urls':urls,'username':item['username'],'credential':item['credential']})
                         if len(servers)<2:raise ValueError('no configured TURN')
                         self.ice={'iceServers':servers,'relayAvailable':True}
+                        self.selected_ice=asyncio.create_task(self.prepare_route(self.ice))
                         self.ice_until=time.monotonic()+60
                         self.status(lastRelayConfigRoute='desktop-proxy' if route else 'direct')
                         return self.ice
                     except (aiohttp.ClientError,asyncio.TimeoutError,ValueError):
                         continue
             raise RuntimeError('configured TURN unavailable')
+
+    async def prepare_route(self, config):
+        try:
+            native=await self.warming
+            return await native.select_udp_turn_route(config)
+        except Exception:
+            return config
 
     async def create_answer(self, req, desc):
         async with self.gate:
@@ -209,8 +221,11 @@ class Service:
             use_relay=bool(desc.get('preferences',{}).get('wifiRelay'))
             config={'iceServers':[STUN]}
             if use_relay:
-                config=await self.native.select_udp_turn_route(await self.relay_configuration())
-                self.agent.selected_turn_transport=config.get('selectedTurnTransport','unchanged')
+                await self.relay_configuration()
+                config=await self.selected_ice
+            elif self.selected_ice is not None and self.selected_ice.done() and time.monotonic()<self.ice_until:
+                config=self.selected_ice.result()
+            self.agent.selected_turn_transport=config.get('selectedTurnTransport','unchanged')
             self.agent.ice_config=config
             self.agent.ice_servers=self.native.desktop_ice_servers(config)
             ans=await asyncio.wait_for(self.agent.answer(desc,session_id=req),21)
