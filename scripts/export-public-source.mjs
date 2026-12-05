@@ -21,6 +21,7 @@ runtimePaths.push('scripts/display_switch.py');
 runtimePaths.push('scripts/media_encoder.py');
 runtimePaths.push('scripts/delivery_acceptance.py');
 runtimePaths.push('scripts/publish-viewer.mjs','scripts/paired-wifi/build.py','scripts/paired-wifi/host.py','scripts/paired-wifi/access_grants.py','scripts/paired-wifi/warm_transport.py','scripts/paired-wifi/README.md','wifi/index.html','wifi/signal.js','wifi/access.js','wifi/version.json','docs/wifi/index.html','docs/wifi/signal.js','docs/wifi/access.js','docs/wifi/version.json');
+runtimePaths.push('scripts/paired-wifi/deferred_audio.py','scripts/paired-wifi/pad_host.py','scripts/paired-wifi/browser_access.py','web/trackpad.html','wifi/recovery.js','wifi/mode.js','wifi/pad.js','wifi/host-directory.json','wifi/pad-gestures.js','docs/wifi/recovery.js','docs/wifi/mode.js','docs/wifi/pad.js','docs/wifi/host-directory.json','docs/wifi/pad-gestures.js');
 const checks=(await readdir('scripts',{withFileTypes:true})).filter(entry=>entry.isFile()&&/^verify-[a-z0-9-]+\.(?:py|mjs)$/.test(entry.name)).map(entry=>'scripts/'+entry.name).sort();
 const paths=[...runtimePaths,'scripts/desktop_host.py','scripts/build-desktop.ps1','scripts/install-desktop.ps1',...checks];
 const files=await Promise.all(paths.map(async path=>({path,mode:'100644',type:'blob',content:await readFile(path,'utf8')})));

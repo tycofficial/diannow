@@ -1,7 +1,9 @@
 /* Remember this browser using a non-exportable Web Crypto key in IndexedDB. */
 (() => {
   'use strict';
+  if(window.diannowMode?.alias)return;
   const utf8=new TextEncoder();
+  const directoryUrl=new URL('./host-directory.json',document.currentScript.src);
   const url=new URL(location.href),fragment=new URLSearchParams(url.hash.slice(1));
   const invite=fragment.get('open'),oldLink=fragment.get('pair');
   if(invite!==null||oldLink!==null){
@@ -30,14 +32,43 @@
       tx.oncomplete=()=>resolve(request.result);tx.onabort=tx.onerror=()=>reject(tx.error||Error('浏览器未能记住此设备'));
     });
   }
-  async function browserSeed(){
-    const proposed=await importKey(crypto.getRandomValues(new Uint8Array(32)));
+  async function rememberGenerated(name,generate){
+    const prior=await entry(name);
+    if(prior)return prior;
+    const proposed=await generate();
     const db=await database;
     return new Promise((resolve,reject)=>{
       const tx=db.transaction('credentials','readwrite'),store=tx.objectStore('credentials');
-      let chosen;const r=store.get('seed');r.onsuccess=()=>{chosen=r.result||proposed;if(!r.result)store.put(chosen,'seed');};
+      let chosen;const r=store.get(name);r.onsuccess=()=>{chosen=r.result||proposed;if(!r.result)store.put(chosen,name);};
       tx.oncomplete=()=>resolve(chosen);tx.onabort=tx.onerror=()=>reject(tx.error);
     });
+  }
+  const browserSeed=()=>rememberGenerated('seed',()=>importKey(crypto.getRandomValues(new Uint8Array(32))));
+  async function ordinaryAccess(){
+    const response=await fetch(directoryUrl,{cache:'no-cache',credentials:'omit',referrerPolicy:'no-referrer'});
+    if(!response.ok)throw Error('主入口暂时无法取得电脑地址');
+    const {host,publicKey}=await response.json();
+    if(!/^dn24-[0-9a-f]{32}$/.test(host)||typeof publicKey!=='string')throw Error('主入口配置无效');
+    const params={name:'ECDH',namedCurve:'P-256'};
+    const browser=await rememberGenerated('browser-ecdh-v1',()=>crypto.subtle.generateKey(params,false,['deriveBits']));
+    const pubBytes=new Uint8Array(await crypto.subtle.exportKey('raw',browser.publicKey)),pub=b64(pubBytes);
+    const pinned=await crypto.subtle.importKey('raw',bytes(publicKey),params,false,[]);
+    const raw=await crypto.subtle.deriveBits({name:'ECDH',public:pinned},browser.privateKey,256);
+    const key=await importKey(await sign(await importKey(raw),'DIANNOW/3/open/'+host+'/'+pub));
+    const digest=new Uint8Array(await crypto.subtle.digest('SHA-256',pubBytes));
+    const req={host,key,pub,handle:'r-'+Array.from(digest.slice(0,16),n=>n.toString(16).padStart(2,'0')).join('')};
+    const device={host,key,handle:await handle('d',key)};
+    const ua=navigator.userAgent,kind=/iPad/.test(ua)||navigator.platform==='MacIntel'&&navigator.maxTouchPoints>1?'iPad':/iPhone/.test(ua)?'iPhone':/Android/.test(ua)?'Android':/Windows/.test(ua)?'Windows':/Mac/.test(ua)?'Mac':'其他浏览器';
+    for(;;){
+      const approval=await window.diannowWifi.requestBrowser(req,kind);
+      if(approval.approved===true&&approval.device===device.handle){await entry('access',device);return device;}
+      const notice='首次使用此浏览器，设备请求已发到电脑。确认后，本页会自动连接。';
+      const status=document.getElementById('status'),overlay=document.getElementById('overlay');
+      if(status)status.textContent='等待确认这台'+(kind==='其他浏览器'?'设备':kind);
+      if(overlay)overlay.textContent=notice;
+      const stats=document.getElementById('stats');if(stats&&!overlay)stats.textContent=notice;
+      await new Promise(resolve=>setTimeout(resolve,document.hidden?10000:3000));
+    }
   }
   async function establish(){
     const existing=await entry('access');
@@ -68,7 +99,7 @@
       try{sessionStorage.removeItem('diannow.paired-wifi.v1');}catch{}
       return device;
     }
-    return null;
+    return ordinaryAccess();
   }
   let pending;
   window.diannowAccess={get(){

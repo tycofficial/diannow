@@ -584,7 +584,8 @@ class DesktopSession:
         width,height=stream_dimensions(self.source_width,self.source_height,preferences.get('quality','480'))
         self.owner.ensure_capture_rate(fps)
         servers=session_ice_servers(self.owner,preferences)
-        self.pc=pc=RTCPeerConnection(RTCConfiguration(iceServers=servers))
+        factory=getattr(self.owner,'wifi_peer_factory',None) if offer.get('wifiFast') else None
+        self.pc=pc=await factory(servers) if factory else RTCPeerConnection(RTCConfiguration(iceServers=servers))
         self.track=track=DesktopTrack(self.camera,width,height,fps,self.session_id,frame_source=self.owner.frame_source,fixed_profile=preferences.get('fixedProfile') is True)
         track.set_streaming(False)
         cnames={'video':self.session_id+'-video','audio':self.session_id+'-audio'}
@@ -593,7 +594,11 @@ class DesktopSession:
         install_encoded_pipeline(self.video_sender)
         install_video_retransmission(self.video_sender)
         print(json.dumps({'sessionId':self.session_id,'streamStarted':True,'width':width,'height':height,'targetFps':fps}),flush=True)
-        if 'm=audio' in offer.get('sdp',''):
+        fast_audio=getattr(self.owner,'wifi_audio_setup',None) if offer.get('wifiFast') else None
+        prepare_audio=None
+        if fast_audio:
+            prepare_audio=fast_audio(self,pc,offer,cnames)
+        elif 'm=audio' in offer.get('sdp',''):
             try:
                 audio=await asyncio.wait_for(self.owner.media_devices.open(DesktopAudioTrack,'stop'),4)
                 if self.closed:
@@ -605,16 +610,18 @@ class DesktopSession:
                 independent_media_sender(self.audio_sender,cnames['audio']);self.audio_error=None
             except Exception as error:self.audio_error=str(error);print(json.dumps({'desktopAudioError':str(error)}),flush=True)
         if self.closed:raise RuntimeError('Desktop session closed during media setup.')
-        try:
-            sink=await asyncio.wait_for(self.owner.media_devices.open(MicrophoneSink,'close'),4)
-            if self.closed:
-                await self.owner.media_devices.call(sink.close)
-                raise RuntimeError('Desktop session closed during microphone setup.')
-            self.mic_sink=sink
-        except Exception as error:print(json.dumps({'microphoneSetupError':type(error).__name__,'message':str(error)}),flush=True)
+        if not fast_audio:
+            try:
+                sink=await asyncio.wait_for(self.owner.media_devices.open(MicrophoneSink,'close'),4)
+                if self.closed:
+                    await self.owner.media_devices.call(sink.close)
+                    raise RuntimeError('Desktop session closed during microphone setup.')
+                self.mic_sink=sink
+            except Exception as error:print(json.dumps({'microphoneSetupError':type(error).__name__,'message':str(error)}),flush=True)
         @pc.on('track')
         def on_remote_track(remote_track):
             if remote_track.kind=='audio':
+                self.remote_microphone_track=remote_track
                 receiver=next(item for item in pc.getReceivers() if item.track is remote_track)
                 self.microphone_buffers=install_audio_receive_buffers(receiver)
                 if self.mic_sink:self.mic_task=asyncio.create_task(self.mic_sink.consume(remote_track))
@@ -709,6 +716,7 @@ class DesktopSession:
         print(json.dumps({'sessionId':self.session_id,'separateControlTransport':bool(pc.sctp and pc.sctp.transport is not self.video_sender.transport)}),flush=True)
         if getattr(self,'audio_sender',None):self.audio_sender._enabled=False
         self.consent_state=install_consent_window(pc)
+        if prepare_audio:self.media_setup_task=asyncio.create_task(prepare_audio())
         return {'sdp':pc.localDescription.sdp,'type':pc.localDescription.type}
     async def close(self,reason='cleanup'):
         if self.close_task is None:
@@ -727,6 +735,10 @@ class DesktopSession:
         def debug(stage):
             if os.environ.get('DESKTOP_RTC_DEBUG'):print(json.dumps({'disconnectStage':stage}),flush=True)
         debug('start')
+        setup=getattr(self,'media_setup_task',None)
+        if setup is not None and not setup.done():
+            setup.cancel()
+            await asyncio.gather(setup,return_exceptions=True)
         if self.mic_task:
             task=self.mic_task;self.mic_task=None;task.cancel();await asyncio.gather(task,return_exceptions=True)
         if self.mic_sink:

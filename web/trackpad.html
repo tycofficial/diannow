@@ -1,0 +1,19 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="referrer" content="no-referrer">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><title>DIANNOW 手机触控板</title>
+<style>
+:root{color-scheme:dark;font:16px system-ui,sans-serif;color:#edf2ff;background:#10151c}*{box-sizing:border-box}
+body{margin:0;padding:max(12px,env(safe-area-inset-top)) 14px max(12px,env(safe-area-inset-bottom));height:100dvh;display:flex;flex-direction:column;gap:12px}
+header,nav,footer{display:flex;align-items:center;gap:10px}header{justify-content:space-between}h1{font-size:21px;margin:0}a,button,select{font:inherit;color:inherit}
+a{color:#9fc9ff}button,select{padding:9px 12px;border:1px solid #414d5b;background:#25313e;border-radius:8px}
+#surface{position:relative;flex:1;min-height:110px;background:#1b252f;border:1px solid #49586a;border-radius:14px;touch-action:none;user-select:none;-webkit-user-select:none;display:grid;place-items:center;color:#aebac9;text-align:center;padding:16px}
+nav{flex-wrap:wrap}nav button{flex:1}button[aria-pressed=true]{background:#286492}small{font-size:12px;color:#aebac9}footer{flex-wrap:wrap;justify-content:space-between}
+#status{font-size:14px}#stats{font-variant-numeric:tabular-nums}#retry{font-size:14px}
+</style>
+<script src="./signal.js"></script><script src="./access.js"></script><script src="./pad-gestures.js" defer></script><script src="./pad.js" defer></script></head>
+<body><header><h1>手机触控板 <small>v26</small></h1><button type="button" id="desktop">桌面模式</button></header>
+<div role="status" id="status">正在连接电脑…</div>
+<div id="surface" role="application" aria-label="远程触控板">单指移动或轻点，双指滚动或轻点右键</div>
+<nav aria-label="鼠标按钮"><button id="left">左键</button><button id="drag" aria-pressed="false">拖动锁定</button><button id="right">右键</button></nav>
+<footer><label>速度 <select id="speed"><option value="1">1×</option><option value="1.5" selected>1.5×</option><option value="2">2×</option><option value="3">3×</option></select></label><button id="retry">重连</button></footer>
+<small id="stats">等待心跳和操作确认</small></body></html>

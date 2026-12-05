@@ -73,6 +73,7 @@
         if(entry.expect==='ice-config'&&value.value?.type==='ice-config'&&Array.isArray(value.value.iceServers))entry.resolve(value.value);
         if(entry.expect==='answer'&&value.value?.type==='answer'&&typeof value.value.sdp==='string')entry.resolve(value.value);
         if(entry.expect==='enrolled'&&value.value?.type==='enrolled')entry.resolve(value.value);
+        if(entry.expect==='access'&&value.value?.type==='access')entry.resolve(value.value);
       }catch{/* Ignore replies that do not authenticate under this pairing. */}
     };
     socket.onerror=close;
@@ -95,7 +96,7 @@
       state.pending.set(id,{host:k.host,expect,resolve:v=>finish(resolve,v),reject:e=>finish(reject,e)});
       try{
         state.socket.send(JSON.stringify({type:'OFFER',dst:k.host,payload:{type:'media',browser:'DIANNOW',connectionId:id,
-          sdp:{type:'offer',sdp:'v=0\r\n'},metadata:{v:1,key:state.secret.handle,iv:encode(iv),box:encode(new Uint8Array(box))}}}));
+          sdp:{type:'offer',sdp:'v=0\r\n'},metadata:{v:1,key:state.secret.handle,pub:state.secret.pub,iv:encode(iv),box:encode(new Uint8Array(box))}}}));
       }catch(e){finish(reject,e);}
     });
   }
@@ -111,6 +112,21 @@
     return entry;
   }
   window.diannowWifi={
+    async requestBrowser(request,device){
+      const state=open(request);
+      try{return await exchange(state,{type:'request-access',device},'access');}
+      finally{idleClose(state);}
+    },
+    async padServers(secret){
+      const state=open(secret);
+      try{return (await exchange(state,{type:'pad-config'},'ice-config')).iceServers;}
+      finally{idleClose(state);}
+    },
+    async padAnswer(secret,desc){
+      const state=open(secret);
+      try{return await exchange(state,desc);}
+      finally{idleClose(state);}
+    },
     async enroll(ticket,device){
       const state=open(ticket);
       try{return await exchange(state,{type:'enroll',device},'enrolled');}
@@ -122,7 +138,7 @@
       return entry.config||entry.ready;
     },
     async api(path,options,secret){
-      if(path==='/api/version')return response({build:25});
+      if(path==='/api/version')return response({build:26});
       if(!secret)return response({},401);
       if(path==='/api/ice'){
         const state=open(secret);

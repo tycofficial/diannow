@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="zh-CN"><head><meta name="referrer" content="no-referrer"><script src="./wifi/signal.js"></script><script src="./wifi/access.js"></script><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><meta name="color-scheme" content="dark"><title>远程电脑</title><style>
+<html lang="zh-CN"><head><meta name="referrer" content="no-referrer"><script src="./wifi/mode.js"></script><script src="./wifi/signal.js"></script><script src="./wifi/access.js"></script><script src="./wifi/recovery.js"></script><script src="./wifi/pad-gestures.js" defer></script><script src="./wifi/pad.js" defer></script><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><meta name="color-scheme" content="dark"><title>远程电脑</title><style id="desktopStyle">
 *{box-sizing:border-box}html,body{margin:0;height:100%;font-family:system-ui,-apple-system,"Segoe UI",sans-serif;background:#080b11;color:#edf2ff}body{height:100dvh;display:flex;flex-direction:column;overflow:hidden}header{display:flex;justify-content:space-between;align-items:center;gap:12px;padding:11px 14px;background:#151b28;flex:none}h1{font-size:15px;margin:0;font-weight:600}.status{font-size:11px;color:#aab8ce;margin-top:4px}button{font:inherit;font-size:12px;line-height:1.3;color:#e5edfc;background:#252e42;border:1px solid #3d4b68;border-radius:7px;padding:9px 11px;white-space:nowrap;cursor:pointer}button:disabled{opacity:.5;cursor:default}button[aria-pressed=true]{background:#3269be;border-color:#82afff}button:focus-visible,textarea:focus-visible{outline:2px solid #88b7ff;outline-offset:2px}#stop{color:#ffbec5;background:#39212c;border-color:#6e3d4e}nav{display:flex;gap:6px}main{flex:1;min-height:0;position:relative;display:flex;align-items:center;justify-content:center;overflow:hidden}video{width:100%;height:100%;object-fit:contain;display:block;touch-action:none;user-select:none}#overlay{position:absolute;inset:0;display:flex;justify-content:center;align-items:center;text-align:center;background:rgba(8,11,17,.85);padding:24px;font-size:14px;line-height:1.8;pointer-events:none}#overlay:empty{display:none}#stats{padding:6px 12px;font-size:11px;color:#acbbd2;background:#101521;flex:none;font-variant-numeric:tabular-nums;min-height:25px}footer{background:#151b28;padding:8px 10px max(8px,env(safe-area-inset-bottom));flex:none}#tools{display:flex;gap:6px;overflow:auto}#tools button{min-width:43px}#keyboard{background:#3065b7;border-color:#6498ea}#keyboardbox{padding-top:8px;display:none}#keyboardbox.open{display:block}textarea{width:100%;min-height:52px;max-height:100px;border:1px solid #596b8e;border-radius:7px;background:#0c121e;color:#edf2ff;padding:9px;font-family:inherit;font-size:16px;resize:none}#keys{display:none;gap:6px;flex-wrap:wrap;padding-top:8px}#keys.open{display:flex}#inputHint{color:#aab8ce;font-size:11px;margin:6px 0 0}@media(max-width:400px){header{padding:8px 10px;gap:6px}button{padding:8px}h1{font-size:14px}}body:fullscreen header{display:none}body:fullscreen #stats{opacity:.8}
 main,video{min-width:0;min-height:0}
 button,textarea{border-radius:0!important;box-shadow:none!important}
@@ -31,13 +31,35 @@ body{height:var(--app-height,100dvh);display:grid;grid-template-columns:minmax(0
 #pairBox{position:fixed;inset:0;z-index:20;display:grid;place-content:center;background:rgba(8,11,17,.95);padding:1rem}#pairBox[hidden]{display:none}#pairBox label{display:grid;gap:.5rem}#pairBox input{font:inherit;padding:.6rem}#pairBox button{margin-top:.75rem}
 </style></head><body>
 
-<aside id="leftRail"><header><div><h1>远程电脑 <small style="font-size:9px;color:#999">v25 · 跨 Wi-Fi</small></h1><div id="status" class="status" role="status">正在连接</div></div><nav><button id="audio">开启声音</button><button id="fullscreen">全屏</button><button id="connect">重连</button><button id="settings">设置</button><button id="compact">收起工具</button></nav></header><div id="qualitybar"><label>清晰度 <select id="quality"><option value="auto">自动 · 优先低延迟</option><option value="2160">4K · 待检测</option><option value="1080">高清1080P · 未测</option><option value="720">720P · 未测</option><option value="480" selected>流畅480P · 未测</option></select></label> <label>帧率 <select id="framerate"><option>60</option><option>30</option><option>120</option></select> fps</label><label>声音播放 <select id="audioMode"><option value="low">低延迟</option><option value="compatible">兼容</option></select></label><label>本设备 <select id="deviceMode"><option value="desktop">桌面与操作</option><option value="trackpad">触控板</option><option value="keyboard">实体键盘</option></select></label><label>触控 <select id="touchMode"><option value="native">自动手势</option><option value="drag">直接拖动</option><option value="scroll">滑动滚动</option></select></label><span id="qualityhint">固定目标 480P / 60fps</span></div><div id="stats">接收 — fps · 网络往返 — ms · 画面缓冲 — ms</div></aside>
+<aside id="leftRail"><header><div><h1>远程电脑 <small style="font-size:9px;color:#999">v26 · 跨 Wi-Fi</small></h1><div id="status" class="status" role="status">正在连接</div></div><nav><button id="audio">开启声音</button><button id="fullscreen">全屏</button><button id="connect">重连</button><button id="settings">设置</button><button id="compact">收起工具</button></nav></header><div id="qualitybar"><label>清晰度 <select id="quality"><option value="auto" selected>自动 · 优先低延迟</option><option value="2160">4K · 待检测</option><option value="1080">高清1080P · 未测</option><option value="720">720P · 未测</option><option value="480">流畅480P · 未测</option></select></label> <label>帧率 <select id="framerate"><option>60</option><option>30</option><option>120</option></select> fps</label><label>声音播放 <select id="audioMode"><option value="low">低延迟</option><option value="compatible">兼容</option></select></label><label>本设备 <select id="deviceMode"><option value="desktop">桌面与操作</option><option value="trackpad">触控板</option><option value="keyboard">实体键盘</option></select></label><label>触控 <select id="touchMode"><option value="native">自动手势</option><option value="drag">直接拖动</option><option value="scroll">滑动滚动</option></select></label><span id="qualityhint">从 480P 起步，按网络调整帧率</span></div><div id="stats">接收 — fps · 网络往返 — ms · 画面缓冲 — ms</div></aside>
 <main><video id="screen" autoplay playsinline muted aria-label="远程电脑完整桌面，支持点击和拖动"></video><audio id="desktopAudio" autoplay muted hidden></audio><div id="remoteCursor" hidden style="position:absolute;pointer-events:none;z-index:3;width:9px;height:13px;filter:drop-shadow(1px 1px 1px #000);transform:translate(-2px,-1px)"><svg viewBox="0 0 16 23" width="100%" height="100%"><path d="M1 1v18l4-4 3 7 3-1-3-7h6z" fill="white" stroke="#111" stroke-width="1.5"/></svg></div><div id="overlay">正在建立视频连接…</div><div id="trackpad" hidden><div>触控板</div><small>轻点点击 · 双指右键／滚动</small></div><div id="notice" role="status"></div></main>
 
 <footer><div id="tools"><button id="keyboard">系统键盘</button><button id="webKeyboard">网页键盘</button><button id="microphone">麦克风</button><button id="escape">Esc</button><button id="taskManager">任务管理器</button><button id="originalDesktop">原电脑桌面</button><button id="moveWindow">窗口换屏</button><button data-mod="Control" aria-pressed="false">Ctrl</button><button data-mod="Alt" aria-pressed="false">Alt</button><button data-mod="Shift" aria-pressed="false">Shift</button><button data-mod="Meta" aria-pressed="false">Win</button><button id="right">右键</button><button id="dragLock">拖动</button><button id="more">更多</button><button id="stop">断开</button></div>
 <div id="keyboardbox"><div id="typingControls" style="display:flex;align-items:center;gap:8px;margin-bottom:6px"><label>发送方式 <select id="typingMode"><option value="live">实时发送</option><option value="draft">编辑后发送</option></select></label><button id="sendTyping" hidden>发送</button></div><textarea id="typing" aria-label="远程键盘输入" maxlength="4096" placeholder="在这里打字，内容会实时发送" autocapitalize="off" autocomplete="off" autocorrect="off" spellcheck="false"></textarea><p id="inputHint">输入会立即发送 · 轻点点击 · 单指直接操作 · 双指轻点右键 · 双指滑动滚动</p></div>
 <div id="keys"></div></footer><button id="restoreTools">工具</button><textarea id="hardwareInput" inputmode="none" autocapitalize="off" autocomplete="off" aria-label="实体键盘输入"></textarea><section id="oskPanel" hidden><div class="panelTitle"><span>网页键盘 · 使用电脑输入法</span><button id="closeOsk">收起</button></div><div id="oskRows"></div></section><section id="settingsPanel" hidden><div class="panelTitle">连接与操作 <button id="closeSettings">关闭</button></div><p>单指直接操作，双指轻点中点右键；双指滑动滚动。旧程序可选择“直接拖动”或“滑动滚动”。</p><label>触控板速度 <select id="padSpeed"><option value="1">1×</option><option value="1.5" selected>1.5×</option><option value="2">2×</option><option value="3">3×</option></select></label><p id="hapticInfo"></p><label>电脑屏幕 <select id="displayMode"><option value="original" selected>原电脑桌面</option><option value="virtual">虚拟桌面 · 1080P / 120Hz</option><option value="virtual4k">虚拟桌面 · 4K / 120Hz</option></select></label><p id="displayStatus" role="status">默认连接原电脑桌面，正在确认实际画面…</p><p>虚拟桌面是独立屏幕，已有窗口不会自动移入；看不到窗口时点击“原电脑桌面”。</p><button id="restartCodex">重启 Codex</button><p>重启 Codex 会短暂中断聊天，电脑远程桌面后台继续运行。</p><p id="backendInfo">正在读取电脑状态…</p><p id="audioInfo">点击“开启声音”允许浏览器播放；点击“麦克风”授权手机麦克风。</p><p id="diagnostics">正在测量连接…</p><p>电脑后台独立运行。源屏幕的实际分辨率和刷新率决定可用清晰度及帧率。</p></section>
+<template id="padView"><style>
+:root{color-scheme:dark;font:16px system-ui,sans-serif;color:#edf2ff;background:#10151c}*{box-sizing:border-box}
+body{margin:0;padding:max(12px,env(safe-area-inset-top)) 14px max(12px,env(safe-area-inset-bottom));height:100dvh;display:flex;flex-direction:column;gap:12px}
+header,nav,footer{display:flex;align-items:center;gap:10px}header{justify-content:space-between}h1{font-size:21px;margin:0}a,button,select{font:inherit;color:inherit}
+a{color:#9fc9ff}button,select{padding:9px 12px;border:1px solid #414d5b;background:#25313e;border-radius:8px}
+#surface{position:relative;flex:1;min-height:110px;background:#1b252f;border:1px solid #49586a;border-radius:14px;touch-action:none;user-select:none;-webkit-user-select:none;display:grid;place-items:center;color:#aebac9;text-align:center;padding:16px}
+nav{flex-wrap:wrap}nav button{flex:1}button[aria-pressed=true]{background:#286492}small{font-size:12px;color:#aebac9}footer{flex-wrap:wrap;justify-content:space-between}
+#status{font-size:14px}#stats{font-variant-numeric:tabular-nums}#retry{font-size:14px}
+</style><header><h1>手机触控板 <small>v26</small></h1><button type="button" id="desktop">桌面模式</button></header>
+<div role="status" id="status">正在连接电脑…</div>
+<div id="surface" role="application" aria-label="远程触控板">单指移动或轻点，双指滚动或轻点右键</div>
+<nav aria-label="鼠标按钮"><button id="left">左键</button><button id="drag" aria-pressed="false">拖动锁定</button><button id="right">右键</button></nav>
+<footer><label>速度 <select id="speed"><option value="1">1×</option><option value="1.5" selected>1.5×</option><option value="2">2×</option><option value="3">3×</option></select></label><button id="retry">重连</button></footer>
+<small id="stats">等待心跳和操作确认</small></template>
 <script>
+if(window.diannowMode.isPad&&!window.diannowMode.alias){
+ document.getElementById('desktopStyle').disabled=true;
+ const content=document.getElementById('padView').content.cloneNode(true);
+ document.body.replaceChildren(content);document.title='DIANNOW 手机触控板';
+}
+</script>
+<script>if(!window.diannowMode.isPad&&!window.diannowMode.alias){
+
 (function(){
   var stage='boot';
   function report(next){stage=next;}
@@ -48,8 +70,10 @@ body{height:var(--app-height,100dvh);display:grid;grid-template-columns:minmax(0
   report('boot');
   setTimeout(function(){if(stage==='boot')fail('浏览器未执行连接程序，请重新载入页面');},5000);
 })();
-</script>
-<script>
+
+}</script>
+<script>if(!window.diannowMode.isPad&&!window.diannowMode.alias){
+
 (function(){
 try{
 class MotionQueue {
@@ -216,7 +240,7 @@ class SessionStateSync {
   }
 }
 
-const VIEWER_BUILD=25;
+const VIEWER_BUILD=26;
 const video=document.getElementById('screen'),desktopAudio=document.getElementById('desktopAudio'),statusEl=document.getElementById('status'),overlay=document.getElementById('overlay'),statsEl=document.getElementById('stats'),typing=document.getElementById('typing');
 let pc,control,motion,stateChannel,sessionId,connected=false,intentional=false,connecting=false,connectionGeneration=0,previousStats=null,lastFrame=0,pingRtt=null,sourceFps=null,held=new Set(),pointers=new Map(),mouseDown=false,lastY=0,composing=false,lastPoint={x:.5,y:.5},pendingMove=null,autoRetry,recoveryTimer,answerRecoveryTimer,lastPong=0,lastVideoRecovery=0;
 let mouseControlActive=false;
@@ -234,7 +258,7 @@ function resetVideoProgress(){frameObserverGeneration++;try{if(frameObserverId!=
 function observeVideoFrames(){
  if(frameObserverId!==null||typeof video.requestVideoFrameCallback!=='function')return;
  const generation=frameObserverGeneration;if(!videoWatchStarted)videoWatchStarted=Date.now();
- const frame=(now,metadata)=>{if(generation!==frameObserverGeneration)return;frameObserverId=null;compositorFrames=Number.isFinite(metadata?.presentedFrames)?metadata.presentedFrames:compositorFrames+1;lastFrame=lastPresentedFrame=Date.now();decoderRecoveryAttempts=0;if(overlay.textContent)overlay.textContent='';schedule()};
+ const frame=(now,metadata)=>{if(generation!==frameObserverGeneration)return;window.diannowRecovery.clearStill();frameObserverId=null;compositorFrames=Number.isFinite(metadata?.presentedFrames)?metadata.presentedFrames:compositorFrames+1;lastFrame=lastPresentedFrame=Date.now();decoderRecoveryAttempts=0;if(overlay.textContent)overlay.textContent='';schedule()};
  const schedule=()=>{try{frameObserverId=video.requestVideoFrameCallback(frame);frameObserverActive=true}catch{frameObserverActive=false;frameObserverId=null}};schedule();
 }
 function presentationMetrics(playbackQuality){
@@ -306,7 +330,7 @@ fpsSelect.addEventListener('change',()=>{
  pickedFps=true;try{sessionStorage.setItem('diannow.wifi.fps',fpsSelect.value)}catch{}
 });
 function usedRelayRecently(){
- try{return Number(sessionStorage.getItem('diannow.wifi.relayUntil'))>Date.now();}catch{return false;}
+ try{return Number(localStorage.getItem('diannow.wifi.relayUntil'))>Date.now();}catch{return false;}
 }
 function rememberRoute(pair,report){
  if(!pair)return;
@@ -315,8 +339,8 @@ function rememberRoute(pair,report){
  const isRelay=[local.candidateType,remote.candidateType].includes('relay');
  if(observedRoute===isRelay)return;observedRoute=isRelay;
  try{
-  if(isRelay)sessionStorage.setItem('diannow.wifi.relayUntil',String(Date.now()+600000));
-  else sessionStorage.removeItem('diannow.wifi.relayUntil');
+  if(isRelay)localStorage.setItem('diannow.wifi.relayUntil',String(Date.now()+600000));
+  else localStorage.removeItem('diannow.wifi.relayUntil');
  }catch{}
 }
 function initialFrameRate(relay){
@@ -384,7 +408,7 @@ async function loadIce(){
  return true;
 }
 let pairingKey=null;
-function showPairing(){statusEl.textContent='等待打开个人入口';overlay.textContent='在 Safari 打开聊天里的「连接我的电脑」，此后这个浏览器会自动连接。'}
+function showPairing(){statusEl.textContent='等待设备授权';overlay.textContent='首次打开此浏览器时，确认完成后本页会自动连接。'}
 async function api(path,options={}){
  if(!pairingKey)pairingKey=await window.diannowAccess.get();
  return window.diannowWifi.api(path,{...options,relayAttempt:fullGatherNext},pairingKey);
@@ -519,13 +543,36 @@ function repairClosedInput(){
   control=replacement;bindChannel(replacement);
  }catch{ /* The deadline recovers a closed SCTP transport through normal signaling. */ }
 }
-async function closeConnection(){resetInputRepair();lastInputRepair=0;clearTimeout(connectionDeadline);clearTimeout(recoveryTimer);clearTimeout(answerRecoveryTimer);lastPong=0;send({type:'audioState',enabled:false});send({type:'microphoneState',enabled:false});send({type:'disconnect'});release();sessionStates.reset();resetDisplayConnection();motionQueue?.reset();connected=false;document.getElementById('remoteCursor').hidden=true;resetAudioOutput();resetMicrophone();resetVideoProgress();lastVideoStateSent=null;lastVideoStateSentAt=0;videoPlaybackBlocked=false;video.srcObject=null;desktopAudio.srcObject=null;for(const stream of [remoteStream,remoteAudioStream])stream?.getTracks().forEach(track=>track.stop());remoteStream=null;remoteAudioStream=null;desktopAudioAvailable=false;previousStats=null;previousAudioStats=null;previousPlayoutStats=null;previousPlaybackQuality=null;pendingInputTimes.clear();inputAckMs=null;inputAckAt=null;receiverReport=null;lastReceiverReport=0;sourceFps=null;pingRtt=null;statsEl.textContent='等待接收统计';document.getElementById('diagnostics').textContent='等待接收统计';if(pc){const old=pc;pc=null;await old.close()}resetInputQueue();control=null;motion=null;stateChannel=null;backendFeatures=[]}
+async function closeConnection(){if(!intentional)window.diannowRecovery.holdStill(video);else window.diannowRecovery.clearStill();resetInputRepair();lastInputRepair=0;clearTimeout(connectionDeadline);clearTimeout(recoveryTimer);clearTimeout(answerRecoveryTimer);lastPong=0;send({type:'audioState',enabled:false});send({type:'microphoneState',enabled:false});send({type:'disconnect'});release();sessionStates.reset();resetDisplayConnection();motionQueue?.reset();connected=false;document.getElementById('remoteCursor').hidden=true;resetAudioOutput();resetMicrophone();resetVideoProgress();lastVideoStateSent=null;lastVideoStateSentAt=0;videoPlaybackBlocked=false;video.srcObject=null;desktopAudio.srcObject=null;for(const stream of [remoteStream,remoteAudioStream])stream?.getTracks().forEach(track=>track.stop());remoteStream=null;remoteAudioStream=null;desktopAudioAvailable=false;previousStats=null;previousAudioStats=null;previousPlayoutStats=null;previousPlaybackQuality=null;pendingInputTimes.clear();inputAckMs=null;inputAckAt=null;receiverReport=null;lastReceiverReport=0;sourceFps=null;pingRtt=null;statsEl.textContent='等待接收统计';document.getElementById('diagnostics').textContent='等待接收统计';if(pc){const old=pc;pc=null;await old.close()}resetInputQueue();control=null;motion=null;stateChannel=null;backendFeatures=[]}
 function bindChannel(channel){const peer=pc;channel.bufferedAmountLowThreshold=2048;channel.onbufferedamountlow=()=>{if(channel===control&&peer===pc)flushInputQueue()};channel.onopen=()=>{if(channel===stateChannel&&peer===pc)writeInput(channel,{type:'ping',time:performance.now()});if(channel===control&&peer===pc){
  if(inputRepairTimer!==null){
   resetInputRepair();writeInput(channel,{type:'release'});
   if(microphoneStream?.getAudioTracks().some(track=>track.readyState==='live'))send({type:'microphoneState',enabled:true});
  }
  lastPong=Date.now();if(connected)statusEl.textContent='已连接 · 操作可用';syncVideoState(true);tryDesktopRecovery()}};channel.onmessage=event=>{if(peer!==pc||channel!==control&&channel!==motion&&channel!==stateChannel)return;try{const value=JSON.parse(event.data);if(value.type==='displayAck'){displayAck(value)}else if(value.type==='stateAck'){sessionStates.acknowledge(value);if(value.error)notice(value.error)}else if(value.type==='cursor'){if(performance.now()-cursorMovedAt>100)paintCursor(value.cursor)}else if(value.type==='pong'){if(value.stateProtocol===1)sessionStates.enable();lastPong=Date.now();if(performance.now()-cursorMovedAt>150)paintCursor(value.cursor);backendFeatures=value.inputFeatures||[];if(typeof value.videoEnabled==='boolean'&&value.videoEnabled!==!document.hidden)syncVideoState(true);const now=performance.now();pingRtt=Number.isFinite(value.time)&&value.time>=0&&value.time<=now?now-value.time:null;sourceFps=Number.isFinite(value.fps)&&value.fps>=0?value.fps:null;sourceHeight=value.source?.height||sourceHeight;sourceRefresh=value.source?.refresh||60;updateQualityLabels();microphoneReady=Boolean(value.microphoneReady);desktopAudioAvailable=Boolean(value.audio);displayPong(value);if(value.inputError)notice(value.inputError);document.getElementById('backendInfo').textContent='电脑后台独立运行 · 源屏幕 '+sourceHeight+'P / '+sourceRefresh+'Hz';document.getElementById('audioInfo').textContent=(value.audioIndependent?'独立音频路由已就绪：本机扬声器静音不影响远程声音':'独立音频路由未就绪：'+(value.audioRouteError||value.audioError||'正在初始化虚拟声卡'))+'；麦克风 '+(microphoneReady?'已就绪':'等待 VB-CABLE 安装完成')}else if(value.type==='inputAck'){const sentAt=pendingInputTimes.get(value.id);if(sentAt!==undefined){inputAckAt=performance.now();inputAckMs=Math.max(0,inputAckAt-sentAt);pendingInputTimes.delete(value.id)}commandAck(value);typingAck(value);if(value.error){notice(value.error);window.desktopBoot.stage('input-error',value.error)}}}catch{}}}
+function primeRecovery(starting=false){
+ if((!connected&&!starting)||intentional||document.hidden||!pairingKey)return;
+ window.diannowRecovery.prime(async()=>{const config=await window.diannowWifi.waitForRelay(pairingKey);return config&&normalizeIceServers(config.iceServers)},async desc=>{
+  const id=viewerId.slice(0,43)+'-reserve-'+crypto.randomUUID().slice(0,12);
+  const payload={viewerId:id,viewerVersion:'wifi-'+VIEWER_BUILD,separateControl:true,wifiFast:true,type:desc.type,sdp:desc.sdp,
+   preferences:{display:desiredDisplay,quality:qualitySelect.value==='auto'?'480':qualitySelect.value,fps:Number(fpsSelect.value),fixedProfile:qualitySelect.value!=='auto',videoEnabled:false,wifiRelay:true}};
+  const reply=await api('/api/offer',{method:'POST',body:JSON.stringify(payload)});if(!reply.ok)throw Error('备用线路尚未就绪');return reply.json();
+ }).catch(()=>{});
+}
+function queueReconnect(){
+ if(intentional||document.hidden||connecting||navigator.onLine===false)return;
+ clearTimeout(autoRetry);autoRetry=setTimeout(()=>{if(!intentional)connect()},100);
+}
+let offlineSeen=false;
+window.addEventListener('offline',()=>{offlineSeen=true;});
+window.addEventListener('pagehide',()=>{if(control?.readyState==='open'){try{control.send('{"type":"disconnect"}');}catch{}}});
+window.addEventListener('online',()=>{if(offlineSeen||!connected){offlineSeen=false;queueReconnect();}});
+document.addEventListener('visibilitychange',()=>{if(!document.hidden){if(!connected)queueReconnect();else primeRecovery();}});
+setInterval(()=>{if(connected)primeRecovery();},6500);
+setInterval(()=>{
+ if(!connected||connecting||intentional||document.hidden||navigator.onLine===false)return;
+ const now=Date.now();if(lastPong&&now-lastPong>2200&&lastPresentedFrame&&now-lastPresentedFrame>2200)queueReconnect();
+},400);
 async function connect(){
  if(connecting)return;connecting=true;intentional=false;clearTimeout(autoRetry);
  const generation=++connectionGeneration;let active,attemptConnected=false;const current=()=>generation===connectionGeneration&&!intentional&&(!active||pc===active);
@@ -536,34 +583,41 @@ async function connect(){
   const iceReady=await loadIce();if(!current())return;if(iceReady===false){connecting=false;return}
   const fullGather=fullGatherNext;const tcpFallback=relayNext&&relayAvailable;
   initialFrameRate(fullGather);
-  const attemptServers=iceServers;pc=new RTCPeerConnection({iceServers:attemptServers.length?attemptServers:iceServers,iceTransportPolicy:tcpFallback?'relay':'all',bundlePolicy:'balanced'});active=pc;connectionDeadline=setTimeout(()=>{if(current()&&!attemptConnected){relayNext=relayAvailable&&!tcpFallback;fullGatherNext=true;connectionGeneration++;connecting=false;closeConnection();statusEl.textContent='连接超时，正在重试';autoRetry=setTimeout(connect,1000)}},30000);
-  control=pc.createDataChannel('input',{ordered:true});motion=pc.createDataChannel('pointer',{ordered:false,maxRetransmits:0});stateChannel=pc.createDataChannel('state',{ordered:false,maxRetransmits:0});bindChannel(control);bindChannel(motion);bindChannel(stateChannel);
-  pc.addTransceiver('video',{direction:'recvonly'});
-  microphoneSender=pc.addTransceiver('audio',{direction:'sendrecv'}).sender;remoteStream=new MediaStream();remoteAudioStream=new MediaStream();video.srcObject=remoteStream;desktopAudio.srcObject=remoteAudioStream;videoWatchStarted=Date.now();if(!document.hidden)observeVideoFrames();
+  const attemptServers=iceServers;const slot=window.diannowRecovery.take(attemptServers,fullGather);pc=slot.peer;active=pc;connectionDeadline=setTimeout(()=>{if(current()&&!attemptConnected){relayNext=relayAvailable&&!tcpFallback;fullGatherNext=true;connectionGeneration++;connecting=false;closeConnection();statusEl.textContent='连接超时，正在重试';autoRetry=setTimeout(connect,150)}},16500);
+  control=slot.input;motion=slot.pointer;stateChannel=slot.state;
+  bindChannel(control);bindChannel(motion);bindChannel(stateChannel);microphoneSender=slot.audio;
+  control.addEventListener('close',()=>{if(pc===active&&attemptConnected&&!intentional)queueReconnect();});
+  remoteStream=new MediaStream();remoteAudioStream=new MediaStream();video.srcObject=remoteStream;desktopAudio.srcObject=remoteAudioStream;videoWatchStarted=Date.now();if(!document.hidden)observeVideoFrames();
   pc.ontrack=event=>{if(!current())return;for(const hint of ['jitterBufferTarget','playoutDelayHint']){try{if(hint in event.receiver)event.receiver[hint]=0}catch{}}if(event.track.kind==='video'){try{if('contentHint' in event.track)event.track.contentHint='detail'}catch{};remoteStream.addTrack(event.track);if(!document.hidden){observeVideoFrames();resumeVideoPlayback()}else{try{video.pause?.()}catch{}}}else if(event.track.kind==='audio'){remoteAudioStream.addTrack(event.track);if(audioEnabled)enableAudio(false)}};
   pc.onconnectionstatechange=()=>{
    if(!current())return;const state=active.connectionState;connected=state==='connected';
-   if(connected){attemptConnected=true;relayNext=false;fullGatherNext=false;window.desktopBoot.stage('connected');clearTimeout(connectionDeadline);clearTimeout(answerRecoveryTimer);lastPong=Date.now();sampleStart=Date.now();clearTimeout(recoveryTimer);clearTimeout(autoRetry);lastFrame=Date.now();statusEl.textContent=control?.readyState==='open'?'已连接 · 操作可用':'画面已连接 · 操作通道连接中';overlay.textContent='';connecting=false;send({type:'release'});applyVideoVisibility();if(document.getElementById('deviceMode').value==='keyboard')focusHardware();tryDesktopRecovery();if(audioEnabled&&audioTracksReady())enableAudio(false)}
+   if(connected){attemptConnected=true;relayNext=false;fullGatherNext=false;window.desktopBoot.stage('connected');primeRecovery();clearTimeout(connectionDeadline);clearTimeout(answerRecoveryTimer);lastPong=Date.now();sampleStart=Date.now();clearTimeout(recoveryTimer);clearTimeout(autoRetry);lastFrame=Date.now();statusEl.textContent=control?.readyState==='open'?'已连接 · 操作可用':'画面已连接 · 操作通道连接中';overlay.textContent='';connecting=false;send({type:'release'});applyVideoVisibility();if(document.getElementById('deviceMode').value==='keyboard')focusHardware();tryDesktopRecovery();if(audioEnabled&&audioTracksReady())enableAudio(false)}
    else if(state==='disconnected'){
     window.desktopBoot.stage('connection-error','RTC disconnected; ICE '+active.iceConnectionState);
     release();statusEl.textContent='网络短时波动，正在恢复';
-    clearTimeout(recoveryTimer);recoveryTimer=setTimeout(()=>{if(pc===active&&active.connectionState==='disconnected'&&!intentional){relayNext=false;fullGatherNext=true;connecting=false;connect()}},12000);
+    clearTimeout(recoveryTimer);recoveryTimer=setTimeout(()=>{if(pc===active&&active.connectionState==='disconnected'&&!intentional){relayNext=false;fullGatherNext=true;connecting=false;connect()}},900);
    }else if(['failed','closed'].includes(state)){
     if(!intentional)window.desktopBoot.stage('connection-error','RTC '+state+'; ICE '+active.iceConnectionState);
     clearTimeout(recoveryTimer);release();statusEl.textContent='连接已断开';overlay.textContent=intentional?'连接已断开':'连接中断，正在重试…';connecting=false;
     if(!intentional){relayNext=relayAvailable&&!tcpFallback;fullGatherNext=true;clearTimeout(autoRetry);autoRetry=setTimeout(connect,1000)}
    }
   };
-  const localOffer=await active.createOffer();if(!current())return;await active.setLocalDescription(localOffer);if(!current())return;
-  window.desktopBoot.stage('offer-created');
-  await gatherForOffer(active,relayAvailable&&fullGather,true);
-  if(!current())return;
+  if(slot.negotiated){
+   if(slot.input.readyState==='open'&&!document.hidden){slot.input.send(JSON.stringify({type:'videoState',enabled:true}));slot.input.send(JSON.stringify({type:'video-recover'}));}
+   await slot.negotiated;if(!current())return;
+   for(const track of slot.tracks){if(!(track.kind==='video'?remoteStream:remoteAudioStream).getTracks().includes(track))active.ontrack({track,receiver:active.getReceivers().find(r=>r.track===track)});}
+   if(active.connectionState==='connected'){active.onconnectionstatechange();if(control.readyState==='open')control.onopen();}
+   return;
+  }
+  await window.diannowRecovery.gather(slot,fullGather);
+  if(!current())return;window.desktopBoot.stage('offer-created');
   const offer=active.localDescription;
   if(!fullGather&&!/^a=candidate:/m.test(offer.sdp)){
    const relay=await window.diannowWifi.waitForRelay(pairingKey);if(!current())return;
    if(relay){fullGatherNext=true;relayNext=true;connecting=false;return connect();}
   }
-  const response=await api('/api/offer',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({viewerId,viewerVersion:'12.02.'+VIEWER_BUILD,separateControl:true,sdp:offer.sdp,type:offer.type,preferences:{display:desiredDisplay,quality:qualitySelect.value==='auto'?'480':qualitySelect.value,fps:Number(fpsSelect.value),fixedProfile:qualitySelect.value!=='auto',videoEnabled:!document.hidden,wifiRelay:fullGather}})});
+  primeRecovery(true);
+  const response=await api('/api/offer',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({viewerId,viewerVersion:'12.02.'+VIEWER_BUILD,separateControl:slot.separate,wifiFast:true,sdp:offer.sdp,type:offer.type,preferences:{display:desiredDisplay,quality:qualitySelect.value==='auto'?'480':qualitySelect.value,fps:Number(fpsSelect.value),fixedProfile:qualitySelect.value!=='auto',videoEnabled:!document.hidden,wifiRelay:fullGather}})});
   if(!current())return;
   if(response.status===401){await closeConnection();connecting=false;showPairing();return}
   if(!response.ok)throw new Error('建立连接失败：HTTP '+response.status);
@@ -584,8 +638,8 @@ async function connect(){
    if(!current())return;
    if(!answered)throw new Error('电脑端未响应，请确认连接程序正在运行');
   }
-  answerRecoveryTimer=setTimeout(()=>{if(current()&&!attemptConnected){relayNext=relayAvailable&&!tcpFallback;fullGatherNext=true;overlay.textContent='正在切换连接线路…';statusEl.textContent='正在恢复连接';connecting=false;autoRetry=setTimeout(connect,1000)}},fullGather?12000:5500);
- }catch(error){if(!current())return;window.desktopBoot.stage('connection-error',error.message);statusEl.textContent='连接失败，正在重试';overlay.textContent=error.message;connecting=false;if(!intentional){clearTimeout(autoRetry);autoRetry=setTimeout(connect,5000)}}
+  answerRecoveryTimer=setTimeout(()=>{if(current()&&!attemptConnected){relayNext=relayAvailable&&!tcpFallback;fullGatherNext=true;overlay.textContent='正在切换连接线路…';statusEl.textContent='正在恢复连接';connecting=false;autoRetry=setTimeout(connect,150)}},fullGather?8500:3500);
+ }catch(error){if(!current())return;window.desktopBoot.stage('connection-error',error.message);statusEl.textContent='连接失败，正在重试';overlay.textContent=error.message;connecting=false;if(!intentional){clearTimeout(autoRetry);autoRetry=setTimeout(connect,650)}}
 }
 function point(event){const bounds=video.getBoundingClientRect(),vw=video.videoWidth||1280,vh=video.videoHeight||720,scale=Math.min(bounds.width/vw,bounds.height/vh),w=vw*scale,h=vh*scale;return{x:Math.max(0,Math.min(1,(event.clientX-bounds.left-(bounds.width-w)/2)/w)),y:Math.max(0,Math.min(1,(event.clientY-bounds.top-(bounds.height-h)/2)/h))}}
 motionQueue=new MotionQueue(send);touchGestures=new TouchGestures({point,mode:()=>['drag','scroll'].includes(document.getElementById('touchMode').value)?document.getElementById('touchMode').value:(backendFeatures.includes('nativeTouch')?'native':'drag'),emit:event=>{if(event.type==='wheel'){pendingWheel={...event,delta:Math.max(-1200,Math.min(1200,(pendingWheel?.delta||0)+event.delta))}}else motionQueue.emit(event)}});
@@ -598,7 +652,9 @@ function capturePointer(target,event){try{target.setPointerCapture?.(event.point
 pad.onpointerdown=e=>{if(!requireInput())return;e.preventDefault();typing.blur();capturePointer(pad,e);if(e.pointerType!=='touch')focusHardware();padGestures.down(e)};pad.onpointermove=e=>{e.preventDefault();if(connected)padGestures.move(e)};pad.onpointerup=e=>{padGestures.up(e);motionQueue.checkpointRelative()};pad.onpointercancel=release;pad.onlostpointercapture=e=>{if(padGestures.pointers.has(e.pointerId))release()};pad.oncontextmenu=e=>e.preventDefault();
 document.getElementById('originalDesktop').onclick=()=>requestDisplay('original');
 document.getElementById('dragLock').onclick=()=>document.getElementById('dragLock').setAttribute('aria-pressed',padGestures.toggleDrag());
-document.getElementById('deviceMode').onchange=()=>{release();const mode=document.getElementById('deviceMode').value;pad.hidden=mode!=='trackpad';document.body.classList.toggle('trackpadMode',mode==='trackpad');paintCursor(remoteCursorPoint);document.getElementById('hapticInfo').textContent=typeof navigator.vibrate==='function'?'已启用浏览器触感反馈':'此浏览器不开放手机震动马达控制，使用按压视觉反馈';if(mode==='keyboard')focusHardware()};
+document.getElementById('deviceMode').onchange=()=>{release();const mode=document.getElementById('deviceMode').value;
+ if(mode==='trackpad'){window.diannowRecovery.discard();window.diannowMode.select('pad');return;}
+ pad.hidden=true;document.body.classList.toggle('trackpadMode',mode==='trackpad');paintCursor(remoteCursorPoint);document.getElementById('hapticInfo').textContent=typeof navigator.vibrate==='function'?'已启用浏览器触感反馈':'此浏览器不开放手机震动马达控制，使用按压视觉反馈';if(mode==='keyboard')focusHardware()};
 function hardwareKey(e,down){
  if(!down&&hardwareHeld.delete(e.code)){e.preventDefault();send({type:'keyState',code:e.code,down:false});return}
  if(!connected||e.isComposing||hardwareComposing||e.key==='Process'||e.key==='Unidentified')return;
@@ -703,7 +759,7 @@ document.getElementById('microphone').onclick=async()=>{
 };
 document.getElementById('fullscreen').onclick=async()=>{try{if(document.fullscreenElement)await document.exitFullscreen();else await document.body.requestFullscreen()}catch{statusEl.textContent='可将手机横屏放大'}};
 document.getElementById('settings').onclick=()=>{document.getElementById('settingsPanel').hidden=false};document.getElementById('closeSettings').onclick=()=>{document.getElementById('settingsPanel').hidden=true};document.getElementById('displayMode').onchange=()=>requestDisplay(document.getElementById('displayMode').value);document.getElementById('touchMode').onchange=()=>touchGestures.cancel();document.getElementById('compact').onclick=()=>document.body.classList.toggle('focusMode');document.getElementById('restoreTools').onclick=()=>document.body.classList.toggle('focusMode');
-document.getElementById('connect').onclick=connect;document.getElementById('stop').onclick=async()=>{intentional=true;connectionGeneration++;clearTimeout(autoRetry);send({type:'disconnect'});await closeConnection();connecting=false;overlay.textContent='连接已断开';statusEl.textContent='已断开 · 重新连接可恢复'};
+document.getElementById('connect').onclick=connect;document.getElementById('stop').onclick=async()=>{intentional=true;window.diannowRecovery.discard();connectionGeneration++;clearTimeout(autoRetry);send({type:'disconnect'});await closeConnection();connecting=false;overlay.textContent='连接已断开';statusEl.textContent='已断开 · 重新连接可恢复'};
 setInterval(async()=>{
  if(!pc||!connected)return;repairClosedInput();syncVideoState();const ping={type:'ping',time:performance.now()},reportTime=Date.now();if(receiverReport&&reportTime-lastReceiverReport>=2000)ping.receiverReport=receiverReport;if(send(ping)&&ping.receiverReport)lastReceiverReport=reportTime;
  if(statsPendingPeer===pc){recoverVideo();return}const pollPeer=pc;statsPendingPeer=pollPeer;
@@ -732,4 +788,5 @@ window.addEventListener('pagehide',()=>{intentional=true;connectionGeneration++;
 window.addEventListener('pageshow',event=>{if(event.persisted)location.reload()});
 }catch(error){window.desktopBoot.fail(error.message)}
 })();
-</script></body></html>
+
+}</script></body></html>

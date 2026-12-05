@@ -7,7 +7,10 @@ from aiortc import RTCBundlePolicy, RTCConfiguration, RTCPeerConnection
 
 
 def new_peer(servers):
-    return RTCPeerConnection(RTCConfiguration(iceServers=servers,bundlePolicy=RTCBundlePolicy.MAX_BUNDLE))
+    # Chrome/Safari can put candidates on the primary m-line alone. aiortc
+    # 1.15 assigns candidates per transport while parsing each m-line; starting
+    # BALANCED lets it keep the primary set when it subsequently applies BUNDLE.
+    return RTCPeerConnection(RTCConfiguration(iceServers=servers,bundlePolicy=RTCBundlePolicy.BALANCED))
 
 
 class WarmTransport:
@@ -21,18 +24,21 @@ class WarmTransport:
             return
         peer=new_peer(servers)
         video=peer.addTransceiver('video',direction='recvonly')
+        peer.createDataChannel('gather-only',negotiated=True,id=65534)
         self.peer=peer
         self.created=time.monotonic()
-        self.gather=asyncio.create_task(video.receiver.transport.transport.iceGatherer.gather())
+        self.gather=asyncio.gather(video.receiver.transport.transport.iceGatherer.gather(),
+                                   peer.sctp.transport.transport.iceGatherer.gather())
 
     async def take(self, servers):
         if self.peer is None:
             return new_peer(servers)
+        peer,task=self.peer,self.gather
         try:
-            await asyncio.wait_for(asyncio.shield(self.gather),1.2)
+            await asyncio.wait_for(asyncio.shield(task),1.2)
         except (asyncio.TimeoutError, OSError):
             return new_peer(servers)
-        peer=self.peer
+        if self.peer is not peer:return new_peer(servers)
         self.peer=self.gather=None
         return peer
 

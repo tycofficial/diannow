@@ -7,7 +7,6 @@ import ctypes
 from ctypes import wintypes
 import hashlib
 import hmac
-import io
 import importlib
 import json
 import msvcrt
@@ -22,11 +21,12 @@ import time
 import aiohttp
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from access_grants import Grants
+from browser_access import BrowserAccess
 
 SCRIPTS = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(SCRIPTS))
 BROKER = 'wss://0.peerjs.com/peerjs'
-PAGE = 'https://tycofficial.github.io/diannow/wifi/'
+PAGE = 'https://tycofficial.github.io/diannow/'
 STUN = {'urls': 'stun:stun.cloudflare.com:3478'}
 ID = re.compile(r'dn-ipad-[0-9a-f]{32}\Z')
 CONNECTION = re.compile(r'mc_[0-9a-f]{32}\Z')
@@ -85,28 +85,12 @@ def read_key(state):
 
 
 def init_pair(state):
-    import qrcode
-    from qrcode.image.svg import SvgPathImage
     state.mkdir(parents=True, exist_ok=True)
     path = state / 'pair.dpapi'
     if not path.is_file():
         value = dpapi(secrets.token_bytes(32), True)
         with path.open('xb') as f:
             f.write(value)
-    key = enc(read_key(state))
-    link = PAGE + '#pair=' + key
-    qr = qrcode.make(link, image_factory=SvgPathImage, border=4, box_size=6)
-    stream = io.BytesIO()
-    qr.save(stream)
-    svg = stream.getvalue().decode('utf8')
-    svg = svg[svg.index('<svg'):]
-    doc = ('<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="referrer" content="no-referrer">'
-           '<meta name="viewport" content="width=device-width,initial-scale=1"><title>DIANNOW · 我的 iPad 配对码</title>'
-           '<style>body{font:18px system-ui;max-width:32rem;margin:3rem auto;padding:0 1.25rem;color:#172332}svg{width:min(100%,310px);height:auto;background:#fff}code{overflow-wrap:anywhere}a{color:#1456a4}</style>'
-           '<h1>用 iPad 配对 DIANNOW</h1><p>打开 iPad 相机，扫这个码即可连接。持有码的人可以操作这台电脑，请保存在自己手里。</p>'
-           + svg + '<p><a href="' + link + '" rel="noreferrer">用此设备连接</a></p><details><summary>手动输入配对码</summary><p><code>'
-           + key + '</code></p></details></html>')
-    (state / '我的iPad配对码.html').write_text(doc, encoding='utf8')
 
 
 class Service:
@@ -118,6 +102,7 @@ class Service:
         self.offer = AESGCM(derive(master, 'offer'))
         self.answer = AESGCM(derive(master, 'answer'))
         self.grants = Grants(state, dpapi, enc, dec)
+        self.browsers = BrowserAccess(state,master,self.host,self.grants,enc,dec)
         self.seen = {}
         self.tasks = set()
         self.gate = asyncio.Lock()
@@ -131,6 +116,8 @@ class Service:
         self.ice_until = 0
         self.ice_lock = asyncio.Lock()
         self.agent = None
+        self.pad = None
+        self.desktop_last_used = 0
         self.last_used = 0
         self.stats = {'registered': False, 'offers': 0, 'answers': 0, 'nativeErrors': 0, 'pid': os.getpid()}
 
@@ -158,7 +145,10 @@ class Service:
             return None
         handle=packet.get('key')
         offer_key,answer_key=self.offer,self.answer
-        if handle is not None:
+        if isinstance(handle,str) and handle.startswith('r-'):
+            key=self.browsers.key(handle,packet.get('pub'))
+            offer_key,answer_key=AESGCM(derive(key,'offer')),AESGCM(derive(key,'answer'))
+        elif handle is not None:
             key=dec(self.grants.record(handle)['key'])
             offer_key,answer_key=AESGCM(derive(key,'offer')),AESGCM(derive(key,'answer'))
         plain = offer_key.decrypt(iv, dec(packet.get('box')), aad('OFFER', src, self.host, req))
@@ -166,13 +156,16 @@ class Service:
         if not isinstance(obj, dict) or not isinstance(obj.get('at'), (int, float)) or abs(time.time()*1000-obj['at']) > 120000:
             return None
         desc = obj.get('value')
-        allowed=('enroll',) if handle and handle.startswith('i-') else ('offer','ice-config')
+        if handle and handle.startswith('r-'):
+            allowed=('request-access',)
+        else:
+            allowed=('enroll',) if handle and handle.startswith('i-') else ('offer','ice-config','pad-config')
         if not isinstance(desc, dict) or desc.get('type') not in allowed:
             return None
         if desc['type']=='offer' and (not isinstance(desc.get('sdp'),str) or not desc['sdp'].startswith('v=0') or len(desc['sdp']) > MAX_SDP):
             return None
         self.seen[(src, req)] = now + 245
-        return src, req, desc, handle, answer_key
+        return src, req, desc, handle, answer_key,packet.get('pub')
 
     async def relay_configuration(self):
         async with self.ice_lock:
@@ -243,12 +236,24 @@ class Service:
         return peer
 
     async def create_answer(self, req, desc):
+        if desc.get('mode')=='pad':
+            from pad_host import PadHost
+            native=await self.warming
+            config={'iceServers':[STUN]}
+            if desc.get('preferences',{}).get('wifiRelay'):
+                config=await self.relay_configuration()
+                if self.selected_ice.done():config=self.selected_ice.result()
+            if self.pad is None:self.pad=PadHost()
+            return await self.pad.answer(req,desc,native.desktop_ice_servers(config))
         async with self.gate:
             self.last_used=time.monotonic()
+            self.desktop_last_used=self.last_used
             if self.native is None:self.native=await self.warming
             if self.agent is None:
                 self.agent=self.native.DesktopAgent()
                 self.agent.wifi_peer_factory=self.take_peer
+                from deferred_audio import configure
+                self.agent.wifi_audio_setup=lambda session,pc,offer,cnames: configure(session,pc,offer,cnames,self.native)
                 self.clock=self.native.WindowsTimerResolution()
                 self.clock.__enter__()
             use_relay=bool(desc.get('preferences',{}).get('wifiRelay'))
@@ -268,14 +273,18 @@ class Service:
                         lastOfferCandidates=candidate_types(desc['sdp']),lastAnswerCandidates=candidate_types(ans['sdp']))
             return {'sdp':ans['sdp'],'type':ans['type']}
 
-    async def respond(self, ws, src, req, desc, handle, answer_key):
+    async def respond(self, ws, src, req, desc, handle, answer_key, public=None):
         outcome={}
         try:
-            if desc['type']=='enroll':
+            if desc['type']=='request-access':
+                outcome['value']=self.browsers.request(handle,public,desc.get('device'))
+            elif desc['type']=='enroll':
                 outcome['value']=self.grants.enroll(handle,desc.get('device'))
-            elif desc['type']=='ice-config':
+            elif desc['type'] in ('ice-config','pad-config'):
                 self.last_used=time.monotonic()
-                self.prime_soon()
+                if desc['type']=='ice-config':
+                    self.desktop_last_used=self.last_used
+                    self.prime_soon()
                 outcome['value']={'type':'ice-config',**await self.relay_configuration()}
             else:
                 self.status(offers=self.stats['offers']+1)
@@ -298,7 +307,7 @@ class Service:
             await asyncio.sleep(5)
             await ws.send_json({'type':'HEARTBEAT'})
             sessions=self.agent.sessions if self.agent is not None else []
-            if time.monotonic()-self.last_used < 90 or any(not s.closed and s.pc and s.pc.connectionState=='connected' for s in sessions):
+            if time.monotonic()-self.desktop_last_used < 90 or any(not s.closed and s.pc and s.pc.connectionState=='connected' for s in sessions):
                 self.prime_soon()
             elif self.warm is not None and self.warm.peer is not None and not self.gate.locked():
                 await self.warm.close()
@@ -357,8 +366,16 @@ if __name__ == '__main__':
     args.add_argument('--state', required=True, type=Path)
     args.add_argument('--init', action='store_true')
     args.add_argument('--invite', type=Path)
+    args.add_argument('--directory',action='store_true',help='Print only public host discovery information')
+    args.add_argument('--list-requests',action='store_true')
+    args.add_argument('--approve-browser',metavar='REQUEST_ID')
     opt = args.parse_args()
-    if opt.invite:
+    if opt.directory or opt.list_requests or opt.approve_browser:
+        access=Service(opt.state).browsers
+        if opt.directory:print(json.dumps(access.directory()))
+        elif opt.list_requests:print(json.dumps([{'request':p.name,'device':v['device'],'first':v['first'],'seen':v['seen']} for p,v in access.outstanding()],ensure_ascii=False))
+        else:access.approve(opt.approve_browser)
+    elif opt.invite:
         if opt.invite.resolve().parent != opt.state.resolve():
             raise ValueError('Save the invitation in the private state directory')
         service=Service(opt.state)

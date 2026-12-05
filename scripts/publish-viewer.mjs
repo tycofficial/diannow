@@ -5,14 +5,14 @@ const source=await readFile('wifi/index.html','utf8');
 const {build}=JSON.parse(await readFile('wifi/version.json','utf8'));
 if(!Number.isInteger(build)||!source.includes('const VIEWER_BUILD='+build+';'))throw Error('Viewer build mismatch');
 for(const match of source.matchAll(/<script>([\s\S]*?)<\/script>/g))new Script(match[1]);
-const entry=source.replace(/<script src="\.\/([a-z]+\.js)"><\/script>/g,'<script src="./wifi/$1"></script>')
+const entry=source.replace(/(\bsrc=")\.\/([a-z-]+\.js)"/g,'$1./wifi/$2"')
                   .replace("new URL('version.json',location.href)","new URL('./wifi/version.json',location.href)");
 // v23 forcibly reloads a live desktop whenever the numeric 'build' increases.
 // The root release manifest uses a version string, just as the new page uses
 // its own numeric manifest for backward-compatible updates when idle.
-const manifest=JSON.stringify({build:String(build),entry:'wifi/',schema:2})+'\n';
+const manifest=JSON.stringify({build:String(build),entry:'./',schema:2})+'\n';
 await mkdir('docs/wifi',{recursive:true});
-for(const name of new Set(['index.html','version.json',...Array.from(source.matchAll(/<script src="\.\/([a-z]+\.js)">/g),m=>m[1])])){
+for(const name of new Set(['index.html','version.json','host-directory.json',...Array.from(source.matchAll(/<script src="\.\/([a-z-]+\.js)"/g),m=>m[1])])){
  const content=await readFile('wifi/'+name);
  await writeFile('docs/wifi/'+name,content);
 }
