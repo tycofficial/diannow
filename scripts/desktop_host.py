@@ -213,11 +213,12 @@ def self_test(destination):
         from display_target import capture_target
         target,_,_=capture_target();result['display']={'width':target['bounds'][2],'height':target['bounds'][3],'refresh':target['refresh'],'virtual':target['virtual']}
         import asyncio,aiohttp
+        from signaling_route import uses_system_proxy, signaling_proxy
         async def check():
             headers={'X-Agent-Key':config['agentKey']}
             if config.get('token'):headers['OAI-Sites-Authorization']='Bearer '+config['token']
-            async with aiohttp.ClientSession(headers=headers,cookie_jar=aiohttp.DummyCookieJar(),trust_env=True,timeout=aiohttp.ClientTimeout(total=15)) as session:
-                async with session.get(config['url'].rstrip('/')+'/api/agent/poll') as response:return response.status
+            async with aiohttp.ClientSession(headers=headers,cookie_jar=aiohttp.DummyCookieJar(),trust_env=uses_system_proxy(config),timeout=aiohttp.ClientTimeout(total=15)) as session:
+                async with session.get(config['url'].rstrip('/')+'/api/agent/poll',proxy=signaling_proxy(config)) as response:return response.status
         result['siteStatus']=asyncio.run(check());result['ok']=result['siteStatus']==200
     except Exception as error:
         import traceback

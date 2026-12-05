@@ -2,7 +2,7 @@ import os
 os.environ['OPENBLAS_NUM_THREADS']='1'
 os.environ['OMP_NUM_THREADS']='1'
 import asyncio, concurrent.futures, fractions, json, time, sys, ctypes, getpass, hashlib, uuid, math
-import threading,socket
+import threading
 from collections import deque,OrderedDict
 from pathlib import Path
 import av, dxcam, aiohttp
@@ -26,6 +26,7 @@ from rtp_send_time import install_rtp_send_time
 from ice_consent import install_consent_window
 from turn_flow_control import install_turn_flow_control
 from turn_proxy import install_turn_proxy
+from signaling_route import signaling_proxy, uses_system_proxy, idle_poll_delay
 from turn_route import select_udp_turn_route
 from turn_fast_path import install_turn_fast_path
 from capture_recovery import RecoveringCamera
@@ -39,13 +40,6 @@ from session_state import SessionStateGate
 
 ROOT=Path(__file__).resolve().parent.parent
 ctypes.windll.user32.SetProcessDPIAware()
-
-def signaling_proxy():
-    # Scheduled tasks do not inherit the current terminal's proxy variables.
-    # Use the user's already-running local Clash endpoint when it is present.
-    try:
-        with socket.create_connection(('127.0.0.1',7890),timeout=.2):return 'http://127.0.0.1:7890'
-    except OSError:return None
 
 def desktop_ice_servers(config,turn_transport=None):
     servers=[]
@@ -840,8 +834,8 @@ async def run_agent():
             auth_headers={}
             if token:auth_headers['OAI-Sites-Authorization']='Bearer '+token
             if agent_key:auth_headers['X-Agent-Key']=agent_key
-            async with aiohttp.ClientSession(headers=auth_headers,timeout=timeout,trust_env=True,cookie_jar=aiohttp.DummyCookieJar()) as session:
-                heartbeat_at=0;ice_refresh=0;proxy=signaling_proxy();install_turn_proxy(proxy)
+            async with aiohttp.ClientSession(headers=auth_headers,timeout=timeout,trust_env=uses_system_proxy(config),cookie_jar=aiohttp.DummyCookieJar()) as session:
+                heartbeat_at=0;ice_refresh=0;proxy=signaling_proxy(config);install_turn_proxy(proxy)
                 while not agent.closed:
                     if (DISPLAY_STATE/'engine-stop.request').exists():break
                     if time.monotonic()-heartbeat_at>=5:
@@ -849,7 +843,7 @@ async def run_agent():
                     phase='poll';started=time.monotonic()
                     try:
                         if time.monotonic()-ice_refresh>60:
-                            proxy=signaling_proxy() or proxy;install_turn_proxy(proxy)
+                            proxy=signaling_proxy(config) or proxy;install_turn_proxy(proxy)
                             ice_refresh=time.monotonic();phase='ice-config'
                             async with session.get(url+'/api/ice',proxy=proxy) as response:
                                 if response.status==200:
@@ -861,6 +855,7 @@ async def run_agent():
                                         if selected!=getattr(agent,'selected_turn_transport',None):print(json.dumps({'selectedTurnTransport':selected}),flush=True)
                                         agent.selected_turn_transport=selected
                         phase='poll'
+                        poll_started=time.monotonic()
                         async with session.get(url+'/api/agent/poll',proxy=proxy) as response:
                             if response.status!=200:raise RuntimeError('Private Site authorization: HTTP '+str(response.status))
                             pending=await response.json()
@@ -874,11 +869,12 @@ async def run_agent():
                                 if response.status!=200:raise RuntimeError('Could not publish WebRTC answer.')
                             print(json.dumps({'sessionReady':pending['id']}),flush=True)
                             seen=pending['id']
-                        await asyncio.sleep(.4)
+                        delay=0.4 if pending.get('id') else idle_poll_delay(time.monotonic()-poll_started)
+                        if delay>0:await asyncio.sleep(delay)
                     except Exception as error:
                         print(json.dumps({'signalingError':type(error).__name__,'phase':phase,'seconds':round(time.monotonic()-started,2),'message':str(error)}),flush=True)
                         if phase in ['poll','ice-config','answer-publish']:
-                            proxy=signaling_proxy();install_turn_proxy(proxy)
+                            proxy=signaling_proxy(config);install_turn_proxy(proxy)
                         await asyncio.sleep(2)
     finally:await agent.close()
 

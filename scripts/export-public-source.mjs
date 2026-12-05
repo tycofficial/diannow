@@ -20,6 +20,7 @@ runtimePaths.push('scripts/audio_receiver.py');
 runtimePaths.push('scripts/display_switch.py');
 runtimePaths.push('scripts/media_encoder.py');
 runtimePaths.push('scripts/delivery_acceptance.py');
+runtimePaths.push('scripts/signaling_route.py');
 const checks=(await readdir('scripts',{withFileTypes:true})).filter(entry=>entry.isFile()&&/^verify-[a-z0-9-]+\.(?:py|mjs)$/.test(entry.name)).map(entry=>'scripts/'+entry.name).sort();
 const paths=[...runtimePaths,'scripts/desktop_host.py','scripts/build-desktop.ps1','scripts/install-desktop.ps1',...checks];
 const files=await Promise.all(paths.map(async path=>({path,mode:'100644',type:'blob',content:await readFile(path,'utf8')})));
