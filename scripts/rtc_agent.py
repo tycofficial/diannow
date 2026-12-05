@@ -155,6 +155,41 @@ class DeliveryPolicy:
             self.fps=min(self.max_fps,self.fps+5);self.updated=now;self.reason='recovering-receiver-probe'
 
 class FastH264Encoder(H264Encoder):
+    def __init__(self):
+        super().__init__()
+        self.ready_pictures = deque()
+        # Both codec configurations explicitly disable B frames. In the absence
+        # of an AVPacket PTS, output pictures follow input submission order.
+        self.submitted_stamps = deque(maxlen=128)
+        self.last_picture_stamp = None
+        self.single_refresh_from = None
+
+    def input_stamp(self, frame):
+        if frame.pts is not None and frame.time_base:
+            return round(frame.pts * frame.time_base * 90000)
+        previous = self.submitted_stamps[-1] if self.submitted_stamps else self.last_picture_stamp
+        return 0 if previous is None else previous + 1
+
+    def picture_stamp(self, packet):
+        if packet.pts is None:
+            stamp = self.submitted_stamps.popleft() if self.submitted_stamps else self.last_picture_stamp + 1
+        else:
+            stamp = round(packet.pts * (packet.time_base or self.codec.time_base) * 90000)
+            while self.submitted_stamps and self.submitted_stamps[0] <= stamp:
+                self.submitted_stamps.popleft()
+        if self.last_picture_stamp is not None:
+            stamp = max(stamp, self.last_picture_stamp + 1)
+        self.last_picture_stamp = stamp
+        return stamp
+
+    def take_picture(self):
+        units, timestamp, self.last_encoded_idr = self.ready_pictures.popleft()
+        return self._packetize(units), timestamp
+
+    def encode_native(self, frame, force_keyframe=False):
+        self._submit(frame, force_keyframe)
+        return self.take_picture() if self.ready_pictures else ([], 0)
+
     def shared_delivery(self,entry):
         self.shared_serial,payloads,capture=entry
         if payloads:
@@ -170,11 +205,13 @@ class FastH264Encoder(H264Encoder):
                 self.shared_stream=pool.join(profile,FastH264Encoder)
                 self.shared_pool,self.shared_key,self.shared_serial=pool,profile,0
                 self.codec=None
+                self.ready_pictures.clear()
+                self.single_refresh_from = None
                 self.wait_shared_idr=True
                 self.shared_origin=meta['capturedAt']-float(frame.pts*frame.time_base)
                 self.shared_pts=round(frame.pts*frame.time_base*90000)-1
             self.wait_shared_idr|=force_keyframe
-            entry=self.shared_stream.read(self.shared_serial,frame,meta['capturedAt'],self.wait_shared_idr,H264Encoder.encode)
+            entry=self.shared_stream.read(self.shared_serial,frame,meta['capturedAt'],self.wait_shared_idr,FastH264Encoder.encode_native)
             self.fixed_profile=True
             self.profile_bitrate=self.shared_stream.encoder.profile_bitrate
             self.applied_profile=(frame.width,frame.height,meta['fps'],True)
@@ -185,7 +222,21 @@ class FastH264Encoder(H264Encoder):
             self.shared_stream=self.shared_key=self.shared_pool=None
             self.last_keyframe_seconds=None
             force_keyframe=True
-        return super().encode(frame,force_keyframe)
+        if force_keyframe and self.single_refresh_from is None:
+            self.ready_pictures.clear()
+            self.single_refresh_from = self.input_stamp(frame)
+        if self.single_refresh_from is None:
+            return self.encode_native(frame)
+        # A hardware submission can return older P pictures, or even a
+        # previously requested IDR, before this recovery picture appears.
+        self._submit(frame, True)
+        while self.ready_pictures:
+            _, stamp, keyframe = self.ready_pictures[0]
+            if keyframe and stamp >= self.single_refresh_from:
+                self.single_refresh_from = None
+                return self.take_picture()
+            self.ready_pictures.popleft()
+        return [], 0
     @property
     def target_bitrate(self):
         if getattr(self,'fixed_profile',False):return self.profile_bitrate
@@ -195,6 +246,13 @@ class FastH264Encoder(H264Encoder):
         self.requested_bitrate=max(350000,min(int(value),100000000))
         if getattr(self,'delivery',None) and not getattr(self,'fixed_profile',False):self.delivery.bandwidth=self.requested_bitrate
     def _encode_frame(self, frame, force_keyframe):
+        # Raw NAL iterator for callers inspecting SPS/PPS and refresh pictures.
+        self._submit(frame,force_keyframe)
+        while self.ready_pictures:
+            units,_,self.last_encoded_idr=self.ready_pictures.popleft()
+            yield from units
+
+    def _submit(self, frame, force_keyframe):
         metadata=frame.opaque if isinstance(frame.opaque,dict) else {'fps':frame.opaque or 60}
         self.fixed_profile=metadata.get('fixedProfile') is True
         self.profile_bitrate=stream_bitrate(frame.width,frame.height,metadata['fps'])
@@ -215,6 +273,8 @@ class FastH264Encoder(H264Encoder):
         if force_keyframe:self.last_keyframe_seconds=frame_seconds
         frame.pict_type=av.video.frame.PictureType.I if force_keyframe else av.video.frame.PictureType.NONE
         if self.codec is None:
+            self.ready_pictures.clear()
+            self.submitted_stamps.clear()
             encoders=['h264_amf','libx264'] if frame.format.name=='bgra' and not getattr(self,'hardware_failed',False) else ['libx264']
             for encoder in encoders:
                 try:
@@ -232,21 +292,31 @@ class FastH264Encoder(H264Encoder):
             if self.codec is None:raise RuntimeError('No H264 encoder is available.')
         if self.codec.pix_fmt!=frame.format.name:frame=frame.reformat(format=self.codec.pix_fmt,threads=4)
         if self.codec.name!='h264_amf':self.codec.bit_rate=self.target_bitrate
+        self.submitted_stamps.append(self.input_stamp(frame))
         started=time.perf_counter();packets=self.codec.encode(frame)
         self.encode_total=getattr(self,'encode_total',0)+(time.perf_counter()-started);self.encode_count=getattr(self,'encode_count',0)+1
         if self.encode_count%300==0:print(json.dumps({'encodeMs':round(1000*self.encode_total/self.encode_count,2),'sessionId':metadata.get('sessionId')}),flush=True)
-        data=b''.join(bytes(packet) for packet in packets)
-        if self.delivery and not any(packet.is_keyframe for packet in packets):self.delivery.observe(len(data))
-        if data:
-            units=list(self._split_bitstream(data));parameters=getattr(self,'parameter_sets',{})
+        # FFmpeg can return several pictures from one hardware submission.
+        # Each AVPacket needs its own RTP timestamp and final marker.
+        for packet in packets:
+            data = bytes(packet)
+            units = list(self._split_bitstream(data))
+            if not units:
+                continue
+            if self.delivery and not packet.is_keyframe:
+                self.delivery.observe(len(data))
+            parameters = getattr(self, 'parameter_sets', {})
             for unit in units:
-                if unit[0]&31 in [7,8]:parameters[unit[0]&31]=unit
-            self.parameter_sets=parameters
-            self.last_encoded_idr=any(unit[0]&31==5 for unit in units)
-            if self.last_encoded_idr:
-                present={unit[0]&31 for unit in units}
-                units=[parameters[kind] for kind in [7,8] if kind not in present and kind in parameters]+units
-            yield from units
+                kind = unit[0] & 31
+                if kind in (7, 8):
+                    parameters[kind] = unit
+            self.parameter_sets = parameters
+            is_idr = any(unit[0] & 31 == 5 for unit in units)
+            if is_idr:
+                present = {unit[0] & 31 for unit in units}
+                units = [parameters[kind] for kind in (7, 8) if kind in parameters and kind not in present] + units
+            timestamp = self.picture_stamp(packet)
+            self.ready_pictures.append((units, timestamp, is_idr))
 
 original_encoder=aiortc.codecs.get_encoder
 def encoder_factory(codec):
@@ -656,7 +726,7 @@ class DesktopSession:
         cnames={'video':self.session_id+'-video','audio':self.session_id+'-audio'}
         self.video_sender=pc.addTrack(track);independent_media_sender(self.video_sender,cnames['video']);self.last_keyframe_request=0
         install_media_encoder(self.video_sender)
-        if track.share_video:install_shared_catchup(self.video_sender)
+        install_shared_catchup(self.video_sender)
         install_encoded_pipeline(self.video_sender)
         install_video_retransmission(self.video_sender)
         print(json.dumps({'sessionId':self.session_id,'streamStarted':True,'width':width,'height':height,'targetFps':fps}),flush=True)

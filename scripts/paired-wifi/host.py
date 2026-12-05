@@ -184,10 +184,13 @@ class Service:
         self.apps = DesktopApps()
         self.pad_prep_job = None
         self.last_used = time.monotonic()
-        self.stats = {'registered': False, 'offers': 0, 'answers': 0, 'nativeErrors': 0, 'pid': os.getpid(), 'passwordLogin':bool(self.browsers.password.config), 'mediaBuild':41,'sharedMicrophone':1}
+        self.stats = {'registered': False, 'offers': 0, 'answers': 0, 'nativeErrors': 0, 'pid': os.getpid(), 'passwordLogin':bool(self.browsers.password.config), 'mediaBuild':42,'sharedMicrophone':1}
 
     def status(self, **values):
         self.stats.update(values)
+        self.stats['desktopSessions'] = sum(not peer.closed for peer in getattr(self.agent,'sessions',()))
+        self.stats['padSessions'] = len(getattr(self.pad,'sessions',()))
+        self.stats['pendingRequests'] = len(self.tasks)
         write_json(self.state / ('rolling-v41-status.json' if self.rolling else 'status.json'), {**self.stats, 'updated': int(time.time())})
 
     def rolling_can_retire(self):
@@ -198,7 +201,7 @@ class Service:
         from shared_microphone import primary_process_alive
         try:
             primary=json.loads((self.state/'status.json').read_text(encoding='utf8'))
-            return (primary.get('registered') is True and primary.get('mediaBuild',0)>=41
+            return (primary.get('registered') is True and primary.get('mediaBuild',0)>=42
                     and 0<=time.time()-primary.get('updated',0)<25
                     and primary_process_alive(self.state,primary.get('pid')))
         except (ValueError,OSError,TypeError,AttributeError):
@@ -461,7 +464,7 @@ class Service:
             elif desc['type']=='runtime-query':
                 self.last_used=time.monotonic()
                 if not enrollment_only:self.prime_direct_soon()
-                outcome['value']={'type':'runtime','build':41,'answerCopy':1}
+                outcome['value']={'type':'runtime','build':42,'answerCopy':1}
             elif desc['type']=='enroll':
                 outcome['value']=self.grants.enroll(handle,desc.get('device'))
             elif desc['type'] in ('ice-config','pad-config'):
@@ -504,7 +507,7 @@ class Service:
             if self.rolling_can_retire():
                 self.drained=True;await ws.close();return
             await ws.send_json({'type':'HEARTBEAT'})
-            if not self.rolling and time.monotonic()-last_announcement>=10:
+            if time.monotonic()-last_announcement>=10:
                 last_announcement=time.monotonic()
                 with contextlib.suppress(OSError):self.status()
             if self.direct_warm is not None and self.direct_warm.peer is not None and time.monotonic()-self.direct_last_used>90:

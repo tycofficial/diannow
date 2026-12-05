@@ -286,7 +286,7 @@
         }
         if(!reply)reply=await browserStatus(state,request,device);
         request.accessTarget=reply.address;
-        if(reply.value.approved&&reply.value.mediaBuild===41&&
+        if(reply.value.approved&&reply.value.mediaBuild>=41&&
            [request.host,request.host+'-media41'].includes(reply.address)){
           if(reply.value.answerCopy===1)state.copyHosts.add(reply.address);
           state.routeExpiry=performance.now()+12000;
@@ -323,7 +323,7 @@
       return entry.config||entry.ready;
     },
     async api(path,options,secret){
-      if(path==='/api/version')return response({build:41});
+      if(path==='/api/version')return response({build:42});
       if(!secret)return response({},401);
       if(path==='/api/ice'&&window.diannowRoute.directOnly){
         const state=open(secret);

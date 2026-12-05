@@ -40,8 +40,8 @@ once('  const offer=active.localDescription;', '''  const offer=active.localDesc
   }''')
 once("let reply;\n try{reply=await api('/api/ice',{cache:'no-store'})}catch{return}","const reply=await api('/api/ice',{cache:'no-store'});")
 once("viewerRelayTransport:tcpFallback?'tcp':undefined", 'wifiRelay:fullGather')
-once('12.02 · 23</small>','v41 · 远程桌面</small>')
-once('const VIEWER_BUILD=24;','const VIEWER_BUILD=41;')
+once('12.02 · 23</small>','v42 · 远程桌面</small>')
+once('const VIEWER_BUILD=24;','const VIEWER_BUILD=42;')
 once("const mode=document.getElementById('deviceMode').value;pad.hidden=mode!=='trackpad';",
      """const mode=document.getElementById('deviceMode').value;
  if(mode==='trackpad'){window.diannowRecovery.discard();window.diannowMode.select('pad');return;}
@@ -146,7 +146,7 @@ setInterval(()=>{
 },400);
 async function connect(){""")
 once("active.connectionState==='disconnected'&&!intentional){relayNext=false;fullGatherNext=true;connecting=false;connect()}},12000);",
-     "active.connectionState==='disconnected'&&!intentional){relayNext=false;fullGatherNext=true;connecting=false;connect()}},900);")
+     "active.connectionState==='disconnected'&&!intentional){relayNext=false;fullGatherNext=!(attemptConnected&&observedRoute===false);connecting=false;connect()}},900);")
 once('autoRetry=setTimeout(connect,1000)}},fullGather?12000:5500);','autoRetry=setTimeout(connect,150)}},fullGather?8500:3500);')
 once("statusEl.textContent='连接超时，正在重试';autoRetry=setTimeout(connect,1000)}},30000);",
      "statusEl.textContent='连接超时，正在重试';autoRetry=setTimeout(connect,150)}},16500);")
@@ -441,7 +441,16 @@ once("if(usedRelayRecently())fullGatherNext=true;observedRoute=null;", """if(!pa
      ()=>current()&&!attemptConnected&&connecting,()=>restartPending(false));
   }
   armDeadline(budget);
-  if(usedRelayRecently())fullGatherNext=true;observedRoute=null;routeDescription='线路测量中';""")
+  if(!retryDirect&&usedRelayRecently())fullGatherNext=true;observedRoute=null;routeDescription='线路测量中';
+  if(retryDirect){window.diannowRecovery.discard();iceServers=window.diannowRoute.stun;}""")
+once("const iceReady=window.diannowRecovery.canTake(routeLost)||await loadIce();",
+     "const iceReady=retryDirect||window.diannowRecovery.canTake(routeLost)||await loadIce();")
+once("connecting=true;intentional=false;clearTimeout(autoRetry);\n const generation=",
+     "const retryDirect=!!pc&&routeLost&&observedRoute===false&&!fullGatherNext;connecting=true;intentional=false;clearTimeout(autoRetry);\n const generation=")
+once("relayNext=relayAvailable&&!tcpFallback;fullGatherNext=true;clearTimeout(autoRetry);autoRetry=setTimeout(connect,1000)",
+     "fullGatherNext=!(attemptConnected&&observedRoute===false);relayNext=fullGatherNext&&relayAvailable&&!tcpFallback;clearTimeout(autoRetry);autoRetry=setTimeout(connect,fullGatherNext?1000:100)")
+once("}catch(error){if(!current())return;window.desktopBoot.stage('connection-error',error.message);",
+     "}catch(error){if(!current())return;if(retryDirect&&!window.diannowRoute.directOnly){fullGatherNext=true;relayNext=true;}window.desktopBoot.stage('connection-error',error.message);")
 once("  const response=await api('/api/offer'", "  armDeadline(budget);\n  const response=await api('/api/offer'")
 once("if(result.sdp){await active.setRemoteDescription(result);", "if(result.sdp){startHandshake(result);await active.setRemoteDescription(result);")
 once("if(!current())return;await active.setRemoteDescription(answer);", "if(!current())return;startHandshake(answer);await active.setRemoteDescription(answer);")
@@ -536,12 +545,12 @@ for name in ('event','e'):
     once(f"pendingWheel={{...{name},delta:Math.max(-1200,Math.min(1200,(pendingWheel?.delta||0)+{name}.delta))}}",f"queueWheel({name})")
 gesture_source=gestures[gestures.index('export class TrackpadGestures '):].replace('export class TrackpadGestures','window.DiannowPadGestures=class TrackpadGestures',1)
 (root/'wifi'/'pad-gestures.js').write_text(gesture_source,encoding='utf8',newline='\n')
-once('</head>','<meta name="apple-mobile-web-app-capable" content="yes"><meta name="mobile-web-app-capable" content="yes"><link rel="stylesheet" href="./glass.css?v=41"><script defer src="./glass.js?v=41"></script><script defer src="./window-scene.js?v=41"></script></head>')
-page=re.sub(r'(<script src="\./[a-z-]+\.js)"',r'\1?v=41"',page)
+once('</head>','<meta name="apple-mobile-web-app-capable" content="yes"><meta name="mobile-web-app-capable" content="yes"><link rel="stylesheet" href="./glass.css?v=42"><script defer src="./glass.js?v=42"></script><script defer src="./window-scene.js?v=42"></script></head>')
+page=re.sub(r'(<script src="\./[a-z-]+\.js)"',r'\1?v=42"',page)
 for folder in (root/'wifi',root/'docs'/'wifi'):
     folder.mkdir(parents=True,exist_ok=True)
     (folder/'index.html').write_text(page,encoding='utf8',newline='\n')
-    (folder/'version.json').write_text('{"build":41}\n',encoding='utf8',newline='\n')
+    (folder/'version.json').write_text('{"build":42}\n',encoding='utf8',newline='\n')
     if folder != root/'wifi':
         for asset in ('signal.js','access.js','input-health.js','recovery.js','mode.js','pad.js','pad-gestures.js','host-directory.json','glass.js','glass.css','window-scene.js'):
             (folder/asset).write_bytes((root/'wifi'/asset).read_bytes())

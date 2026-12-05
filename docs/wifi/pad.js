@@ -5,13 +5,13 @@
   const STUN=window.diannowRoute.stun;
   let peer,channel,credential,generation=0,retry,watch,lastReply=0,lastApplied=0,opened=0,usedRelay=false,stopped=false;
   let x=0,y=0,sentX=0,sentY=0,wheel=0,sentWheel=0,sequence=0;
-  let heart=null,applied=null,route='测量中',pings=new Map(),acks=new Map();
+  let heart=null,applied=null,route='测量中',confirmedRelay=null,pings=new Map(),acks=new Map();
   let negotiated=false,legacyOnly=false,actionId=0,manualProbe=null,iceGrace,attemptTimer,attemptedMedia=false;
   let outageAt=0,readyMs=null,lastTiming=-Infinity;
   const actions=[],motionInFlight=new Set();
   let nextMotionAt=0,motionTimer=null,lastActionSeq=0;
   function render(){el('stats').textContent=route+' · 心跳 '+(heart===null?'—':heart.toFixed(1))+' ms · 操作确认 '+(applied===null?'—':applied.toFixed(1))+' ms';}
-  function remember(relay){usedRelay=relay;try{if(relay)localStorage.setItem('diannow.pad.relay',String(Date.now()+600000));else localStorage.removeItem('diannow.pad.relay');}catch{}}
+  function remember(relay){confirmedRelay=usedRelay=relay;try{if(relay)localStorage.setItem('diannow.pad.relay',String(Date.now()+600000));else localStorage.removeItem('diannow.pad.relay');}catch{}}
   function cleanup(){
     clearTimeout(retry);clearInterval(watch);clearTimeout(iceGrace);clearTimeout(attemptTimer);
     clearTimeout(motionTimer);motionTimer=null;nextMotionAt=0;lastActionSeq=0;motionInFlight.clear();
@@ -136,6 +136,7 @@
   }
   async function start(needsRelay=false){
     if(outageAt===null)outageAt=performance.now();
+    const retryDirect=!needsRelay&&confirmedRelay===false&&lastApplied>0;confirmedRelay=null;
     const gen=++generation;cleanup();stopped=false;
     const current=()=>gen===generation&&!stopped;
     el('status').textContent='正在连接电脑…';
@@ -154,13 +155,14 @@
         clearTimeout(attemptTimer);attemptTimer=setTimeout(()=>retryStage(resetSignal),ms);
       }
       armDeadline(budget);
-      const relayServers=window.diannowWifi.padServers(credential);
-      relayServers.catch(()=>{});
       let servers=STUN;
-      if(needsRelay)servers=await relayServers;
-      else{
-        const recent=await Promise.race([relayServers.catch(()=>null),new Promise(resolve=>setTimeout(()=>resolve(null),120))]);
-        if(!strict&&recent?.length)servers=recent;
+      if(!retryDirect){
+        const relayServers=window.diannowWifi.padServers(credential);
+        if(needsRelay)servers=await relayServers;
+        else{
+          const recent=await Promise.race([relayServers.catch(()=>null),new Promise(resolve=>setTimeout(()=>resolve(null),120))]);
+          if(!strict&&recent?.length)servers=recent;
+        }
       }
       if(!current())return;
       const pc=new RTCPeerConnection({iceServers:servers,iceTransportPolicy:'all',bundlePolicy:'max-bundle'});peer=pc;
@@ -226,15 +228,16 @@
           frame(3);
         },1000);
       };
-      ch.onclose=()=>{if(current()&&peer===pc)reconnect(true);};
+      function retryClosed(){if(retryDirect&&!lastApplied&&!strict)usedRelay=true;reconnect(true);}
+      ch.onclose=()=>{if(current()&&peer===pc)retryClosed();};
       pc.oniceconnectionstatechange=()=>{
         if(!current()||peer!==pc)return;
         clearTimeout(iceGrace);
-        if(pc.iceConnectionState==='failed'){reconnect(true);return;}
+        if(pc.iceConnectionState==='failed'){retryClosed();return;}
         if(pc.iceConnectionState==='disconnected'){
           const lost=performance.now();checkWindowsInput();
           iceGrace=setTimeout(()=>{
-            if(current()&&pc.iceConnectionState==='disconnected'&&lastApplied<lost)reconnect(true);
+            if(current()&&pc.iceConnectionState==='disconnected'&&lastApplied<lost)retryClosed();
           },Math.max(650,Math.min(1900,2*(heart??350)+200)));
         }
       };
@@ -267,6 +270,6 @@
   }
   el('retry').onclick=verifyCurrent;
   el('desktop').onclick=()=>window.diannowMode.select('desktop');
-  window.addEventListener('diannow-network-change',()=>{usedRelay=false;if(channel?.readyState!=='open')reconnect(true);else verifyCurrent();});
+  window.addEventListener('diannow-network-change',()=>{confirmedRelay=null;usedRelay=false;if(channel?.readyState!=='open')reconnect(true);else verifyCurrent();});
   start(usedRelay);
 })();

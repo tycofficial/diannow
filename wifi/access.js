@@ -52,6 +52,7 @@
     label.append(input);const hint=document.createElement('p');hint.setAttribute('role','status');hint.textContent=message||'此浏览器首次连接时输入一次即可。';
     const button=document.createElement('button');button.type='submit';button.textContent='连接电脑';
     form.append(title,label,hint,button);document.body.append(form);
+    warmDecoderForFirstDesktop();
     for(const event of ['keydown','keyup'])form.addEventListener(event,e=>e.stopPropagation());
     return new Promise(resolve=>{form.onsubmit=e=>{e.preventDefault();const answer=input.value;input.value='';form.remove();resolve(answer);};});
   }
@@ -62,6 +63,20 @@
     const client=await sign(await importKey(salted),'Client Key'),stored=await crypto.subtle.digest('SHA-256',client);
     const signature=await sign(await importKey(stored),['DIANNOW/password/1',req.host,req.handle,req.pub,challenge.nonce].join('|'));
     return {nonce:challenge.nonce,proof:b64(client.map((v,i)=>v^signature[i]))};
+  }
+  let triedDecoderWarmup=false;
+  function warmDecoderForFirstDesktop(){
+    if(triedDecoderWarmup||window.diannowMode?.isPad||!navigator.mediaCapabilities?.decodingInfo)return;
+    if(!/Windows NT/.test(navigator.userAgent)||!/(?:Chrome|Chromium)\//.test(navigator.userAgent))return;
+    triedDecoderWarmup=true;
+    // Windows Chromium may synchronously initialize its media stack in the
+    // first RTCPeerConnection constructor. Start a local decoder inquiry
+    // after paint while enrollment is in progress. No tracks or ICE are used.
+    requestAnimationFrame(()=>requestAnimationFrame(()=>{
+      if(document.hidden)return;
+      Promise.resolve().then(()=>navigator.mediaCapabilities.decodingInfo({type:'webrtc',
+        video:{contentType:'video/VP8',width:640,height:480,bitrate:250000,framerate:30}})).catch(()=>{});
+    }));
   }
   async function ordinaryAccess(){
     const response=await fetch(directoryUrl,{cache:'no-cache',credentials:'omit',referrerPolicy:'no-referrer'});

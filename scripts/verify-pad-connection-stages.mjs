@@ -2,16 +2,18 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
 
-async function run({gather=0,answer=0,ice=0,dtls=0,empty=false,pair='in-progress',silent=false}){
- let now=0,id=0;const pending=new Map(),starts=[],opened=[],applied=[];
+async function run({gather=0,answer=0,ice=0,dtls=0,empty=false,pair='in-progress',silent=false,loss=false,measuredRelay=false,secondFailure='',strict=true}){
+ let now=0,id=0,peerCount=0;const pending=new Map(),starts=[],opened=[],applied=[],configs=[],policies=[];
  const timeout=(cb,ms)=>{pending.set(++id,{at:now+ms,cb});return id;};
  const delay=ms=>new Promise(r=>timeout(r,ms));
  const elems={};
- const ns={addEventListener(){},diannowMode:{isPad:true},diannowRoute:{directOnly:true,stun:[]},diannowAccess:{get:async()=>({})},
-   diannowWifi:{resetTransport(){},padServers:async()=>[],padVersion:()=>2,padAnswer:async()=>{
+ const ns={addEventListener(){},diannowMode:{isPad:true},diannowRoute:{directOnly:strict,stun:[]},diannowAccess:{get:async()=>({})},
+   diannowWifi:{resetTransport(){},padServers:async()=>{configs.push(peerCount+1);return [];},padVersion:()=>2,padAnswer:async(_credential,offer)=>{
+    policies.push(offer.preferences.wifiRelay);
     starts.push(now);await delay(answer);return {type:'answer',padProtocol:2,sdp:(empty?'':'a=candidate:1\r\n')+'a=end-of-candidates\r\n'};
    }}};
  class Peer{
+   constructor(){this.n=++peerCount;}
    connectionState='new';iceConnectionState='new';iceGatheringState='complete';listeners={};
    addEventListener(name,cb){this.listeners[name]=cb;}
    removeEventListener(){}
@@ -23,16 +25,23 @@ async function run({gather=0,answer=0,ice=0,dtls=0,empty=false,pair='in-progress
    }};return this.ch=ch;}
    close(){this.connectionState='closed';this.ch.readyState='closed';}
    async createOffer(){return {type:'offer',sdp:'a=candidate:1'};}
-   async getStats(){return new Map(pair?[['p',{type:'candidate-pair',state:pair}]]:[]);}
+   async getStats(){
+     if(loss&&this.n===1)return new Map([['t',{type:'transport',selectedCandidatePairId:'p'}],
+       ['p',{type:'candidate-pair',state:'succeeded',nominated:true,localCandidateId:'a',remoteCandidateId:'b'}],
+       ['a',{candidateType:measuredRelay?'relay':'host',protocol:'udp'}],['b',{candidateType:'host',protocol:'udp'}]]);
+     return new Map(pair?[['p',{type:'candidate-pair',state:pair}]]:[]);
+   }
    async setLocalDescription(desc){await delay(gather);this.localDescription=desc;}
    async setRemoteDescription(desc){
      this.remoteDescription=desc;this.connectionState='connecting';this.iceConnectionState='checking';
-     if(silent)return;
+     if(silent||(this.n===2&&secondFailure==='silent'))return;
+     if(this.n===2&&secondFailure==='ice'){timeout(()=>{this.iceConnectionState='failed';this.oniceconnectionstatechange?.();},20);return;}
      timeout(()=>{if(this.connectionState==='closed')return;this.iceConnectionState='connected';this.listeners.iceconnectionstatechange?.();this.oniceconnectionstatechange?.();},ice);
      timeout(()=>{if(this.connectionState==='closed')return;this.connectionState='connected';this.listeners.connectionstatechange?.();this.ch.readyState='open';opened.push(now);this.ch.onopen();},ice+dtls);
+     if(loss&&this.n===1)timeout(()=>{this.close();this.ch.onclose?.();},ice+dtls+80);
    }
  }
- const env={window:ns,localStorage:{getItem(){},removeItem(){}},navigator:{onLine:true},Date:{now:()=>100000+now},performance:{now:()=>now},
+ const env={window:ns,localStorage:{getItem(){},removeItem(){},setItem(){}},navigator:{onLine:true},Date:{now:()=>100000+now},performance:{now:()=>now},
     document:{hidden:false,addEventListener(){},getElementById:id=>elems[id]??={value:'1',addEventListener(){},setAttribute(){}}},
     console,DataView,ArrayBuffer,RTCPeerConnection:Peer,setTimeout:timeout,clearTimeout:i=>pending.delete(i),setInterval:()=>1,clearInterval(){}};
  vm.createContext(env);
@@ -40,7 +49,20 @@ async function run({gather=0,answer=0,ice=0,dtls=0,empty=false,pair='in-progress
  for(const js of ['pad-gestures','recovery','pad'])vm.runInContext(fs.readFileSync(dir+'/'+js+'.js','utf8'),env);
  async function settle(){for(let i=0;i<24;i++)await Promise.resolve();}
  while(now<=26000){await settle();const next=[...pending].sort((a,b)=>a[1].at-b[1].at)[0];if(!next||next[1].at>26000)break;pending.delete(next[0]);now=next[1].at;next[1].cb();}
- await settle();return {opens:opened[0]??null,ack:applied[0]??null,offers:starts.slice(0,4)};
+ await settle();return {opens:opened[0]??null,ack:applied[0]??null,offers:starts.slice(0,4),configs,policies,ackCount:applied.length};
+}
+for(const [name,options,configs,policies] of [
+ ['direct recovered',{},[1],[false,false]],
+ ['direct exhausted',{secondFailure:'silent'},[1,3],[false,false,true]],
+ ['direct rejected',{secondFailure:'ice'},[1,3],[false,false,true]],
+ ['strict direct rejected',{strict:true,secondFailure:'ice'},[1,3],[false,false,false]],
+ ['relay recovered',{measuredRelay:true},[1,2],[false,true]]
+]){
+ const got=await run({ice:10,dtls:10,strict:false,loss:true,...options});
+ assert.deepEqual(got.configs,configs,name);
+ assert.deepEqual(got.policies,policies,name);
+ assert.equal(got.ackCount,2,name);
+ console.log(name,JSON.stringify(got));
 }
 for(const [name,opt,when,next] of [
  ['simple', {answer:30,ice:30,dtls:5},65],
