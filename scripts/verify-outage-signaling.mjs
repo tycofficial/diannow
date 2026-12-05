@@ -49,7 +49,8 @@ async function fixture(){
       if(dst!==route.target){this.deliver({type:'EXPIRE',src:dst,payload:{connectionId:id}});return;}
       const gate=value.type==='runtime-query'?route.gate:null;
       if(gate){gate.entered.resolve(order);await gate.release.promise;}
-      const reply=value.type==='runtime-query'?{type:'runtime',build:45}:{type:'answer',sdp:'v=0\r\n'};
+      const reply=value.type==='runtime-query'?{type:'runtime',build:45}:
+        value.type==='ice-config'?{type:'ice-config',iceServers:[],relayAvailable:false}:{type:'answer',sdp:'v=0\r\n'};
       const iv=webcrypto.getRandomValues(new Uint8Array(12));
       const box=await webcrypto.subtle.encrypt({name:'AES-GCM',iv,additionalData:aad('ANSWER',host,this.id,id)},answerKey,enc.encode(JSON.stringify({at:Date.now(),value:reply})));
       await this.deliver({type:'ANSWER',src:dst,payload:{connectionId:id,metadata:{v:1,iv:b64(iv),box:b64(box)}}});
@@ -130,13 +131,52 @@ async function edges(){
   assert.equal(f.events.filter(e=>e.type==='runtime-query').length,2);assert.equal(f.events.filter(e=>e.type==='offer').length,1);
   f.clock.now+=21000;const old=holdDiscovery(f);
   f.api.warmForReconnect(f.secret);await old.entered.promise;
-  f.listeners.get('diannow-network-change')();f.route.target=f.host;f.route.gate=null;
+  f.listeners.get('diannow-network-change')(new Event('diannow-network-change'));f.route.target=f.host;f.route.gate=null;
   await send();assert.equal(f.sockets.length,2);assert.equal(f.events.at(-1).dst,f.host);
   old.release.resolve();await old.answered.promise;
   f.api.resetTransport(f.secret);
   console.log('Fresh lease, imminent expiry, concurrent read-only refresh, foreground guard and network retirement passed.');
 }
-const pending=Promise.all([run('desktop'),run('pad'),...(!baseline?[edges()]:[])]);
+async function cachedReturn(previous=false){
+  const f=await fixture(),{env}=f;
+  env.window.diannowRoute.directOnly=false;
+  await f.api.api('/api/ice',{},f.secret);
+  // Obtain the authenticated config through the real automatic-route API.
+  const config=await f.api.waitForRelay(f.secret);
+  assert.equal(config.type,'ice-config');
+  f.listeners.get('pagehide')();
+  assert.equal(f.sockets[0].readyState,3);
+  f.events.length=0;
+  const gate=holdDiscovery(f),start=performance.now();
+  const queue=html.indexOf('function queueReconnect()'),check=html.indexOf('function checkNetwork(');
+  const body=i=>html.slice(i,html.indexOf('\n}',i)+2);
+  let fire,submitted,offerReady;
+  Object.assign(env,{intentional:false,connected:false,connecting:false,pairingKey:f.secret,pc:null,autoRetry:null,
+    setTimeout(cb,ms){if(ms===100)fire=cb;return {};},
+    connect(){
+      submitted=(async()=>{
+        await f.api.api('/api/ice',{},f.secret);
+        await pause(80); // local offer assembly, for the timing observation only
+        offerReady=++f.clock.order;
+        await f.api.api('/api/offer',{method:'POST',body:'{"type":"offer","sdp":"v=0"}'},f.secret);
+      })();
+    }});
+  vm.runInContext(body(queue)+'\n'+body(check)+'\ncheckNetwork(false)',env);
+  assert.equal(typeof fire,'function');
+  assert.equal(f.sockets.length,previous?1:2,'registration begins during resume debounce');
+  const reply=gate.entered.promise.then(async order=>{await pause(rtt);gate.release.resolve();return order;});
+  if(!previous)await gate.entered.promise;
+  await pause(100);fire();await submitted;
+  const lookup=await reply;
+  assert(previous?lookup>offerReady:lookup<offerReady);
+  const offers=f.events.filter(e=>e.type==='offer');
+  assert.equal(offers.length,1);assert.equal(f.sockets.length,2);
+  assert.equal(f.events.filter(e=>e.type==='ice-config').length,0,'valid ICE configuration was reused');
+  f.api.resetTransport(f.secret);
+  console.log('cached return',previous?'baseline':'candidate',Math.round(offers[0].time-start),'ms to dispatch one SDP (100ms debounce, 80ms local setup, 240ms discovery)');
+}
+const returnBaseline=process.argv.includes('--return-baseline');
+const pending=returnBaseline?cachedReturn(true):Promise.all([run('desktop'),run('pad'),...(!baseline?[edges(),cachedReturn()]:[])]);
 let timeout;
 const deadlock=new Promise((_,reject)=>{timeout=setTimeout(()=>reject(Error('Signaling fixture stalled before its expected protocol event')),20000);});
 try{await Promise.race([pending,deadlock]);}finally{clearTimeout(timeout);}

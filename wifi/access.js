@@ -18,30 +18,48 @@
     const digest=await sign(key,'DIANNOW/2/'+type);
     return type+'-'+Array.from(digest.slice(0,16),n=>n.toString(16).padStart(2,'0')).join('');
   }
-  const database=new Promise((resolve,reject)=>{
-    const request=indexedDB.open('diannow-trusted-browser',1);
-    request.onupgradeneeded=()=>request.result.createObjectStore('credentials');
-    request.onsuccess=()=>resolve(request.result);request.onerror=()=>reject(request.error);
-  });
-  async function entry(id,value,mode='readwrite'){
-    const db=await database;
+  let database;
+  function openDatabase(){
     return new Promise((resolve,reject)=>{
+      const request=indexedDB.open('diannow-trusted-browser',1);
+      request.onupgradeneeded=()=>request.result.createObjectStore('credentials');
+      request.onsuccess=()=>{const db=request.result;db.onversionchange=()=>db.close();resolve(db);};
+      request.onerror=()=>reject(request.error);
+    });
+  }
+  async function withDatabase(operation){
+    // A resumed page can still hold a handle closed by the browser.
+    for(let attempt=0;;attempt++){
+      const connection=database??=openDatabase();
+      let db;
+      try{db=await connection;return await operation(db);}
+      catch(error){
+        const interrupted=['InvalidStateError','AbortError','UnknownError'].includes(error?.name);
+        if(!db||interrupted){
+          if(database===connection)database=null;
+          db?.close();
+        }
+        if(attempt||!interrupted)throw error;
+      }
+    }
+  }
+  function entry(id,value,mode='readwrite'){
+    return withDatabase(db=>new Promise((resolve,reject)=>{
       const tx=db.transaction('credentials',value===undefined?'readonly':mode);
       const store=tx.objectStore('credentials');
       const request=value===undefined?store.get(id):store.put(value,id);
-      tx.oncomplete=()=>resolve(request.result);tx.onabort=tx.onerror=()=>reject(tx.error||Error('浏览器未能记住此设备'));
-    });
+      tx.oncomplete=()=>resolve(request.result);tx.onabort=()=>reject(tx.error||new DOMException('浏览器中断了设备记录操作','AbortError'));
+    }));
   }
   async function rememberGenerated(name,generate){
     const prior=await entry(name);
     if(prior)return prior;
     const proposed=await generate();
-    const db=await database;
-    return new Promise((resolve,reject)=>{
+    return withDatabase(db=>new Promise((resolve,reject)=>{
       const tx=db.transaction('credentials','readwrite'),store=tx.objectStore('credentials');
       let chosen;const r=store.get(name);r.onsuccess=()=>{chosen=r.result||proposed;if(!r.result)store.put(chosen,name);};
-      tx.oncomplete=()=>resolve(chosen);tx.onabort=tx.onerror=()=>reject(tx.error);
-    });
+      tx.oncomplete=()=>resolve(chosen);tx.onabort=()=>reject(tx.error||new DOMException('浏览器中断了设备记录操作','AbortError'));
+    }));
   }
   const browserSeed=()=>rememberGenerated('seed',()=>importKey(crypto.getRandomValues(new Uint8Array(32))));
   function askPassword(message){
@@ -119,7 +137,7 @@
     }
   }
   async function establish(){
-    const existing=await storedAccess;
+    const existing=await readAccess();
     let pending;
     try{pending=sessionStorage.getItem('diannow.pending-open');}catch{}
     const link=invite||pending;
@@ -150,8 +168,11 @@
     return ordinaryAccess();
   }
   let pending;
-  const storedAccess=entry('access');
-  storedAccess.then(existing=>{
+  let storedAccess;
+  function readAccess(){
+    return storedAccess??=entry('access').catch(error=>{storedAccess=null;throw error;});
+  }
+  readAccess().then(existing=>{
     if(!existing||invite||oldLink)return;
     return window.diannowAccess.get().then(secret=>window.diannowMode.isPad?
       window.diannowWifi.padServers(secret):window.diannowWifi.waitForRelay(secret));

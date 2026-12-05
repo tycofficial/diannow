@@ -273,8 +273,10 @@
       verifyCurrent(true);
       return;
     }
-    if(peer?.remoteDescription&&!opened&&attemptUntil>performance.now()&&
-       !['closed','failed','disconnected'].includes(peer.connectionState))return;
+    // Visibility / online can fire again while the restored offer awaits its
+    // answer. Its signalling rejection and existing deadline already retry.
+    if(!opened&&attemptUntil>performance.now()&&
+       (!peer||!['closed','failed','disconnected'].includes(peer.connectionState)))return;
     reconnect(true);
   }
   document.addEventListener('visibilitychange',()=>{if(document.hidden){gestures.cancel();actions.length=0;releaseInput();}else resumeLink();});
@@ -290,6 +292,9 @@
   }
   el('retry').onclick=()=>verifyCurrent();
   el('desktop').onclick=()=>window.diannowMode.select('desktop');
-  window.addEventListener('diannow-network-change',()=>{confirmedRelay=null;usedRelay=false;resumeLink();});
+  window.addEventListener('diannow-network-change',event=>{
+    if(event.detail?.authenticatedAfterOffline!==true){confirmedRelay=null;usedRelay=false;}
+    resumeLink();
+  });
   start(usedRelay);
 })();

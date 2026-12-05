@@ -52,9 +52,11 @@
       selector.onchange=()=>{const value=selector.value==='direct';try{localStorage.setItem(directKey,value?'1':'0');}catch{selector.value=directOnly?'direct':'auto';return;}location.reload();};
     }
   };
-  function forgetPreviousNetwork(){
+  function forgetPreviousNetwork(event){
     for(const storage of [sessionStorage,localStorage])try{storage.removeItem('diannow.wifi.relayUntil');storage.removeItem('diannow.pad.relay');}catch{}
-    window.dispatchEvent(new Event('diannow-network-change'));
+    const reason=event?.type==='online'?'online':'link';
+    const authenticatedAfterOffline=window.diannowWifi?.authenticatedAfterOffline?.(reason)===true;
+    window.dispatchEvent(new CustomEvent('diannow-network-change',{detail:Object.freeze({reason,authenticatedAfterOffline})}));
   }
   // Throughput and RTT estimates can change while the interface stays the same.
   const network=navigator.connection;

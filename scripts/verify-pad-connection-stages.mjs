@@ -44,7 +44,7 @@ async function run({gather=0,answer=0,ice=0,dtls=0,empty=false,pair='in-progress
      timeout(()=>{if(this.connectionState==='closed')return;this.connectionState='connected';this.listeners.connectionstatechange?.();this.ch.readyState='open';opened.push(now);this.ch.onopen();},ice+dtls);
      if(loss&&this.n===1)timeout(()=>{this.close();this.ch.onclose?.();},ice+dtls+80);
      if(this.n===1&&handoff){
-       const resume=()=>{env.navigator.onLine=true;winEvents['diannow-network-change']?.();winEvents.online?.();docEvents.visibilitychange?.();};
+       const resume=()=>{env.navigator.onLine=true;winEvents['diannow-network-change']?.(new Event('diannow-network-change'));winEvents.online?.();docEvents.visibilitychange?.();};
        if(handoff==='checking')timeout(resume,50);
        else{
          const restored=handoff==='offline'?2400:230;

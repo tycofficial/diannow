@@ -308,8 +308,18 @@
     prepared=null;padConfig=null;
     active?.close();
   }
-  window.addEventListener('offline',retireTransport);
-  window.addEventListener('diannow-network-change',retireTransport);
+  let sawOffline=false;
+  window.addEventListener('offline',()=>{sawOffline=true;retireTransport();});
+  function authenticatedAfterOffline(reason){
+    return reason==='online'&&sawOffline&&active?.setupRtt!==undefined&&!active.closed&&active.socket.readyState===WebSocket.OPEN;
+  }
+  window.addEventListener('diannow-network-change',event=>{
+    const keep=event.detail?.authenticatedAfterOffline===true&&authenticatedAfterOffline(event.detail.reason);
+    sawOffline=false;
+    // Offline already retired the previous socket. The restored page may have
+    // proved the new route with an authenticated reply before online fires.
+    if(!keep)retireTransport();
+  });
   function response(value,status=200){return new Response(JSON.stringify(value),{status,headers:{'Content-Type':'application/json'}});}
   function prepareRelay(state) {
     if(prepared?.secret===state.secret&&prepared.expires>Date.now())return prepared;
@@ -323,6 +333,7 @@
   }
   window.diannowWifi={
     signalStats:()=>({...answerSignals}),
+    authenticatedAfterOffline,
     warmForReconnect(secret){
       if(!secret||document.hidden||navigator.onLine===false)return;
       const state=open(secret),now=performance.now();
@@ -399,7 +410,7 @@
       return entry.config||entry.ready;
     },
     async api(path,options,secret){
-      if(path==='/api/version')return response({build:46});
+      if(path==='/api/version')return response({build:47});
       if(!secret)return response({},401);
       if(path==='/api/ice'&&window.diannowRoute.directOnly){
         const state=open(secret);
