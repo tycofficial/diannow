@@ -29,7 +29,7 @@ from browser_access import BrowserAccess
 SCRIPTS = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(SCRIPTS))
 BROKER = 'wss://0.peerjs.com/peerjs'
-MEDIA_BUILD = 64
+MEDIA_BUILD = 65
 PAGE = 'https://tycofficial.github.io/diannow/'
 STUN = {'urls': 'stun:stun.cloudflare.com:3478'}
 ID = re.compile(r'dn-ipad-[0-9a-f]{32}\Z')
@@ -317,13 +317,16 @@ class Service:
         if len(iv) != 12:
             return None
         handle=packet.get('key')
+        access_epoch=self.grants.generation()
         offer_key,answer_key=self.offer,self.answer
         if isinstance(handle,str) and handle.startswith('r-'):
-            key=self.browsers.key(handle,packet.get('pub'))
+            key=self.browsers.key(handle,packet.get('pub'),epoch=access_epoch)
             offer_key,answer_key=AESGCM(derive(key,'offer')),AESGCM(derive(key,'answer'))
         elif handle is not None:
-            key=dec(self.grants.record(handle)['key'])
+            key=dec(self.grants.record(handle,epoch=access_epoch)['key'])
             offer_key,answer_key=AESGCM(derive(key,'offer')),AESGCM(derive(key,'answer'))
+        elif access_epoch is not None:
+            return None
         ciphertext=dec(packet.get('box'))
         plain = offer_key.decrypt(iv, ciphertext, aad('OFFER', src, self.host, req))
         obj = json.loads(plain)
@@ -348,13 +351,14 @@ class Service:
                 if not isinstance(desc.get('sdp'),str) or not desc['sdp'].startswith('v=0') or len(desc['sdp'])>MAX_SDP:return None
                 binding=(src,handle,hashlib.sha256(key).digest(),req,enc(hashlib.sha256(ciphertext).digest()))
                 self.seen[(src,req)]=now+245
-                return src,req,{'type':'offer-epoch-expired','offerReplayEpoch':epoch,'_copyBinding':binding},handle,answer_key,packet.get('pub')
+                return src,req,{'type':'offer-epoch-expired','offerReplayEpoch':epoch,'_copyBinding':binding,'_accessEpoch':access_epoch},handle,answer_key,packet.get('pub')
             if any(previous==req for _,previous in self.seen):return None
             desc['type']='offer'
         if desc['type']=='offer' and (not isinstance(desc.get('sdp'),str) or not desc['sdp'].startswith('v=0') or len(desc['sdp']) > MAX_SDP):
             return None
         # These fields are local provenance, never values supplied by a browser.
         desc.pop('_copyBinding',None);desc.pop('_copyUntil',None);desc.pop('_offerEpoch',None)
+        desc['_accessEpoch']=access_epoch
         if epoch_offer:desc['_offerEpoch']=copies.epoch
         if desc['type']=='answer-copy':
             original=desc.get('original')
@@ -571,6 +575,8 @@ class Service:
                 'sdp':{'type':'answer','sdp':'v=0\r\n'},'metadata':{'v':1,'iv':enc(iv),'box':enc(box)}}}
 
     async def respond(self, ws, src, req, desc, handle, answer_key, public=None, enrollment_only=False,copies=None):
+        access_epoch=desc.pop('_accessEpoch',None)
+        if access_epoch!=self.grants.generation():return
         binding=desc.pop('_copyBinding',None)
         deadline=desc.pop('_copyUntil',0)
         epoch=desc.pop('_offerEpoch',None)
@@ -651,6 +657,11 @@ class Service:
             outcome['error'] = 'media-unavailable'
         finally:
             if copies and binding:copies.preparing.pop(binding,None)
+        if access_epoch!=self.grants.generation():
+            if desc['type']=='offer':
+                peer=self.live_media_peer(req)
+                if peer is not None:await peer.close()
+            return
         frame=self.answer_frame(src,req,answer_key,outcome,desc.get('acceptGzip') is True)
         if copies and binding and 'error' not in outcome and desc['type']=='offer':
             copies.save(ws,binding,deadline,frame,self.live_media_peer(req),inbox)
@@ -780,7 +791,7 @@ if __name__ == '__main__':
     args.add_argument('--approve-browser',metavar='REQUEST_ID')
     args.add_argument('--password-upgrade',type=int,metavar='PREVIOUS_PID',help='Serve password enrollment while a previous running host drains')
     args.add_argument('--rolling',action='store_true',help='Accept new sessions while the previous host drains')
-    args.add_argument('--rolling-slot',type=int,choices=(41,51,52,54,55,56,57,58,59,60,61,62,63,MEDIA_BUILD),default=41)
+    args.add_argument('--rolling-slot',type=int,choices=(41,51,52,54,55,56,57,58,59,60,61,62,63,64,MEDIA_BUILD),default=41)
     opt = args.parse_args()
     if opt.password_upgrade:
         from password_upgrade import serve

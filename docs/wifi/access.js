@@ -51,6 +51,20 @@
       tx.oncomplete=()=>resolve(request.result);tx.onabort=()=>reject(tx.error||new DOMException('浏览器中断了设备记录操作','AbortError'));
     }));
   }
+  function accessFor(directory){
+    return withDatabase(db=>new Promise((resolve,reject)=>{
+      const tx=db.transaction('credentials','readwrite'),store=tx.objectStore('credentials');
+      let device;
+      const read=store.get('access');
+      read.onsuccess=()=>{
+        const saved=read.result;
+        if(!saved)return;
+        if(saved.host===directory.host&&saved.authEpoch===directory.authEpoch)device=saved;
+        else store.delete('access');
+      };
+      tx.oncomplete=()=>resolve(device);tx.onabort=()=>reject(tx.error||new DOMException('浏览器中断了设备记录操作','AbortError'));
+    }));
+  }
   async function rememberGenerated(name,generate){
     const prior=await entry(name);
     if(prior)return prior;
@@ -62,25 +76,82 @@
     }));
   }
   const browserSeed=()=>rememberGenerated('seed',()=>importKey(crypto.getRandomValues(new Uint8Array(32))));
-  function askPassword(message){
+  function loginHint(reply){
+    if(reply.error==='expiredChallenge')return '验证码已过期，请使用新图片重新输入。';
+    if(reply.incorrect||reply.error==='invalidCredentials')return reply.challenge.captcha?'密码或验证码不正确，请重新输入。':'密码不正确，请重新输入。';
+    return '此浏览器首次连接时输入一次即可。';
+  }
+  function askPassword(approval,refresh){
+    let challenge=approval.challenge;
     const form=document.createElement('form');form.id='devicePassword';form.setAttribute('aria-label','连接密码');
     const title=document.createElement('h2');title.textContent='连接这台电脑';
     const label=document.createElement('label');label.textContent='连接密码';
-    const input=document.createElement('input');input.name='password';input.type='password';input.autocomplete='current-password';input.required=true;
-    label.append(input);const hint=document.createElement('p');hint.setAttribute('role','status');hint.textContent=message||'此浏览器首次连接时输入一次即可。';
+    const input=document.createElement('input');input.name='password';input.type='password';input.autocomplete='off';input.required=true;
+    label.append(input);const hint=document.createElement('p');hint.setAttribute('role','status');hint.textContent=loginHint(approval);
     const button=document.createElement('button');button.type='submit';button.textContent='连接电脑';
-    form.append(title,label,hint,button);document.body.append(form);
+    const code=document.createElement('input'),image=document.createElement('img'),renew=document.createElement('button');
+    form.append(title,label);
+    if(challenge.captcha){
+      const section=document.createElement('div');section.className='login-captcha';
+      const caption=document.createElement('label');caption.htmlFor='loginCaptcha';caption.textContent='图片验证码（不区分大小写）';
+      code.id=caption.htmlFor;code.name='captcha';code.required=true;code.autocomplete='off';
+      code.spellcheck=false;code.autocapitalize='characters';code.pattern='[a-zA-Z]{4}';code.maxLength=4;
+      code.placeholder='4 个字母';code.enterKeyHint='go';
+      image.alt='电脑生成的四个字母';renew.type='button';renew.textContent='换一张';
+      section.append(caption,image,code,renew);form.append(section);
+    }
+    form.append(hint,button);document.body.append(form);
     warmDecoderForFirstDesktop();
     for(const event of ['keydown','keyup'])form.addEventListener(event,e=>e.stopPropagation());
-    return new Promise(resolve=>{form.onsubmit=e=>{e.preventDefault();const answer=input.value;input.value='';form.remove();window.dispatchEvent(new Event('diannow-password-submit'));resolve(answer);};});
+    const forget=()=>{input.value=code.value='';};
+    window.addEventListener('pagehide',forget);
+    function dismiss(){
+      forget();window.removeEventListener('pagehide',forget);form.remove();
+    }
+    function showImage(){
+      const png=challenge.captcha?.image;
+      button.disabled=true;code.disabled=false;code.value='';
+      if(typeof png!=='string'||png.length>131072||!/^iVBORw0KGgo[A-Za-z0-9_-]+$/.test(png)){
+        image.removeAttribute('src');hint.textContent='验证码图片无效，请换一张。';return;
+      }
+      image.onload=()=>{if(!renew.disabled)button.disabled=false;};
+      image.onerror=()=>{button.disabled=true;hint.textContent='无法显示验证码，请换一张。';};
+      image.src='data:image/png;base64,'+png.replace(/-/g,'+').replace(/_/g,'/');
+    }
+    if(challenge.captcha)showImage();
+    return new Promise(resolve=>{
+      renew.onclick=async()=>{
+        if(renew.disabled)return;
+        renew.disabled=button.disabled=code.disabled=true;code.value='';hint.textContent='正在更换验证码…';
+        try{
+          const reply=await refresh(challenge.nonce);
+          if(!reply.challenge?.captcha){
+            dismiss();resolve({approval:reply});return;
+          }
+          challenge=reply.challenge;renew.disabled=false;
+          hint.textContent='请输入新图片中的四个字母。';showImage();code.focus();
+        }catch{
+          renew.disabled=false;hint.textContent='未能刷新验证码，请再试一次。';
+        }
+      };
+      form.onsubmit=e=>{
+        e.preventDefault();if(button.disabled||code.disabled||!form.reportValidity())return;
+        const credentials={challenge,password:input.value,captchaAnswer:code.value.toUpperCase()};
+        dismiss();window.dispatchEvent(new Event('diannow-password-submit'));resolve(credentials);
+      };
+    });
   }
-  async function proofFor(password,challenge,req){
+  async function proofFor(password,challenge,req,captchaAnswer){
     if(challenge.rounds!==600000||bytes(challenge.salt).length!==24||bytes(challenge.nonce).length!==24)throw Error('电脑给出的验证参数无效');
     const material=await crypto.subtle.importKey('raw',utf8.encode(password),'PBKDF2',false,['deriveBits']);
     const salted=await crypto.subtle.deriveBits({name:'PBKDF2',hash:'SHA-256',iterations:challenge.rounds,salt:bytes(challenge.salt)},material,256);
     const client=await sign(await importKey(salted),'Client Key'),stored=await crypto.subtle.digest('SHA-256',client);
-    const signature=await sign(await importKey(stored),['DIANNOW/password/1',req.host,req.handle,req.pub,challenge.nonce].join('|'));
-    return {nonce:challenge.nonce,proof:b64(client.map((v,i)=>v^signature[i]))};
+    const message=challenge.captcha?['DIANNOW/password/2',req.host,req.handle,req.pub,challenge.nonce,captchaAnswer]
+      :['DIANNOW/password/1',req.host,req.handle,req.pub,challenge.nonce];
+    const signature=await sign(await importKey(stored),message.join('|'));
+    const proof={nonce:challenge.nonce,proof:b64(client.map((v,i)=>v^signature[i]))};
+    if(challenge.captcha)proof.captchaAnswer=captchaAnswer;
+    return proof;
   }
   let triedDecoderWarmup=false;
   function warmDecoderForFirstDesktop(){
@@ -96,27 +167,34 @@
         video:{contentType:'video/VP8',width:640,height:480,bitrate:250000,framerate:30}})).catch(()=>{});
     }));
   }
-  async function ordinaryAccess(){
-    const response=await fetch(directoryUrl,{cache:'no-cache',credentials:'omit',referrerPolicy:'no-referrer'});
+  async function getDirectory(){
+    const response=await fetch(directoryUrl,{cache:'no-store',credentials:'omit',referrerPolicy:'no-referrer'});
     if(!response.ok)throw Error('主入口暂时无法取得电脑地址');
-    const {host,publicKey,passwordUpgrade}=await response.json();
+    const {host,publicKey,passwordUpgrade,authEpoch,captchaRequired}=await response.json();
     if(!/^dn24-[0-9a-f]{32}$/.test(host)||typeof publicKey!=='string')throw Error('主入口配置无效');
+    if(authEpoch!==undefined&&(!/^[0-9a-f]{32}$/.test(authEpoch)||captchaRequired!==true))throw Error('主入口验证配置无效');
+    return {host,publicKey,passwordUpgrade,authEpoch,captchaRequired};
+  }
+  async function ordinaryAccess(directory){
+    const {host,publicKey,passwordUpgrade,authEpoch}=directory;
     const params={name:'ECDH',namedCurve:'P-256'};
     const browser=await rememberGenerated('browser-ecdh-v1',()=>crypto.subtle.generateKey(params,false,['deriveBits']));
     const pubBytes=new Uint8Array(await crypto.subtle.exportKey('raw',browser.publicKey)),pub=b64(pubBytes);
     const pinned=await crypto.subtle.importKey('raw',bytes(publicKey),params,false,[]);
     const raw=await crypto.subtle.deriveBits({name:'ECDH',public:pinned},browser.privateKey,256);
-    const key=await importKey(await sign(await importKey(raw),'DIANNOW/3/open/'+host+'/'+pub));
+    const context='DIANNOW/3/open/'+host+'/'+pub+(authEpoch?'/'+authEpoch:'');
+    const key=await importKey(await sign(await importKey(raw),context));
     const digest=new Uint8Array(await crypto.subtle.digest('SHA-256',pubBytes));
-    const req={host,key,pub,passwordUpgrade:passwordUpgrade===true,handle:'r-'+Array.from(digest.slice(0,16),n=>n.toString(16).padStart(2,'0')).join('')};
-    const device={host,key,handle:await handle('d',key)};
+    const req={host,key,pub,authEpoch,passwordUpgrade:passwordUpgrade===true,handle:'r-'+Array.from(digest.slice(0,16),n=>n.toString(16).padStart(2,'0')).join('')};
+    const device={host,key,authEpoch,handle:await handle('d',key)};
     const ua=navigator.userAgent,kind=/iPad/.test(ua)||navigator.platform==='MacIntel'&&navigator.maxTouchPoints>1?'iPad':/iPhone/.test(ua)?'iPhone':/Android/.test(ua)?'Android':/Windows/.test(ua)?'Windows':/Mac/.test(ua)?'Mac':'其他浏览器';
-    let pendingProof;
+    let pendingProof,refreshedApproval;
     for(;;){
       const attempt=pendingProof&&!window.diannowMode?.isPad&&typeof AbortController==='function'?new AbortController():null;
       let approval,granted=false;
       try{
-        approval=await window.diannowWifi.requestBrowser(req,kind,pendingProof,attempt?.signal);
+        approval=refreshedApproval??await window.diannowWifi.requestBrowser(req,kind,pendingProof,attempt?.signal);
+        refreshedApproval=undefined;
         if(approval.approved===true&&approval.device===device.handle){
           await entry('access',device);granted=true;return device;
         }
@@ -124,9 +202,12 @@
       pendingProof=undefined;
       if(approval.retryAfter){const s=document.getElementById('status');if(s)s.textContent='尝试次数较多，请稍候再输入密码';await new Promise(r=>setTimeout(r,Math.min(60,Math.max(1,approval.retryAfter))*1000));continue;}
       if(approval.challenge){
-        const s=document.getElementById('status');if(s)s.textContent='请输入连接密码';
-        const answer=await askPassword(approval.incorrect?'密码不正确，请重新输入。':null);
-        pendingProof=await proofFor(answer,approval.challenge,req);if(s)s.textContent='正在验证密码';continue;
+        if(authEpoch&&!approval.challenge.captcha)throw Error('电脑尚未启用图形验证');
+        const s=document.getElementById('status');if(s)s.textContent=approval.challenge.captcha?'请输入连接密码和验证码':'请输入连接密码';
+        const answer=await askPassword(approval,nonce=>window.diannowWifi.requestBrowser(req,kind,{nonce,refresh:true}));
+        if(answer.approval){refreshedApproval=answer.approval;continue;}
+        const proof=proofFor(answer.password,answer.challenge,req,answer.captchaAnswer);
+        answer.password='';pendingProof=await proof;if(s)s.textContent='正在验证';continue;
       }
       const notice='首次使用此浏览器，设备请求已发到电脑。确认后，本页会自动连接。';
       const status=document.getElementById('status'),overlay=document.getElementById('overlay');
@@ -137,7 +218,12 @@
     }
   }
   async function establish(){
-    const existing=await readAccess();
+    const directory=await getDirectory();
+    const existing=directory.authEpoch?await accessFor(directory):await entry('access');
+    if(directory.authEpoch){
+      try{sessionStorage.removeItem('diannow.pending-open');sessionStorage.removeItem('diannow.paired-wifi.v1');}catch{}
+      return existing||ordinaryAccess(directory);
+    }
     let pending;
     try{pending=sessionStorage.getItem('diannow.pending-open');}catch{}
     const link=invite||pending;
@@ -165,14 +251,10 @@
       try{sessionStorage.removeItem('diannow.paired-wifi.v1');}catch{}
       return device;
     }
-    return ordinaryAccess();
+    return ordinaryAccess(directory);
   }
   let pending;
-  let storedAccess;
-  function readAccess(){
-    return storedAccess??=entry('access').catch(error=>{storedAccess=null;throw error;});
-  }
-  readAccess().then(existing=>{
+  entry('access').then(existing=>{
     if(!existing||invite||oldLink)return;
     return window.diannowAccess.get().then(secret=>window.diannowMode.isPad?
       window.diannowWifi.padServers(secret):window.diannowWifi.waitForRelay(secret));

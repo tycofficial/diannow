@@ -25,9 +25,12 @@ class BrowserAccess:
 
     def directory(self):
         pub=self.private.public_key().public_bytes(Encoding.X962,PublicFormat.UncompressedPoint)
-        return {'host':self.host,'publicKey':self.encode(pub)}
+        directory={'host':self.host,'publicKey':self.encode(pub)}
+        epoch=self.grants.generation()
+        if epoch is not None:directory.update(authEpoch=epoch,captchaRequired=True)
+        return directory
 
-    def key(self,handle,pub):
+    def key(self,handle,pub,*,epoch=None):
         point=self.decode(pub)
         if len(point)!=65 or point[0]!=4 or not isinstance(handle,str) or not REQUEST.fullmatch(handle):
             raise ValueError('invalid browser request')
@@ -35,7 +38,9 @@ class BrowserAccess:
         if not hmac.compare_digest(expected,handle):raise ValueError('wrong browser')
         candidate=ec.EllipticCurvePublicKey.from_encoded_point(ec.SECP256R1(),point)
         shared=self.private.exchange(ec.ECDH(),candidate)
-        return hmac.digest(shared,('DIANNOW/3/open/'+self.host+'/'+pub).encode('ascii'),'sha256')
+        context='DIANNOW/3/open/'+self.host+'/'+pub
+        if epoch is not None:context+='/'+epoch
+        return hmac.digest(shared,context.encode('ascii'),'sha256')
 
     def outstanding(self):
         now=time.time();found=[]
@@ -50,16 +55,24 @@ class BrowserAccess:
         return found
 
     def request(self, handle, pub, info, proof=None):
-        key=self.key(handle,pub);device=label('d',key)
-        if (self.grants.directory/device).is_file():
-            return {'type':'access','approved':True,'device':device}
-        if self.password.config:
-            result=self.password.verify(handle,pub,proof)
-            if result.get('verified'):
-                self.grants.write(device,{'key':self.encode(key)})
-                (self.pending/handle).unlink(missing_ok=True)
-                return {'type':'access','approved':True,'device':device}
-            return {'type':'access','approved':False,**result}
+        with self.grants.transaction() as epoch:
+            self.password.refresh()
+            if epoch is not None and (not self.password.captcha_required or self.password.config.get('authEpoch')!=epoch):
+                raise ValueError('password and image verification unavailable')
+            key=self.key(handle,pub,epoch=epoch);device=label('d',key)
+            try:self.grants.record(device)
+            except (FileNotFoundError,ValueError):pass
+            else:return {'type':'access','approved':True,'device':device}
+            if self.password.config:
+                result=self.password.verify(handle,pub,proof)
+                if result.get('verified'):
+                    self.grants.write(device,{'key':self.encode(key)})
+                    (self.pending/handle).unlink(missing_ok=True)
+                    return {'type':'access','approved':True,'device':device}
+                return {'type':'access','approved':False,**result}
+            return self.request_approval(handle,pub,info)
+
+    def request_approval(self,handle,pub,info):
         rows=dict((file.name,item) for file,item in self.outstanding())
         if len(rows)>=32 and handle not in rows:raise ValueError('too many pending browsers')
         now=int(time.time())
@@ -77,8 +90,10 @@ class BrowserAccess:
 
     def approve(self,handle):
         if not isinstance(handle,str) or not REQUEST.fullmatch(handle):raise ValueError('unknown request')
-        rows=dict((file.name,item) for file,item in self.outstanding())
-        if handle not in rows:raise ValueError('request expired')
-        key=self.key(handle,rows[handle]['public'])
-        self.grants.write(label('d',key),{'key':self.encode(key)})
-        (self.pending/handle).unlink(missing_ok=True)
+        with self.grants.transaction() as epoch:
+            if epoch is not None:raise ValueError('Use the current password and image verification.')
+            rows=dict((file.name,item) for file,item in self.outstanding())
+            if handle not in rows:raise ValueError('request expired')
+            key=self.key(handle,rows[handle]['public'])
+            self.grants.write(label('d',key),{'key':self.encode(key)})
+            (self.pending/handle).unlink(missing_ok=True)

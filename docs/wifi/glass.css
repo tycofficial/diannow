@@ -61,6 +61,13 @@ body:not(.focusMode) #glassWorkspace #restoreTools,.focusMode #glassWorkspace :i
 #devicePassword input,#devicePassword button{box-sizing:border-box;width:100%;min-height:44px;padding:9px 12px;border-radius:12px;font:inherit}
 #devicePassword input{background:#091927;color:white;border:1px solid #90b1c5}
 #devicePassword button{color:#0b2132;background:#c3e9ff;border:0;font-weight:650}#devicePassword [role=status]{color:#d3e4ee;font-size:13px;min-height:19px}
+#devicePassword{max-height:calc(100dvh - 16px);overflow:auto;overscroll-behavior:contain}
+#devicePassword .login-captcha{display:grid;grid-template-columns:minmax(0,1fr) minmax(80px,.78fr);align-items:center;gap:5px 10px;margin-top:13px}
+#devicePassword .login-captcha label{grid-column:1/-1}
+#devicePassword .login-captcha img{display:block;width:100%;height:auto;max-height:65px;object-fit:contain;border-radius:8px}
+#devicePassword .login-captcha input{min-width:0;text-transform:uppercase;letter-spacing:.09em;font-size:16px}
+#devicePassword .login-captcha button{grid-column:1;justify-self:start;width:auto;min-height:34px;padding:3px 6px;background:transparent;color:#b9e5ff;text-decoration:underline}
+#devicePassword button:disabled{opacity:.6}
 .glass-pane{grid-area:panel;min-height:0;min-width:0;overflow:hidden;position:relative;border-radius:20px;padding:0;color:var(--ink)}
 .glass-pane .glass-dialog,.glass-pane .glass-panel{position:static!important;inset:auto!important;transform:none!important;margin:0!important;width:100%!important;max-width:none!important;height:100%!important;max-height:100%!important;padding:12px 16px!important;border:0!important;border-radius:inherit!important;background:transparent!important;color:inherit;overflow:auto;overscroll-behavior:contain;font:inherit}
 .glass-pane .glass-dialog[open]{display:flex;flex-direction:column}

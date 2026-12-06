@@ -3,7 +3,7 @@ import {readFileSync} from 'node:fs';
 import vm from 'node:vm';
 
 const source=readFileSync(new URL('../wifi/access.js',import.meta.url),'utf8');
-const host='fixture',device={host,handle:'fixture-device',key:{}};
+const host='dn24-'+ 'a'.repeat(32),device={host,handle:'fixture-device',key:{}};
 
 for(const fault of ['closed','abort','unavailable']){
   let available=false,opens=0,transactions=0,enrollments=0;
@@ -27,6 +27,7 @@ for(const fault of ['closed','abort','unavailable']){
   const window={diannowMode:{},diannowWifi:{waitForRelay:async()=>null,
     requestBrowser(){enrollments++;throw Error('Unexpected enrollment');}}};
   vm.runInNewContext(source,{window,indexedDB,TextEncoder,URL,URLSearchParams,DOMException,
+    fetch:async()=>({ok:true,json:async()=>({host,publicKey:'fixture'})}),
     document:{currentScript:{src:'https://example.test/access.js'}},location:{href:'https://example.test/'},
     sessionStorage:{getItem(){return null;}}});
   if(fault==='unavailable'){

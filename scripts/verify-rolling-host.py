@@ -51,7 +51,8 @@ def main(state):
             s.offer=AESGCM(derive(master,'offer'))
             s.answer=AESGCM(derive(master,'answer'))
             s.seen={}
-            s.browsers=SimpleNamespace(key=lambda handle,pub: master)
+            s.browsers=SimpleNamespace(key=lambda handle,pub,**kwargs: master)
+            s.grants=SimpleNamespace(generation=lambda:None)
             device='dn-ipad-'+'0'*32
             req='mc_'+'0'*32
             iv=os.urandom(12)

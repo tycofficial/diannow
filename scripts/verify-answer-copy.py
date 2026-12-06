@@ -133,7 +133,7 @@ async def main():
     other='d-'+'b'*32
     keys={owner:os.urandom(32),other:os.urandom(32)}
     s=Service.__new__(Service)
-    s.grants=SimpleNamespace(record=lambda h:{'key':enc(keys[h])})
+    s.grants=SimpleNamespace(generation=lambda:None,record=lambda h,**kwargs:{'key':enc(keys[h])})
     s.seen={};s.stats={'offers':0,'answers':0,'nativeErrors':0}
     s.offer=s.answer=None
     s.status=lambda **vals:s.stats.update(vals)
