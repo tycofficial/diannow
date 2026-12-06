@@ -66,7 +66,7 @@ class DeferredAudio:
         elif getattr(self.session,'remote_microphone_track',None) is not None and (self.mic_job is None or self.mic_job.done()):
             self.mic_error=None
             buffers=getattr(self.session,'microphone_buffers',None)
-            if buffers is not None:
+            if buffers is not None and not buffers.decoded.ended:
                 while not buffers.decoded.empty():
                     buffers.decoded.get_nowait()
                     buffers.decoded.task_done()
@@ -74,21 +74,33 @@ class DeferredAudio:
 
     async def receive(self):
         session=self.session
-        sink=None
-        try:
-            sink=await self.devices.open(self.native.MicrophoneSink,'close')
-            if session.closed or not self.mic_enabled or self.mic_job is not asyncio.current_task():
+        job=asyncio.current_task()
+        track=session.remote_microphone_track
+        delay=.16
+        while not session.closed and self.mic_enabled and self.mic_job is job:
+            if getattr(track,'readyState','live')!='live':
+                self.mic_error='Browser microphone audio track ended'
                 return
-            session.mic_sink=sink
-            await sink.consume(session.remote_microphone_track)
-        except Exception as error:
-            if self.mic_job is asyncio.current_task():
-                self.mic_error=str(error)
-        finally:
-            if session.mic_sink is sink:
-                session.mic_sink=None
-            if sink:
-                await self.devices.call(sink.close)
+            sink=None
+            try:
+                sink=await self.devices.open(self.native.MicrophoneSink,'close')
+                if session.closed or not self.mic_enabled or self.mic_job is not job:
+                    return
+                self.mic_error=None
+                session.mic_sink=sink
+                await sink.consume(track)
+                if self.mic_job is job:
+                    self.mic_error=sink.error or 'Browser microphone stopped sending audio'
+            except Exception as error:
+                if self.mic_job is job:
+                    self.mic_error=str(error)
+            finally:
+                if session.mic_sink is sink:
+                    session.mic_sink=None
+                if sink:
+                    await self.devices.call(sink.close)
+            await asyncio.sleep(delay)
+            delay=min(2,delay*2)
 
     async def close(self):
         self.set_mic(False)

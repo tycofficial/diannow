@@ -29,7 +29,7 @@ from browser_access import BrowserAccess
 SCRIPTS = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(SCRIPTS))
 BROKER = 'wss://0.peerjs.com/peerjs'
-MEDIA_BUILD = 63
+MEDIA_BUILD = 64
 PAGE = 'https://tycofficial.github.io/diannow/'
 STUN = {'urls': 'stun:stun.cloudflare.com:3478'}
 ID = re.compile(r'dn-ipad-[0-9a-f]{32}\Z')
@@ -231,6 +231,8 @@ class Service:
         self.answer = AESGCM(derive(master, 'answer'))
         self.grants = Grants(state, dpapi, enc, dec)
         self.browsers = BrowserAccess(state,master,self.host,self.grants,enc,dec)
+        from accessory_access import AccessoryPassword
+        self.accessory_password=AccessoryPassword(state) if (state/'accessory-verifier.json').exists() else None
         self.seen = {}
         self.tasks = set()
         self.media_tasks = set()
@@ -255,7 +257,8 @@ class Service:
         self.apps = DesktopApps()
         self.pad_prep_job = None
         self.last_used = time.monotonic()
-        self.stats = {'registered': False, 'offers': 0, 'answers': 0, 'nativeErrors': 0, 'pid': os.getpid(), 'passwordLogin':bool(self.browsers.password.config), 'mediaBuild':MEDIA_BUILD,'sharedMicrophone':1}
+        self.stats = {'registered': False, 'offers': 0, 'answers': 0, 'nativeErrors': 0, 'pid': os.getpid(), 'passwordLogin':bool(self.browsers.password.config), 'mediaBuild':MEDIA_BUILD, 'sharedMicrophone':1,
+                      'accessoryProtection':bool(self.accessory_password and self.accessory_password.configured)}
 
     def status(self, **values):
         self.stats.update(values)
@@ -531,6 +534,7 @@ class Service:
                 from file_transfer import DesktopFiles
                 self.agent.wifi_camera=CameraSource()
                 self.agent.wifi_files=DesktopFiles
+                self.agent.accessory_password=self.accessory_password
                 self.clock=self.native.WindowsTimerResolution()
                 self.clock.__enter__()
             self.agent.selected_turn_transport=config.get('selectedTurnTransport','unchanged')
@@ -776,7 +780,7 @@ if __name__ == '__main__':
     args.add_argument('--approve-browser',metavar='REQUEST_ID')
     args.add_argument('--password-upgrade',type=int,metavar='PREVIOUS_PID',help='Serve password enrollment while a previous running host drains')
     args.add_argument('--rolling',action='store_true',help='Accept new sessions while the previous host drains')
-    args.add_argument('--rolling-slot',type=int,choices=(41,51,52,54,55,56,57,58,59,60,61,62,MEDIA_BUILD),default=41)
+    args.add_argument('--rolling-slot',type=int,choices=(41,51,52,54,55,56,57,58,59,60,61,62,63,MEDIA_BUILD),default=41)
     opt = args.parse_args()
     if opt.password_upgrade:
         from password_upgrade import serve

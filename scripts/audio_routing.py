@@ -165,7 +165,7 @@ class MicrophoneRouting:
 
 class AudioRouter:
     def __init__(self):
-        self.stop_event=threading.Event();self.wake_event=threading.Event();self.lock=threading.Lock();self.microphone_owners=set();self.thread=None;self.ready=False;self.microphone_ready=False;self.error=None
+        self.stop_event=threading.Event();self.wake_event=threading.Event();self.lock=threading.Lock();self.microphone_owners=set();self.thread=None;self.ready=False;self.microphone_ready=False;self.microphone_routed=False;self.error=None
     def set_microphone(self,owner,enabled):
         with self.lock:
             if enabled:self.microphone_owners.add(owner)
@@ -188,6 +188,7 @@ class AudioRouter:
                     self.microphone_ready=bool(mic);self.ready=bool(desktop)
                     with self.lock:enabled=bool(self.microphone_owners)
                     microphone.apply(core,capture,mic,enabled)
+                    self.microphone_routed=bool(enabled and mic and all(core.default(1,role)==mic for role in range(3)))
                     if desktop and time.monotonic()-last_routes>=1:
                         last_routes=time.monotonic()
                         core.normalize_virtual(desktop)
@@ -209,7 +210,7 @@ class AudioRouter:
                 except Exception as error:
                     # Devices can disappear during suspend/resume or the
                     # Windows Audio service restarting. Keep the worker alive.
-                    self.error=type(error).__name__+': '+str(error);self.ready=False;self.microphone_ready=False
+                    self.error=type(error).__name__+': '+str(error);self.ready=False;self.microphone_ready=False;self.microphone_routed=False
                     # An RPC-disconnected COM proxy remains broken forever.
                     # Recreate it on this same COM-owning routing thread while
                     # retaining original routes and microphone ownership.

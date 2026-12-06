@@ -663,6 +663,34 @@ class DesktopSession:
         self.input_retired=False
         self.state_gate=SessionStateGate()
         self.display_tasks=set();self.legacy_display_request=0
+        accessory_password=getattr(owner,'accessory_password',None)
+        self.accessory_access=accessory_password.new_session() if accessory_password is not None else None
+        self.accessory_unlock_task=None
+
+    def accessory_allowed(self,scope):
+        return not self.closed and not self.input_retired and (self.accessory_access is None or self.accessory_access.allows(scope))
+
+    def unlock_accessory(self,event,channel):
+        request_id=event.get('id')
+        if type(request_id) is not str or not 1<=len(request_id)<=64:return
+        def reply(**fields):
+            if not self.closed and not self.input_retired and channel.readyState=='open':
+                channel.send(json.dumps({'type':'appsReply','id':request_id,**fields},separators=(',',':')))
+        if self.accessory_access is None:
+            reply(ok=True,ttl=0);return
+        if self.accessory_unlock_task is not None and not self.accessory_unlock_task.done():
+            reply(error='正在验证，请稍候。');return
+        scope,password=event.get('scope'),event.pop('password',None)
+        async def unlock():
+            try:
+                result=await self.accessory_access.unlock(scope,password)
+                if result.get('ok'):
+                    reply(ok=True,ttl=result.get('expiresIn',0))
+                else:
+                    reply(error=result.get('error') or '无法验证功能密码。')
+            except (OSError,RuntimeError,ValueError):
+                reply(error='无法验证功能密码。')
+        self.accessory_unlock_task=asyncio.create_task(unlock())
     def submit_input(self,event,input_result,received_at):
         if event.get('type') in ('move','button') and event.get('seq'):
             sequence=int(event['seq'])
@@ -689,10 +717,15 @@ class DesktopSession:
         # one SCTP fragment; several KiB of unused diagnostics force every
         # later acknowledgement to wait for a lost status fragment.
         track=self.track
+        router=self.owner.audio_router
+        microphone_requested=getattr(self,'microphone_requested',False)
         played_at=getattr(self.mic_sink,'last_played_at',0)
+        callback_at=getattr(self.mic_sink,'last_callback',0)
+        now=time.monotonic()
         features=['keyState','nativeTouch','relativePointer','cooperativeViewers','inputStreamRetirement','textStreaming','windowScrollV2']
         if getattr(self.owner,'wifi_files',None):features.append('fileTransfer')
-        if getattr(self.owner,'wifi_files',None):features.append('speakerPlayback')
+        if getattr(self.owner,'wifi_files',None):features.extend(('speakerPlayback','speakerPlayer'))
+        if getattr(self,'accessory_access',None) is not None:features.append('accessoryLock')
         if getattr(self,'camera_send',None):features.append('cameraShare')
         if getattr(self,'camera_send',None) and getattr(self,'wifi_audio',None):features.append('cameraAudio')
         if getattr(track,'window_frames',None):features.append('sharedWindowVideo')
@@ -708,7 +741,10 @@ class DesktopSession:
                'audio':self.audio_track is not None or bool(getattr(self,'wifi_audio',None)),
                'audioError':self.audio_error or getattr(self.audio_track,'error',None),
                'microphoneError':getattr(self.mic_sink,'error',None) or getattr(getattr(self,'wifi_audio',None),'mic_error',None),
-               'microphoneReceiving':bool(self.mic_sink and self.mic_sink.device and played_at and time.monotonic()-played_at<2),
+               'microphoneRequested':microphone_requested,
+               'microphoneArmed':bool(microphone_requested and router.microphone_routed and
+                                      getattr(self.mic_sink,'stream',None) and callback_at and now-callback_at<1),
+               'microphoneReceiving':bool(microphone_requested and self.mic_sink and self.mic_sink.device and played_at and now-played_at<2),
                'microphoneRouteDeferred':bool(getattr(getattr(self.owner.audio_router,'shared_microphone',None),'deferred',False)),
                'audioIndependent':bool(self.audio_track and self.audio_track.independent and self.owner.audio_router.ready),
                'audioRouteError':self.owner.audio_router.error,
@@ -825,6 +861,7 @@ class DesktopSession:
         elif kind=='videoState' and isinstance(event.get('enabled'),bool):self.set_video_enabled(event['enabled'])
         elif kind=='microphoneState':
             enabled=bool(event.get('enabled'))
+            self.microphone_requested=enabled
             self.owner.audio_router.set_microphone(self.session_id,enabled)
             if getattr(self,'wifi_audio',None):self.wifi_audio.set_mic(enabled)
         elif kind=='audioState' and getattr(self,'audio_sender',None):
@@ -996,7 +1033,7 @@ class DesktopSession:
                 if not factory or not channel.ordered or channel.maxRetransmits is not None or channel.maxPacketLifeTime is not None or (existing and existing.channel.readyState!='closed'):
                     channel.close();return
                 from file_transfer import FileChannel
-                try:setattr(self,slot,FileChannel(channel,speaker=True) if speaker else FileChannel(channel,factory()))
+                try:setattr(self,slot,FileChannel(channel,speaker=True,authorize=lambda:self.accessory_allowed('speaker')) if speaker else FileChannel(channel,factory()))
                 except OSError:channel.close()
                 return
             if channel.label=='window-render':
@@ -1027,6 +1064,9 @@ class DesktopSession:
                 try:
                     if self.closed or self.input_retired or channel in retired_inputs:return
                     event=json.loads(message)
+                    if event.get('type')=='accessoryUnlock':
+                        if channel.label=='input' and channel.ordered:self.unlock_accessory(event,channel)
+                        return
                     if event.get('type')=='dropPendingInput' and channel.label in ('input','state','pointer'):
                         self.input_retired=True
                         self.input.discard_owner_input(self.session_id)
@@ -1039,6 +1079,8 @@ class DesktopSession:
                         def camera_status(state,detail=None):
                             if channel.readyState=='open':
                                 channel.send(json.dumps({'type':'cameraStatus','direction':direction,'state':state,'detail':detail},separators=(',',':')))
+                        if enabled and not self.accessory_allowed('camera'):
+                            camera_status('error','请先验证摄像头密码。');return
                         target=self.camera_send if direction=='host' else self.camera_receive
                         target.configure(enabled,camera_status)
                         if direction=='host' and getattr(self,'wifi_audio',None):
@@ -1114,6 +1156,7 @@ class DesktopSession:
                 if channel.label=='input':
                     self.input_channels.discard(channel)
                     if not any(ch.readyState=='open' for ch in self.input_channels):
+                        self.microphone_requested=False
                         self.owner.audio_router.set_microphone(self.session_id,False)
                         if getattr(self,'wifi_audio',None):self.wifi_audio.set_mic(False)
                         if getattr(self,'camera_send',None):
@@ -1188,6 +1231,8 @@ class DesktopSession:
     async def _close(self):
         if self.closed:return
         self.closed=True
+        if self.accessory_access is not None:self.accessory_access.close()
+        if self.accessory_unlock_task is not None:self.accessory_unlock_task.cancel()
         if hasattr(self.owner, 'update_capture_demand'):
             # Native audio/ICE shutdown can wait on another thread. The last
             # desktop consumer has already left, even if teardown is pending.

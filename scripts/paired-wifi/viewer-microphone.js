@@ -5,12 +5,12 @@ const micMode=document.getElementById('micMode');
 const micInfo=document.getElementById('micInfo');
 let micCapture=null;
 try{if(localStorage.getItem('diannow.micMode')==='original')micMode.value='original';}catch{}
-const micLabels={off:'已关闭',waiting:'等待授权',starting:'连接中',sending:'发送中',on:'已开启',muted:'输入暂停',lost:'连接中断',failed:'未开启'};
+const micLabels={off:'已关闭',waiting:'等待授权',starting:'连接中',sending:'等待电脑接收',on:'已开启',muted:'输入暂停',lost:'连接中断',failed:'未开启',denied:'权限未开启',unavailable:'设备不可用'};
 function micState(state,detail=''){
  const label='麦克风 · '+micLabels[state];
  if(micButton.dataset.state!==state){
   micButton.dataset.state=state;micButton.textContent=label;
-  micButton.setAttribute('aria-pressed',String(['starting','sending','on','muted'].includes(state)));
+  micButton.setAttribute('aria-pressed',String(['waiting','starting','sending','on','muted'].includes(state)));
  }
  const text=detail||label;
  if(micInfo.textContent!==text)micInfo.textContent=text;
@@ -34,27 +34,42 @@ function resetMicrophone(interrupted=true){
 function micFeedback(report){
  const capture=micCapture,track=capture?.source?.getAudioTracks()[0];
  if(!capture?.attached||!track||track.readyState!=='live')return;
- if(report&&(!Number.isFinite(report.time)||report.time<capture.enabledAt))return;
+ if(report){
+  if(!Number.isFinite(report.time)||report.time<capture.enabledAt||report.time<capture.lastReport)return;
+  capture.lastReport=report.time;
+ }
  if(track.muted){micState('muted','设备暂时没有提供麦克风输入');return;}
- const mode=capture.original?'原声收音':'语音增强';
- if(report?.microphoneError){micState('sending',mode+' · Windows 音频设备暂未就绪');return;}
+ const mode=capture.original?'原声收音':capture.basic?'设备收音':'语音增强';
+ if(report){
+  capture.error=Boolean(report.microphoneError);
+  if(typeof report.microphoneReady==='boolean')capture.ready=report.microphoneReady;
+  if(typeof report.microphoneRequested==='boolean')capture.requested=report.microphoneRequested;
+  if(typeof report.microphoneArmed==='boolean')capture.armed=report.microphoneArmed;
+ }
+ if(capture.error){micState('sending',mode+' · Windows 音频设备暂未就绪');return;}
  if(report&&typeof report.microphoneReceiving==='boolean'){
   capture.receiving=report.microphoneReceiving;
   capture.receivedFirst||=capture.receiving;
  }
  if(report&&typeof report.microphoneRouteDeferred==='boolean')capture.routeDeferred=report.microphoneRouteDeferred;
- if(capture.receivedFirst){
+ if(capture.receivedFirst&&(capture.receiving||capture.requested!==false&&(capture.armed!==false||capture.routeDeferred))){
   clearTimeout(capture.probe);
   micState('on',mode+(capture.routeDeferred?' · 请在 Windows 录音应用中选择 CABLE Output':capture.receiving?' · Windows 正在接收':' · 等待声音'));
  }
- else micState('sending',mode+' · 正在发送，等待 Windows 接收');
+ else{
+  const status=capture.requested===false?'等待 Windows 确认开启':capture.ready===false?'已采集，等待 Windows 虚拟麦克风就绪':
+   capture.armed===true?'Windows 已就绪，等待首个音频包':capture.routeDeferred?'请在 Windows 录音应用中选择 CABLE Output':
+   capture.requested===true?'Windows 正在打开虚拟麦克风':'正在发送，等待 Windows 接收';
+  micState('sending',mode+' · '+status);
+ }
 }
 function checkFirstMicAudio(capture){
- const deadline=performance.now()+2100;
+ const started=performance.now();
  function probe(){
-  if(micCapture!==capture||capture.receivedFirst||!connected||performance.now()>=deadline)return;
+  const elapsed=performance.now()-started;
+  if(micCapture!==capture||capture.receivedFirst||!connected||elapsed>=4500)return;
   send({type:'ping',time:performance.now()});
-  capture.probe=setTimeout(probe,180);
+  capture.probe=setTimeout(probe,elapsed<2200?180:360);
  }
  probe();
 }
@@ -64,9 +79,39 @@ async function micSenderOptions(sender,original){
  for(const encoding of params.encodings)encoding.maxBitrate=original?128000:64000;
  try{await sender.setParameters(params);}catch{}
 }
+function discardMicProcessing(capture){
+ stopMicrophoneTracks(capture.output);capture.output=null;
+ if(capture.context&&capture.context.state!=='closed')capture.context.close().catch(()=>{});
+ capture.context=null;
+}
+function micTrack(capture,source){
+ const input=source.getAudioTracks()[0],context=capture.context;
+ if(context?.state==='running'){
+  try{
+   const from=context.createMediaStreamSource(source),filter=context.createBiquadFilter(),gain=context.createGain(),level=context.createDynamicsCompressor();
+   filter.type='highpass';filter.frequency.value=80;filter.Q.value=.707;
+   gain.gain.value=1.6;
+   level.threshold.value=-15;level.knee.value=8;level.ratio.value=4;level.attack.value=.003;level.release.value=.10;
+   const out=context.createMediaStreamDestination();capture.output=out.stream;
+   try{out.channelCount=1;}catch{}
+   from.connect(filter).connect(gain).connect(level).connect(out);
+   const processed=out.stream.getAudioTracks()[0];
+   if(processed&&processed.readyState!=='ended')return processed;
+  }catch{}
+ }
+ discardMicProcessing(capture);return input;
+}
+function micFailure(error){
+ switch(error?.name){
+  case 'NotAllowedError':case 'SecurityError':return ['denied','请在网站设置中允许麦克风，再次点按开启'];
+  case 'NotFoundError':return ['unavailable','没有可用的麦克风，请检查本机音频输入'];
+  case 'NotReadableError':return ['unavailable','本机麦克风暂时不可读取，请检查是否被其他应用占用'];
+  default:return ['failed','麦克风未开启 · '+(error?.message||'请再次点按重试')];
+ }
+}
 async function startMic(){
  if(!connected||!pc||!microphoneSender){micState('off','连接电脑后可以开启麦克风');return;}
- if(!microphoneReady){micState('off','Windows 虚拟麦克风尚未就绪');return;}
+ if(!navigator.mediaDevices?.getUserMedia){micState('unavailable','请在 Safari 等浏览器中使用 HTTPS 主入口开启麦克风');return;}
  const sender=microphoneSender,peer=pc,generation=++microphoneGeneration;
  const capture={peer,original:micMode.value==='original',source:null,output:null,context:null};
  micCapture=capture;microphoneBusy=true;micState('waiting','请允许浏览器使用麦克风，再次点按可取消');
@@ -85,31 +130,28 @@ async function startMic(){
     capture.context.resume().catch(()=>{});
    }catch{}
   }
-  const source=await navigator.mediaDevices.getUserMedia({audio:micSettings(capture.original),video:false});
+  let source;
+  try{source=await navigator.mediaDevices.getUserMedia({audio:micSettings(capture.original),video:false});}
+  catch(error){
+   if(!current()||!['OverconstrainedError','NotSupportedError'].includes(error?.name))throw error;
+   source=await navigator.mediaDevices.getUserMedia({audio:true,video:false});capture.basic=true;
+  }
   if(!current()){stopMicrophoneTracks(source);return;}
   capture.source=source;const input=source.getAudioTracks()[0];
   if(!input||input.readyState==='ended')throw Error('设备没有提供音频');
-  let track=input;
   micState('starting');
   // Permission was granted. Start opening the Windows playback endpoint while
   // the browser attaches the audio track to the existing connection.
   capture.enabledAt=performance.now();
   send({type:'microphoneState',enabled:true});
-  const context=capture.context;
-  if(context?.state==='running'){
-   const from=context.createMediaStreamSource(source),filter=context.createBiquadFilter(),gain=context.createGain(),level=context.createDynamicsCompressor();
-   filter.type='highpass';filter.frequency.value=80;filter.Q.value=.707;
-   gain.gain.value=1.6;
-   level.threshold.value=-15;level.knee.value=8;level.ratio.value=4;level.attack.value=.003;level.release.value=.10;
-   const out=context.createMediaStreamDestination();
-   try{out.channelCount=1;}catch{}
-   from.connect(filter).connect(gain).connect(level).connect(out);capture.output=out.stream;track=out.stream.getAudioTracks()[0];
-  }else if(context){
-   context.close().catch(()=>{});capture.context=null;
-  }
+  const track=micTrack(capture,source);
   if(!current())return;
-  if('contentHint' in track)track.contentHint=capture.original?'music':'speech';
-  await sender.replaceTrack(track);
+  try{if('contentHint' in track)track.contentHint=capture.original?'music':'speech';}catch{}
+  try{await sender.replaceTrack(track);}
+  catch(error){
+   if(!current()||track===input)throw error;
+   discardMicProcessing(capture);await sender.replaceTrack(input);
+  }
   if(!current())return;
   if(input.readyState==='ended')throw Error('设备停止了麦克风输入');
   microphoneStream=capture.output||source;capture.attached=true;
@@ -121,7 +163,7 @@ async function startMic(){
  }catch(e){
   if(current()){
    turnMicOff();
-   micState('failed',e.name==='NotAllowedError'?'麦克风权限未开启，可在浏览器网站设置中允许':'麦克风未开启 · '+e.message);
+   micState(...micFailure(e));
   }
  }finally{if(current())microphoneBusy=false;}
 }

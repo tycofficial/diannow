@@ -27,7 +27,7 @@
   const controls=make('div');
   controls.className='transfer-tools';
   controls.append(choose,record,send,stop);
-  const status=make('p','电脑扬声器将以 100% 音量播放，结束后恢复原音量。');
+  const status=make('p','选择音频、录像或网页录音，在电脑扬声器上播放。');
   status.setAttribute('role','status');
   const details=make('p');
   details.className='glass-hint';
@@ -35,29 +35,139 @@
   preview.controls=true;
   preview.preload='metadata';
   preview.hidden=true;
-  preview.setAttribute('aria-label','预听音频');
+  const previewLabel=make('label','在此设备预听');
+  previewLabel.className='glass-hint';
+  preview.id='speakerPreview';
+  previewLabel.htmlFor=preview.id;
+  preview.setAttribute('aria-label',previewLabel.textContent);
   const meter=make('progress');
   meter.hidden=true;
   meter.setAttribute('aria-label','音频发送进度');
-  panel.append(picker,controls,details,preview,meter,status);
+  const player=make('section');
+  player.className='speaker-player';
+  player.setAttribute('aria-label','电脑播放控制');
+  const heading=make('div'),trackName=make('strong'),playbackState=make('span');
+  heading.className='speaker-now';
+  heading.append(trackName,playbackState);
+  const timeline=make('div'),seek=make('input'),time=make('span');
+  seek.type='range';seek.min=0;seek.step='any';
+  seek.setAttribute('aria-label','电脑播放进度');
+  timeline.className='speaker-slider';
+  timeline.append(seek,time);
+  function transportButton(action,path){
+    const control=button(''),caption=make('span',action);
+    const icon=document.createElementNS('http://www.w3.org/2000/svg','svg');
+    icon.setAttribute('viewBox','0 0 24 24');
+    icon.setAttribute('class','glass-icon');icon.setAttribute('aria-hidden','true');
+    const shape=document.createElementNS(icon.namespaceURI,'path');
+    shape.setAttribute('d',path);icon.append(shape);control.append(icon,caption);
+    return control;
+  }
+  const transport=make('div'),play=transportButton('播放','M7 4.5 20 12 7 19.5z'),
+    pause=transportButton('暂停','M8 5v14 M16 5v14'),replay=transportButton('重播','M4 10a8 8 0 1 1 1 7 M4 4v6h6'),
+    halt=transportButton('停止','M6 6h12v12H6z');
+  transport.className='transfer-tools speaker-transport';
+  transport.append(play,pause,replay,halt);
+  const level=make('label'),volume=make('input'),percentage=make('span');
+  level.className='speaker-volume speaker-slider';
+  volume.type='range';volume.min=0;volume.max=100;volume.step=1;
+  volume.setAttribute('aria-label','电脑播放音量');
+  level.append(make('span','播放音量'),volume,percentage);
+  player.append(heading,timeline,transport,level);
+  panel.append(picker,controls,details,previewLabel,preview,meter,status,player);
 
-  let selection=null, previewUrl=null, capture=null, transfer=null, extraction=null;
+  let selection=null, previewUrl=null, capture=null, transfer=null, extraction=null, preferredVolume=1;
   const AudioContextClass=window.AudioContext||window.webkitAudioContext;
   const OfflineAudioContextClass=window.OfflineAudioContext||window.webkitOfflineAudioContext;
   function render(){
-    const active=Boolean(transfer), playing=transfer?.stage==='playing';
-    choose.disabled=active||!!capture||!!extraction;
-    record.disabled=active||!!extraction||!!capture?.stopping||(!capture&&typeof window.MediaRecorder!=='function'&&!AudioContextClass);
+    const retained=transfer?.stage==='retained', busy=!!transfer&&!retained;
+    const same=retained&&transfer.file===selection?.file;
+    const playing=retained?transfer.playback.state==='playing':transfer?.stage==='playing';
+    choose.disabled=busy||!!capture||!!extraction;
+    record.disabled=busy||!!extraction||!!capture?.stopping||(!capture&&typeof window.MediaRecorder!=='function'&&!AudioContextClass);
     record.textContent=capture?.stopping?'保存录音…':capture?'停止录音':'网页录音';
     record.setAttribute('aria-pressed',String(!!capture));
-    send.disabled=!selection||active||!!capture||!!extraction;
-    stop.hidden=!active;
+    send.disabled=!selection||busy||same||!!capture||!!extraction;
+    send.hidden=same;
+    stop.hidden=!busy;
     stop.textContent=playing?'停止电脑播放':'取消发送';
-    meter.hidden=!active||playing;
+    meter.hidden=!busy||playing;
     meter.max=transfer?.size||1;
     meter.value=transfer?.offset||0;
-    tab.textContent=playing?'电脑在播放':'发送音频';
+    const tabLabel=playing?'电脑在播放':'发送音频';
+    if(tab.textContent!==tabLabel)tab.textContent=tabLabel;
+    preview.hidden=previewLabel.hidden=!previewUrl||same;
+    player.hidden=!retained;
+    if(retained)renderPlayer(transfer);
   }
+  const states={ready:'准备播放',playing:'正在播放',paused:'已暂停',ended:'播放完毕',stopped:'已停止'};
+  function stamp(seconds){
+    const whole=Math.floor(seconds);
+    return Math.floor(whole/60)+':'+String(whole%60).padStart(2,'0');
+  }
+  function showPosition(position,duration){
+    time.textContent=stamp(position)+' / '+(duration===null?'—:—':stamp(duration));
+    seek.setAttribute('aria-valuetext',time.textContent);
+  }
+  function showVolume(value){
+    percentage.textContent=Math.round(value)+'%';
+    volume.setAttribute('aria-valuetext',percentage.textContent);
+  }
+  function renderPlayer(job){
+    const {state,position,duration,volume:gain,canReplay}=job.playback;
+    trackName.textContent=job.name;playbackState.textContent=states[state];
+    const active=state==='playing'||state==='ready';
+    play.hidden=active;pause.hidden=!active;
+    replay.disabled=!canReplay;halt.disabled=state==='stopped'||state==='ended';
+    seek.disabled=duration===null||duration<=0;
+    seek.max=duration||1;
+    if(!job.seeking){seek.value=position;showPosition(position,duration);}
+    if(!job.adjustingVolume){volume.value=Math.round(gain*100);showVolume(volume.value);}
+  }
+  async function command(type,fields={}){
+    const job=transfer;
+    if(job?.stage!=='retained')return;
+    if(['resume','replay','seek'].includes(type)&&window.diannowUnlockAccessory){
+      if(!await window.diannowUnlockAccessory('speaker')||transfer!==job)return;
+    }
+    try{job.channel.send(JSON.stringify({type,...fields}));}
+    catch{finishTransfer('音频连接已断开。');}
+  }
+  play.onclick=()=>command(transfer?.playback?.state==='ended'?'replay':'resume');
+  pause.onclick=()=>command('pause');
+  replay.onclick=()=>command('replay');
+  halt.onclick=()=>command('stop');
+  seek.oninput=()=>{
+    if(transfer?.stage!=='retained'||seek.disabled)return;
+    transfer.seeking=true;showPosition(Number(seek.value),transfer.playback.duration);
+  };
+  seek.onchange=()=>{
+    if(transfer?.stage!=='retained'||seek.disabled)return;
+    transfer.seeking=false;command('seek',{position:Number(seek.value)});
+  };
+  seek.onpointercancel=()=>{if(transfer?.seeking){transfer.seeking=false;renderPlayer(transfer);}};
+  function sendVolume(job){
+    if(transfer!==job)return;
+    const gain=Number(volume.value)/100;
+    if(job.sentVolume!==gain){
+      job.sentVolume=gain;preferredVolume=gain;command('volume',{volume:gain});
+    }
+  }
+  volume.oninput=()=>{
+    const job=transfer;
+    if(job?.stage!=='retained')return;
+    job.adjustingVolume=true;showVolume(volume.value);
+    if(!job.volumeTimer){
+      sendVolume(job);
+      job.volumeTimer=setTimeout(()=>{job.volumeTimer=0;if(job.adjustingVolume)sendVolume(job);},65);
+    }
+  };
+  volume.onchange=volume.onpointercancel=()=>{
+    const job=transfer;
+    if(job?.stage!=='retained')return;
+    clearTimeout(job.volumeTimer);job.volumeTimer=0;
+    sendVolume(job);job.adjustingVolume=false;
+  };
   function cancelExtraction(){
     if(extraction){extraction=null;render();}
   }
@@ -65,7 +175,7 @@
     preview.pause();
     if(previewUrl)URL.revokeObjectURL(previewUrl);
     previewUrl=file?URL.createObjectURL(file):null;
-    selection=file?{file,format}:null;
+    selection=file?{file,name,format}:null;
     if(previewUrl)preview.src=previewUrl;
     else {preview.removeAttribute('src');preview.load();}
     preview.hidden=!previewUrl;
@@ -235,6 +345,7 @@
     if(!job)return;
     transfer=null;
     clearTimeout(job.timer);
+    clearTimeout(job.volumeTimer);
     job.wake?.();
     if(job.channel.readyState!=='closed')job.channel.close();
     status.textContent=message;
@@ -259,26 +370,38 @@
       job.sent=end;
     }
     if(transfer!==job)return;
-    job.channel.send('{"type":"finish"}');
+    job.channel.send('{"type":"finish"}');job.dispatched=true;
     status.textContent='音频已发送，正在等待电脑扬声器。';
     updateTimeout(job,120000,'电脑扬声器未能开始播放，请重试。');
   }
-  send.onclick=()=>{
-    if(!selection||transfer||capture)return;
+  send.onclick=async()=>{
+    if(!selection||capture||extraction||transfer&&transfer.stage!=='retained')return;
+    if(transfer?.file===selection.file){command('replay');return;}
     const peer=window.diannowAccessoryPeer?.('speakerPlayback');
     if(!peer){status.textContent='等待远程电脑连接并启用扬声器。';return;}
+    const chosen=selection,prior=transfer;
+    if(window.diannowUnlockAccessory){
+      if(!await window.diannowUnlockAccessory('speaker')||!panel.open||selection!==chosen||transfer!==prior||
+         window.diannowAccessoryPeer?.('speakerPlayback')!==peer)return;
+    }
     preview.pause();
+    const previous=transfer;
+    const reuse=previous?.peer===peer&&previous.channel.readyState==='open';
+    if(previous){
+      if(reuse){clearTimeout(previous.volumeTimer);transfer=null;}
+      else finishTransfer('');
+    }
     let channel;
-    try{channel=peer.createDataChannel('diannow-speaker-v1',{ordered:true});}
+    try{channel=reuse?previous.channel:peer.createDataChannel('diannow-speaker-v1',{ordered:true});}
     catch{status.textContent='暂时无法打开音频发送通道。';return;}
-    const job={channel,file:selection.file,size:selection.file.size,offset:0,sent:0,stage:'opening',timer:0,wake:null};
+    const job={channel,peer,file:selection.file,name:selection.name,size:selection.file.size,offset:0,sent:0,stage:'opening',timer:0,wake:null};
     const format=selection.format;
     transfer=job;render();status.textContent='正在打开音频发送通道…';
     channel.bufferedAmountLowThreshold=BUFFERED/2;
     channel.onbufferedamountlow=()=>job.wake?.();
     channel.onopen=()=>{
       if(transfer!==job)return;
-      try{channel.send(JSON.stringify({type:'playAudio',size:job.size,format}));}
+      try{channel.send(JSON.stringify({type:'playAudio',size:job.size,format,player:true,volume:preferredVolume}));}
       catch{finishTransfer('音频连接已关闭。');return;}
       updateTimeout(job,18000,'电脑未能接收音频，请重试。');
     };
@@ -288,7 +411,7 @@
       let reply;
       try{reply=JSON.parse(event.data);}catch{return;}
       if(reply.type==='ready'&&job.stage==='opening'){
-        job.stage='sending';
+        job.stage='sending';job.player=reply.player===true;
         status.textContent='正在发送原始音频…';
         updateTimeout(job,30000,'音频发送超时，请重试。');
         void push(job).catch(error=>{if(transfer===job)finishTransfer(error.message);});
@@ -297,16 +420,30 @@
         meter.value=job.offset;
         job.wake?.();
         if(job.sent<job.size)updateTimeout(job,30000,'音频发送超时，请重试。');
-      }else if(reply.type==='playing'&&job.stage==='sending'){
+      }else if(reply.type==='playerState'&&job.player&&job.dispatched&&Object.hasOwn(states,reply.state)){
+        const first=job.stage!=='retained';
+        const duration=Number.isFinite(reply.duration)&&reply.duration>=0?reply.duration:null;
+        const position=Number.isFinite(reply.position)?Math.max(0,Math.min(reply.position,duration??Infinity)):0;
+        const gain=Number.isFinite(reply.volume)?Math.max(0,Math.min(reply.volume,1)):preferredVolume;
+        job.playback={state:reply.state,duration,position,volume:gain,canReplay:reply.canReplay===true};
+        job.stage='retained';clearTimeout(job.timer);
+        if(first){job.offset=job.size;status.textContent='';}
+        render();
+      }else if(reply.type==='playing'&&job.stage==='sending'&&!job.player){
         clearTimeout(job.timer);job.stage='playing';job.offset=job.size;
-        status.textContent='正在电脑扬声器播放 · 100%';render();
-      }else if(reply.type==='played'){
+        status.textContent='正在电脑扬声器播放。';render();
+      }else if(reply.type==='played'&&!job.player&&job.dispatched){
         finishTransfer('电脑已播放完毕。');
+      }else if(reply.type==='playerLocked'){
+        const message='发送音频授权已到期，请重新验证。';
+        window.diannowInvalidateAccessory?.('speaker');
+        if(job.stage==='retained')status.textContent=message;else finishTransfer(message);
       }else if(reply.type==='error'){
         finishTransfer(typeof reply.message==='string'?reply.message:'电脑无法播放此音频。');
       }
     };
     updateTimeout(job,12000,'音频发送通道未打开，请重试。');
+    if(reuse)channel.onopen();
   };
   stop.onclick=()=>finishTransfer(transfer?.stage==='playing'?'已请求停止电脑播放。':'已取消音频发送。');
   tab.onclick=()=>tools.openDialog(panel);

@@ -153,9 +153,16 @@
     connection=next;
     return true;
   }
-  host.onclick=()=>{
+  async function unlockCamera(){
+    if(!load())return false;
+    const active=connection.channel;
+    if(window.diannowUnlockAccessory&&!await window.diannowUnlockAccessory('camera'))return false;
+    return panel.open&&window.diannowAppChannel?.()===active;
+  }
+  host.onclick=async()=>{
     if(hostOn){stopHost();return;}
-    if(!load())return;
+    if(!await unlockCamera())return;
+    if(hostOn)return;
     const receiver=connection.camera.receiver,track=receiver.track;
     if(!send('host',true)){status.textContent='电脑操作通道还未就绪。';return;}
     hostOn=true;buttons();
@@ -170,7 +177,8 @@
   close.onclick=()=>{stopHost();tab.focus({preventScroll:true});};
   viewer.onclick=async()=>{
     if(viewerOn){stopViewer();status.textContent='此设备摄像头已关闭。';return;}
-    if(!load())return;
+    if(!await unlockCamera())return;
+    if(viewerOn)return;
     const to=connection,serial=++request;
     viewerOn=true;buttons();status.textContent='等待此设备的摄像头权限…';
     let stream;

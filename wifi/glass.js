@@ -153,11 +153,11 @@
     const display=make('button');display.type='button';decorate(display,'screen','显示器',true);
     display.onclick=()=>{if(settings.hidden)$('settings').click();$('displayMode').focus();};
     nav.prepend(appsButton,display);
-    for(const [id,label] of [['audio','声音关闭'],['fullscreen','浏览器全屏'],['connect','重新连接'],['settings','设置'],['compact','无干扰']])decorate($(id),id,label,true);
+    for(const [id,label] of [['audio','声音关闭'],['fullscreen','网页全屏'],['connect','重新连接'],['settings','设置'],['compact','无干扰']])decorate($(id),id,label,true);
     $('audio').dataset.state='off';$('audio').setAttribute('aria-pressed','false');
     for(const [id,key,label] of [['pointerMode','pad',$('pointerMode').textContent],['right','pointer','鼠标右键'],['keyboard','keyboard','输入文字'],['webKeyboard','keyboard','屏幕键盘'],['microphone','microphone',$('microphone').textContent],['more','more','更多操作']])decorate($(id),key,label,true);
     const padButton=make('button');padButton.id='screenTrackpad';padButton.type='button';padButton.setAttribute('aria-controls','trackpad');
-    decorate(padButton,'pad','屏幕触控板',true);right.append(padButton);
+    decorate(padButton,'pad','触控板',true);right.append(padButton);
     const primaryIds=['pointerMode','right','keyboard','webKeyboard','screenTrackpad','microphone','more'];
     const extra=modal('更多操作'),actions=make('div','glass-other');extra.append(actions);
     for(const el of Array.from(right.children)){
@@ -209,7 +209,7 @@
     const fullElement=()=>document.fullscreenElement||document.webkitFullscreenElement;
     function showFull(){
       const active=Boolean(fullElement());full.setAttribute('aria-pressed',String(active));
-      full.textContent=active?'退出全屏':'浏览器全屏';
+      full.textContent=active?'退出全屏':'网页全屏';
     }
     full.onclick=async()=>{
       try{
@@ -321,21 +321,34 @@
     const ctx=canvas.getContext('2d'),bg=source.getContext('2d');
     if(!ctx||!bg||!ctx.roundRect)return;
     canvas.id='glassOptics';canvas.setAttribute('aria-hidden','true');host.prepend(canvas);
-    let width=0,height=0,scale=0,frame=0,previous='';
-    function backdrop(w,h,dpr){
-      source.width=Math.ceil(w*dpr);source.height=Math.ceil(h*dpr);bg.setTransform(dpr,0,0,dpr,0,0);
-      const base=bg.createLinearGradient(0,0,w,h);base.addColorStop(0,'#122634');base.addColorStop(.53,'#0c1723');base.addColorStop(1,'#273044');
-      bg.fillStyle=base;bg.fillRect(0,0,w,h);
-      function ribbon(y,lift,color,breadth){
-        bg.save();bg.scale(w,h);bg.beginPath();bg.moveTo(-.12,y);
-        bg.bezierCurveTo(.14,y-lift,.43,y+lift,.65,y-.12);bg.bezierCurveTo(.84,y-.35,.91,y+.28,1.14,y+.04);
-        bg.lineWidth=breadth;bg.strokeStyle=color;bg.stroke();bg.restore();
+    // Apple's Celosia system wallpapers, sourced from 9to5Mac's iOS 27 gallery.
+    const assets=new URL('.',document.currentScript?.src||document.baseURI),images=new Map();
+    let width=0,height=0,scale=0,frame=0,previous='',lastLayout='',lastImage;
+    function wallpaper(w,h){
+      const device=Math.min(w,h)>=560?'tablet':'phone';
+      const direction=w>h?'landscape':'portrait';
+      const layout=device+'-'+direction;
+      const asset=device==='phone'?'phone':layout;
+      if(!images.has(asset)){
+        const image=new Image();
+        images.set(asset,image);
+        image.addEventListener('load',schedule,{once:true});
+        image.src=new URL('wallpaper-'+asset+'.webp',assets);
       }
-      for(const [y,arc,color] of [[.40,.37,'81,181,195'],[.69,-.26,'131,146,211']]){
-        ribbon(y,arc,'rgba('+color+',.055)',.15);
-        ribbon(y,arc,'rgba('+color+',.09)',.055);
-        ribbon(y,arc,'rgba('+color+',.21)',.005);
-        ribbon(y+.012,arc,'rgba('+color+',.12)',.002);
+      const image=images.get(asset);
+      return {layout,image:image.naturalWidth?image:null};
+    }
+    function backdrop(w,h,dpr,layout,image){
+      source.width=Math.ceil(w*dpr);source.height=Math.ceil(h*dpr);bg.setTransform(dpr,0,0,dpr,0,0);
+      bg.fillStyle='#101525';bg.fillRect(0,0,w,h);
+      if(image){
+        const cover=Math.max(w/image.naturalWidth,h/image.naturalHeight);
+        const iw=image.naturalWidth*cover,ih=image.naturalHeight*cover;
+        const y=layout==='phone-landscape'?.42:.5;
+        bg.drawImage(image,(w-iw)*.5,(h-ih)*y,iw,ih);
+        const shade=bg.createLinearGradient(0,0,0,h);
+        shade.addColorStop(0,'#04081261');shade.addColorStop(.37,'#0408121f');shade.addColorStop(1,'#04081248');
+        bg.fillStyle=shade;bg.fillRect(0,0,w,h);
       }
     }
     function draw(){
@@ -346,17 +359,20 @@
         const r=el.getBoundingClientRect();
         return [r.x-outer.x,r.y-outer.y,r.width,r.height,parseFloat(getComputedStyle(el).borderTopLeftRadius)||16];
       });
-      const signature=[w,h,dpr,...rects.flat()].join(',');
+      const {layout,image}=wallpaper(w,h);
+      const signature=[w,h,dpr,layout,Boolean(image),...rects.flat()].join(',');
       if(signature===previous)return;previous=signature;
-      if(w!==width||h!==height||dpr!==scale){
-        width=w;height=h;scale=dpr;canvas.width=Math.ceil(w*dpr);canvas.height=Math.ceil(h*dpr);backdrop(w,h,dpr);
+      if(w!==width||h!==height||dpr!==scale||layout!==lastLayout||image!==lastImage){
+        width=w;height=h;scale=dpr;lastLayout=layout;lastImage=image;
+        canvas.width=Math.ceil(w*dpr);canvas.height=Math.ceil(h*dpr);backdrop(w,h,dpr,layout,image);
+        if(image)canvas.dataset.wallpaper=layout;else delete canvas.dataset.wallpaper;
       }
       ctx.setTransform(dpr,0,0,dpr,0,0);ctx.drawImage(source,0,0,w,h);
       // Sample the same artwork underneath each rounded edge, with a larger
       // displacement on the steep part of the bevel. No remote frame is read.
       for(const [x,y,rw,rh,radius] of rects){
         if(rw<8||rh<8)continue;
-        const edge=Math.min(8,radius*.55);
+        const edge=Math.min(11,radius*.62);
         for(let i=0;i<8;i++){
           const inset=i*edge/8,iw=rw-2*inset,ih=rh-2*inset;if(iw<2||ih<2)break;
           ctx.save();ctx.beginPath();ctx.roundRect(x+inset,y+inset,iw,ih,Math.max(1,radius-inset));
@@ -365,11 +381,16 @@
             ctx.roundRect(x+inner,y+inner,Math.max(1,rw-2*inner),Math.max(1,rh-2*inner),Math.max(1,radius-inner));
           }
           ctx.clip('evenodd');
-          const bend=(i===7?.7:Math.sin((i+.5)*Math.PI/8)*8);
+          const bend=(i===7?1.4:Math.sin((i+.5)*Math.PI/8)*12);
           const bx=Math.min(bend,rw*.12),by=Math.min(bend,rh*.12);
           ctx.drawImage(source,(x+bx)*dpr,(y+by)*dpr,(rw-2*bx)*dpr,(rh-2*by)*dpr,x,y,rw,rh);
           ctx.restore();
         }
+        const light=ctx.createLinearGradient(x,y,x+rw,y+rh);
+        light.addColorStop(0,'#f5fbffaa');light.addColorStop(.24,'#b6d9ff58');
+        light.addColorStop(.6,'#ebf6ff0a');light.addColorStop(1,'#c4e2ff85');
+        ctx.beginPath();ctx.roundRect(x+.6,y+.6,rw-1.2,rh-1.2,Math.max(1,radius-.6));
+        ctx.strokeStyle=light;ctx.lineWidth=1.2;ctx.stroke();
       }
       host.dataset.glassOptics='refraction';
     }

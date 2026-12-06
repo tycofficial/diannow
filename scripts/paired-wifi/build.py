@@ -41,7 +41,7 @@ once('  const offer=active.localDescription;', r'''  const offer=active.localDes
 once("let reply;\n try{reply=await api('/api/ice',{cache:'no-store'})}catch{return}","const reply=await api('/api/ice',{cache:'no-store'});")
 once("viewerRelayTransport:tcpFallback?'tcp':undefined", 'wifiRelay:fullGather')
 once('12.02 · 23</small>','v45 · 远程桌面</small>')
-once('const VIEWER_BUILD=24;','const VIEWER_BUILD=63;')
+once('const VIEWER_BUILD=24;','const VIEWER_BUILD=64;')
 once("const mode=document.getElementById('deviceMode').value;pad.hidden=mode!=='trackpad';",
      """const mode=document.getElementById('deviceMode').value;
  if(mode==='trackpad'){window.diannowRecovery.discard();window.diannowMode.select('pad');return;}
@@ -477,6 +477,7 @@ window.diannowWindowMotion=event=>{
 };
 let cameraSlot=null;
 window.diannowAccessoryPeer=feature=>connected&&pc?.connectionState==='connected'&&backendFeatures.includes(feature)?pc:null;
+window.diannowAccessoryProtectionActive=()=>backendFeatures.includes('accessoryLock');
 window.diannowCameraConnection=()=>{
  const peer=window.diannowAccessoryPeer('cameraShare'),channel=window.diannowAppChannel();
  if(!peer||!channel||cameraSlot?.peer!==peer||!cameraSlot.camera?.receiver.track)return null;
@@ -826,6 +827,7 @@ begin=page.index("document.getElementById('microphone').onclick=async()=>{")
 end=page.index("document.getElementById('fullscreen').onclick=",begin)
 page=page[:begin]+(root/'scripts/paired-wifi/viewer-microphone.js').read_text(encoding='utf8')+'\n'+page[end:]
 once("microphoneReady=Boolean(value.microphoneReady);", "microphoneReady=Boolean(value.microphoneReady);micFeedback(value);")
+once("'等待 VB-CABLE 安装完成'", "'等待 Windows 音频设备响应'")
 once('const pendingInputTimes=new Map();','const pendingInputTimes=new Map();const touchTiming=window.diannowInputHealth.actionTiming();')
 once('function send(event,fast=false,legacyState=false){','function send(event,fast=false,legacyState=false){\n touchTiming.start(event);')
 once('reliableInputs.push({event:{...event},queuedAt:performance.now()});','reliableInputs.push({event:touchTiming.copy(event),queuedAt:performance.now()});')
@@ -947,12 +949,12 @@ once("const current=actualDisplay?'当前画面：'+displayName(actualDisplay):'
 once("document.getElementById('displayMode').onchange=()=>requestDisplay(document.getElementById('displayMode').value);",
      "document.getElementById('displayMode').onchange=chooseDisplayMode;")
 once("displayPong(value);if(value.inputError)", "displayPong(value);updateMirrorFit();if(value.inputError)")
-once('</head>','<meta name="apple-mobile-web-app-capable" content="yes"><meta name="mobile-web-app-capable" content="yes"><link rel="stylesheet" href="./glass.css?v=63"><script defer src="./glass.js?v=63"></script><script defer src="./window-scene.js?v=63"></script><script src="./files.js" defer></script><script src="./camera.js" defer></script><script src="./speaker.js" defer></script></head>')
-page=re.sub(r'(<script src="\./[a-z-]+\.js)"',r'\1?v=63"',page)
+once('</head>','<meta name="apple-mobile-web-app-capable" content="yes"><meta name="mobile-web-app-capable" content="yes"><link rel="stylesheet" href="./glass.css?v=64"><script defer src="./glass.js?v=64"></script><script defer src="./window-scene.js?v=64"></script><script src="./accessory-lock.js" defer></script><script src="./files.js" defer></script><script src="./camera.js" defer></script><script src="./speaker.js" defer></script></head>')
+page=re.sub(r'(<script src="\./[a-z-]+\.js)"',r'\1?v=64"',page)
 for folder in (root/'wifi',root/'docs'/'wifi'):
     folder.mkdir(parents=True,exist_ok=True)
     (folder/'index.html').write_text(page,encoding='utf8',newline='\n')
-    (folder/'version.json').write_text('{"build":63}\n',encoding='utf8',newline='\n')
+    (folder/'version.json').write_text('{"build":64}\n',encoding='utf8',newline='\n')
     if folder != root/'wifi':
         for asset in ('signal.js','access.js','input-health.js','recovery.js','mode.js','pad.js','pad-gestures.js','host-directory.json','glass.js','glass.css','window-scene.js'):
             (folder/asset).write_bytes((root/'wifi'/asset).read_bytes())

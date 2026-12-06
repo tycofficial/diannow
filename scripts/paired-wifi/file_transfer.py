@@ -127,10 +127,12 @@ class DesktopFiles:
 
 
 class FileChannel:
-    def __init__(self, channel, files=None, *, speaker=False):
+    def __init__(self, channel, files=None, *, speaker=False, authorize=None):
         self.channel=channel
         self.files=files
         self.speaker=speaker
+        self.authorize=authorize
+        self.player=None
         self.messages=asyncio.Queue(maxsize=WINDOW//CHUNK+12)
         self.available={}
         self.task=asyncio.create_task(self.run())
@@ -164,14 +166,26 @@ class FileChannel:
     async def run(self):
         try:
             while self.channel.readyState=='open':
-                item=await self.next(900)
+                try:
+                    item=await self.next(900)
+                except TimeoutError:
+                    if self.player is None:
+                        raise
+                    if self.player.active:
+                        continue
+                    return
                 if not isinstance(item,dict):
                     raise ValueError('未开始文件传输')
                 kind=item.get('type')
                 if self.speaker:
-                    if kind!='playAudio':
+                    if (kind in ('playAudio','resume','replay','seek') and self.authorize is not None and not self.authorize()):
+                        self.send('playerLocked',message='请先验证发送音频密码。');continue
+                    if kind=='playAudio':
+                        await self.play_audio(item)
+                    elif self.player is not None:
+                        self.player.control(item)
+                    else:
                         raise ValueError('无效的扬声器操作。')
-                    await self.play_audio(item)
                 elif kind=='list':
                     self.available=await asyncio.to_thread(self.files.items)
                     self.send('list',files=[value for _,value in self.available.values()])
@@ -195,8 +209,12 @@ class FileChannel:
                     message='文件传输中断。请检查磁盘空间或文件是否已移动，再重试。'
                 self.send('error',message=message)
         finally:
-            if self.channel.readyState=='open':
-                self.channel.close()
+            try:
+                if self.player is not None:
+                    await self.player.close()
+            finally:
+                if self.channel.readyState=='open':
+                    self.channel.close()
 
     async def upload(self,item):
         name=item.get('name');size=item.get('size')
@@ -215,10 +233,10 @@ class FileChannel:
             out.close()
             temp.unlink(missing_ok=True)
 
-    async def receive_upload(self,out,size):
+    async def receive_upload(self,out,size,**ready):
         offset=acked=0
         batch=bytearray()
-        self.send('ready')
+        self.send('ready',**ready)
         while offset+len(batch)<size:
             chunk=await self.next()
             if not isinstance(chunk,bytes) or not 0<len(chunk)<=CHUNK or offset+len(batch)+len(chunk)>size:
@@ -238,13 +256,31 @@ class FileChannel:
             self.send('ack',offset=offset)
 
     async def play_audio(self,item):
-        from speaker_playback import SpeakerError, audio_format, play_audio
+        from speaker_playback import PLAYER_LIMIT, SpeakerError, SpeakerPlayer, audio_format, play_audio
         size=item.get('size')
         if type(size) is not int or not 0<size<=MAX_SIZE:
             raise SpeakerError('音频文件大小无效。')
+        opted_in=item.get('player') is True
+        gain=item.get('volume',1) if opted_in else 1
+        if type(gain) not in (int,float) or not 0<=gain<=1:
+            raise SpeakerError('音量无效。')
+        player=opted_in and size<=PLAYER_LIMIT
         demuxer=audio_format(item.get('format'))
         if shutil.disk_usage(tempfile.gettempdir()).free<size:
             raise SpeakerError('电脑临时文件空间不足。')
+        if self.player is not None:
+            previous,self.player=self.player,None
+            await previous.close()
+        if player:
+            source=tempfile.TemporaryFile()
+            try:
+                await self.receive_upload(source,size,player=True)
+                self.player=SpeakerPlayer(source,demuxer,self.send,float(gain))
+                self.player.start()
+            except BaseException:
+                source.close()
+                raise
+            return
         loop=asyncio.get_running_loop()
         cancelled=threading.Event()
 
@@ -257,7 +293,7 @@ class FileChannel:
         with tempfile.TemporaryFile() as source:
             await self.receive_upload(source,size)
             await self.disk_io(source.seek,0)
-            job=asyncio.create_task(asyncio.to_thread(play_audio,source,demuxer,cancelled,playing))
+            job=asyncio.create_task(asyncio.to_thread(play_audio,source,demuxer,cancelled,playing,gain=float(gain)))
             try:
                 if not await asyncio.shield(job):
                     raise SpeakerError('音频没有产生可播放的声音。')

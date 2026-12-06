@@ -179,23 +179,28 @@ class Channel:
         return await asyncio.wait_for(self.sent.get(), 3)
 
 
-async def test_channel(closing):
+async def test_channel(closing, oversized_player=False):
     channel = Channel()
     session = FileChannel(channel, speaker=True)
     body = bytes(range(256)) * (ACK_EVERY // 256 + 2)
     unrestored = threading.Event()
     # The file content used here validates the transfer rather than the codec.
     # It must reach the worker byte-for-byte.
-    def render(source, format, cancel, started):
+    def render(source, format, cancel, started, *, gain=1.0):
         assert format == 'mov' and source.read() == body
+        assert gain == (.25 if oversized_player else 1.)
         started('Test Speakers')
         if closing:
             assert cancel.wait(2)
         unrestored.set()
         return not cancel.is_set()
 
-    with patch.object(playback, 'play_audio', render):
-        channel.receive({'type': 'playAudio', 'format': 'audio/mp4', 'size': len(body)})
+    command = {'type': 'playAudio', 'format': 'audio/mp4', 'size': len(body)}
+    if oversized_player:
+        command.update(player=True, volume=.25)
+    limit = len(body)-1 if oversized_player else playback.PLAYER_LIMIT
+    with patch.object(playback, 'play_audio', render), patch.object(playback, 'PLAYER_LIMIT', limit):
+        channel.receive(command)
         assert await channel.reply() == {'type': 'ready'}
         for offset in range(0, len(body), CHUNK):
             channel.receive(body[offset:offset + CHUNK])
@@ -205,6 +210,7 @@ async def test_channel(closing):
         assert await channel.reply() == {'type': 'playing', 'device': 'Test Speakers'}
         if not closing:
             assert await channel.reply() == {'type': 'played'}
+        assert session.player is None, 'One-shot playback must not retain oversized audio'
         channel.close()
         await asyncio.gather(session.task, return_exceptions=True)
         assert unrestored.is_set() and channel.sent.empty()
@@ -212,4 +218,171 @@ async def test_channel(closing):
 
 asyncio.run(test_channel(False))
 asyncio.run(test_channel(True))
-print('Verified 24-bit PCM, Safari M4A, WebM Opus, exact transfer and playback cancellation.')
+asyncio.run(test_channel(False, oversized_player=True))
+
+
+def seekable_wav():
+    source = io.BytesIO()
+    # Distinct samples throughout the first second make the resumed sample
+    # observable without a physical endpoint.
+    pcm = (np.arange(96000, dtype=np.int32) % 16000 - 8000).astype('<i2')
+    with wave.open(source, 'wb') as wav:
+        wav.setparams((1, 2, 48000, 0, 'NONE', 'not compressed'))
+        wav.writeframes(pcm.tobytes())
+    source.seek(0)
+    return source, pcm
+
+
+def verify_seek_decode():
+    source, pcm = seekable_wav()
+    with playback.open_audio(source, 'wav') as container:
+        stream = container.streams.audio[0]
+        origin, duration = playback.audio_timing(container, stream)
+        target = 30347
+        frame = next(playback.seek_audio(container, stream, target / 48000, origin, threading.Event()))
+        assert origin == 0 and duration == 2
+        assert frame.to_ndarray()[0, 0] == pcm[target]
+
+
+class PlayerOutput:
+    name = 'Test Speakers'
+    volume = object()
+    rate = 48000
+    instances = []
+
+    def __init__(self):
+        self.audio_resampler = av.AudioResampler(format='s16', layout='mono', rate=self.rate)
+        self.started = self.closed = self.drained = False
+        self.written = 0
+        self.gains = []
+        self.first_sample = None
+        self.instances.append(self)
+
+    def set_gain(self, value):
+        if not self.gains or value != self.gains[-1]:
+            self.gains.append(value)
+
+    def padding(self):
+        return min(48, self.written)
+
+    def write(self, frame, cancelled, playing, tick):
+        for start in range(0, frame.samples, 480):
+            if cancelled.wait(.004):
+                return
+            tick(self.padding())
+            self.written += min(480, frame.samples - start)
+            if not self.started:
+                self.first_sample = frame.to_ndarray()[0, 0]
+                self.started = True
+                playing(self.name)
+
+    def drain(self, cancelled):
+        self.drained = not cancelled.is_set()
+        return self.drained
+
+    def stop(self):
+        self.started = False
+
+    def close(self):
+        self.stop()
+        self.closed = True
+
+
+async def test_player():
+    channel = Channel()
+    session = FileChannel(channel, speaker=True)
+    source, pcm = seekable_wav()
+    body = source.read()
+    holds = 0
+    max_holds = 0
+
+    @playback.contextmanager
+    def play_exclusively():
+        nonlocal holds, max_holds
+        holds += 1
+        max_holds = max(max_holds, holds)
+        try:
+            yield
+        finally:
+            holds -= 1
+
+    async def expect(kind, state=None, volume=None):
+        for _ in range(25):
+            message = await channel.reply()
+            if message['type'] == 'error':
+                raise AssertionError(message)
+            if (message['type'] == kind and (state is None or message['state'] == state)
+                    and (volume is None or message['volume'] == volume)):
+                return message
+        raise AssertionError(f'No speaker reply with {kind=} and {state=}')
+
+    async def upload(gain):
+        channel.receive({'type':'playAudio','format':'audio/wav','size':len(body),'player':True,'volume':gain})
+        assert await expect('ready') == {'type':'ready','player':True}
+        for offset in range(0, len(body), CHUNK):
+            channel.receive(body[offset:offset + CHUNK])
+        channel.receive({'type':'finish'})
+        assert await expect('ack') == {'type':'ack','offset':len(body)}
+        message = await expect('playerState','playing')
+        assert message['duration'] == 2 and message['canReplay'] and message['volume'] == gain
+        return session.player.source
+
+    with (
+        patch.object(playback, 'WindowsSpeaker', PlayerOutput),
+        patch.object(playback, 'exclusive_playback', play_exclusively),
+        patch.object(playback, 'loud_endpoint', lambda endpoint: nullcontext()),
+    ):
+        retained = await upload(.75)
+        assert PlayerOutput.instances[-1].first_sample == pcm[0]
+        channel.receive({'type':'volume','volume':.3})
+        await expect('playerState','playing',.3)
+        for _ in range(30):
+            if PlayerOutput.instances[-1].gains[-1] == .3:
+                break
+            await asyncio.sleep(.005)
+        assert PlayerOutput.instances[-1].gains == [.75, .3]
+
+        channel.receive({'type':'pause'})
+        paused = await expect('playerState','paused')
+        assert paused['canReplay'] and 0 < paused['position'] < 2
+        assert PlayerOutput.instances[-1].closed and not retained.closed and holds == 0
+        channel.receive({'type':'seek','position':.5})
+        assert (await expect('playerState','paused'))['position'] == .5
+        channel.receive({'type':'seek','position':.75})
+        assert (await expect('playerState','paused'))['position'] == .75
+        channel.receive({'type':'resume'})
+        await expect('playerState','playing')
+        assert PlayerOutput.instances[-1].first_sample == pcm[36000]
+        assert PlayerOutput.instances[-1].gains == [.3]
+
+        for position in (.9, 1.1, 1.2):
+            channel.receive({'type':'seek','position':position})
+        assert (await expect('playerState','playing'))['position'] == 1.2
+        assert PlayerOutput.instances[-1].first_sample == pcm[57600]
+        channel.receive({'type':'stop'})
+        stopped = await expect('playerState','stopped')
+        assert stopped['position'] == 0 and stopped['canReplay'] and not retained.closed
+        assert holds == 0
+
+        channel.receive({'type':'replay'})
+        await expect('playerState','playing')
+        assert PlayerOutput.instances[-1].first_sample == pcm[0]
+        ended = await expect('playerState','ended')
+        assert ended['position'] == 2 and ended['canReplay']
+        await expect('played')
+        assert PlayerOutput.instances[-1].drained and PlayerOutput.instances[-1].closed
+        assert holds == 0 and not retained.closed
+
+        channel.receive({'type':'replay'})
+        await expect('playerState','playing')
+        replacement = await upload(.4)
+        assert retained.closed and not replacement.closed
+        channel.close()
+        await asyncio.gather(session.task, return_exceptions=True)
+        assert replacement.closed and all(output.closed for output in PlayerOutput.instances)
+        assert max_holds == 1 and holds == 0
+
+
+verify_seek_decode()
+asyncio.run(test_player())
+print('Verified original PCM and recorded formats, legacy playback, transient gain, seek, pause, immediate replay, replacement and cleanup.')
