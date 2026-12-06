@@ -45,7 +45,10 @@ async def registered_socket(client, endpoint, params, registration_seconds=4.5):
     ws=None
     try:
         async with asyncio.timeout(registration_seconds):
-            ws=await client.ws_connect(endpoint,params=params,heartbeat=4,
+            # PeerServer's JSON heartbeat is separate from WebSocket ping/pong.
+            # A four-second heartbeat allowed only two seconds for a pong and
+            # repeatedly closed the live registration on delayed broker replies.
+            ws=await client.ws_connect(endpoint,params=params,heartbeat=30,
                 timeout=aiohttp.ClientWSTimeout(ws_close=1),max_msg_size=180000)
             first=await ws.receive_json()
             if first.get('type')!='OPEN':
@@ -212,6 +215,7 @@ class Service:
         self.browsers = BrowserAccess(state,master,self.host,self.grants,enc,dec)
         self.seen = {}
         self.tasks = set()
+        self.media_tasks = set()
         self.gate = asyncio.Lock()
         self.native = None
         self.warming = None
@@ -232,7 +236,7 @@ class Service:
         self.apps = DesktopApps()
         self.pad_prep_job = None
         self.last_used = time.monotonic()
-        self.stats = {'registered': False, 'offers': 0, 'answers': 0, 'nativeErrors': 0, 'pid': os.getpid(), 'passwordLogin':bool(self.browsers.password.config), 'mediaBuild':54,'sharedMicrophone':1}
+        self.stats = {'registered': False, 'offers': 0, 'answers': 0, 'nativeErrors': 0, 'pid': os.getpid(), 'passwordLogin':bool(self.browsers.password.config), 'mediaBuild':55,'sharedMicrophone':1}
 
     def status(self, **values):
         self.stats.update(values)
@@ -249,7 +253,7 @@ class Service:
         from shared_microphone import primary_process_alive
         try:
             primary=json.loads((self.state/'status.json').read_text(encoding='utf8'))
-            return (primary.get('registered') is True and primary.get('mediaBuild',0)>=51
+            return (primary.get('registered') is True and primary.get('mediaBuild',0)>=55
                     and 0<=time.time()-primary.get('updated',0)<25
                     and primary_process_alive(self.state,primary.get('pid')))
         except (ValueError,OSError,TypeError,AttributeError):
@@ -584,7 +588,7 @@ class Service:
             elif desc['type']=='runtime-query':
                 self.last_used=time.monotonic()
                 if not enrollment_only:self.prime_direct_soon()
-                outcome['value']={'type':'runtime','build':54,'answerCopy':1,'answerInbox':1}
+                outcome['value']={'type':'runtime','build':55,'answerCopy':1,'answerInbox':1}
                 if not enrollment_only and handle and handle.startswith('d-') and copies and copies.ws is ws and not ws.closed:
                     outcome['value']['offerReplayEpoch']=copies.epoch
             elif desc['type']=='enroll':
@@ -677,11 +681,19 @@ class Service:
                                     if obj[2]['type'] in ('runtime-query','answer-copy','offer-epoch-expired'):
                                         await self.respond(ws,*obj,copies=copies)
                                         continue
-                                    if len(self.tasks)>=3:
+                                    is_media=obj[2]['type']=='offer'
+                                    # TURN prefetch or enrollment from one tab
+                                    # must not consume another tab's offer slot.
+                                    busy=(len(self.media_tasks)>=4 if is_media else len(self.tasks)-len(self.media_tasks)>=4)
+                                    if busy:
+                                        self.status(skippedOffers=self.stats.get('skippedOffers',0)+int(is_media))
                                         continue
                                     task = asyncio.create_task(self.respond(ws,*obj,copies=copies))
                                     self.tasks.add(task)
                                     task.add_done_callback(self.tasks.discard)
+                                    if is_media:
+                                        self.media_tasks.add(task)
+                                        task.add_done_callback(self.media_tasks.discard)
                         finally:
                             copies.close()
                             ping.cancel()
@@ -712,7 +724,7 @@ if __name__ == '__main__':
     args.add_argument('--approve-browser',metavar='REQUEST_ID')
     args.add_argument('--password-upgrade',type=int,metavar='PREVIOUS_PID',help='Serve password enrollment while a previous running host drains')
     args.add_argument('--rolling',action='store_true',help='Accept new sessions while the previous host drains')
-    args.add_argument('--rolling-slot',type=int,choices=(41,51,52,54),default=41)
+    args.add_argument('--rolling-slot',type=int,choices=(41,51,52,54,55),default=41)
     opt = args.parse_args()
     if opt.password_upgrade:
         from password_upgrade import serve

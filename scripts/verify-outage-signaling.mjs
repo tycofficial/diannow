@@ -46,7 +46,7 @@ async function fixture(){
       const bytes=await webcrypto.subtle.decrypt({name:'AES-GCM',iv:from(m.iv),additionalData:aad('OFFER',this.id,host,id)},offerKey,from(m.box));
       const {value}=JSON.parse(dec.decode(bytes));
       events.push({type:value.type,dst,time:performance.now(),order});
-      if(dst!==route.target){this.deliver({type:'EXPIRE',src:dst,payload:{connectionId:id}});return;}
+      if(dst!==route.target&&!route.additional?.includes(dst)){this.deliver({type:'EXPIRE',src:dst,payload:{connectionId:id}});return;}
       if(route.receive&&await route.receive({value,raw,packet,id,dst,socket:this}))return;
       if(value.type==='offer'&&route.heldOffer){
         const held=route.heldOffer;
@@ -118,7 +118,7 @@ async function run(mode){
   assert(baseline?lookupOrder>graceOrder:lookupOrder<graceOrder);
   assert(offers[0].order>graceOrder);
   assert(queries.every(q=>baseline?q.order>graceOrder:q.order<graceOrder));
-  assert.equal(queries.length,baseline?2:4); // one idempotent request to each published address
+  assert.equal(queries.length,baseline?2:5); // one idempotent request to each published address
   f.api.resetTransport(f.secret);
   console.log(mode,baseline?'baseline':'candidate','SDP dispatched',Math.round(lag),'ms after grace, authenticated broker RTT',rtt,'ms');
 }
@@ -138,8 +138,8 @@ async function edges(){
   await send();
   refresh.release.resolve();await refresh.answered.promise;
   const queries=f.events.filter(e=>e.type==='runtime-query');
-  assert.equal(queries.length,4);
-  assert.deepEqual(new Set(queries.map(e=>e.dst)),new Set([f.host+'-media54',f.host+'-media51',f.host,f.rolling]));
+  assert.equal(queries.length,5);
+  assert.deepEqual(new Set(queries.map(e=>e.dst)),new Set([f.host+'-media55',f.host+'-media54',f.host+'-media51',f.host,f.rolling]));
   assert.equal(f.events.filter(e=>e.type==='offer').length,1);
   f.clock.now+=21000;const old=holdDiscovery(f);
   f.api.warmForReconnect(f.secret);await old.entered.promise;
@@ -163,6 +163,27 @@ async function canceledOfferKeepsRegistration(){
   assert(next.ok);assert.equal(f.sockets.length,1);
   f.api.resetTransport(f.secret);
   console.log('Abort retires one offer while keeping the existing authenticated signaling socket.');
+}
+async function newestHostKeepsPriority(){
+  const f=await fixture(), preferred=f.host+'-media55',older=f.host+'-media54';
+  f.route.target=preferred;f.route.additional=[older];
+  const preferredRead=deferred(),oldRead=deferred(),sendPreferred=deferred();
+  let probe;
+  f.env.setTimeout=(fn,ms)=>{if(ms===400)probe=fn;return {};};
+  f.route.receive=async m=>{
+    if(m.value.type!=='runtime-query')return false;
+    if(m.dst===preferred){preferredRead.resolve();await sendPreferred.promise;}
+    await m.socket.deliver(await m.socket.sealAnswer(m.id,m.dst,{type:'runtime',build:m.dst===preferred?55:54}));
+    if(m.dst===older)oldRead.resolve();
+    return true;
+  };
+  const response=f.api.api('/api/offer',{method:'POST',body:'{"type":"offer","sdp":"v=0"}'},f.secret);
+  await preferredRead.promise;probe();await oldRead.promise;
+  assert.equal(f.events.filter(e=>e.type==='offer').length,0);
+  sendPreferred.resolve();assert((await response).ok);
+  assert.deepEqual(f.events.filter(e=>e.type==='offer').map(e=>e.dst),[preferred]);
+  f.api.resetTransport(f.secret);
+  console.log('A faster legacy host cannot steal a session from the current registered host.');
 }
 async function cachedReturn(previous=false){
   const f=await fixture(),{env}=f;
@@ -246,7 +267,7 @@ async function offerDelivery(mode){
   f.env.clearTimeout=t=>{if(t)t.canceled=true;};
   f.route.receive=async m=>{
     if(m.value.type==='runtime-query'||m.value.type==='request-access'){
-      const value=m.value.type==='runtime-query'?{type:'runtime',build:54}:{type:'access',approved:true,mediaBuild:54};
+      const value=m.value.type==='runtime-query'?{type:'runtime',build:55}:{type:'access',approved:true,mediaBuild:55};
       await m.socket.deliver(await m.socket.sealAnswer(m.id,m.dst,{...value,...hello}));return true;
     }
     if(m.value.type==='answer-copy'){reads.push(m.value);firstRead.resolve();return true;}
@@ -302,7 +323,7 @@ async function offerDelivery(mode){
   f.api.resetTransport(f.secret);
 }
 const returnBaseline=process.argv.includes('--return-baseline');
-const pending=returnBaseline?cachedReturn(true):Promise.all([run('desktop'),run('pad'),...(!baseline?[edges(),cachedReturn(),authenticatedPreparing(),canceledOfferKeepsRegistration(),
+const pending=returnBaseline?cachedReturn(true):Promise.all([run('desktop'),run('pad'),...(!baseline?[edges(),cachedReturn(),authenticatedPreparing(),canceledOfferKeepsRegistration(),newestHostKeepsPriority(),
   Promise.all(['dropped','enrolled','progress','expired','canceled','legacy','bootstrap','bad-advertisement'].map(offerDelivery)).then(()=>console.log('One byte-identical redelivery after authenticated, per-registration missing proof. Verified fresh enrollment, legacy, cancellation, expiry, tampering, duplicate reports and active preparation.'))]:[])]);
 let timeout;
 const deadlock=new Promise((_,reject)=>{timeout=setTimeout(()=>reject(Error('Signaling fixture stalled before its expected protocol event')),20000);});

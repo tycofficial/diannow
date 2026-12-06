@@ -333,11 +333,16 @@
     if(cached&&state.routeExpiry-now>minValidity)return cached;
     if(state.routeLookup)return state.routeLookup;
     const ask=address=>exchange(state,{type:'runtime-query'},'runtime',address,2500);
-    const query=()=>withBackup(ask(host+'-media54'),()=>withBackup(ask(host+'-media51'),
-      ()=>Promise.any([host,host+'-media41'].map(ask)),350),350);
+    let legacy,timer;
+    const older=()=>legacy||=(withBackup(ask(host+'-media54'),()=>withBackup(ask(host+'-media51'),
+      ()=>Promise.any([host,host+'-media41'].map(ask)),350),350));
+    // Probe older registrations in parallel on a slow route. A reply from
+    // an older host cannot win while the preferred registration is pending.
+    timer=setTimeout(()=>older().catch(()=>{}),400);
+    const query=ask(host+'-media55').catch(older).finally(()=>clearTimeout(timer));
     // Keep the current route usable during a speculative refresh. Repeat
     // only the read-only lookup. A media offer is submitted exactly once.
-    const lookup=withBackup(query(),query,1000).then(address=>{
+    const lookup=query.then(address=>{
       if(!state.closed&&state.mediaRoute===cached){
         state.mediaRoute=Promise.resolve(address);
         state.routeExpiry=performance.now()+12000;
@@ -453,7 +458,7 @@
           rememberMediaHost(state,reply.address,reply.value);
           // Enrollment on a draining process does not pin subsequent media
           // to it. Discover the current peer using the same device grant.
-          if(reply.value.mediaBuild>=54){
+          if(reply.value.mediaBuild>=55){
             state.routeExpiry=performance.now()+12000;
             state.mediaRoute=Promise.resolve(reply.address);
           }
@@ -489,7 +494,7 @@
       return entry.config||entry.ready;
     },
     async api(path,options,secret){
-      if(path==='/api/version')return response({build:54});
+      if(path==='/api/version')return response({build:55});
       if(!secret)return response({},401);
       if(path==='/api/ice'&&window.diannowRoute.directOnly){
         const state=open(secret);
