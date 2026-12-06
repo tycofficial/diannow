@@ -1,0 +1,261 @@
+"""Bounded, authenticated data channel for copying files to and from Windows."""
+import asyncio
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+
+LABEL = 'diannow-files-v1'
+CHUNK = 32 * 1024
+WINDOW = 2 * 1024 * 1024
+ACK_EVERY = 256 * 1024
+MAX_SIZE = 2**53 - 1
+DESKTOP_FOLDER = 'DIANNOW 文件'
+RESERVED = re.compile(r'(?i)^(CON|PRN|AUX|NUL|COM[1-9¹²³]|LPT[1-9¹²³])(?:\.|$)')
+
+
+def desktop_directory():
+    import ctypes as c
+    import uuid
+    guid = (c.c_ubyte * 16).from_buffer_copy(uuid.UUID('b4bfcc3a-db2c-424c-b029-7fe99a87c641').bytes_le)
+    result = c.c_wchar_p()
+    error = c.windll.shell32.SHGetKnownFolderPath(c.byref(guid), 0, None, c.byref(result))
+    if error:
+        raise OSError('Windows 无法读取桌面目录')
+    try:
+        return Path(result.value).resolve(strict=True)
+    finally:
+        c.windll.ole32.CoTaskMemFree(c.cast(result,c.c_void_p))
+
+
+def safe_name(value):
+    if not isinstance(value,str) or not value or len(value)>180:
+        raise ValueError('文件名为空或太长')
+    if any(ch in '<>:"/\\|?*' or ord(ch)<32 for ch in value) or value.endswith((' ','.')) or RESERVED.match(value):
+        raise ValueError('文件名包含 Windows 不支持的字符')
+    return value
+
+
+def plain_file(path):
+    info=path.stat(follow_symlinks=False)
+    if not stat.S_ISREG(info.st_mode) or getattr(info,'st_file_attributes',0)&stat.FILE_ATTRIBUTE_REPARSE_POINT:
+        raise ValueError('此文件不可传输')
+    return info
+
+
+def notify_file(path):
+    if os.name!='nt':
+        return
+    pythonw=Path(sys.executable).with_name('pythonw.exe')
+    if not pythonw.is_file():
+        pythonw=Path(sys.executable)
+    subprocess.Popen([str(pythonw),'-B',str(Path(__file__).with_name('file_notice.py')),str(path)],
+                     creationflags=subprocess.CREATE_NO_WINDOW,stdin=subprocess.DEVNULL,
+                     stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+
+
+class DesktopFiles:
+    def __init__(self, desktop=None, notify=notify_file):
+        self.desktop=Path(desktop).resolve(strict=True) if desktop is not None else desktop_directory()
+        self.notify=notify
+
+    def inbox(self):
+        folder=self.desktop/DESKTOP_FOLDER
+        folder.mkdir(exist_ok=True)
+        if folder.resolve()!=folder or getattr(folder.lstat(),'st_file_attributes',0)&stat.FILE_ATTRIBUTE_REPARSE_POINT:
+            raise OSError('桌面接收目录不可用')
+        return folder
+
+    def new_upload(self,name,size):
+        safe_name(name)
+        if type(size) is not int or not 0<=size<=MAX_SIZE:
+            raise ValueError('无效的文件大小')
+        folder=self.inbox()
+        if shutil.disk_usage(folder).free<size:
+            raise OSError('电脑可用磁盘空间不足')
+        return tempfile.NamedTemporaryFile(mode='wb',dir=folder,prefix='.diannow-',suffix='.part',delete=False)
+
+    def finish_upload(self,temp,name):
+        for number in range(1,10001):
+            original=Path(name)
+            final=temp.parent/(name if number==1 else f'{original.stem} ({number}){original.suffix}')
+            try:
+                # Windows rename does not replace an existing destination.
+                os.rename(temp,final)
+                return final
+            except FileExistsError:
+                continue
+        raise OSError('同名文件太多，请修改文件名')
+
+    def items(self):
+        entries={}
+        for folder,group in [(self.inbox(),'接收目录'),(self.desktop,'桌面')]:
+            candidates=[]
+            for path in folder.iterdir():
+                if path.name.startswith('.diannow-'):
+                    continue
+                try:
+                    info=plain_file(path)
+                    title=safe_name(path.name)
+                except (OSError,ValueError):
+                    continue
+                if info.st_size<=MAX_SIZE:
+                    candidates.append((info.st_mtime_ns,title,path,info.st_size))
+            for _,title,path,size in sorted(candidates,reverse=True)[:32]:
+                key=secrets.token_hex(12)
+                entries[key]=(path,{'id':key,'name':title,'size':size,'group':group})
+        return entries
+
+    def open_download(self,path,previous):
+        if path.resolve(strict=True)!=path or path.parent not in (self.desktop,self.inbox()):
+            raise ValueError('此文件已经移动，请刷新列表')
+        plain_file(path)
+        source=path.open('rb')
+        info=os.fstat(source.fileno())
+        if info.st_size!=previous:
+            source.close()
+            raise ValueError('文件大小已变化，请刷新列表')
+        return source
+
+
+class FileChannel:
+    def __init__(self, channel, files):
+        self.channel=channel
+        self.files=files
+        self.messages=asyncio.Queue(maxsize=WINDOW//CHUNK+12)
+        self.available={}
+        self.task=asyncio.create_task(self.run())
+        channel.bufferedAmountLowThreshold=WINDOW//4
+        channel.on('message',self.receive)
+        channel.on('close',self.task.cancel)
+
+    def receive(self,message):
+        if self.task.done():
+            return
+        try:
+            self.messages.put_nowait(message)
+        except asyncio.QueueFull:
+            self.channel.close()
+
+    def send(self,kind,**values):
+        if self.channel.readyState!='open':
+            raise ConnectionError('文件连接已关闭')
+        self.channel.send(json.dumps({'type':kind,**values},ensure_ascii=False,separators=(',',':')))
+
+    async def next(self,timeout=60):
+        item=await asyncio.wait_for(self.messages.get(),timeout)
+        if isinstance(item,str):
+            if len(item)>4096:
+                raise ValueError('文件命令太长')
+            item=json.loads(item)
+            if not isinstance(item,dict):
+                raise ValueError('无效的文件命令')
+        return item
+
+    async def run(self):
+        try:
+            while self.channel.readyState=='open':
+                item=await self.next(900)
+                if not isinstance(item,dict):
+                    raise ValueError('未开始文件传输')
+                kind=item.get('type')
+                if kind=='list':
+                    self.available=await asyncio.to_thread(self.files.items)
+                    self.send('list',files=[value for _,value in self.available.values()])
+                elif kind=='upload':
+                    await self.upload(item)
+                elif kind=='download':
+                    path,meta=self.available[item.get('id')]
+                    await self.download(path,meta)
+                else:
+                    raise ValueError('无效的文件命令')
+        except asyncio.CancelledError:
+            raise
+        except (OSError,ValueError,KeyError,TypeError,TimeoutError) as error:
+            print(json.dumps({'fileTransferError':type(error).__name__}),file=sys.stderr,flush=True)
+            if self.channel.readyState=='open':
+                message=str(error) if type(error) is ValueError and not isinstance(error,json.JSONDecodeError) else '文件传输中断。请检查磁盘空间或文件是否已移动，再重试。'
+                self.send('error',message=message)
+        finally:
+            if self.channel.readyState=='open':
+                self.channel.close()
+
+    async def upload(self,item):
+        name=item.get('name');size=item.get('size')
+        # Open synchronously: no disk block is written on the media event loop.
+        # This also avoids losing the temp handle if the peer closes mid-open.
+        out=self.files.new_upload(name,size)
+        temp=Path(out.name)
+        offset=acked=0
+        batch=bytearray()
+        try:
+            self.send('ready')
+            while offset+len(batch)<size:
+                chunk=await self.next()
+                if not isinstance(chunk,bytes) or not 0<len(chunk)<=CHUNK or offset+len(batch)+len(chunk)>size:
+                    raise ValueError('无效的文件分块')
+                batch.extend(chunk)
+                if len(batch)>=ACK_EVERY or offset+len(batch)==size:
+                    data=bytes(batch);batch.clear()
+                    written=await self.disk_io(out.write,data)
+                    if written!=len(data):
+                        raise OSError('文件分块未完整写入')
+                    offset+=written
+                    if offset-acked>=ACK_EVERY:
+                        self.send('ack',offset=offset);acked=offset
+            if await self.next()!={'type':'finish'}:
+                raise ValueError('文件未完整上传')
+            await self.disk_io(out.close)
+            path=self.files.finish_upload(temp,name)
+            self.send('saved',name=path.name)
+            try:self.files.notify(path)
+            except OSError:pass
+        finally:
+            out.close()
+            temp.unlink(missing_ok=True)
+
+    async def disk_io(self,function,*args):
+        # Closing a channel waits for its current disk operation before
+        # closing or unlinking the underlying file.
+        task=asyncio.create_task(asyncio.to_thread(function,*args))
+        try:
+            return await asyncio.shield(task)
+        except asyncio.CancelledError:
+            await asyncio.gather(task,return_exceptions=True)
+            raise
+
+    async def download(self,path,meta):
+        size=meta['size']
+        with self.files.open_download(path,size) as source:
+            self.send('download',**meta)
+            if await self.next()!={'type':'ready'}:
+                raise ValueError('浏览器尚未准备保存文件')
+            offset=ack=0
+            while offset<size:
+                while offset-ack>=WINDOW:
+                    reply=await self.next()
+                    if not isinstance(reply,dict) or reply.get('type')!='ack' or type(reply.get('offset')) is not int or not ack<reply['offset']<=offset:
+                        raise ValueError('无效的文件回执')
+                    ack=reply['offset']
+                while self.channel.bufferedAmount>WINDOW//2:
+                    if self.channel.readyState!='open':
+                        raise ConnectionError('文件连接已关闭')
+                    await asyncio.sleep(.008)
+                chunk=await self.disk_io(source.read,min(CHUNK,size-offset))
+                if not chunk:
+                    raise OSError('文件在传输期间被修改')
+                self.channel.send(chunk)
+                offset+=len(chunk)
+            self.send('finish',size=offset)
+            while True:
+                reply=await self.next()
+                if reply=={'type':'saved'}:
+                    break
+                if not isinstance(reply,dict) or reply.get('type')!='ack':
+                    raise ValueError('浏览器未完成保存')

@@ -41,7 +41,7 @@ once('  const offer=active.localDescription;', '''  const offer=active.localDesc
 once("let reply;\n try{reply=await api('/api/ice',{cache:'no-store'})}catch{return}","const reply=await api('/api/ice',{cache:'no-store'});")
 once("viewerRelayTransport:tcpFallback?'tcp':undefined", 'wifiRelay:fullGather')
 once('12.02 · 23</small>','v45 · 远程桌面</small>')
-once('const VIEWER_BUILD=24;','const VIEWER_BUILD=50;')
+once('const VIEWER_BUILD=24;','const VIEWER_BUILD=51;')
 once("const mode=document.getElementById('deviceMode').value;pad.hidden=mode!=='trackpad';",
      """const mode=document.getElementById('deviceMode').value;
  if(mode==='trackpad'){window.diannowRecovery.discard();window.diannowMode.select('pad');return;}
@@ -88,6 +88,7 @@ begin=page.index("  control=pc.createDataChannel('input'")
 end=page.index('remoteStream=new MediaStream();',begin)
 page=page[:begin]+"""  control=slot.input;motion=slot.pointer;stateChannel=slot.state;
   bindChannel(control);bindChannel(motion);bindChannel(stateChannel);microphoneSender=slot.audio;
+  cameraSlot=slot;
   """+page[end:]
 begin=page.index('  const localOffer=await active.createOffer();')
 end=page.index('  const offer=active.localDescription;',begin)
@@ -107,7 +108,7 @@ once('async function connect(){',"""function primeRecovery(){
  if(!video.videoWidth||Date.now()-lastPresentedFrame>1800||performance.now()-inputConnectedAt<(inputHealth.rtt(control)>200?4000:1000))return;
  window.diannowRecovery.prime(async()=>{const config=await window.diannowWifi.waitForRelay(pairingKey);return config&&normalizeIceServers(config.iceServers)},async (desc,separate)=>{
   const id=viewerId.slice(0,43)+'-reserve-'+crypto.randomUUID().slice(0,12);
-  const payload={viewerId:id,viewerVersion:'wifi-'+VIEWER_BUILD,clientKind:window.diannowMode.clientKind,separateControl:separate,wifiFast:true,type:desc.type,sdp:desc.sdp,
+  const payload={viewerId:id,viewerVersion:'wifi-'+VIEWER_BUILD,clientKind:window.diannowMode.clientKind,separateControl:separate,wifiFast:true,wifiCamera:true,type:desc.type,sdp:desc.sdp,
    preferences:{display:desiredDisplay,quality:qualitySelect.value==='auto'?'480':qualitySelect.value,fps:Number(fpsSelect.value),fixedProfile:qualitySelect.value!=='auto',videoEnabled:false,wifiRelay:true}};
   const reply=await api('/api/offer',{method:'POST',body:JSON.stringify(payload)});if(!reply.ok)throw Error('备用线路尚未就绪');return reply.json();
  }).catch(()=>{});
@@ -298,7 +299,8 @@ once("function bindChannel(channel){const peer=pc;", """function bindChannel(cha
  """)
 once("if(connecting)return;connecting=true;intentional=false;clearTimeout(autoRetry);",
      "if(connecting)return;if(outageAt===null)outageAt=performance.now();frameTimingStart=outageAt;firstFrameMs=null;sessionConnectMs=null;const routeLost=transportLost()||!!pc&&!inputHealth.ready(control);connecting=true;intentional=false;clearTimeout(autoRetry);")
-once("viewerVersion:'12.02.'+VIEWER_BUILD,separateControl:slot.separate","viewerVersion:'12.02.'+VIEWER_BUILD,clientKind:window.diannowMode.clientKind,separateControl:slot.separate")
+once("viewerVersion:'12.02.'+VIEWER_BUILD,separateControl:slot.separate","viewerVersion:'12.02.'+VIEWER_BUILD,clientKind:window.diannowMode.clientKind,separateControl:slot.separate,wifiCamera:true")
+once("pc.ontrack=event=>{if(!current())return;", "pc.ontrack=event=>{if(!current()||event.track===slot.camera?.receiver.track)return;")
 once('receiverReport={receivedFps:', 'receiverReport={connectMs:sessionConnectMs,heartbeatMs:pingRtt,controlAckMs:inputHealth.rtt(control),receivedFps:')
 once("const iceReady=await loadIce();","const iceReady=window.diannowRecovery.canTake(routeLost)||await loadIce();")
 once('const fullGather=fullGatherNext;', "const fullGather=Boolean(relayAvailable&&fullGatherNext);")
@@ -390,6 +392,13 @@ once('async function closeConnection(){resetInputRepair();','async function clos
 once("document.getElementById('stop').onclick=async()=>{intentional=true;","document.getElementById('stop').onclick=async()=>{intentional=true;resetRecoveryInterval();window.diannowRecovery.discard();")
 once('function writeInput(channel,event){', "window.diannowAppChannel=()=>control?.readyState==='open'?control:null;\nwindow.diannowDistantRoute=()=>observedRoute||(inputHealth.rtt(control)||0)>120||(pingRtt||0)>150;\nfunction writeInput(channel,event){")
 once("window.diannowAppChannel=()=>control?.readyState==='open'?control:null;", """window.diannowAppChannel=()=>control?.readyState==='open'?control:null;
+let cameraSlot=null;
+window.diannowAccessoryPeer=feature=>connected&&pc?.connectionState==='connected'&&backendFeatures.includes(feature)?pc:null;
+window.diannowCameraConnection=()=>{
+ const peer=window.diannowAccessoryPeer('cameraShare'),channel=window.diannowAppChannel();
+ if(!peer||!channel||cameraSlot?.peer!==peer||!cameraSlot.camera?.receiver.track)return null;
+ return {peer,channel,camera:cameraSlot.camera};
+};
 let windowRenderPeer=null,windowRenderChannel=null;
 window.diannowRenderChannel=()=>{
  if(!pc||pc.connectionState!=='connected')return null;
@@ -683,12 +692,12 @@ for name in ('event','e'):
     once(f"pendingWheel={{...{name},delta:Math.max(-1200,Math.min(1200,(pendingWheel?.delta||0)+{name}.delta))}}",f"queueWheel({name})")
 gesture_source=gestures[gestures.index('export class TrackpadGestures '):].replace('export class TrackpadGestures','window.DiannowPadGestures=class TrackpadGestures',1)
 (root/'wifi'/'pad-gestures.js').write_text(gesture_source,encoding='utf8',newline='\n')
-once('</head>','<meta name="apple-mobile-web-app-capable" content="yes"><meta name="mobile-web-app-capable" content="yes"><link rel="stylesheet" href="./glass.css?v=50"><script defer src="./glass.js?v=50"></script><script defer src="./window-scene.js?v=50"></script></head>')
-page=re.sub(r'(<script src="\./[a-z-]+\.js)"',r'\1?v=50"',page)
+once('</head>','<meta name="apple-mobile-web-app-capable" content="yes"><meta name="mobile-web-app-capable" content="yes"><link rel="stylesheet" href="./glass.css?v=51"><script defer src="./glass.js?v=51"></script><script defer src="./window-scene.js?v=51"></script><script src="./files.js" defer></script><script src="./camera.js" defer></script></head>')
+page=re.sub(r'(<script src="\./[a-z-]+\.js)"',r'\1?v=51"',page)
 for folder in (root/'wifi',root/'docs'/'wifi'):
     folder.mkdir(parents=True,exist_ok=True)
     (folder/'index.html').write_text(page,encoding='utf8',newline='\n')
-    (folder/'version.json').write_text('{"build":50}\n',encoding='utf8',newline='\n')
+    (folder/'version.json').write_text('{"build":51}\n',encoding='utf8',newline='\n')
     if folder != root/'wifi':
         for asset in ('signal.js','access.js','input-health.js','recovery.js','mode.js','pad.js','pad-gestures.js','host-directory.json','glass.js','glass.css','window-scene.js'):
             (folder/asset).write_bytes((root/'wifi'/asset).read_bytes())

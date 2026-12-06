@@ -201,6 +201,7 @@ class Service:
     def __init__(self, state):
         self.state = state
         self.rolling = False
+        self.rolling_slot = 41
         self.drained = False
         master = read_key(state)
         self.host = 'dn24-' + derive(master, 'host')[:16].hex()
@@ -231,14 +232,14 @@ class Service:
         self.apps = DesktopApps()
         self.pad_prep_job = None
         self.last_used = time.monotonic()
-        self.stats = {'registered': False, 'offers': 0, 'answers': 0, 'nativeErrors': 0, 'pid': os.getpid(), 'passwordLogin':bool(self.browsers.password.config), 'mediaBuild':50,'sharedMicrophone':1}
+        self.stats = {'registered': False, 'offers': 0, 'answers': 0, 'nativeErrors': 0, 'pid': os.getpid(), 'passwordLogin':bool(self.browsers.password.config), 'mediaBuild':51,'sharedMicrophone':1}
 
     def status(self, **values):
         self.stats.update(values)
         self.stats['desktopSessions'] = sum(not peer.closed for peer in getattr(self.agent,'sessions',()))
         self.stats['padSessions'] = len(getattr(self.pad,'sessions',()))
         self.stats['pendingRequests'] = len(self.tasks)
-        write_json(self.state / ('rolling-v41-status.json' if self.rolling else 'status.json'), {**self.stats, 'updated': int(time.time())})
+        write_json(self.state / (f'rolling-v{self.rolling_slot}-status.json' if self.rolling else 'status.json'), {**self.stats, 'updated': int(time.time())})
 
     def rolling_can_retire(self):
         if not self.rolling or time.monotonic()-self.last_used<120 or self.tasks:
@@ -248,7 +249,7 @@ class Service:
         from shared_microphone import primary_process_alive
         try:
             primary=json.loads((self.state/'status.json').read_text(encoding='utf8'))
-            return (primary.get('registered') is True and primary.get('mediaBuild',0)>=50
+            return (primary.get('registered') is True and primary.get('mediaBuild',0)>=51
                     and 0<=time.time()-primary.get('updated',0)<25
                     and primary_process_alive(self.state,primary.get('pid')))
         except (ValueError,OSError,TypeError,AttributeError):
@@ -491,6 +492,10 @@ class Service:
                 self.agent.wifi_apps=self.apps
                 from deferred_audio import configure
                 self.agent.wifi_audio_setup=lambda session,pc,offer,cnames: configure(session,pc,offer,cnames,self.native)
+                from camera_share import CameraSource
+                from file_transfer import DesktopFiles
+                self.agent.wifi_camera=CameraSource()
+                self.agent.wifi_files=DesktopFiles
                 self.clock=self.native.WindowsTimerResolution()
                 self.clock.__enter__()
             self.agent.selected_turn_transport=config.get('selectedTurnTransport','unchanged')
@@ -579,7 +584,7 @@ class Service:
             elif desc['type']=='runtime-query':
                 self.last_used=time.monotonic()
                 if not enrollment_only:self.prime_direct_soon()
-                outcome['value']={'type':'runtime','build':50,'answerCopy':1,'answerInbox':1}
+                outcome['value']={'type':'runtime','build':51,'answerCopy':1,'answerInbox':1}
                 if not enrollment_only and handle and handle.startswith('d-') and copies and copies.ws is ws and not ws.closed:
                     outcome['value']['offerReplayEpoch']=copies.epoch
             elif desc['type']=='enroll':
@@ -651,7 +656,7 @@ class Service:
         async with aiohttp.ClientSession(trust_env=False) as client:
             while True:
                 try:
-                    params = {'key':'peerjs','id':self.host+('-media41' if self.rolling else ''),'token':self.token,'version':'1.5.5'}
+                    params = {'key':'peerjs','id':self.host+(f'-media{self.rolling_slot}' if self.rolling else ''),'token':self.token,'version':'1.5.5'}
                     async with registered_socket(client,BROKER,params,registration_seconds) as ws:
                         delay = .35
                         registration_seconds = 4.5
@@ -707,6 +712,7 @@ if __name__ == '__main__':
     args.add_argument('--approve-browser',metavar='REQUEST_ID')
     args.add_argument('--password-upgrade',type=int,metavar='PREVIOUS_PID',help='Serve password enrollment while a previous running host drains')
     args.add_argument('--rolling',action='store_true',help='Accept new sessions while the previous host drains')
+    args.add_argument('--rolling-slot',type=int,choices=(41,51),default=41)
     opt = args.parse_args()
     if opt.password_upgrade:
         from password_upgrade import serve
@@ -728,13 +734,14 @@ if __name__ == '__main__':
             sys.stdout = open(os.devnull,'w')
         if sys.stderr is None:
             sys.stderr = open(os.devnull,'w')
-        with (opt.state/('rolling-v41.lock' if opt.rolling else 'running.lock')).open('a+b') as lock:
+        lock_name=f'rolling-v{opt.rolling_slot}.lock' if opt.rolling else 'running.lock'
+        with (opt.state/lock_name).open('a+b') as lock:
             lock.seek(0)
             try:
                 msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
             except OSError:
                 raise SystemExit(0)
-            service=Service(opt.state);service.rolling=opt.rolling
+            service=Service(opt.state);service.rolling=opt.rolling;service.rolling_slot=opt.rolling_slot
             from realtime_clock import run_realtime
             from shared_microphone import primary_capability
             with primary_capability(opt.state,opt.rolling):

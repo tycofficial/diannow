@@ -11,9 +11,10 @@
     const state=peer.createDataChannel('state',{ordered:false,maxRetransmits:0});
     peer.addTransceiver('video',{direction:'recvonly'});
     const audio=peer.addTransceiver('audio',{direction:'sendrecv'}).sender;
+    const camera=peer.addTransceiver('video',{direction:'sendrecv'});
     const local=peer.createOffer().then(offer=>peer.setLocalDescription(offer));
     local.catch(()=>{});
-    const slot={peer,input,pointer,state,audio,local,separate,at:Date.now(),tracks:[]};
+    const slot={peer,input,pointer,state,audio,camera,local,separate,at:Date.now(),tracks:[]};
     peer.addEventListener('track',event=>{
       slot.tracks.push(event.track);
       try{if('jitterBufferTarget' in event.receiver)event.receiver.jitterBufferTarget=0;}catch{}

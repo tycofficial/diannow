@@ -326,7 +326,8 @@
     const now=performance.now(),cached=state.mediaRoute;
     if(cached&&state.routeExpiry-now>minValidity)return cached;
     if(state.routeLookup)return state.routeLookup;
-    const query=()=>Promise.any([host,host+'-media41'].map(address=>exchange(state,{type:'runtime-query'},'runtime',address,2500)));
+    const ask=address=>exchange(state,{type:'runtime-query'},'runtime',address,2500);
+    const query=()=>withBackup(ask(host+'-media51'),()=>Promise.any([host,host+'-media41'].map(ask)),350);
     // Keep the current route usable during a speculative refresh. Repeat
     // only the read-only lookup. A media offer is submitted exactly once.
     const lookup=withBackup(query(),query,1000).then(address=>{
@@ -443,8 +444,12 @@
         if(reply.value.approved&&reply.value.mediaBuild>=41&&
            [request.host,request.host+'-media41'].includes(reply.address)){
           rememberMediaHost(state,reply.address,reply.value);
-          state.routeExpiry=performance.now()+12000;
-          state.mediaRoute=Promise.resolve(reply.address);
+          // Enrollment on a draining process does not pin subsequent media
+          // to it. Discover the current peer using the same device grant.
+          if(reply.value.mediaBuild>=51){
+            state.routeExpiry=performance.now()+12000;
+            state.mediaRoute=Promise.resolve(reply.address);
+          }
         }
         return reply.value;
       }
@@ -477,7 +482,7 @@
       return entry.config||entry.ready;
     },
     async api(path,options,secret){
-      if(path==='/api/version')return response({build:50});
+      if(path==='/api/version')return response({build:51});
       if(!secret)return response({},401);
       if(path==='/api/ice'&&window.diannowRoute.directOnly){
         const state=open(secret);

@@ -16,6 +16,8 @@
     more:'M5 12h.1 M12 12h.1 M19 12h.1', close:'M6 6l12 12 M18 6 6 18',
     search:'M10 3.8a6.2 6.2 0 1 0 .1 0z M15.2 15.2l5 5',
     pointer:'M5 3.5 19.8 13l-7 1.7-3.2 6.1z', pad:'M3 5h18v14H3z M3 15h18',
+    files:'M3 7h7l2 2h9v10H3z M12 13v3 M10 15l2 2 2-2',
+    camera:'M3 6h12v12H3z M15 10l6-4v12l-6-4',
     tools:'M4 6h16 M4 12h16 M4 18h16 M8 4v4 M16 10v4 M10 16v4'};
   function icon(key){
     const svg=document.createElementNS('http://www.w3.org/2000/svg','svg');

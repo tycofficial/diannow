@@ -103,9 +103,14 @@ def independent_media_sender(sender,identity):
 
 def independent_media_description(description,cnames,wifi_microphone=False):
     parsed=sdp.SessionDescription.parse(description.sdp)
+    video_count=0
     for media in parsed.media:
-        if media.kind in cnames:
-            for source in media.ssrc:source.cname=cnames[media.kind]
+        key=media.kind
+        if key=='video':
+            video_count+=1
+            if video_count>1 and 'camera' in cnames:key='camera'
+        if key in cnames:
+            for source in media.ssrc:source.cname=cnames[key]
         if wifi_microphone and media.kind=='audio':
             for codec in media.rtp.codecs:
                 if codec.mimeType.lower()=='audio/opus':
@@ -599,6 +604,9 @@ class DesktopSession:
         # later acknowledgement to wait for a lost status fragment.
         track=self.track
         played_at=getattr(self.mic_sink,'last_played_at',0)
+        features=['keyState','nativeTouch','relativePointer','cooperativeViewers','inputStreamRetirement']
+        if getattr(self.owner,'wifi_files',None):features.append('fileTransfer')
+        if getattr(self,'camera_send',None):features.append('cameraShare')
         value={'type':'pong','time':event.get('time'),'sent':track.sent,'stateProtocol':1,'displayProtocol':1,
                'fps':self.recent_fps(track),'videoEnabled':self.video_enabled,
                'inputError':self.input.error,'touchInputMode':'native' if self.input.native_touch else 'compatible',
@@ -615,7 +623,7 @@ class DesktopSession:
                'microphoneRouteDeferred':bool(getattr(getattr(self.owner.audio_router,'shared_microphone',None),'deferred',False)),
                'audioIndependent':bool(self.audio_track and self.audio_track.independent and self.owner.audio_router.ready),
                'audioRouteError':self.owner.audio_router.error,
-               'inputFeatures':['keyState','nativeTouch','relativePointer','cooperativeViewers','inputStreamRetirement'],
+               'inputFeatures':features,
                'microphoneReady':bool((getattr(self,'wifi_audio',None) or self.mic_sink and self.mic_sink.device) and self.owner.audio_router.microphone_ready)}
         if self.owner.display.get('mirrored'):
             value['display'].update(mirrored=True,mirrorHz=self.owner.display['mirrorHz'],sourceHz=self.owner.display['sourceHz'])
@@ -817,9 +825,21 @@ class DesktopSession:
                     raise RuntimeError('Desktop session closed during microphone setup.')
                 self.mic_sink=sink
             except Exception as error:print(json.dumps({'microphoneSetupError':type(error).__name__,'message':str(error)}),flush=True)
+        camera_transceiver=None
+        if (getattr(self.owner,'wifi_camera',None) is not None and offer.get('wifiCamera') is True
+                and sum(m.kind=='video' for m in offered.media)==2):
+            from camera_share import IncomingCamera, WindowsCameraTrack
+            self.camera_receive=IncomingCamera()
+            self.camera_send=WindowsCameraTrack(self.owner.wifi_camera)
+            camera_transceiver=pc.addTransceiver(self.camera_send,direction='sendrecv')
+            cnames['camera']=self.session_id+'-camera'
+            independent_media_sender(camera_transceiver.sender,cnames['camera'])
+            install_media_encoder(camera_transceiver.sender)
         @pc.on('track')
         def on_remote_track(remote_track):
-            if remote_track.kind=='audio':
+            if camera_transceiver and camera_transceiver.receiver.track is remote_track:
+                self.camera_receive.track=remote_track
+            elif remote_track.kind=='audio':
                 self.remote_microphone_track=remote_track
                 receiver=next(item for item in pc.getReceivers() if item.track is remote_track)
                 self.microphone_buffers=install_audio_receive_buffers(receiver)
@@ -831,6 +851,15 @@ class DesktopSession:
         retired_inputs=WeakSet()
         @pc.on('datachannel')
         def on_channel(channel):
+            if channel.label=='diannow-files-v1':
+                factory=getattr(self.owner,'wifi_files',None)
+                existing=getattr(self,'file_channel',None)
+                if not factory or not channel.ordered or channel.maxRetransmits is not None or channel.maxPacketLifeTime is not None or (existing and existing.channel.readyState!='closed'):
+                    channel.close();return
+                from file_transfer import FileChannel
+                try:self.file_channel=FileChannel(channel,factory())
+                except OSError:channel.close()
+                return
             if channel.label=='window-render':
                 self.window_render=channel
                 return
@@ -859,6 +888,16 @@ class DesktopSession:
                 try:
                     if channel in retired_inputs:return
                     event=json.loads(message)
+                    if event.get('type')=='cameraState' and getattr(self,'camera_send',None) and channel.label=='input':
+                        direction=event.get('direction')
+                        enabled=event.get('enabled')
+                        if type(enabled) is not bool or direction not in ('host','viewer'):return
+                        def camera_status(state,detail=None):
+                            if channel.readyState=='open':
+                                channel.send(json.dumps({'type':'cameraStatus','direction':direction,'state':state,'detail':detail},separators=(',',':')))
+                        target=self.camera_send if direction=='host' else self.camera_receive
+                        target.configure(enabled,camera_status)
+                        return
                     if event.get('type')=='retireInputStream':
                         if channel.label!='input' or not channel.ordered:return
                         previous_id=event.get('previousId')
@@ -927,6 +966,9 @@ class DesktopSession:
                     if not any(ch.readyState=='open' for ch in self.input_channels):
                         self.owner.audio_router.set_microphone(self.session_id,False)
                         if getattr(self,'wifi_audio',None):self.wifi_audio.set_mic(False)
+                        if getattr(self,'camera_send',None):
+                            self.camera_send.configure(False,lambda *_:None)
+                            self.camera_receive.stop()
         @pc.on('connectionstatechange')
         async def on_state():
             pairs=[]
@@ -985,6 +1027,11 @@ class DesktopSession:
             # desktop consumer has already left, even if teardown is pending.
             self.owner.update_capture_demand(immediate=True)
         if getattr(self,'window_scene',None):self.window_scene.close()
+        if getattr(self,'camera_send',None):
+            self.camera_send.stop()
+            self.camera_receive.stop()
+        if getattr(self,'file_channel',None):
+            self.file_channel.channel.close()
         self.owner.audio_router.set_microphone(self.session_id,False)
         try:self.input.release_owner(self.session_id)
         except OSError as error:print(json.dumps({'releaseInputError':str(error)}),flush=True)
