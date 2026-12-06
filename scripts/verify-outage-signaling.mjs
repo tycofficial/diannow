@@ -186,6 +186,34 @@ async function newestHostKeepsPriority(){
   f.api.resetTransport(f.secret);
   console.log('A faster legacy host cannot steal a session from the current registered host.');
 }
+async function rotatedHostDiscovery(){
+  for(const fallback of [false,true]){
+    const f=await fixture(),alternate=f.host+'-media65';
+    f.secret.authEpoch='a'.repeat(32);
+    f.route.target=fallback?alternate:f.host;
+    f.route.receive=async ({value,socket,id,dst})=>{
+      if(value.type!=='runtime-query')return false;
+      await socket.deliver(await socket.sealAnswer(id,dst,{type:'runtime',build:65}));
+      return true;
+    };
+    const offer=()=>f.api.api('/api/offer',{method:'POST',body:'{"type":"offer","sdp":"v=0"}'},f.secret);
+    const response=await offer();
+    assert(response.ok);
+    assert.deepEqual(f.events.filter(event=>event.type==='runtime-query').map(event=>event.dst),
+      fallback?[f.host,alternate]:[f.host]);
+    assert.deepEqual(f.events.filter(event=>event.type==='offer').map(event=>event.dst),[f.route.target]);
+    if(fallback){
+      f.route.target=f.host;f.events.length=0;
+      await assert.rejects(offer(),/线路未注册/);
+      assert((await offer()).ok);
+      assert.deepEqual(f.events.map(event=>[event.type,event.dst]),[
+        ['offer',alternate],['runtime-query',f.host],['offer',f.host],
+      ]);
+    }
+    f.api.resetTransport(f.secret);
+  }
+  console.log('Rotated credentials use the main host immediately and the active deployment slot as the only backup.');
+}
 async function resumeExistingOffer(){
   const f=await fixture(),sent=deferred();
   let redial;
@@ -354,7 +382,7 @@ async function offerDelivery(mode){
   f.api.resetTransport(f.secret);
 }
 const returnBaseline=process.argv.includes('--return-baseline');
-const pending=returnBaseline?cachedReturn(true):Promise.all([run('desktop'),run('pad'),...(!baseline?[edges(),cachedReturn(),authenticatedPreparing(),canceledOfferKeepsRegistration(),newestHostKeepsPriority(),resumeExistingOffer(),
+const pending=returnBaseline?cachedReturn(true):Promise.all([run('desktop'),run('pad'),...(!baseline?[edges(),cachedReturn(),authenticatedPreparing(),canceledOfferKeepsRegistration(),newestHostKeepsPriority(),rotatedHostDiscovery(),resumeExistingOffer(),
   Promise.all(['dropped','enrolled','progress','expired','canceled','legacy','bootstrap','bad-advertisement'].map(offerDelivery)).then(()=>console.log('One byte-identical redelivery after authenticated, per-registration missing proof. Verified fresh enrollment, legacy, cancellation, expiry, tampering, duplicate reports and active preparation.'))]:[])]);
 let timeout;
 const deadlock=new Promise((_,reject)=>{timeout=setTimeout(()=>reject(Error('Signaling fixture stalled before its expected protocol event')),20000);});

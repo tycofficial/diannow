@@ -4,6 +4,8 @@
   if(window.diannowMode?.alias)return;
   const utf8=new TextEncoder();
   const directoryUrl=new URL('./host-directory.json',document.currentScript.src);
+  const release=new URL(document.currentScript.src).searchParams.get('v');
+  if(release)directoryUrl.searchParams.set('v',release);
   const url=new URL(location.href),fragment=new URLSearchParams(url.hash.slice(1));
   const invite=fragment.get('open'),oldLink=fragment.get('pair');
   if(invite!==null||oldLink!==null){
@@ -116,22 +118,26 @@
       }
       image.onload=()=>{if(!renew.disabled)button.disabled=false;};
       image.onerror=()=>{button.disabled=true;hint.textContent='无法显示验证码，请换一张。';};
-      image.src='data:image/png;base64,'+png.replace(/-/g,'+').replace(/_/g,'/');
+      const base64=png.replace(/-/g,'+').replace(/_/g,'/');
+      image.src='data:image/png;base64,'+base64+'='.repeat((4-base64.length%4)%4);
     }
     if(challenge.captcha)showImage();
     return new Promise(resolve=>{
       renew.onclick=async()=>{
         if(renew.disabled)return;
-        renew.disabled=button.disabled=code.disabled=true;code.value='';hint.textContent='正在更换验证码…';
+        renew.disabled=button.disabled=code.disabled=true;hint.textContent='正在更换验证码…';
         try{
           const reply=await refresh(challenge.nonce);
-          if(!reply.challenge?.captcha){
-            dismiss();resolve({approval:reply});return;
-          }
+          if(reply.approved){dismiss();resolve({approval:reply});return;}
+          if(reply.retryAfter){hint.textContent='请稍候再换一张，当前图片仍可提交。';return;}
+          if(!reply.challenge?.captcha)throw Error('Missing image');
           challenge=reply.challenge;renew.disabled=false;
           hint.textContent='请输入新图片中的四个字母。';showImage();code.focus();
+          return;
         }catch{
-          renew.disabled=false;hint.textContent='未能刷新验证码，请再试一次。';
+          hint.textContent='换图失败，可以提交当前验证码或再换一张。';
+        }finally{
+          if(renew.disabled){renew.disabled=false;code.disabled=false;button.disabled=!image.naturalWidth;}
         }
       };
       form.onsubmit=e=>{
@@ -206,8 +212,9 @@
         const s=document.getElementById('status');if(s)s.textContent=approval.challenge.captcha?'请输入连接密码和验证码':'请输入连接密码';
         const answer=await askPassword(approval,nonce=>window.diannowWifi.requestBrowser(req,kind,{nonce,refresh:true}));
         if(answer.approval){refreshedApproval=answer.approval;continue;}
+        if(s)s.textContent='正在验证密码和设备';
         const proof=proofFor(answer.password,answer.challenge,req,answer.captchaAnswer);
-        answer.password='';pendingProof=await proof;if(s)s.textContent='正在验证';continue;
+        answer.password='';pendingProof=await proof;continue;
       }
       const notice='首次使用此浏览器，设备请求已发到电脑。确认后，本页会自动连接。';
       const status=document.getElementById('status'),overlay=document.getElementById('overlay');

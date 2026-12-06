@@ -4,6 +4,7 @@
   const encoder = new TextEncoder();
   const decoder = new TextDecoder();
   const endpoint = 'wss://0.peerjs.com/peerjs';
+  const rotatedHostBuild = 65;
   const ice = {iceServers:window.diannowRoute.stun,relayAvailable:true};
 
   function binary(bytes) {
@@ -177,7 +178,14 @@
       if(state.closed)return;
       let m;
       try { m=JSON.parse(event.data); } catch { return; }
-      if(m.type==='EXPIRE'||m.type==='LEAVE'){const req=pending.get(m.payload?.connectionId);if(req&&req.host===m.src)req.reject(Error('线路未注册'));return;}
+      if(m.type==='EXPIRE'||m.type==='LEAVE'){
+        const req=pending.get(m.payload?.connectionId);
+        if(req&&req.host===m.src){
+          if(state.routeAddress===m.src)state.routeExpiry=0;
+          req.reject(Error('线路未注册'));
+        }
+        return;
+      }
       if(m.type==='OPEN'){
         const resumed=Boolean(recoverUntil);
         recoverUntil=0;
@@ -219,6 +227,7 @@
         if(entry.expect==='ice-config'&&value.value?.type==='ice-config'&&Array.isArray(value.value.iceServers))entry.resolve(value.value);
         if(entry.expect==='registration'&&value.value?.type==='runtime'&&value.value.build>=41)entry.resolve(value.value);
         if(entry.expect==='runtime'&&value.value?.type==='runtime'&&value.value.build>=41){
+          if(state.secret.authEpoch&&value.value.build<rotatedHostBuild){entry.reject(Error('电脑尚未加载当前设备授权'));return;}
           rememberMediaHost(state,entry.host,value.value);
           entry.resolve(entry.host);
         }
@@ -374,17 +383,12 @@
     if(cached&&state.routeExpiry-now>minValidity)return cached;
     if(state.routeLookup)return state.routeLookup;
     const ask=address=>exchange(state,{type:'runtime-query'},'runtime',address,2500);
-    let legacy,timer;
-    const older=()=>legacy||=withBackup(ask(host+'-media64'),
-      ()=>Promise.any([host,host+'-media63',host+'-media62',host+'-media61',host+'-media60',host+'-media59',host+'-media58',host+'-media57',host+'-media56',host+'-media55',host+'-media54',host+'-media51',host+'-media41'].map(ask)),350);
-    // Probe older registrations in parallel on a slow route. A reply from
-    // an older host cannot win while the preferred registration is pending.
-    timer=setTimeout(()=>older().catch(()=>{}),400);
-    const query=ask(host+'-media65').catch(older).finally(()=>clearTimeout(timer));
+    const query=state.secret.authEpoch?rotatedHost(host,ask):legacyMediaHost(host,ask);
     // Keep the current route usable during a speculative refresh. Repeat
     // only the read-only lookup. A media offer is submitted exactly once.
     const lookup=query.then(address=>{
       if(!state.closed&&state.mediaRoute===cached){
+        state.routeAddress=address;
         state.mediaRoute=Promise.resolve(address);
         state.routeExpiry=performance.now()+12000;
       }
@@ -392,6 +396,14 @@
     },()=>host).finally(()=>{if(state.routeLookup===lookup)state.routeLookup=null;});
     state.routeLookup=lookup;
     return lookup;
+  }
+  function legacyMediaHost(host,ask){
+    let legacy;
+    const older=()=>legacy||=withBackup(ask(host+'-media64'),
+      ()=>Promise.any([host,host+'-media63',host+'-media62',host+'-media61',host+'-media60',host+'-media59',host+'-media58',host+'-media57',host+'-media56',host+'-media55',host+'-media54',host+'-media51',host+'-media41'].map(ask)),350);
+    // Start a read-only fallback while preserving priority for the new host.
+    const timer=setTimeout(()=>older().catch(()=>{}),400);
+    return ask(host+'-media65').catch(older).finally(()=>clearTimeout(timer));
   }
   function withBackup(first,runBackup,delay){
     // A delayed original reply can still win after the alternate has started.
@@ -408,11 +420,16 @@
     return Promise.any([first,second]).catch(error=>{throw error.errors[0];})
       .finally(()=>{settled=true;clearTimeout(timer);});
   }
+  function rotatedHost(host,ask){
+    // Rotated credentials work only on the current host generation. The
+    // temporary deployment slot can disappear while the main host is active.
+    return withBackup(ask(host),()=>ask(host+'-media'+rotatedHostBuild),350);
+  }
   async function browserStatus(state,request,device){
     const canonical=request.host,rolling=canonical+'-media41';
     if(request.authEpoch){
       const ask=address=>exchange(state,{type:'request-access',device},'access',address,4200).then(value=>({address,value}));
-      return withBackup(ask(canonical+'-media65'),()=>ask(canonical),400);
+      return rotatedHost(canonical,ask);
     }
     const first=request.accessTarget===rolling?rolling:canonical,other=first===canonical?rolling:canonical;
     const ask=async address=>({address,value:await exchange(state,{type:'request-access',device},'access',address,4000)});
@@ -499,11 +516,12 @@
         if(!reply)reply=await browserStatus(state,request,device);
         request.accessTarget=reply.address;
         if(reply.value.approved&&reply.value.mediaBuild>=41&&
-           [request.host,request.host+'-media41',request.host+'-media65'].includes(reply.address)){
+           [request.host,request.host+'-media41',request.host+'-media'+rotatedHostBuild].includes(reply.address)){
           rememberMediaHost(state,reply.address,reply.value);
           // Enrollment on a draining process does not pin subsequent media
           // to it. Discover the current peer using the same device grant.
-          if(reply.value.mediaBuild>=65){
+          if(reply.value.mediaBuild>=rotatedHostBuild){
+            state.routeAddress=reply.address;
             state.routeExpiry=performance.now()+12000;
             state.mediaRoute=Promise.resolve(reply.address);
           }
@@ -539,7 +557,7 @@
       return entry.config||entry.ready;
     },
     async api(path,options,secret){
-      if(path==='/api/version')return response({build:65});
+      if(path==='/api/version')return response({build:66});
       if(!secret)return response({},401);
       if(path==='/api/ice'&&window.diannowRoute.directOnly){
         const state=open(secret);

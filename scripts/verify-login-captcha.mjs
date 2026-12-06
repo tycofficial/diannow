@@ -2,8 +2,9 @@ import assert from 'node:assert/strict';
 import {createECDH,createHash,createHmac,pbkdf2Sync,randomBytes} from 'node:crypto';
 import {readFile} from 'node:fs/promises';
 
-const {chromium}=await import(process.env.PLAYWRIGHT_MODULE||'playwright');
-const browser=await chromium.launch(process.env.CHROME_PATH?{executablePath:process.env.CHROME_PATH}:{});
+const {chromium,webkit}=await import(process.env.PLAYWRIGHT_MODULE||'playwright');
+const useWebKit=process.argv.includes('--webkit');
+const browser=useWebKit?await webkit.launch():await chromium.launch(process.env.CHROME_PATH?{executablePath:process.env.CHROME_PATH}:{});
 const access=await readFile(new URL('../wifi/access.js',import.meta.url),'utf8');
 const style=await readFile(new URL('../wifi/glass.css',import.meta.url),'utf8');
 const host='dn24-'+randomBytes(16).toString('hex'),password=randomBytes(24).toString('hex');
@@ -18,7 +19,7 @@ async function verify(captcha){
   try{
     const page=await context.newPage();
     page.setDefaultTimeout(6000);
-    let generation=0,refreshes=0,submissions=0,nonce,drawing,answer,expire=false,badImage=false;
+    let generation=0,refreshes=0,submissions=0,nonce,drawing,answer,expire=false,badImage=false,failRefresh=false,throttleRefresh=false;
     async function challenge(error){
       nonce=randomBytes(24).toString('base64url');
       if(captcha){
@@ -39,7 +40,10 @@ async function verify(captcha){
       if(!proof)return challenge();
       if(proof.refresh){
         assert.deepEqual(Object.keys(proof).sort(),['nonce','refresh']);
-        assert.equal(proof.nonce,nonce);refreshes++;return challenge();
+        assert.equal(proof.nonce,nonce);refreshes++;
+        if(failRefresh)throw Error('Simulated signaling interruption');
+        if(throttleRefresh)return {retryAfter:1};
+        return challenge();
       }
       submissions++;
       assert.equal(proof.nonce,nonce);
@@ -77,6 +81,12 @@ async function verify(captcha){
     if(captcha){
       const refresh=form.getByRole('button',{name:'换一张'});
       await code.fill('AB');await submit.click();assert.equal(submissions,0);
+      await code.fill(answer.toLowerCase());
+      failRefresh=true;await refresh.click();await form.getByText('换图失败，可以提交当前验证码或再换一张。').waitFor();
+      assert.equal(await submit.isEnabled(),true);assert.equal(await code.inputValue(),answer.toLowerCase());
+      failRefresh=false;throttleRefresh=true;await refresh.click();await form.getByText('请稍候再换一张，当前图片仍可提交。').waitFor();
+      assert.equal(await submit.isEnabled(),true);assert.equal(await secret.inputValue(),password);
+      throttleRefresh=false;
       badImage=true;await refresh.click();await form.getByText('验证码图片无效，请换一张。').waitFor();
       assert.equal(await submit.isDisabled(),true);
       badImage=false;await refresh.click();await page.waitForFunction(()=>!document.querySelector('#devicePassword button[type=submit]').disabled);
@@ -94,10 +104,10 @@ async function verify(captcha){
     }else assert.equal(await code.count(),0);
     await submit.click();await page.waitForFunction(()=>window.connected===true);
     assert.equal(await form.count(),0);
-    assert.equal(refreshes,captcha?2:0);assert.equal(submissions,captcha?4:1);
+    assert.equal(refreshes,captcha?4:0);assert.equal(submissions,captcha?4:1);
   }finally{await context.close();}
 }
 try{
   await verify(true);await verify(false);
-  console.log('Login UI passed malformed-image refresh, retry, expiry, mixed-case SCRAM /2 and legacy password-only SCRAM /1 in Chromium.');
+  console.log('Login UI passed malformed-image refresh, retry, expiry, mixed-case SCRAM /2 and legacy SCRAM /1 in '+browser.browserType().name()+'.');
 }finally{await browser.close();}
