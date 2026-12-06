@@ -118,11 +118,11 @@ class ControlTree:
             getattr(pat,method)();return True
         return False
 
-def pixel_action(hwnd,box,event):
+def pixel_action(hwnd,box,event,held=None):
     kind=event.get('kind');x=event.get('x');y=event.get('y')
     if type(x) not in (int,float) or type(y) not in (int,float) or not (math.isfinite(x) and math.isfinite(y) and 0<=x<=1 and 0<=y<=1):raise ValueError('窗口坐标无效')
     sx=box[0]+round(x*(box[2]-1));sy=box[1]+round(y*(box[3]-1));pt=w.POINT(sx,sy)
-    target=user.WindowFromPoint(pt)
+    target=held or user.WindowFromPoint(pt)
     if not target or user.GetAncestor(target,2)!=hwnd:
         # WGC can show a covered window. Resolve a point only within that
         # window's own child hierarchy; never deliver to the covering app.
@@ -144,6 +144,13 @@ def pixel_action(hwnd,box,event):
     if kind in ('click','right'):
         down,up,state=(0x204,0x205,2) if kind=='right' else (0x201,0x202,1)
         send(down,state,lp);send(up,0,lp)
+    elif kind=='down':
+        send(0x201,1,lp)
+        return target
+    elif kind=='move':
+        if held:send(0x200,1,lp)
+    elif kind=='up':
+        if held:send(0x202,0,lp)
     elif kind=='scroll':
         delta=event.get('delta')
         if type(delta) not in (int,float) or not math.isfinite(delta):raise ValueError('滚动量无效')

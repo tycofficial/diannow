@@ -64,8 +64,10 @@ class TimelineOpusEncoder(OpusEncoder):
 
 class DesktopAudioTrack(MediaStreamTrack):
     kind='audio'
-    def __init__(self):
+    def __init__(self,camera_source=False):
         super().__init__();self.audio=None;self.stream=None;self.closed=False;self.error=None;self.recoveries=0;self.independent=False
+        self.camera_requested=self.camera_source=camera_source
+        self.camera_feedback=None
         self.frames=queue.Queue(maxsize=2);self.timestamp=0;self.started=time.monotonic();self.capture_position=0;self.generation=0
         self.lifecycle_lock=threading.Lock();self.last_capture=self.started;self.next_recovery=0
         self.device_thread=None;self.apartment=None
@@ -97,10 +99,19 @@ class DesktopAudioTrack(MediaStreamTrack):
         self.audio=pyaudio.PyAudio()
         devices=list(self.audio.get_device_info_generator())
         virtual=[d for d in devices if d['maxInputChannels']>0 and not d.get('isLoopbackDevice') and 'hi-fi cable output' in d['name'].lower()]
-        wasapi=self.audio.get_host_api_info_by_type(pyaudio.paWASAPI)['index']
+        host_api=self.audio.get_host_api_info_by_type(pyaudio.paWASAPI)
+        wasapi=host_api['index']
         virtual.sort(key=lambda d:d['hostApi']!=wasapi)
-        self.independent=bool(virtual)
-        self.device=virtual[0] if virtual else self.audio.get_default_wasapi_loopback()
+        self.independent=bool(virtual) and not self.camera_source
+        if self.camera_source:
+            inputs=[d for d in devices if d['hostApi']==wasapi and d['maxInputChannels']>0
+                    and not d.get('isLoopbackDevice') and not any(name in d['name'].lower()
+                    for name in ('cable','virtual','loopback','立体声混音'))]
+            preferred=next((d for d in inputs if any(name in d['name'].lower() for name in ('camera','webcam','摄像'))),None)
+            self.device=preferred or next((d for d in inputs if d['index']==host_api['defaultInputDevice']),None) or next(iter(inputs),None)
+            if self.device is None:raise OSError('Windows 没有可用的物理麦克风')
+        else:
+            self.device=virtual[0] if virtual else self.audio.get_default_wasapi_loopback()
         self.rate=int(self.device['defaultSampleRate']);self.channels=min(2,int(self.device['maxInputChannels']));self.samples=self.rate//200
         try:
             if self.audio.is_format_supported(48000,input_device=int(self.device['index']),input_channels=self.channels,input_format=pyaudio.paInt16):self.rate=48000;self.samples=240
@@ -158,18 +169,33 @@ class DesktopAudioTrack(MediaStreamTrack):
         frame=av.AudioFrame.from_ndarray(samples,format='s16',layout='stereo' if channels==2 else 'mono')
         frame.sample_rate=rate;frame.pts=timestamp;frame.time_base=fractions.Fraction(1,rate);self.timestamp=timestamp+frame.samples;self.timestamp_rate=rate
         return frame
+    def use_camera_input(self,active,feedback=None):
+        self.camera_requested=active
+        self.camera_feedback=feedback if active else None
     def read(self):
         while not self.closed:
+            if getattr(self,'camera_requested',False)!=getattr(self,'camera_source',False):
+                self.camera_source=self.camera_requested
+                self.next_recovery=0
+                self._recover_capture()
             try:
                 item=self.frames.get(timeout=.1)
+                if getattr(self,'camera_requested',False)!=getattr(self,'camera_source',False):continue
                 # At most two capture blocks are retained. Never drain a
                 # historical device backlog after the sender was delayed.
                 if self.frames.full():item=self.frames.get_nowait()
+                if getattr(self,'camera_source',False) and self.camera_feedback:
+                    feedback,self.camera_feedback=self.camera_feedback,None
+                    feedback('on')
                 return item
             except queue.Empty:
                 # Lost endpoint / stopped WASAPI callbacks used to leave the
                 # sender awaiting this queue forever, even after reconnection.
-                if hasattr(self,'last_capture') and time.monotonic()-self.last_capture>1:self._recover_capture()
+                if hasattr(self,'last_capture') and time.monotonic()-self.last_capture>1:
+                    self._recover_capture()
+                    if getattr(self,'camera_source',False) and self.error and self.camera_feedback:
+                        feedback,self.camera_feedback=self.camera_feedback,None
+                        feedback('error','电脑麦克风暂不可用，请检查 Windows 权限。')
         from aiortc.mediastreams import MediaStreamError
         raise MediaStreamError
     def stop(self):

@@ -96,3 +96,7 @@ for(const type of ['pointerup','pointermove','pointercancel']){
  });
 }
 new ResizeObserver(()=>{if(connected)paintCursor(remoteCursorPoint);}).observe(inputSurface);
+// WebKit may synthesize proprietary pinch events alongside Pointer Events.
+for(const type of ['gesturestart','gesturechange','gestureend']){
+ document.addEventListener(type,e=>e.preventDefault(),{passive:false});
+}

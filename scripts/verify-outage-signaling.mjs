@@ -118,7 +118,7 @@ async function run(mode){
   assert(baseline?lookupOrder>graceOrder:lookupOrder<graceOrder);
   assert(offers[0].order>graceOrder);
   assert(queries.every(q=>baseline?q.order>graceOrder:q.order<graceOrder));
-  assert.equal(queries.length,baseline?2:3); // one idempotent request to each published address
+  assert.equal(queries.length,baseline?2:4); // one idempotent request to each published address
   f.api.resetTransport(f.secret);
   console.log(mode,baseline?'baseline':'candidate','SDP dispatched',Math.round(lag),'ms after grace, authenticated broker RTT',rtt,'ms');
 }
@@ -137,7 +137,10 @@ async function edges(){
   // This offer must finish while the fresh route answer is deliberately held.
   await send();
   refresh.release.resolve();await refresh.answered.promise;
-  assert.equal(f.events.filter(e=>e.type==='runtime-query').length,3);assert.equal(f.events.filter(e=>e.type==='offer').length,1);
+  const queries=f.events.filter(e=>e.type==='runtime-query');
+  assert.equal(queries.length,4);
+  assert.deepEqual(new Set(queries.map(e=>e.dst)),new Set([f.host+'-media54',f.host+'-media51',f.host,f.rolling]));
+  assert.equal(f.events.filter(e=>e.type==='offer').length,1);
   f.clock.now+=21000;const old=holdDiscovery(f);
   f.api.warmForReconnect(f.secret);await old.entered.promise;
   f.listeners.get('diannow-network-change')(new Event('diannow-network-change'));f.route.target=f.host;f.route.gate=null;
@@ -145,6 +148,21 @@ async function edges(){
   old.release.resolve();await old.answered.promise;
   f.api.resetTransport(f.secret);
   console.log('Fresh lease, imminent expiry, concurrent read-only refresh, foreground guard and network retirement passed.');
+}
+async function canceledOfferKeepsRegistration(){
+  const f=await fixture();
+  const abort=new AbortController(),held={entered:deferred(),release:deferred()};
+  f.route.heldOffer=held;
+  const request=f.api.api('/api/offer',{method:'POST',body:'{"type":"offer","sdp":"v=0"}',signal:abort.signal},f.secret);
+  const rejected=assert.rejects(request,{name:'AbortError'});
+  await held.entered.promise;
+  abort.abort();await rejected;
+  f.route.heldOffer=null;
+  held.release.resolve();
+  const next=await f.api.api('/api/offer',{method:'POST',body:'{"type":"offer","sdp":"v=0"}'},f.secret);
+  assert(next.ok);assert.equal(f.sockets.length,1);
+  f.api.resetTransport(f.secret);
+  console.log('Abort retires one offer while keeping the existing authenticated signaling socket.');
 }
 async function cachedReturn(previous=false){
   const f=await fixture(),{env}=f;
@@ -228,7 +246,7 @@ async function offerDelivery(mode){
   f.env.clearTimeout=t=>{if(t)t.canceled=true;};
   f.route.receive=async m=>{
     if(m.value.type==='runtime-query'||m.value.type==='request-access'){
-      const value=m.value.type==='runtime-query'?{type:'runtime',build:51}:{type:'access',approved:true,mediaBuild:51};
+      const value=m.value.type==='runtime-query'?{type:'runtime',build:54}:{type:'access',approved:true,mediaBuild:54};
       await m.socket.deliver(await m.socket.sealAnswer(m.id,m.dst,{...value,...hello}));return true;
     }
     if(m.value.type==='answer-copy'){reads.push(m.value);firstRead.resolve();return true;}
@@ -284,7 +302,7 @@ async function offerDelivery(mode){
   f.api.resetTransport(f.secret);
 }
 const returnBaseline=process.argv.includes('--return-baseline');
-const pending=returnBaseline?cachedReturn(true):Promise.all([run('desktop'),run('pad'),...(!baseline?[edges(),cachedReturn(),authenticatedPreparing(),
+const pending=returnBaseline?cachedReturn(true):Promise.all([run('desktop'),run('pad'),...(!baseline?[edges(),cachedReturn(),authenticatedPreparing(),canceledOfferKeepsRegistration(),
   Promise.all(['dropped','enrolled','progress','expired','canceled','legacy','bootstrap','bad-advertisement'].map(offerDelivery)).then(()=>console.log('One byte-identical redelivery after authenticated, per-registration missing proof. Verified fresh enrollment, legacy, cancellation, expiry, tampering, duplicate reports and active preparation.'))]:[])]);
 let timeout;
 const deadlock=new Promise((_,reject)=>{timeout=setTimeout(()=>reject(Error('Signaling fixture stalled before its expected protocol event')),20000);});

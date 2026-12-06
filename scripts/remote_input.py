@@ -1,5 +1,5 @@
 """Input used only by the authenticated remote viewer's WebRTC data channel."""
-import ctypes, threading, queue, time,json
+import ctypes, threading, queue, time,json,os
 from ctypes import wintypes
 from touch_injection import NativeTouch
 
@@ -23,6 +23,8 @@ user32.GetAncestor.argtypes=[wintypes.HWND,wintypes.UINT];user32.GetAncestor.res
 user32.SetForegroundWindow.argtypes=[wintypes.HWND];user32.SetForegroundWindow.restype=wintypes.BOOL
 user32.GetForegroundWindow.restype=wintypes.HWND
 user32.GetWindowThreadProcessId.argtypes=[wintypes.HWND,ctypes.POINTER(wintypes.DWORD)]
+user32.SetCursorPos.argtypes=[ctypes.c_int,ctypes.c_int]
+user32.SetCursorPos.restype=wintypes.BOOL
 KEYS={'Backspace':8,'Tab':9,'Enter':13,'Shift':16,'Control':17,'Alt':18,'Pause':19,'CapsLock':20,'Escape':27,'Space':32,'PageUp':33,'PageDown':34,'End':35,'Home':36,'ArrowLeft':37,'ArrowUp':38,'ArrowRight':39,'ArrowDown':40,'Insert':45,'Delete':46,'Meta':91}
 KEYS.update({'F'+str(i):111+i for i in range(1,13)})
 KEYS.update({chr(i):i for i in range(65,91)})
@@ -57,13 +59,17 @@ def process_integrity(pid):
         if token:kernel32.CloseHandle(token)
         kernel32.CloseHandle(process)
 
+def elevated_window(hwnd):
+    if not hwnd:return False
+    pid=wintypes.DWORD();user32.GetWindowThreadProcessId(hwnd,ctypes.byref(pid))
+    own_level=process_integrity(os.getpid());target_level=process_integrity(pid.value)
+    return own_level is not None and target_level is not None and target_level>own_level
+
+
 def input_failure(accepted,total,error):
     message=f'Windows accepted {accepted}/{total} remote input events (Win32 error {error}).'
     try:
-        import os
-        foreground=wintypes.DWORD();user32.GetWindowThreadProcessId(user32.GetForegroundWindow(),ctypes.byref(foreground))
-        own_level=process_integrity(os.getpid());target_level=process_integrity(foreground.value)
-        if own_level is not None and target_level is not None and target_level>own_level:
+        if elevated_window(user32.GetForegroundWindow()):
             message+=' The foreground program has higher Windows privileges than the desktop agent.'
     except Exception:pass
     return message
@@ -117,6 +123,16 @@ class MotionInputQueue(queue.Queue):
             if self.maxsize>0 and self._qsize()>=self.maxsize:raise queue.Full
             self._put(item);self.unfinished_tasks+=1;self.not_empty.notify()
 
+    def discard_owner(self,owner):
+        with self.not_full:
+            discarded=[item for item in self.queue if item[0].get('_owner')==owner]
+            remaining=[item for item in self.queue if item[0].get('_owner')!=owner]
+            self.queue.clear()
+            self.queue.extend(remaining)
+            self.unfinished_tasks=max(0,self.unfinished_tasks-len(discarded))
+            if discarded:self.not_full.notify_all()
+            return discarded
+
 class RemoteInput:
     _reset_queue = object()
 
@@ -158,22 +174,28 @@ class RemoteInput:
     def _release_all(self):
         self._release_touch()
         self.touch_owner=None;self.owners.clear()
-        flags={0:4,1:64,2:16}
-        for button in list(self.buttons):emit([mouse(flags.get(button,4))])
+        for button in list(self.buttons):self._release_button(button)
         self.buttons.clear()
         if self.pressed:emit([key(vk,True) for vk in list(self.pressed)])
         self.pressed.clear()
+    def discard_owner_input(self,owner):
+        with self.submission_lock:
+            self.owner_epochs[owner]=self.owner_epochs.get(owner,0)+1
+            discarded=self.events.discard_owner(owner)
+        for event,callback in discarded:
+            if callback and event.get('id'):
+                callback(event['id'],'The input session was released before this action was applied.')
+
     def release_owner(self,owner,forget=True):
+        if forget:self.discard_owner_input(owner)
         with self.state_lock:
-            if forget:
-                with self.submission_lock:self.owner_epochs[owner]=self.owner_epochs.get(owner,0)+1
             if self.touch_owner==owner:self._release_touch();self.touch_owner=None
             state=self.owners.pop(owner,None)
             if not state:return
             for vk in state['keys']:
                 if not any(vk in value['keys'] for value in self.owners.values()):emit([key(vk,True)]);self.pressed.discard(vk)
             for button in state['buttons']:
-                if not any(button in value['buttons'] for value in self.owners.values()):emit([mouse({0:4,1:64,2:16}[button])]);self.buttons.discard(button)
+                if not any(button in value['buttons'] for value in self.owners.values()):self._release_button(button)
             if not forget:
                 state['keys'].clear();state['buttons'].clear();state['touchGesture']=None
                 state['pointerArmed']=False
@@ -230,6 +252,24 @@ class RemoteInput:
         if self.compat_touch:
             owner=self.compat_touch['owner'];self.compat_touch=None
             self._apply({'type':'button','button':0,'down':False,'_owner':owner})
+    def _pointer_target(self,event):
+        if not self.bounds or 'x' not in event or 'y' not in event:
+            point=POINT()
+            if not user32.GetCursorPos(ctypes.byref(point)):return None
+        else:
+            left,top,width,height=self.bounds
+            x=max(0,min(1,float(event['x'])));y=max(0,min(1,float(event['y'])))
+            point=POINT(left+round(x*(width-1)),top+round(y*(height-1)))
+        hwnd=user32.WindowFromPoint(point)
+        return (user32.GetAncestor(hwnd,2) or hwnd) if hwnd else None
+
+    def _allow_pointer_action(self,event):
+        if elevated_window(self._pointer_target(event)):
+            raise PermissionError('Windows 已拦截管理员窗口的远程点击。可以继续操作普通窗口。')
+
+    def _release_button(self,button):
+        try:emit([mouse({0:4,1:64,2:16}[button])])
+        finally:self.buttons.discard(button)
     def _touch_drag_target(self,x,y):
         if not self.bounds:return False
         left,top,width,height=self.bounds;point=POINT(left+round(x*(width-1)),top+round(y*(height-1)))
@@ -306,6 +346,14 @@ class RemoteInput:
                 if phase in ['up','cancel']:state['touchGesture']=None
             if event.get('phase')=='down':
                 state['pointerArmed']=True
+                try:self._allow_pointer_action(event)
+                except PermissionError:
+                    state['touchGesture']=None
+                    if self.touch_owner==owner:
+                        self.touch_owner=None
+                        try:self._release_touch()
+                        except OSError:pass
+                    raise
                 if self.touch_owner and self.touch_owner!=owner:self._release_touch()
                 self.touch_owner=owner
             if self.touch_owner==owner:
@@ -318,6 +366,11 @@ class RemoteInput:
                 else:self._compatible_touch(event,owner)
                 if event.get('phase') in ['up','cancel']:self.touch_owner=None
             elif event.get('motionSample'):return MOTION_SUPERSEDED
+        elif kind=='relativeAnchor':
+            sequence=event.get('seq');x=event.get('totalX');y=event.get('totalY')
+            if type(sequence) is int and state.get('relativeSeq',0)<=sequence<=2**53-1 and all(
+                    type(n) in (int,float) and -1e9<n<1e9 for n in (x,y)):
+                state['relativeSeq']=sequence;state['relativeTotals']=(x,y);state['fraction']=(0,0)
         elif kind=='relative':
             if 'totalX' in event and 'totalY' in event:
                 sequence=int(event.get('seq',0))
@@ -352,10 +405,16 @@ class RemoteInput:
             if sequence and sequence<=state.get('moveSeq',0):return MOTION_SUPERSEDED if event.get('motionSample') else None
             if sequence:state['moveSeq']=sequence
             x=max(0,min(1,float(event.get('x',0))));y=max(0,min(1,float(event.get('y',0))))
+            pixels=None
             if self.bounds:
                 left,top,width,height=self.bounds;vx=user32.GetSystemMetrics(76);vy=user32.GetSystemMetrics(77);vw=user32.GetSystemMetrics(78);vh=user32.GetSystemMetrics(79)
+                pixels=(left+round(x*(width-1)),top+round(y*(height-1)))
                 x=(left+x*(width-1)-vx)/max(1,vw-1);y=(top+y*(height-1)-vy)/max(1,vh-1)
-            emit([mouse(0x8001|(0x4000 if self.bounds else 0),x=round(x*65535),y=round(y*65535))])
+            try:emit([mouse(0x8001|(0x4000 if self.bounds else 0),x=round(x*65535),y=round(y*65535))])
+            except OSError:
+                # Cursor positioning can still work on the ordinary desktop
+                # while Windows blocks synthetic buttons in the foreground app.
+                if not (pixels and elevated_window(user32.GetForegroundWindow()) and user32.SetCursorPos(*pixels)):raise
         elif kind=='button':
             if 'x' in event and 'y' in event:
                 # Unreliable motion may overtake reliable DOWN/UP. A button
@@ -366,12 +425,14 @@ class RemoteInput:
             button=int(event.get('button',0));down=bool(event.get('down'))
             if button not in [0,1,2]:return
             if down:
+                self._allow_pointer_action(event)
                 if button not in self.buttons:
+                    if elevated_window(user32.GetForegroundWindow()):self.focus_pointer_window()
                     if emit([mouse({0:2,1:32,2:8}[button])]):self.focus_pointer_window()
                 state['buttons'].add(button);self.buttons.add(button)
             else:
                 state['buttons'].discard(button)
-                if not any(button in value['buttons'] for value in self.owners.values()):emit([mouse({0:4,1:64,2:16}[button])]);self.buttons.discard(button)
+                if not any(button in value['buttons'] for value in self.owners.values()):self._release_button(button)
         elif kind=='wheel':
             value=max(-1200,min(1200,int(event.get('delta',0))))
             if not value:return

@@ -143,12 +143,18 @@
     const osk=$('oskPanel'),typing=$('keyboardbox'),trackpad=$('trackpad'),accessories=make('section','glass-accessories');
     accessories.id='accessoryPanel';accessories.hidden=true;accessories.setAttribute('aria-label','屏幕键盘和触控板');
     trackpad.setAttribute('role','application');trackpad.setAttribute('aria-label','屏幕触控板，轻点点击，长按后拖动，双指滚动');
-    accessories.append(osk,trackpad);pane.append(settings,accessories,typing);
+    const padDock=make('div','glass-trackpad-dock'),speed=$('padSpeed'),speedValue=$('padSpeedValue');
+    padDock.append(trackpad,$('padSpeedControl'));accessories.append(osk,padDock);pane.append(settings,accessories,typing);
+    try{const previous=Number(localStorage.getItem('diannow.trackpad-speed'));if(previous>=.5&&previous<=12)speed.value=previous;}catch{}
+    const updateSpeed=()=>{speedValue.value=speed.value+'×';speed.setAttribute('aria-valuetext',speed.value+' 倍');};
+    speed.addEventListener('input',()=>{updateSpeed();try{localStorage.setItem('diannow.trackpad-speed',speed.value);}catch{}});
+    updateSpeed();
     left.replaceChildren(nav);foot.replaceChildren(right);side.remove();
     const display=make('button');display.type='button';decorate(display,'screen','显示器',true);
     display.onclick=()=>{if(settings.hidden)$('settings').click();$('displayMode').focus();};
     nav.prepend(appsButton,display);
-    for(const [id,label] of [['audio','声音'],['fullscreen','浏览器全屏'],['connect','重新连接'],['settings','设置'],['compact','无干扰']])decorate($(id),id,label,true);
+    for(const [id,label] of [['audio','声音关闭'],['fullscreen','浏览器全屏'],['connect','重新连接'],['settings','设置'],['compact','无干扰']])decorate($(id),id,label,true);
+    $('audio').dataset.state='off';$('audio').setAttribute('aria-pressed','false');
     for(const [id,key,label] of [['pointerMode','pad',$('pointerMode').textContent],['right','pointer','鼠标右键'],['keyboard','keyboard','输入文字'],['webKeyboard','keyboard','屏幕键盘'],['microphone','microphone',$('microphone').textContent],['more','more','更多操作']])decorate($(id),key,label,true);
     const padButton=make('button');padButton.id='screenTrackpad';padButton.type='button';padButton.setAttribute('aria-controls','trackpad');
     decorate(padButton,'pad','屏幕触控板',true);right.append(padButton);
@@ -175,6 +181,7 @@
     const webKeys=$('webKeyboard'),runWebKeys=webKeys.onclick;
     webKeys.setAttribute('aria-controls','oskPanel');
     function refreshAccessories(){
+      padDock.hidden=trackpad.hidden;
       accessories.hidden=osk.hidden&&trackpad.hidden;
       accessories.classList.toggle('with-both',!osk.hidden&&!trackpad.hidden);
       webKeys.setAttribute('aria-pressed',String(!osk.hidden));
@@ -217,10 +224,10 @@
     for(const el of [settings,osk,typing])el.classList.add('glass-panel');
     // The native soft keyboard must be requested inside the original tap.
     const done=make('button','typing-close','收起输入');done.type='button';done.onclick=()=>$('keyboard').click();$('typingControls').append(done);
-    const path=$('remoteCursor').querySelector('path');if(path){
-      path.remove();const svg=$('remoteCursor').querySelector('svg');svg.setAttribute('viewBox','0 0 24 24');
-      const ring=document.createElementNS(svg.namespaceURI,'circle');ring.setAttribute('cx','12');ring.setAttribute('cy','12');ring.setAttribute('r','8.3');svg.append(ring);
-    }
+    const cursor=$('remoteCursor'),path=cursor.querySelector('path');
+    cursor.querySelector('svg').setAttribute('viewBox','0 0 24 28');
+    path.setAttribute('d','M2 2 L20.6 15.8 L12.5 16.5 L16.1 24 Q16.7 25.4 15.2 26 L13.3 26.8 Q12 27.2 11.4 25.8 L8 18.6 L2 23 Z');
+    path.setAttribute('stroke-width','1.45');path.setAttribute('stroke-linejoin','round');
     window.diannowWindowTools={request,modal,openDialog,closePanel,decorate};
     installGlassOptics(body,[nav,right,pane,restore]);
   }else{

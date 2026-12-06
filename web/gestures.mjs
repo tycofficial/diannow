@@ -146,7 +146,12 @@ export class TrackpadGestures {
       }
     }
     if(g.multi){if(this.pointers.size===2){const y=this.averageY(),delta=(y-g.lastY)*3;if(g.moved&&delta)this.emit({type:'wheel',delta:Math.round(delta)});g.lastY=y}}
-    else if(g.moved){const dx=(event.clientX-g.lastX)*this.speed(),dy=(event.clientY-g.lastY)*this.speed();if(dx||dy)this.emit({type:'relative',dx,dy});g.lastX=event.clientX;g.lastY=event.clientY}
+    else if(g.moved){
+      const speed=this.speed();
+      const dx=(event.clientX-g.lastX)*(speed.x??speed),dy=(event.clientY-g.lastY)*(speed.y??speed);
+      if(dx||dy)this.emit({type:'relative',dx,dy});
+      g.lastX=event.clientX;g.lastY=event.clientY;
+    }
   }
   click(button=0){this.emit({type:'button',button,down:true});this.emit({type:'button',button,down:false});this.haptic()}
   up(event){

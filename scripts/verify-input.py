@@ -4,6 +4,8 @@ import remote_input as module
 captured=[];batches=[]
 def record(inputs):captured.extend(inputs);batches.append((time.perf_counter(),list(inputs)))
 module.emit=record
+foreground_probe=module.elevated_window
+module.elevated_window=lambda hwnd:False
 remote=module.RemoteInput()
 remote.enabled=True
 remote.apply({'type':'button','button':0,'down':True,'x':1,'y':0})
@@ -54,11 +56,13 @@ assert complete.wait(1)
 assert results[-1][0]==4 and 'not connected' in results[-1][1]
 
 original_process_integrity=module.process_integrity
+module.elevated_window=foreground_probe
 module.process_integrity=lambda pid:12288 if pid!=__import__('os').getpid() else 8192
 assert 'higher Windows privileges' in module.input_failure(0,1,0)
 module.process_integrity=lambda pid:8192
 assert 'higher Windows privileges' not in module.input_failure(0,1,5)
 module.process_integrity=original_process_integrity
+module.elevated_window=lambda hwnd:False
 print('Input checks passed: coordinates, release, Unicode with multiline batches, modifiers, Esc hold, extended scan codes, persistent failure diagnostics and disconnected acknowledgements. No desktop input was injected.')
 
 # A phone releasing its controls must not release an iPad's held key.
@@ -78,3 +82,29 @@ captured.clear()
 for _ in range(10):other.apply({'type':'relative','dx':.2,'dy':.1,'_owner':'phone'})
 assert sum(e.mi.dx for e in captured)==2 and sum(e.mi.dy for e in captured)==1
 print('Cooperating viewers retain independent held keys/buttons, and trackpad motion preserves subpixel deltas.')
+
+# A blocked administrator dialog must not leave a phantom button or touch held.
+other._pointer_target=lambda event:42 if event.get('x')==.8 else 17
+module.elevated_window=lambda hwnd:hwnd==42
+other.touch.apply=lambda event:None
+captured.clear()
+for event in ({'type':'button','down':True,'x':.8,'y':.4},
+              {'type':'touch','phase':'down','gesture':1,'touchSeq':1,'x':.8,'y':.4}):
+    try:other.apply(event)
+    except PermissionError:pass
+    else:raise AssertionError('Protected click was not rejected')
+assert not other.buttons and other.touch_owner is None and other.native_touch
+other.apply({'type':'button','down':True,'x':.2,'y':.4})
+def fail_release(inputs):
+    if inputs and inputs[0].mi.dwFlags==4:raise OSError('release denied')
+    return record(inputs)
+module.emit=fail_release
+try:other.apply({'type':'button','down':False})
+except OSError:pass
+else:raise AssertionError('Test did not reach the failing button release')
+assert not other.buttons
+module.emit=record
+other.apply({'type':'button','down':True,'x':.2,'y':.4})
+other.apply({'type':'button','down':False})
+assert captured[-2].mi.dwFlags==2 and captured[-1].mi.dwFlags==4
+print('Protected clicks and failed releases leave the same connection usable.')

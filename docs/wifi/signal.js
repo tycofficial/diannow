@@ -195,6 +195,8 @@
   }
   async function exchange(state,offer,expect='answer',destination,timeoutMs,hooks={}) {
     const sender=state.secret;
+    const cancel=hooks.signal;
+    if(cancel?.aborted)throw cancel.reason;
     await state.ready;const k=await state.keyset;
     if(state.closed)throw Error('配对信令已断开，请重新连接');
     if(!destination&&['offer','ice-config','pad-config'].includes(offer.type))destination=await runtimeDestination(state,k.host);
@@ -210,6 +212,7 @@
     const body=encoder.encode(JSON.stringify({at:Date.now(),value}));
     const box=await crypto.subtle.encrypt({name:'AES-GCM',iv,additionalData:aad('OFFER',state.id,k.host,id)},k.offer,body);
     const fingerprint=canCopy?encode(new Uint8Array(await crypto.subtle.digest('SHA-256',box))):null;
+    if(cancel?.aborted)throw cancel.reason;
     if(state.closed||state.socket.readyState!==WebSocket.OPEN)throw Error('配对信令已断开，请重新连接');
     const frame=JSON.stringify({type:'OFFER',dst:destination||k.host,payload:{type:'media',browser:'DIANNOW',connectionId:id,
       sdp:{type:'offer',sdp:'v=0\r\n'},metadata:{v:1,key:sender.handle,pub:sender.pub,iv:encode(iv),box:encode(new Uint8Array(box))}}});
@@ -224,10 +227,13 @@
       let receiver,registeredInbox=false,latePrimarySent=false;
       const finish=(fn,value)=>{
         clearTimeout(timer);for(const check of checks)clearTimeout(check);
+        cancel?.removeEventListener('abort',abort);
         state.pending.delete(id);if(receiver)try{receiver.close();}catch{}
-        if(expect==='answer'&&fn===reject){state.mediaRoute=null;state.routeExpiry=0;}fn(value);
+        if(expect==='answer'&&fn===reject&&!cancel?.aborted){state.mediaRoute=null;state.routeExpiry=0;}fn(value);
       };
       const timer=setTimeout(()=>finish(reject,Error('电脑未应答，请检查电脑端和网络连接')),timeoutMs??(expect==='runtime'?3500:24000));
+      const abort=()=>finish(reject,cancel.reason);
+      cancel?.addEventListener('abort',abort,{once:true});
       const entry={host:destination||k.host,identity:k.host,expect,onPreparing:canCopy?hooks.onAnswerPreparing:null,resolve:v=>{
         if(['runtime','access','ice-config'].includes(expect)){
           const elapsed=performance.now()-sentAt;
@@ -327,7 +333,8 @@
     if(cached&&state.routeExpiry-now>minValidity)return cached;
     if(state.routeLookup)return state.routeLookup;
     const ask=address=>exchange(state,{type:'runtime-query'},'runtime',address,2500);
-    const query=()=>withBackup(ask(host+'-media51'),()=>Promise.any([host,host+'-media41'].map(ask)),350);
+    const query=()=>withBackup(ask(host+'-media54'),()=>withBackup(ask(host+'-media51'),
+      ()=>Promise.any([host,host+'-media41'].map(ask)),350),350);
     // Keep the current route usable during a speculative refresh. Repeat
     // only the read-only lookup. A media offer is submitted exactly once.
     const lookup=withBackup(query(),query,1000).then(address=>{
@@ -446,7 +453,7 @@
           rememberMediaHost(state,reply.address,reply.value);
           // Enrollment on a draining process does not pin subsequent media
           // to it. Discover the current peer using the same device grant.
-          if(reply.value.mediaBuild>=51){
+          if(reply.value.mediaBuild>=54){
             state.routeExpiry=performance.now()+12000;
             state.mediaRoute=Promise.resolve(reply.address);
           }
@@ -482,7 +489,7 @@
       return entry.config||entry.ready;
     },
     async api(path,options,secret){
-      if(path==='/api/version')return response({build:53});
+      if(path==='/api/version')return response({build:54});
       if(!secret)return response({},401);
       if(path==='/api/ice'&&window.diannowRoute.directOnly){
         const state=open(secret);

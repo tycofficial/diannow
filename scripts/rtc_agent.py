@@ -430,16 +430,27 @@ class DesktopTrack(VideoStreamTrack):
     def __init__(self,camera,width,height,fps,session_id=None,frame_source=None,fixed_profile=False):
         super().__init__();self.camera=camera;self.width=width;self.height=height;self.fps=fps;self.fixed_profile=bool(fixed_profile);self.session_id=session_id;self.delivery=DeliveryPolicy(fps,fixed=self.fixed_profile);self.last_delivery=0;self.first=None;self.sent=0;self.frame_samples=deque(maxlen=1024);self.frame_source=frame_source or SharedFrameSource(camera,max(60,fps));self.owns_frame_source=frame_source is None;self.capture_pool=concurrent.futures.ThreadPoolExecutor(max_workers=1,thread_name_prefix='FrameRead')
         self.streaming=asyncio.Event();self.streaming.set()
+        self.desktop_streaming=True
+        self.window_frames=None
+        self.last_output_pts=-1
     def set_streaming(self,enabled):
-        if enabled:
+        self.desktop_streaming=enabled
+        if enabled or self.window_frames is not None and self.window_frames.source is not None:
             self.streaming.set()
         elif self.streaming.is_set():
             self.streaming.clear()
-            self.stream_epoch = getattr(self, 'stream_epoch', 0) + 1
-            pending = getattr(self, 'prefetch', None)
-            self.prefetch = None
-            if pending is not None:
-                pending.add_done_callback(lambda f: None if f.cancelled() else f.exception())
+            self.invalidate_source()
+    def invalidate_source(self):
+        self.stream_epoch = getattr(self, 'stream_epoch', 0) + 1
+        pending, self.prefetch = getattr(self, 'prefetch', None), None
+        if pending is not None:
+            pending.add_done_callback(lambda f: None if f.cancelled() else f.exception())
+    def set_window_source(self,source):
+        if self.window_frames is None or self.window_frames.source is source:
+            return
+        self.invalidate_source()
+        self.window_frames.attach(source)
+        self.set_streaming(self.desktop_streaming)
     def delivery_diagnostics(self,now=None):
         now=time.perf_counter() if now is None else now
         samples=[sample for sample in list(self.frame_samples) if sample[0]>=now-5]
@@ -462,14 +473,26 @@ class DesktopTrack(VideoStreamTrack):
     async def recv(self):
         while True:
             await self.streaming.wait()
+            if self.readyState!='live':raise MediaStreamError
             epoch = getattr(self, 'stream_epoch', 0)
+            source=self.window_frames.source if self.window_frames else None
             try:
-                frame = await self._read_streaming(epoch)
+                frame = await self.window_frames.next_frame(source) if source else await self._read_streaming(epoch)
             except RuntimeError:
                 if epoch == getattr(self, 'stream_epoch', 0):
                     raise
                 continue
             if frame is not None and epoch == getattr(self, 'stream_epoch', 0):
+                if source:
+                    now=time.perf_counter()
+                    self.first=self.first or now
+                    frame.pts=round((now-self.first)*90000)
+                    frame.time_base=fractions.Fraction(1,90000)
+                    self.sent+=1
+                    self.frame_samples.append((now,self.sent))
+                if self.window_frames is not None:
+                    frame.pts=max(frame.pts,self.last_output_pts+1)
+                    self.last_output_pts=frame.pts
                 return frame
 
     async def _read_streaming(self, epoch):
@@ -505,6 +528,7 @@ class DesktopTrack(VideoStreamTrack):
         return frame
     def stop(self):
         super().stop()
+        if self.window_frames is not None:self.window_frames.attach(None)
         self.streaming.set() # Wake a paused recv so teardown cannot hang.
         pending=getattr(self,'prefetch',None)
         if pending:
@@ -575,6 +599,7 @@ class DesktopSession:
         self.pc=None;self.track=None;self.audio_track=None;self.mic_sink=None;self.mic_task=None;self.closed=False;self.audio_error=None;self.move_sequence=0
         self.session_id=session_id or str(uuid.uuid4());self.created_at=time.monotonic();self.last_activity=self.created_at;self.watchdog=None;self.answer_result=None;self.close_task=None
         self.fps_samples=deque();self.last_report_log=0;self.video_enabled=True
+        self.input_retired=False
         self.state_gate=SessionStateGate()
         self.display_tasks=set();self.legacy_display_request=0
     def submit_input(self,event,input_result,received_at):
@@ -607,6 +632,8 @@ class DesktopSession:
         features=['keyState','nativeTouch','relativePointer','cooperativeViewers','inputStreamRetirement']
         if getattr(self.owner,'wifi_files',None):features.append('fileTransfer')
         if getattr(self,'camera_send',None):features.append('cameraShare')
+        if getattr(self,'camera_send',None) and getattr(self,'wifi_audio',None):features.append('cameraAudio')
+        if getattr(track,'window_frames',None):features.append('sharedWindowVideo')
         value={'type':'pong','time':event.get('time'),'sent':track.sent,'stateProtocol':1,'displayProtocol':1,
                'fps':self.recent_fps(track),'videoEnabled':self.video_enabled,
                'inputError':self.input.error,'touchInputMode':'native' if self.input.native_touch else 'compatible',
@@ -733,8 +760,9 @@ class DesktopSession:
             self.owner.audio_router.set_microphone(self.session_id,enabled)
             if getattr(self,'wifi_audio',None):self.wifi_audio.set_mic(enabled)
         elif kind=='audioState' and getattr(self,'audio_sender',None):
-            self.audio_sender._enabled=bool(event.get('enabled'))
-            if self.audio_sender._enabled and getattr(self,'wifi_audio',None):self.wifi_audio.enable_output()
+            enabled=bool(event.get('enabled'))
+            if getattr(self,'wifi_audio',None):self.wifi_audio.set_output(enabled)
+            else:self.audio_sender._enabled=enabled
             if getattr(self,'turn_flow',None):self.turn_flow['audioEnabled']=self.audio_sender._enabled
     async def change_display(self,event,channel):
         manager=self.owner.display_switch
@@ -792,6 +820,9 @@ class DesktopSession:
         width,height=stream_dimensions(self.source_width,self.source_height,self.requested_quality)
         fps=max(15,min(120,self.refresh,self.requested_fps))
         self.track=track=DesktopTrack(self.camera,width,height,fps,self.session_id,frame_source=self.owner.frame_source,fixed_profile=preferences.get('fixedProfile') is True)
+        if offer.get('wifiSharedWindow') is True and getattr(self.owner,'wifi_apps',None) is not None:
+            from window_viewport import NativeWindowFrames
+            track.window_frames=NativeWindowFrames()
         track.share_video=bool(offer.get('wifiFast'))
         track.set_streaming(False)
         cnames={'video':self.session_id+'-video','audio':self.session_id+'-audio'}
@@ -886,8 +917,13 @@ class DesktopSession:
             def on_message(message):
                 received_at=time.perf_counter()
                 try:
-                    if channel in retired_inputs:return
+                    if self.closed or self.input_retired or channel in retired_inputs:return
                     event=json.loads(message)
+                    if event.get('type')=='dropPendingInput' and channel.label in ('input','state','pointer'):
+                        self.input_retired=True
+                        self.input.discard_owner_input(self.session_id)
+                        asyncio.create_task(self.close('viewer-reload'))
+                        return
                     if event.get('type')=='cameraState' and getattr(self,'camera_send',None) and channel.label=='input':
                         direction=event.get('direction')
                         enabled=event.get('enabled')
@@ -897,6 +933,11 @@ class DesktopSession:
                                 channel.send(json.dumps({'type':'cameraStatus','direction':direction,'state':state,'detail':detail},separators=(',',':')))
                         target=self.camera_send if direction=='host' else self.camera_receive
                         target.configure(enabled,camera_status)
+                        if direction=='host' and getattr(self,'wifi_audio',None):
+                            def sound_status(state,detail=None):
+                                if channel.readyState=='open':
+                                    channel.send(json.dumps({'type':'cameraStatus','direction':'hostAudio','state':state,'detail':detail},separators=(',',':')))
+                            self.wifi_audio.set_camera_output(enabled,sound_status)
                         return
                     if event.get('type')=='retireInputStream':
                         if channel.label!='input' or not channel.ordered:return
@@ -912,7 +953,8 @@ class DesktopSession:
                         self.primary_input=channel
                     self.last_activity=time.monotonic()
                     apps=getattr(self.owner,'wifi_apps',None)
-                    if apps and channel.label=='input' and event.get('type') in ('winList','winSelect','winEnd','winAct','winConsumed'):
+                    if apps and channel.label in ('input','pointer') and event.get('type') in ('winList','winSelect','winEnd','winAct','winConsumed','winFit','winMotion'):
+                        if channel.label=='pointer' and event.get('type')!='winMotion':return
                         if not getattr(self,'window_scene',None):
                             from window_scene import WindowSession
                             self.window_scene=WindowSession(self)
@@ -969,6 +1011,7 @@ class DesktopSession:
                         if getattr(self,'camera_send',None):
                             self.camera_send.configure(False,lambda *_:None)
                             self.camera_receive.stop()
+                            if getattr(self,'wifi_audio',None):self.wifi_audio.set_camera_output(False,None)
         @pc.on('connectionstatechange')
         async def on_state():
             pairs=[]
@@ -979,6 +1022,8 @@ class DesktopSession:
                 if pc.connectionState=='connected' and offer.get('wifiFast') and self.video_sender:
                     primary=self.video_sender.transport.transport._connection._nominated.values()
                     self.track.wifi_relay_video=any('relay' in (p.local_candidate.type,p.remote_candidate.type) for p in primary)
+                    if self.track.window_frames:self.track.window_frames.relayed=self.track.wifi_relay_video
+                    if getattr(self,'camera_send',None):self.camera_send.relayed=self.track.wifi_relay_video
                 self.owner.update_capture_demand()
             if pc.connectionState=='connected':self.last_activity=time.monotonic()
             self.owner.update_input_state()
@@ -1033,7 +1078,7 @@ class DesktopSession:
         if getattr(self,'file_channel',None):
             self.file_channel.channel.close()
         self.owner.audio_router.set_microphone(self.session_id,False)
-        try:self.input.release_owner(self.session_id)
+        try:await asyncio.to_thread(self.input.release_owner,self.session_id)
         except OSError as error:print(json.dumps({'releaseInputError':str(error)}),flush=True)
         if self.watchdog and self.watchdog is not asyncio.current_task():self.watchdog.cancel()
         self.watchdog=None;self.answer_result=None

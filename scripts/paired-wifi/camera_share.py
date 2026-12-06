@@ -4,24 +4,38 @@ from concurrent.futures import ThreadPoolExecutor
 from fractions import Fraction
 import threading
 import time
+import math
 
 import av
 from aiortc import MediaStreamTrack
 from aiortc.mediastreams import MediaStreamError
 
-CAMERA_FPS = 20
+CAMERA_FPS = 30
 
 
 def open_windows_camera():
     import cv2
+    profiles=((1920,1440,60),(1920,1080,60),(1920,1440,30),(1920,1080,30),
+              (1280,960,60),(1280,720,60),(1280,960,30),(1280,720,30))
     for api in (cv2.CAP_DSHOW, cv2.CAP_MSMF):
         camera=cv2.VideoCapture(0,api)
-        if camera.isOpened():
-            camera.set(cv2.CAP_PROP_FRAME_WIDTH,640)
-            camera.set(cv2.CAP_PROP_FRAME_HEIGHT,360)
-            camera.set(cv2.CAP_PROP_FPS,CAMERA_FPS)
-            return camera
-        camera.release()
+        if not camera.isOpened():
+            camera.release()
+            continue
+        try:
+            camera.set(cv2.CAP_PROP_FOURCC,cv2.VideoWriter_fourcc(*'MJPG'))
+            for width,height,fps in profiles:
+                camera.set(cv2.CAP_PROP_FRAME_WIDTH,width)
+                camera.set(cv2.CAP_PROP_FRAME_HEIGHT,height)
+                camera.set(cv2.CAP_PROP_FPS,fps)
+                reported=camera.get(cv2.CAP_PROP_FPS)
+                if (camera.get(cv2.CAP_PROP_FRAME_WIDTH)>=width and camera.get(cv2.CAP_PROP_FRAME_HEIGHT)>=height
+                        and (not reported and fps==30 or reported>=fps-1)):
+                    return camera, min(60,reported or fps)
+            reported=camera.get(cv2.CAP_PROP_FPS)
+            return camera, min(60,reported) if math.isfinite(reported) and reported>0 else CAMERA_FPS
+        except cv2.error:
+            camera.release()
     raise OSError('电脑摄像头不可用，请检查设备和 Windows 权限。')
 
 
@@ -48,20 +62,22 @@ class CameraSource:
         executor=ThreadPoolExecutor(1,thread_name_prefix='WindowsCamera')
         camera=None
         try:
-            camera=await loop.run_in_executor(executor,self.open_camera)
+            opened=await loop.run_in_executor(executor,self.open_camera)
+            camera,fps=opened if isinstance(opened,tuple) else (opened,CAMERA_FPS)
             missed=0
             while self.tracks:
                 started=loop.time()
                 ok,pixels=await loop.run_in_executor(executor,camera.read)
                 if ok and pixels is not None:
                     missed=0
+                    captured=time.monotonic()
                     for track in tuple(self.tracks):
-                        track.publish(pixels)
+                        track.publish(pixels,fps,captured)
                 else:
                     missed+=1
                     if missed>=8:
                         raise OSError('电脑摄像头暂时无法出画面。')
-                await asyncio.sleep(max(0,1/CAMERA_FPS-(loop.time()-started)))
+                await asyncio.sleep(max(0,1/fps-(loop.time()-started)))
         except (OSError,RuntimeError):
             for track in tuple(self.tracks):
                 track.failed()
@@ -84,21 +100,24 @@ class WindowsCameraTrack(MediaStreamTrack):
         self.feedback=None
         self.announced=False
         self.origin=time.monotonic()
+        self.generation=0
+        self.relayed=False
 
     def configure(self,enabled,feedback):
         self.feedback=feedback
         if self.enabled!=enabled:
             self.enabled=enabled
+            self.generation+=1
             self.announced=False
             self.frame=None
             if enabled:self.source.subscribe(self)
             else:self.source.unsubscribe(self)
         feedback('starting' if enabled and not self.announced else 'on' if enabled else 'off')
 
-    def publish(self,pixels):
+    def publish(self,pixels,fps,captured):
         if not self.enabled:
             return
-        self.frame=pixels
+        self.frame=(pixels,fps,captured)
         self.signal.set()
         if not self.announced:
             self.announced=True
@@ -115,11 +134,15 @@ class WindowsCameraTrack(MediaStreamTrack):
             await self.signal.wait()
             self.signal.clear()
             if self.frame is not None and self.enabled and self.readyState=='live':
-                frame=av.VideoFrame.from_ndarray(self.frame,format='bgr24')
+                pixels,fps,captured=self.frame
                 self.frame=None
-                frame.pts=round((time.monotonic()-self.origin)*90000)
+                generation=self.generation
+                frame=await asyncio.to_thread(av.VideoFrame.from_ndarray,pixels,format='bgr24')
+                if generation!=self.generation or not self.enabled or self.readyState!='live':
+                    continue
+                frame.pts=round((captured-self.origin)*90000)
                 frame.time_base=Fraction(1,90000)
-                frame.opaque={'fps':CAMERA_FPS}
+                frame.opaque={'fps':fps,'capturedAt':captured,'wifiRelayVideo':self.relayed}
                 return frame
         raise MediaStreamError
 
@@ -149,48 +172,50 @@ class CameraPreview:
         self.finish.set()
 
     def run(self):
-        import tkinter as tk
-        root=None
-        try:
-            root=tk.Tk()
-            root.title('DIANNOW · 远程设备摄像头')
-            root.configure(bg='#151d27')
-            root.geometry('520x365')
-            root.attributes('-topmost',True)
-            photo=tk.Label(root,text='等待摄像头画面',bg='#151d27',fg='#ebf0f7')
-            photo.pack(expand=True,fill='both',padx=8,pady=8)
-            tk.Button(root,text='关闭预览',command=self.stop).pack(pady=(0,8))
-            root.protocol('WM_DELETE_WINDOW',self.stop)
-            first=True
+        import subprocess
+        import sys
+        from pathlib import Path
 
-            def paint():
-                nonlocal first
-                if self.finish.is_set():
-                    root.destroy()
-                    return
+        child=None
+        try:
+            # Tk interpreters remain on their own process's UI thread. A
+            # closed preview cannot interrupt another viewer or the desktop.
+            child=subprocess.Popen([sys.executable,'-B',str(Path(__file__).with_name('camera_preview.py'))],
+                                   stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,
+                                   creationflags=subprocess.CREATE_NO_WINDOW)
+
+            def status():
+                if child.stdout.readline()==b'visible\n' and not self.finish.is_set():
+                    self.shown()
+                child.stdout.read()
+                self.finish.set()
+
+            reader=threading.Thread(target=status,name='CameraPreviewStatus',daemon=True)
+            reader.start()
+            while not self.finish.wait(.04):
                 with self.lock:
                     frame,self.frame=self.frame,None
-                if frame is not None:
-                    scale=min(500/frame.width,305/frame.height,1)
-                    width,height=max(2,int(frame.width*scale)),max(2,int(frame.height*scale))
-                    pixels=frame.reformat(width=width,height=height,format='rgb24').to_ndarray()
-                    header=f'P6\n{width} {height}\n255\n'.encode('ascii')
-                    image=tk.PhotoImage(data=header+pixels.tobytes(),format='PPM')
-                    photo.configure(image=image,text='')
-                    photo.image=image
-                    if first:
-                        self.shown()
-                        first=False
-                root.after(50,paint)
-
-            root.after(0,paint)
-            root.mainloop()
-        except (OSError,RuntimeError,tk.TclError):
-            if root:
-                try:root.destroy()
-                except tk.TclError:pass
+                if frame is None:
+                    continue
+                scale=min(500/frame.width,305/frame.height,1)
+                width,height=max(2,int(frame.width*scale)),max(2,int(frame.height*scale))
+                pixels=frame.reformat(width=width,height=height,format='rgb24').to_ndarray()
+                image=f'P6\n{width} {height}\n255\n'.encode('ascii')+pixels.tobytes()
+                child.stdin.write(len(image).to_bytes(4,'little'))
+                child.stdin.write(image)
+                child.stdin.flush()
+        except (OSError,RuntimeError):
+            pass
         finally:
             self.finish.set()
+            if child:
+                try:child.stdin.close()
+                except OSError:pass
+                try:child.wait(timeout=1)
+                except subprocess.TimeoutExpired:
+                    child.terminate();child.wait()
+                reader.join(timeout=1)
+                child.stdout.close()
             self.closed()
 
 

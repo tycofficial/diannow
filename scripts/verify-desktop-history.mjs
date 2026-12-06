@@ -19,7 +19,7 @@ function fixture(historyState=null,navType='navigate'){
    setInterval:()=>0,
    setTimeout:fn=>{timers.set(++seq,fn);return seq;},clearTimeout:id=>timers.delete(id),
    connected:true,connecting:false,intentional:false,pairingKey:{},pc:peer,control:c,connectionGeneration:0,recoveryTimer:0,
-   autoRetry:0,resumeProbe:0,outageAt:0,release:noop,resetRecoveryInterval:noop,
+   autoRetry:0,resumeProbe:0,outageAt:0,release:noop,resetRecoveryInterval:noop,discardPreviousInput:noop,
    writeInput:(ch,e)=>ch?.send(JSON.stringify(e)),send:e=>c.send(JSON.stringify(e)),
    origin:'',overlay:{},statusEl:{},waitForLink:noop,checkInput:noop,restartPending:noop,backendFeatures:[],lastPresentedFrame:0,
    inputHealth:{confirm:async()=>true},location:{hostname:'localhost',href:'http://localhost/',reload:()=>reloads++,replace:()=>reloads++},URL,

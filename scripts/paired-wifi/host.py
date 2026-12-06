@@ -232,7 +232,7 @@ class Service:
         self.apps = DesktopApps()
         self.pad_prep_job = None
         self.last_used = time.monotonic()
-        self.stats = {'registered': False, 'offers': 0, 'answers': 0, 'nativeErrors': 0, 'pid': os.getpid(), 'passwordLogin':bool(self.browsers.password.config), 'mediaBuild':51,'sharedMicrophone':1}
+        self.stats = {'registered': False, 'offers': 0, 'answers': 0, 'nativeErrors': 0, 'pid': os.getpid(), 'passwordLogin':bool(self.browsers.password.config), 'mediaBuild':54,'sharedMicrophone':1}
 
     def status(self, **values):
         self.stats.update(values)
@@ -584,7 +584,7 @@ class Service:
             elif desc['type']=='runtime-query':
                 self.last_used=time.monotonic()
                 if not enrollment_only:self.prime_direct_soon()
-                outcome['value']={'type':'runtime','build':51,'answerCopy':1,'answerInbox':1}
+                outcome['value']={'type':'runtime','build':54,'answerCopy':1,'answerInbox':1}
                 if not enrollment_only and handle and handle.startswith('d-') and copies and copies.ws is ws and not ws.closed:
                     outcome['value']['offerReplayEpoch']=copies.epoch
             elif desc['type']=='enroll':
@@ -712,7 +712,7 @@ if __name__ == '__main__':
     args.add_argument('--approve-browser',metavar='REQUEST_ID')
     args.add_argument('--password-upgrade',type=int,metavar='PREVIOUS_PID',help='Serve password enrollment while a previous running host drains')
     args.add_argument('--rolling',action='store_true',help='Accept new sessions while the previous host drains')
-    args.add_argument('--rolling-slot',type=int,choices=(41,51),default=41)
+    args.add_argument('--rolling-slot',type=int,choices=(41,51,52,54),default=41)
     opt = args.parse_args()
     if opt.password_upgrade:
         from password_upgrade import serve

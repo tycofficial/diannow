@@ -44,6 +44,7 @@ class EncodedPipeline:
     def _profile_changed(self,profile):
         track=self.sender.track
         if profile is None or track is None:return False
+        if getattr(getattr(track,'window_frames',None),'source',None) is not None:return False
         expected=(getattr(track,'width',None),getattr(track,'height',None),getattr(track,'fps',None),getattr(track,'fixed_profile',False))
         return profile!=expected
 

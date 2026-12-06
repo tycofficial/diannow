@@ -10,6 +10,9 @@ class DeferredAudio:
         self.finishing=set()
         self.mic_enabled=False
         self.mic_error=None
+        self.output_requested=False
+        self.camera_output=False
+        self.camera_feedback=None
 
     def enable_output(self):
         if self.session.audio_track is None and (self.output_job is None or self.output_job.done()):
@@ -17,16 +20,39 @@ class DeferredAudio:
 
     async def open_output(self):
         try:
-            audio=await self.devices.open(self.native.DesktopAudioTrack,'stop')
+            factory=self.native.DesktopAudioTrack
+            if self.camera_output:
+                def camera_track():return self.native.DesktopAudioTrack(camera_source=True)
+                factory=camera_track
+            audio=await self.devices.open(factory,'stop')
             if self.session.closed:
                 await self.devices.call(audio.stop)
                 return
             self.devices.nonblocking_track_stop(audio)
+            audio.use_camera_input(self.camera_output,self.camera_feedback)
             self.session.audio_track=audio
             self.sender.replaceTrack(audio)
             self.session.audio_error=None
         except Exception as error:
             self.session.audio_error=str(error)
+            if self.camera_feedback:self.camera_feedback('error','电脑麦克风未能启动。')
+
+    def set_output(self,enabled):
+        self.output_requested=enabled
+        self.sender._enabled=enabled or self.camera_output
+        if self.sender._enabled:self.enable_output()
+
+    def set_camera_output(self,enabled,feedback):
+        event_loop=asyncio.get_running_loop()
+        self.camera_output=enabled
+        def report(*values):
+            def deliver():
+                if self.camera_feedback is report and self.camera_output:feedback(*values)
+            if not event_loop.is_closed():event_loop.call_soon_threadsafe(deliver)
+        self.camera_feedback=report if enabled else None
+        audio=self.session.audio_track
+        if audio:audio.use_camera_input(enabled,self.camera_feedback)
+        self.set_output(self.output_requested)
 
     def set_mic(self,enabled):
         self.mic_enabled=enabled
@@ -66,6 +92,8 @@ class DeferredAudio:
 
     async def close(self):
         self.set_mic(False)
+        self.camera_output=False
+        self.camera_feedback=None
         jobs=list(self.finishing)
         if self.output_job:
             self.output_job.cancel()
