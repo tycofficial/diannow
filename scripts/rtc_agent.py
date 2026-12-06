@@ -598,6 +598,7 @@ class DesktopSession:
         # one SCTP fragment; several KiB of unused diagnostics force every
         # later acknowledgement to wait for a lost status fragment.
         track=self.track
+        played_at=getattr(self.mic_sink,'last_played_at',0)
         value={'type':'pong','time':event.get('time'),'sent':track.sent,'stateProtocol':1,'displayProtocol':1,
                'fps':self.recent_fps(track),'videoEnabled':self.video_enabled,
                'inputError':self.input.error,'touchInputMode':'native' if self.input.native_touch else 'compatible',
@@ -610,7 +611,7 @@ class DesktopSession:
                'audio':self.audio_track is not None or bool(getattr(self,'wifi_audio',None)),
                'audioError':self.audio_error or getattr(self.audio_track,'error',None),
                'microphoneError':getattr(self.mic_sink,'error',None) or getattr(getattr(self,'wifi_audio',None),'mic_error',None),
-               'microphoneReceiving':bool(self.mic_sink and self.mic_sink.device and time.monotonic()-getattr(self.mic_sink,'last_received_at',0)<2),
+               'microphoneReceiving':bool(self.mic_sink and self.mic_sink.device and played_at and time.monotonic()-played_at<2),
                'microphoneRouteDeferred':bool(getattr(getattr(self.owner.audio_router,'shared_microphone',None),'deferred',False)),
                'audioIndependent':bool(self.audio_track and self.audio_track.independent and self.owner.audio_router.ready),
                'audioRouteError':self.owner.audio_router.error,

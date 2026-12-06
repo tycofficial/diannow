@@ -39,6 +39,11 @@ class DeferredAudio:
             self.mic_error=None
         elif getattr(self.session,'remote_microphone_track',None) is not None and (self.mic_job is None or self.mic_job.done()):
             self.mic_error=None
+            buffers=getattr(self.session,'microphone_buffers',None)
+            if buffers is not None:
+                while not buffers.decoded.empty():
+                    buffers.decoded.get_nowait()
+                    buffers.decoded.task_done()
             self.mic_job=asyncio.create_task(self.receive())
 
     async def receive(self):
@@ -49,11 +54,6 @@ class DeferredAudio:
             if session.closed or not self.mic_enabled or self.mic_job is not asyncio.current_task():
                 return
             session.mic_sink=sink
-            buffers=getattr(session,'microphone_buffers',None)
-            if buffers is not None:
-                while not buffers.decoded.empty():
-                    buffers.decoded.get_nowait()
-                    buffers.decoded.task_done()
             await sink.consume(session.remote_microphone_track)
         except Exception as error:
             if self.mic_job is asyncio.current_task():

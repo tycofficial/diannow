@@ -190,7 +190,7 @@ class MicrophoneSink:
     def __init__(self):
         self.audio=None;self.device=None;self.stream=None;self.closed=False;self.error=None;self.recoveries=0
         self.frames=LatestAudioFrames(2);self.playback=None;self.retry_at=0;self.retry_delay=.1;self.last_frame_time=None
-        self.output_generation=0;self.last_received_at=0;self.last_callback=0;self.callback_stalls=0;self.callback_statuses=0
+        self.output_generation=0;self.last_received_at=0;self.last_played_at=0;self.last_callback=0;self.callback_stalls=0;self.callback_statuses=0
         # All resampling and PortAudio ownership stays on one dedicated
         # thread. A slow device cannot stall the receiver or video executor.
         self.worker=threading.Thread(target=self._run,name='VirtualMicrophone',daemon=True);self.worker.start()
@@ -198,6 +198,7 @@ class MicrophoneSink:
         self.output_generation+=1
         stream,self.stream=self.stream,None;audio,self.audio=self.audio,None
         self.device=None
+        self.last_played_at=0
         try:
             if stream:stream.close()
         finally:
@@ -215,9 +216,12 @@ class MicrophoneSink:
             # A delayed callback from a removed endpoint must neither drain
             # fresh PCM nor make a new, stalled endpoint appear healthy.
             if self.closed or generation!=self.output_generation:return (bytes(frame_count*channels*2),pyaudio.paComplete)
-            self.last_callback=time.monotonic()
+            now=time.monotonic()
+            self.last_callback=now
             if status:self.callback_statuses+=1
-            return (playback.read(frame_count),pyaudio.paContinue)
+            pcm,has_audio=playback.read_with_pcm(frame_count)
+            if has_audio and generation==self.output_generation:self.last_played_at=now
+            return (pcm,pyaudio.paContinue)
         self.stream=self.audio.open(format=pyaudio.paInt16,channels=self.channels,rate=self.rate,output=True,output_device_index=int(self.device['index']),frames_per_buffer=max(1,self.rate//200),stream_callback=callback)
         self.retry_delay=.1;self.error=None;self.recoveries+=1
     def _run(self):
@@ -225,7 +229,6 @@ class MicrophoneSink:
         try:
             apartment=AudioComApartment();apartment.open()
             while not self.closed:
-                frame=self.frames.get(.1)
                 try:
                     if self.stream and not self.stream.is_active():raise OSError('Virtual microphone playback stopped')
                     # Some WASAPI failures keep reporting active after the
@@ -235,8 +238,12 @@ class MicrophoneSink:
                         self.callback_stalls+=1
                         raise OSError('Virtual microphone playback callbacks stalled')
                     if not self.stream:
-                        if time.monotonic()<self.retry_at:continue
+                        remaining=self.retry_at-time.monotonic()
+                        if remaining>0:
+                            self.frames.get(min(.1,remaining))
+                            continue
                         self._open_output()
+                    frame=self.frames.get(.1)
                     if frame is None:continue
                     frame_time=frame.pts*frame.time_base if frame.pts is not None and frame.time_base is not None else None
                     if dropped!=self.frames.dropped or (self.last_frame_time is not None and frame_time is not None and abs(frame_time-self.last_frame_time)>fractions.Fraction(1,frame.sample_rate)):

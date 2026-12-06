@@ -38,6 +38,7 @@ body.glass-desktop,body.glass-pad{position:relative;isolation:isolate;margin:0;c
 #glassScreen #desktopInput{display:block;z-index:2;touch-action:none;user-select:none;-webkit-user-select:none;-webkit-touch-callout:none;outline:none;background:transparent;cursor:default}
 #glassScreen #remoteCursor{position:absolute;z-index:3;pointer-events:none!important;width:24px!important;height:24px!important;transform:translate(-50%,-50%)!important;filter:drop-shadow(0 1px 2px #000b)!important}
 #remoteCursor circle{fill:#394354ad;stroke:#fff;stroke-width:1.6}
+#desktopInput.holding-drag+#remoteCursor circle{fill:#a1d9ffe6;stroke:#203547}
 #glassWorkspace #restoreTools{grid-area:left;align-self:start}
 #glassWorkspace #microphone[data-state=on]{background:#126044!important;color:#e5fff3!important;box-shadow:inset 0 0 0 1px #8affc08a}
 #glassWorkspace #microphone:is([data-state=waiting],[data-state=starting],[data-state=sending],[data-state=muted]){background:#664c24!important;color:#fff3d9!important}
@@ -83,6 +84,22 @@ body:not(.focusMode) #glassWorkspace #restoreTools,.focusMode #glassWorkspace :i
 .glass-pane #typingControls{justify-content:space-between}
 .glass-pane .oskRow{margin:3px 0}
 .glass-pane .oskRow button{padding:4px;min-width:0;min-height:34px}
+#glassWorkspace.with-accessories{--panel-h:clamp(174px,35%,252px)}
+.glass-accessories{display:grid;grid-template-columns:minmax(0,1fr);height:100%;min-height:0;min-width:0;padding:6px;gap:6px}
+.glass-accessories.with-both{grid-template-columns:minmax(0,1fr) minmax(124px,27%)}
+.glass-accessories .glass-panel{padding:1px 4px!important;overflow:auto}
+.glass-accessories .panelTitle{min-height:27px;font-size:11px}
+.glass-accessories .panelTitle button{min-height:27px}
+.glass-accessories .oskRow{gap:2px;margin:2px 0}
+.glass-accessories .oskRow button{min-height:27px;padding:2px;font-size:11px}
+.glass-accessories #trackpad{position:relative;inset:auto;align-self:stretch;min-width:0;min-height:0;text-align:center;gap:4px;padding:8px;background:linear-gradient(142deg,#c5e9fc24,#4480a318 60%,#96dbe411);border:1px solid #bfd9ef54;border-radius:15px;box-shadow:inset 0 1px #fff5;color:var(--ink);touch-action:none;-webkit-touch-callout:none}
+.glass-accessories #trackpad>*{pointer-events:none}
+.glass-accessories #trackpad small{max-width:17em;color:var(--muted);font-size:11px}
+.glass-accessories #trackpad:is(.active,[data-dragging=true]){background:#54809b50;border-color:#cceaffbd}
+@media(max-width:720px){
+  #glassWorkspace.with-accessories{--panel-h:clamp(178px,44%,300px)}
+  .glass-accessories.with-both{grid-template-columns:minmax(0,1fr);grid-template-rows:minmax(0,1fr) clamp(68px,14vh,108px)}
+}
 body.glass-pad{display:flex!important;flex-direction:column;gap:8px;height:100dvh;overflow:hidden;padding:max(10px,env(safe-area-inset-top)) max(12px,env(safe-area-inset-right)) max(9px,env(safe-area-inset-bottom)) max(12px,env(safe-area-inset-left))}
 .glass-pad>*:not(#glassOptics){position:relative;z-index:1}
 .glass-pad header{display:flex;align-items:center;flex-direction:row;gap:7px;justify-content:flex-start}

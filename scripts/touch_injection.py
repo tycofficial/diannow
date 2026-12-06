@@ -32,7 +32,7 @@ class NativeTouch:
                 if self.active:self.release(True)
                 self.inject(0x10000|2|4,position);self.active=True;self.updated=False;self.position=position
             elif phase in ['move','up','cancel'] and self.active:
-                if phase!='cancel' and position!=self.position:
+                if phase=='move' or phase=='up' and position!=self.position:
                     self.inject(0x20000|2|4,position);self.position=position;self.updated=True
                 if phase in ['up','cancel']:self.release(phase=='cancel')
     def release(self,cancel=False):

@@ -37,7 +37,10 @@
   pane.setAttribute('aria-label','操作面板');
   let activePanel=null;
   function paneVisible(value){
-    pane.hidden=!value;$('glassWorkspace')?.classList.toggle('with-panel',value);
+    pane.hidden=!value;
+    const workspace=$('glassWorkspace');
+    workspace?.classList.toggle('with-panel',value);
+    workspace?.classList.toggle('with-accessories',value&&activePanel?.id==='accessoryPanel');
   }
   function closePanel(){
     const active=activePanel;if(!active)return;
@@ -45,7 +48,9 @@
     if(active.tagName==='DIALOG'){if(active.open)active.close();}
     else if(active.id==='keyboardbox'){
       if(active.classList.contains('open'))$('keyboard').click();
-    }else if(active.id==='oskPanel')$('closeOsk').click();
+    }else if(active.id==='accessoryPanel'){
+      $('closeOsk').click();window.diannowReleaseScreenPad?.();$('trackpad').hidden=true;active.hidden=true;
+    }
     else active.hidden=true;
     paneVisible(!!activePanel);
   }
@@ -133,20 +138,26 @@
     const restore=$('restoreTools');decorate(restore,'close','退出无干扰');
     workspace.append(top,left,main,foot,pane,restore);
     const settings=$('settingsPanel');settings.insertBefore($('qualitybar'),settings.querySelector('label'));settings.append($('stats'));
-    const osk=$('oskPanel'),typing=$('keyboardbox');pane.append(settings,osk,typing);
+    const osk=$('oskPanel'),typing=$('keyboardbox'),trackpad=$('trackpad'),accessories=make('section','glass-accessories');
+    accessories.id='accessoryPanel';accessories.hidden=true;accessories.setAttribute('aria-label','屏幕键盘和触控板');
+    trackpad.setAttribute('role','application');trackpad.setAttribute('aria-label','屏幕触控板，轻点点击，长按后拖动，双指滚动');
+    accessories.append(osk,trackpad);pane.append(settings,accessories,typing);
     left.replaceChildren(nav);foot.replaceChildren(right);side.remove();
     const display=make('button');display.type='button';decorate(display,'screen','显示器',true);
     display.onclick=()=>{if(settings.hidden)$('settings').click();$('displayMode').focus();};
     nav.prepend(appsButton,display);
     for(const [id,label] of [['audio','声音'],['fullscreen','浏览器全屏'],['connect','重新连接'],['settings','设置'],['compact','无干扰']])decorate($(id),id,label,true);
     for(const [id,key,label] of [['pointerMode','pad',$('pointerMode').textContent],['right','pointer','鼠标右键'],['keyboard','keyboard','输入文字'],['webKeyboard','keyboard','屏幕键盘'],['microphone','microphone',$('microphone').textContent],['more','more','更多操作']])decorate($(id),key,label,true);
+    const padButton=make('button');padButton.id='screenTrackpad';padButton.type='button';padButton.setAttribute('aria-controls','trackpad');
+    decorate(padButton,'pad','屏幕触控板',true);right.append(padButton);
+    const primaryIds=['pointerMode','right','keyboard','webKeyboard','screenTrackpad','microphone','more'];
     const extra=modal('更多操作'),actions=make('div','glass-other');extra.append(actions);
     for(const el of Array.from(right.children)){
-      if(!['pointerMode','right','keyboard','webKeyboard','microphone','more'].includes(el.id))actions.append(el);
+      if(!primaryIds.includes(el.id))actions.append(el);
     }
     if(keys){keys.classList.add('glass-extra-keys');actions.append(keys);}
     // Keep every original button node, including its input handler.
-    for(const id of ['pointerMode','right','keyboard','webKeyboard','microphone','more'])right.append($(id));
+    for(const id of primaryIds)right.append($(id));
     $('more').onclick=()=>openDialog(extra);
     function panelButton(button,panel,isOpen){
       const run=button.onclick;
@@ -159,7 +170,28 @@
       new MutationObserver(()=>{if(!isOpen())collapse(panel);}).observe(panel,{attributes:true,attributeFilter:['class','hidden']});
     }
     panelButton($('settings'),settings,()=>!settings.hidden);
-    panelButton($('webKeyboard'),osk,()=>!osk.hidden);
+    const webKeys=$('webKeyboard'),runWebKeys=webKeys.onclick;
+    webKeys.setAttribute('aria-controls','oskPanel');
+    function refreshAccessories(){
+      accessories.hidden=osk.hidden&&trackpad.hidden;
+      accessories.classList.toggle('with-both',!osk.hidden&&!trackpad.hidden);
+      webKeys.setAttribute('aria-pressed',String(!osk.hidden));
+      padButton.setAttribute('aria-pressed',String(!trackpad.hidden));
+      if(accessories.hidden)collapse(accessories);
+    }
+    webKeys.onclick=event=>{
+      if(osk.hidden){selectPanel(accessories);trackpad.hidden=false;}
+      runWebKeys.call(webKeys,event);
+      refreshAccessories();
+    };
+    padButton.onclick=()=>{
+      if(trackpad.hidden)selectPanel(accessories);
+      else window.diannowReleaseScreenPad?.();
+      trackpad.hidden=!trackpad.hidden;refreshAccessories();
+    };
+    const accessoriesObserver=new MutationObserver(refreshAccessories);
+    for(const panel of [osk,trackpad])accessoriesObserver.observe(panel,{attributes:true,attributeFilter:['hidden']});
+    refreshAccessories();
     panelButton($('keyboard'),typing,()=>typing.classList.contains('open'));
     const compact=$('compact'),full=$('fullscreen');
     compact.setAttribute('aria-pressed','false');

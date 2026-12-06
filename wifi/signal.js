@@ -48,7 +48,14 @@
   }
 
   let active=null;
-  const answerSignals={primaryFrames:0,preparing:0,inboxOpened:0,inboxFrames:0,authenticated:0,invalid:0};
+  const answerSignals={primaryFrames:0,preparing:0,inboxOpened:0,inboxFrames:0,authenticated:0,redeliveries:0,invalid:0};
+  function rememberMediaHost(state,address,reply){
+    if(reply.answerCopy===1)state.copyHosts.add(address);
+    if(reply.answerInbox===1)state.inboxHosts.add(address);
+    if(reply.answerCopy===1&&typeof reply.offerReplayEpoch==='string'&&/^[0-9a-f]{32}$/.test(reply.offerReplayEpoch)){
+      state.offerEpochs.set(address,reply.offerReplayEpoch);
+    }else state.offerEpochs.delete(address);
+  }
   let prepared=null;
   let padConfig=null;
   const padVersions=new WeakMap();
@@ -131,7 +138,7 @@
       if(active===state)active=null;
     }
     function close(){settleClose();try{socket.close();}catch{}}
-    const state={id,socket,secret,ready,keyset,pending,close,closed:false,copyHosts:new Set(),inboxHosts:new Set()};
+    const state={id,socket,secret,ready,keyset,pending,close,closed:false,copyHosts:new Set(),inboxHosts:new Set(),offerEpochs:new Map()};
     const timeout=setTimeout(close,10000);
     active=state;
     socket.onmessage=async(event,viaInbox=false)=>{
@@ -156,6 +163,12 @@
         const value=await answerContents(plain);if(state.closed||state.pending.get(req)!==entry)return;
         if(!Number.isFinite(value.at)||Math.abs(Date.now()-value.at)>120000)return;
         if(value.error){entry.reject(Error('电脑端暂时无法建立视频连接，请稍后重试'));return;}
+        if(entry.expect==='answer'&&!viaInbox&&value.value?.type==='offer-missing'){
+          entry.redeliver?.(value.value);return;
+        }
+        if(entry.expect==='answer'&&!viaInbox&&value.value?.type==='offer-epoch-expired'){
+          entry.expireEpoch?.(value.value);return;
+        }
         if(entry.expect==='answer'&&!viaInbox&&value.value?.type==='answer-preparing'){
           if(value.at<=(entry.preparingStamp??-Infinity))return;
           entry.preparingStamp=value.at;entry.preparingAt=performance.now();
@@ -164,9 +177,9 @@
           return;
         }
         if(entry.expect==='ice-config'&&value.value?.type==='ice-config'&&Array.isArray(value.value.iceServers))entry.resolve(value.value);
+        if(entry.expect==='registration'&&value.value?.type==='runtime'&&value.value.build>=41)entry.resolve(value.value);
         if(entry.expect==='runtime'&&value.value?.type==='runtime'&&value.value.build>=41){
-          if(value.value.answerCopy===1)state.copyHosts.add(entry.host);
-          if(value.value.answerInbox===1)state.inboxHosts.add(entry.host);
+          rememberMediaHost(state,entry.host,value.value);
           entry.resolve(entry.host);
         }
         if(entry.expect==='answer'&&value.value?.type==='answer'&&typeof value.value.sdp==='string'){
@@ -188,9 +201,12 @@
     const id='mc_'+hex(random(16)),iv=random(12);
     const canCopy=offer.type==='offer'&&sender.handle?.startsWith('d-')&&state.copyHosts.has(destination);
     const inbox=canCopy&&state.inboxHosts.has(destination)?'dn-answer-'+hex(random(16)):null;
+    const epoch=canCopy&&state.offerEpochs.get(destination);
     let value=offer.type==='offer'&&typeof DecompressionStream==='function'?{...offer,acceptGzip:true}:offer;
     if(canCopy)value={...value,answerCopy:1};
     if(inbox)value.answerInbox=inbox;
+    // A prior host revision cannot accidentally accept a request for this registration.
+    if(epoch){value.type='epoch-offer';value.offerReplayEpoch=epoch;}
     const body=encoder.encode(JSON.stringify({at:Date.now(),value}));
     const box=await crypto.subtle.encrypt({name:'AES-GCM',iv,additionalData:aad('OFFER',state.id,k.host,id)},k.offer,body);
     const fingerprint=canCopy?encode(new Uint8Array(await crypto.subtle.digest('SHA-256',box))):null;
@@ -199,7 +215,8 @@
       sdp:{type:'offer',sdp:'v=0\r\n'},metadata:{v:1,key:sender.handle,pub:sender.pub,iv:encode(iv),box:encode(new Uint8Array(box))}}});
     if(expect==='answer-copy'){
       // Replies use the original request's ciphertext, id and listener.
-      if(state.pending.has(offer.original))state.socket.send(frame);
+      const original=state.pending.get(offer.original);
+      if(original){state.socket.send(frame);if(offer.checkMissing)original.checkedMissing=true;}
       return;
     }
     return new Promise((resolve,reject)=>{
@@ -211,19 +228,43 @@
         if(expect==='answer'&&fn===reject){state.mediaRoute=null;state.routeExpiry=0;}fn(value);
       };
       const timer=setTimeout(()=>finish(reject,Error('电脑未应答，请检查电脑端和网络连接')),timeoutMs??(expect==='runtime'?3500:24000));
-      state.pending.set(id,{host:destination||k.host,identity:k.host,expect,onPreparing:canCopy?hooks.onAnswerPreparing:null,resolve:v=>{
+      const entry={host:destination||k.host,identity:k.host,expect,onPreparing:canCopy?hooks.onAnswerPreparing:null,resolve:v=>{
         if(['runtime','access','ice-config'].includes(expect)){
           const elapsed=performance.now()-sentAt;
           state.setupRtt=Math.max(state.setupRtt||0,elapsed);
         }
         finish(resolve,v);
-      },reject:e=>finish(reject,e)});
+      },reject:e=>finish(reject,e)};
+      state.pending.set(id,entry);
+      const sameRegistration=()=>active===state&&!state.closed&&state.secret===sender&&state.pending.get(id)===entry&&state.socket.readyState===WebSocket.OPEN;
+      const retireOffer=()=>{
+        if(!sameRegistration())return;
+        if(state.offerEpochs.get(destination)===epoch)state.offerEpochs.delete(destination);
+        entry.reject(Error('电脑信令已重新上线，正在重新查找电脑'));
+      };
+      if(epoch){
+        entry.expireEpoch=proof=>{
+          if(proof.offerReplayEpoch===epoch&&proof.fingerprint===fingerprint)retireOffer();
+        };
+      }
+      if(epoch&&frame.length<=170000&&Array.from(state.pending.values()).filter(p=>p.redeliver).length<4){
+        entry.redeliver=proof=>{
+          if(!entry.checkedMissing||entry.preparingAt!==undefined||proof.offerReplayEpoch!==epoch||proof.fingerprint!==fingerprint||
+             state.offerEpochs.get(destination)!==epoch||!sameRegistration()||performance.now()-sentAt>6500)return;
+          entry.redeliver=null;state.socket.send(frame);answerSignals.redeliveries++;
+        };
+      }
       try{
         state.socket.send(frame);
         hooks.onSent?.();
         if(canCopy){
           const ask=(viaInbox=false)=>{
-            if(state.pending.has(id))exchange(state,{type:'answer-copy',original:id,fingerprint,viaInbox},'answer-copy',destination).catch(()=>{});
+            const original=state.pending.get(id);if(!original)return;
+            const query={type:'answer-copy',original:id,fingerprint,viaInbox};
+            if(!viaInbox&&original.redeliver&&original.preparingAt===undefined&&performance.now()-sentAt<=6500){
+              query.checkMissing=true;query.offerReplayEpoch=epoch;
+            }
+            exchange(state,query,'answer-copy',destination).catch(()=>{});
           };
           // An inbox can return a finished answer only. The primary can also
           // report that this exact offer is still being prepared.
@@ -239,6 +280,18 @@
           const copyAt=Math.max(250,Math.min(1000,2400-rttBudget));
           if(inbox&&hooks.onAnswerPreparing)checks.push(setTimeout(askLatePrimary,6550));
           for(const ms of [copyAt,2600,4900,6800,8200])checks.push(setTimeout(()=>{
+            // A legacy host that took over this address cannot decode an epoch
+            // offer. If even the first proof request stayed silent, identify it
+            // with a fresh authenticated query instead of waiting for timeout.
+            const original=state.pending.get(id);
+            if(ms===2600&&original?.redeliver&&original.checkedMissing&&original.preparingAt===undefined){
+              exchange(state,{type:'runtime-query'},'registration',destination,2200).then(reply=>{
+                if(original.preparingAt!==undefined||!original.redeliver)return;
+                const changed=typeof reply.offerReplayEpoch==='string'&&/^[0-9a-f]{32}$/.test(reply.offerReplayEpoch)&&reply.offerReplayEpoch!==epoch;
+                const legacy=Number.isInteger(reply.build)&&reply.build>=41&&reply.build<50&&reply.offerReplayEpoch===undefined;
+                if(changed||legacy)retireOffer();
+              }).catch(()=>{});
+            }
             if(ms===6800)askLatePrimary();
             ask(registeredInbox&&ms!==4900);
           },ms));
@@ -389,8 +442,7 @@
         request.accessTarget=reply.address;
         if(reply.value.approved&&reply.value.mediaBuild>=41&&
            [request.host,request.host+'-media41'].includes(reply.address)){
-          if(reply.value.answerCopy===1)state.copyHosts.add(reply.address);
-          if(reply.value.answerInbox===1)state.inboxHosts.add(reply.address);
+          rememberMediaHost(state,reply.address,reply.value);
           state.routeExpiry=performance.now()+12000;
           state.mediaRoute=Promise.resolve(reply.address);
         }
@@ -425,7 +477,7 @@
       return entry.config||entry.ready;
     },
     async api(path,options,secret){
-      if(path==='/api/version')return response({build:49});
+      if(path==='/api/version')return response({build:50});
       if(!secret)return response({},401);
       if(path==='/api/ice'&&window.diannowRoute.directOnly){
         const state=open(secret);

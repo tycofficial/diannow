@@ -41,7 +41,7 @@ once('  const offer=active.localDescription;', '''  const offer=active.localDesc
 once("let reply;\n try{reply=await api('/api/ice',{cache:'no-store'})}catch{return}","const reply=await api('/api/ice',{cache:'no-store'});")
 once("viewerRelayTransport:tcpFallback?'tcp':undefined", 'wifiRelay:fullGather')
 once('12.02 · 23</small>','v45 · 远程桌面</small>')
-once('const VIEWER_BUILD=24;','const VIEWER_BUILD=49;')
+once('const VIEWER_BUILD=24;','const VIEWER_BUILD=50;')
 once("const mode=document.getElementById('deviceMode').value;pad.hidden=mode!=='trackpad';",
      """const mode=document.getElementById('deviceMode').value;
  if(mode==='trackpad'){window.diannowRecovery.discard();window.diannowMode.select('pad');return;}
@@ -425,7 +425,12 @@ once("originalEvent.dy/(video.videoHeight||720)", "originalEvent.dy/(sourceHeigh
 once('<div id="remoteCursor"', '<div id="desktopInput" tabindex="0" role="application"></div><div id="remoteCursor"')
 once('<button id="keyboard">','<button type="button" id="pointerMode">直接指向</button><button id="keyboard">')
 once('<option value="native">自动手势</option><option value="drag">直接拖动</option><option value="scroll">滑动滚动</option>',
-     '<option value="scroll" selected>单指滚动 · 轻点点击</option><option value="drag">拖动窗口与选字</option><option value="native">Windows 原生触摸</option>')
+     '<option value="native" selected>Windows 原生触控</option><option value="drag">鼠标拖动窗口与选字</option><option value="scroll">单指滚动 · 轻点点击</option>')
+once('<small>轻点点击 · 双指右键／滚动</small>', '<small>轻点点击 · 长按后拖动 · 双指滚动</small>')
+once('if(!requireInput())return;e.preventDefault();typing.blur();capturePointer(pad,e);', 'if(!requireInput()||!usePadSurface(pad))return;e.preventDefault();typing.blur();capturePointer(pad,e);')
+once('if(connected)padGestures.move(e)', 'if(connected){padGestures.move(e);scheduleMotion()}')
+once('motionQueue.checkpointRelative()};pad.onpointercancel', 'motionQueue.checkpointRelative();scheduleMotion()};pad.onpointercancel')
+once('},haptic,speed:','},haptic,showHold:active=>{pad.dataset.dragging=String(active);inputSurface.classList.toggle("holding-drag",active)},speed:')
 begin=page.index('video.onpointerdown=event=>')
 end=page.index('let lastRelativeCheckpoint=',begin)
 page=page[:begin]+(root/'scripts/paired-wifi/viewer-pointer.js').read_text(encoding='utf8')+'\n'+page[end:]
@@ -439,8 +444,9 @@ once("if(!primed){primed=true;sessionConnectMs=", "if(!primed){primed=true;paint
 once("document.getElementById('right').onclick=()=>{send({type:'move',...lastPoint});send({type:'button',button:2,down:true});",
      "document.getElementById('right').onclick=()=>{if(!requireInput())return;send({type:'button',button:2,down:true,...remoteCursorPoint});")
 once('<option value="virtual">虚拟桌面 · 1080P / 120Hz</option><option value="virtual4k">虚拟桌面 · 4K / 120Hz</option>',
-     '<option value="virtual">虚拟显示器 · 复制原屏幕</option><option value="adaptive">独立虚拟屏 · 跟随方向 · 1080P</option><option value="adaptive4k">独立虚拟屏 · 跟随方向 · 4K</option><option value="virtualCustom" hidden disabled>独立虚拟屏 · 自定义尺寸</option>')
-once('虚拟桌面是独立屏幕，已有窗口不会自动移入；看不到窗口时点击“原电脑桌面”。','复制模式中，两台显示器显示同一个 Windows 桌面。')
+     '<option value="virtual">虚拟显示器 · 复制原屏幕</option><option value="adaptive">扩展屏 · 跟随方向 · 1080P</option><option value="adaptive4k">扩展屏 · 跟随方向 · 4K</option><option value="virtualCustom" hidden disabled>扩展屏 · 自定义尺寸</option>')
+once('虚拟桌面是独立屏幕，已有窗口不会自动移入；看不到窗口时点击“原电脑桌面”。',
+     '跟随方向会使用独立的 Windows 扩展屏，电脑上已开的窗口通常留在原屏幕。切回「原电脑桌面」或「复制原屏幕」可查看原来的窗口。')
 once("value==='virtual4k'?'虚拟桌面 · 4K':'虚拟桌面 · 1080P'","'虚拟显示器 · 镜像'")
 once("const actual=value.display.virtual?((value.display.height||value.source?.height||sourceHeight)>=2160?'virtual4k':'virtual'):'original';",
      """const actual=value.display.virtual?'virtual':'original';
@@ -465,6 +471,7 @@ once("' ms · 视频往返 '","' ms · ICE 网络往返 '")
 once("' ms · 画面缓冲 '","' ms · 本秒丢帧 '+(receiverReport.videoDroppedDelta??'—')+' · 画面缓冲 '")
 once("audio:{echoCancellation:true,noiseSuppression:true,autoGainControl:true}", "audio:{channelCount:{ideal:1},sampleRate:{ideal:48000},latency:{ideal:0.01},echoCancellation:true,noiseSuppression:true,autoGainControl:true}")
 once('motionQueue.flush();if(pendingMove&&send(pendingMove,true))pendingMove=null;if(pendingWheel&&send(pendingWheel))pendingWheel=null;requestAnimationFrame(moveLoop)', 'if(motionQueue.pendingTouch||motionQueue.pendingRelative||motionQueue.pendingMove||pendingMove||pendingWheel)scheduleMotion();requestAnimationFrame(moveLoop)')
+once('const now=performance.now();if(now-lastRelativeCheckpoint>=150)', 'const now=performance.now();if(connected)touchGestures.keepAlive(now);if(now-lastRelativeCheckpoint>=150)')
 once("return value==='original'?'原电脑桌面':'虚拟显示器 · 镜像'", "return ({original:'原电脑桌面',virtual:'虚拟显示器 · 镜像',adaptive:'跟随方向 · 1080P',adaptive4k:'跟随方向 · 4K',virtualCustom:'独立虚拟屏 · 自定义尺寸'})[value]||value")
 once("if(!['original','virtual','virtual4k'].includes(value))return;", "if(!['original','virtual','adaptive','adaptive4k'].includes(value))return;")
 once("function requestDisplay(value,started=Date.now()){", """const portraitQuery=matchMedia('(orientation: portrait)');
@@ -587,9 +594,6 @@ page=page[:begin]+page[end:]
 begin=page.index("document.getElementById('microphone').onclick=async()=>{")
 end=page.index("document.getElementById('fullscreen').onclick=",begin)
 page=page[:begin]+(root/'scripts/paired-wifi/viewer-microphone.js').read_text(encoding='utf8')+'\n'+page[end:]
-once("sessionStates.acknowledge(value);if(value.error)notice(value.error)", """const accepted=sessionStates.acknowledge(value);
- if(accepted&&value.stateType==='microphoneState'&&micCapture){micEnabledAck=sessionStates.desired.get('microphoneState')?.state.enabled===true;micFeedback();}
- if(value.error)notice(value.error)""")
 once("microphoneReady=Boolean(value.microphoneReady);", "microphoneReady=Boolean(value.microphoneReady);micFeedback(value);")
 once('const pendingInputTimes=new Map();','const pendingInputTimes=new Map();const touchTiming=window.diannowInputHealth.actionTiming();')
 once('function send(event,fast=false,legacyState=false){','function send(event,fast=false,legacyState=false){\n touchTiming.start(event);')
@@ -679,12 +683,12 @@ for name in ('event','e'):
     once(f"pendingWheel={{...{name},delta:Math.max(-1200,Math.min(1200,(pendingWheel?.delta||0)+{name}.delta))}}",f"queueWheel({name})")
 gesture_source=gestures[gestures.index('export class TrackpadGestures '):].replace('export class TrackpadGestures','window.DiannowPadGestures=class TrackpadGestures',1)
 (root/'wifi'/'pad-gestures.js').write_text(gesture_source,encoding='utf8',newline='\n')
-once('</head>','<meta name="apple-mobile-web-app-capable" content="yes"><meta name="mobile-web-app-capable" content="yes"><link rel="stylesheet" href="./glass.css?v=49"><script defer src="./glass.js?v=49"></script><script defer src="./window-scene.js?v=49"></script></head>')
-page=re.sub(r'(<script src="\./[a-z-]+\.js)"',r'\1?v=49"',page)
+once('</head>','<meta name="apple-mobile-web-app-capable" content="yes"><meta name="mobile-web-app-capable" content="yes"><link rel="stylesheet" href="./glass.css?v=50"><script defer src="./glass.js?v=50"></script><script defer src="./window-scene.js?v=50"></script></head>')
+page=re.sub(r'(<script src="\./[a-z-]+\.js)"',r'\1?v=50"',page)
 for folder in (root/'wifi',root/'docs'/'wifi'):
     folder.mkdir(parents=True,exist_ok=True)
     (folder/'index.html').write_text(page,encoding='utf8',newline='\n')
-    (folder/'version.json').write_text('{"build":49}\n',encoding='utf8',newline='\n')
+    (folder/'version.json').write_text('{"build":50}\n',encoding='utf8',newline='\n')
     if folder != root/'wifi':
         for asset in ('signal.js','access.js','input-health.js','recovery.js','mode.js','pad.js','pad-gestures.js','host-directory.json','glass.js','glass.css','window-scene.js'):
             (folder/asset).write_bytes((root/'wifi'/asset).read_bytes())

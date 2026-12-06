@@ -39,14 +39,15 @@ async function fixture(){
     deliver(msg){if(this.readyState===1)return this.onmessage?.({data:JSON.stringify(msg)});}
     send(raw){
       const packet=JSON.parse(raw);
-      if(packet.type==='OFFER')this.answer(packet,++clock.order).catch(e=>{throw e;});
+      if(packet.type==='OFFER')this.answer(packet,++clock.order,raw).catch(e=>{throw e;});
     }
-    async answer(packet,order){
+    async answer(packet,order,raw){
       const {connectionId:id,metadata:m}=packet.payload,dst=packet.dst;
       const bytes=await webcrypto.subtle.decrypt({name:'AES-GCM',iv:from(m.iv),additionalData:aad('OFFER',this.id,host,id)},offerKey,from(m.box));
       const {value}=JSON.parse(dec.decode(bytes));
       events.push({type:value.type,dst,time:performance.now(),order});
       if(dst!==route.target){this.deliver({type:'EXPIRE',src:dst,payload:{connectionId:id}});return;}
+      if(route.receive&&await route.receive({value,raw,packet,id,dst,socket:this}))return;
       if(value.type==='offer'&&route.heldOffer){
         const held=route.heldOffer;
         held.entered.resolve({id,dst,socket:this});
@@ -217,8 +218,74 @@ async function authenticatedPreparing(){
   assert.equal(f.events.filter(e=>e.type==='offer').length,2);assert.equal(f.sockets.length,1);
   console.log('Authenticated, per-request, primary-only progress passed ciphertext, age, replay, successor and cancellation checks.');
 }
+async function offerDelivery(mode){
+  const f=await fixture(),epoch='a'.repeat(32),changed='b'.repeat(32),offers=[],reads=[],timers=[];
+  const first=deferred(),firstRead=deferred(),second=deferred();
+  const supported=mode!=='legacy',advertised=mode==='bad-advertisement'?'invalid':supported?epoch:undefined;
+  const options={method:'POST',body:JSON.stringify({type:'offer',sdp:'v=0\r\n'})};
+  const hello={answerCopy:1,offerReplayEpoch:advertised};
+  f.env.setTimeout=(fn,ms)=>{const t={fn,ms};timers.push(t);return t;};
+  f.env.clearTimeout=t=>{if(t)t.canceled=true;};
+  f.route.receive=async m=>{
+    if(m.value.type==='runtime-query'||m.value.type==='request-access'){
+      const value=m.value.type==='runtime-query'?{type:'runtime',build:50}:{type:'access',approved:true,mediaBuild:50};
+      await m.socket.deliver(await m.socket.sealAnswer(m.id,m.dst,{...value,...hello}));return true;
+    }
+    if(m.value.type==='answer-copy'){reads.push(m.value);firstRead.resolve();return true;}
+    offers.push(m);(offers.length===1?first:second).resolve();return true;
+  };
+  if(mode==='enrolled'){
+    const request={host:f.host,key:f.secret.key,handle:'r-fixture',accessTarget:f.rolling};
+    const approved=await f.api.requestBrowser(request,'iPad',{nonce:'test'});
+    assert(approved.approved);
+  }
+  if(mode==='bootstrap')f.secret.handle='r-fixture';
+  const response=f.api.api('/api/offer',options,f.secret);
+  await first.promise;
+  const m=offers[0],fp=b64(await webcrypto.subtle.digest('SHA-256',from(m.packet.payload.metadata.box)));
+  const proof=await m.socket.sealAnswer(m.id,m.dst,{type:'offer-missing',fingerprint:fp,offerReplayEpoch:epoch});
+  const resend=()=>m.socket.deliver(proof);
+  const complete=async()=>{await m.socket.deliver(await m.socket.sealAnswer(m.id,m.dst,{type:'answer',sdp:'v=0'}));assert((await response).ok);};
+  if(!supported||mode==='bootstrap'||mode==='bad-advertisement'){
+    assert.equal(m.value.type,'offer');assert.equal(m.value.offerReplayEpoch,undefined);
+    await resend();await complete();assert.equal(f.api.signalStats().redeliveries,0);f.api.resetTransport(f.secret);return;
+  }
+  assert.equal(m.value.type,'epoch-offer');assert.equal(m.value.offerReplayEpoch,epoch);assert.equal(m.value.answerCopy,1);
+  await resend();assert.equal(f.api.signalStats().redeliveries,0,'no missing query has been sent');
+  const timer=timers.find(t=>!t.canceled&&t.ms===1000);assert(timer);
+  f.clock.now+=1000;timer.fn();await firstRead.promise;
+  assert.equal(reads[0].checkMissing,true);assert.equal(reads[0].offerReplayEpoch,epoch);
+  assert.equal(reads[0].viaInbox,false);assert.equal(reads[0].fingerprint,fp);assert.equal(reads[0].original,m.id);
+  if(mode==='canceled'){
+    const failed=assert.rejects(response);f.api.resetTransport(f.secret);await failed;
+    await m.socket.onmessage({data:JSON.stringify(proof)});assert.equal(f.api.signalStats().redeliveries,0);return;
+  }
+  if(mode==='progress')await m.socket.deliver(await m.socket.sealAnswer(m.id,m.dst,{type:'answer-preparing'}));
+  if(mode==='expired')f.clock.now+=5501;
+  await m.socket.deliver({...proof,src:f.host});
+  await m.socket.deliver({...proof,payload:{...proof.payload,connectionId:'mc_other'}});
+  await m.socket.onmessage({data:JSON.stringify(proof)},true);
+  for(const [fingerprint,offerReplayEpoch] of [[fp,changed],['invalid',epoch]]){
+    await m.socket.deliver(await m.socket.sealAnswer(m.id,m.dst,{type:'offer-missing',fingerprint,offerReplayEpoch}));
+  }
+  const bad=structuredClone(proof),corrupt=from(bad.payload.metadata.box);corrupt[0]^=2;bad.payload.metadata.box=b64(corrupt);
+  await m.socket.deliver(bad);assert.equal(f.api.signalStats().redeliveries,0);
+  await Promise.all([resend(),resend()]);
+  if(mode==='progress'||mode==='expired')assert.equal(f.api.signalStats().redeliveries,0);
+  else{
+    await second.promise;assert.equal(f.api.signalStats().redeliveries,1);
+    assert.equal(offers[1].raw,m.raw,'identical full JSON, ciphertext, nonce, and request id');
+    assert.equal(offers[1].socket,m.socket);
+  }
+  await complete();await resend();
+  assert.equal(offers.length,mode==='progress'||mode==='expired'?1:2);
+  assert.equal(f.sockets.length,1);
+  if(mode==='enrolled')assert(!f.events.some(e=>e.type==='runtime-query'),'fresh access reused its own authenticated route');
+  f.api.resetTransport(f.secret);
+}
 const returnBaseline=process.argv.includes('--return-baseline');
-const pending=returnBaseline?cachedReturn(true):Promise.all([run('desktop'),run('pad'),...(!baseline?[edges(),cachedReturn(),authenticatedPreparing()]:[])]);
+const pending=returnBaseline?cachedReturn(true):Promise.all([run('desktop'),run('pad'),...(!baseline?[edges(),cachedReturn(),authenticatedPreparing(),
+  Promise.all(['dropped','enrolled','progress','expired','canceled','legacy','bootstrap','bad-advertisement'].map(offerDelivery)).then(()=>console.log('One byte-identical redelivery after authenticated, per-registration missing proof. Verified fresh enrollment, legacy, cancellation, expiry, tampering, duplicate reports and active preparation.'))]:[])]);
 let timeout;
 const deadlock=new Promise((_,reject)=>{timeout=setTimeout(()=>reject(Error('Signaling fixture stalled before its expected protocol event')),20000);});
 try{await Promise.race([pending,deadlock]);}finally{clearTimeout(timeout);}

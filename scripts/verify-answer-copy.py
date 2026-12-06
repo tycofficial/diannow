@@ -33,6 +33,101 @@ def request(host,src,handle,key,request_id,desc):
            'metadata':{'v':1,'iv':enc(iv),'box':enc(box),'key':handle}}}, enc(hashlib.sha256(box).digest())
 
 
+async def verify_lost_offer(s, owner, other, keys, src, other_src):
+    ws=Socket()
+    route=AnswerCopies(ws)
+    other_ws=Socket()
+    replacement=AnswerCopies(other_ws)
+    assert len(route.epoch)==32 and route.epoch!=replacement.epoch
+    original='mc_'+'c'*32
+    offer={'type':'epoch-offer','offerReplayEpoch':route.epoch,'sdp':'v=0-test','answerCopy':1,
+           'answerInbox':'dn-answer-'+'c'*32}
+    def pack(desc, ident=original, handle=owner, source=src):
+        return request(s.host,source,handle,keys[handle],ident,desc)
+    packet,digest=pack(offer)
+    cipher=AESGCM(derive(keys[owner],'answer'))
+    def value(frame,ident):
+        assert frame['dst']==src and frame['payload']['connectionId']==ident
+        box=frame['payload']['metadata']
+        return json.loads(cipher.decrypt(dec(box['iv']),dec(box['box']),aad('ANSWER',s.host,src,ident)))['value']
+    async def dispatch(wire,cache=route,socket=ws):
+        unpacked=s.unpack(wire,cache)
+        if unpacked:await s.respond(socket,*unpacked,copies=cache)
+    s.prime_direct_soon=lambda:None
+    discovery='mc_'+'f'*32
+    await dispatch(pack({'type':'runtime-query'},discovery)[0])
+    assert value(ws.sent.pop(),discovery)['offerReplayEpoch']==route.epoch
+    s.stats['mediaBuild']=48
+    for granted in (False,True):
+        s.browsers=SimpleNamespace(request=lambda *args:{'type':'access','approved':granted})
+        await s.respond(ws,src,discovery,{'type':'request-access'},'r-test',cipher,copies=route)
+        assert value(ws.sent.pop(),discovery).get('offerReplayEpoch')==(route.epoch if granted else None)
+    serial=0
+    async def query(handle=owner,source=src,cache=route,socket=ws,**overrides):
+        nonlocal serial
+        serial+=1
+        desc={'type':'answer-copy','original':original,'fingerprint':digest,
+              'checkMissing':True,'offerReplayEpoch':route.epoch,**overrides}
+        wire,_=pack(desc,'mc_'+format(10000+serial,'032x'),handle,source)
+        await dispatch(wire,cache,socket)
+    # No SDP packet reached the broker. Missing receipts disclose neither SDP
+    # nor a reusable allocation token, and are sent only to the original AAD.
+    await query(viaInbox=True)
+    await query(checkMissing=False)
+    await query(offerReplayEpoch='malformed-epoch')
+    assert not ws.sent and not other_ws.sent
+    await query(offerReplayEpoch=replacement.epoch)
+    await query(cache=replacement,socket=other_ws)
+    assert value(ws.sent.pop(),original)=={'type':'offer-epoch-expired','offerReplayEpoch':replacement.epoch,'fingerprint':digest}
+    assert value(other_ws.sent.pop(),original)=={'type':'offer-epoch-expired','offerReplayEpoch':route.epoch,'fingerprint':digest}
+    assert not route.missing and not replacement.missing
+    await query()
+    assert value(ws.sent[-1],original)=={'type':'offer-missing','offerReplayEpoch':route.epoch,'fingerprint':digest}
+    await query(source=other_src)
+    await query(handle=other)
+    await query(fingerprint='Q'*43)
+    assert len(ws.sent)==1 and len(route.missing)==1
+    await query();await query()
+    assert len(ws.sent)==2
+    for conflicting in (pack(offer,handle=other)[0],pack(offer,source=other_src)[0],pack(offer)[0],
+                        pack({**offer,'type':'offer'})[0]):
+        assert s.unpack(conflicting,route) is None
+    assert s.unpack(packet,None) is None
+    # Re-delivery races a delayed original and another missing probe. Admit
+    # exactly one before create_answer can yield or expose a live media peer.
+    in_media=asyncio.Event();finish=asyncio.Event();allocations=[]
+    async def create(req,desc):
+        assert desc['type']=='offer' and req==original
+        allocations.append(req);in_media.set();await finish.wait()
+        s.agent.sessions.append(SimpleNamespace(session_id=req,closed=False,pc=Peer()))
+        return {'type':'answer','sdp':'v=0-once'}
+    s.create_answer=create
+    picked=s.unpack(packet,route)
+    assert picked and not route.missing and s.unpack(packet,route) is None
+    await query()
+    assert len(ws.sent)==2
+    creating=asyncio.create_task(s.respond(ws,*picked,copies=route))
+    await in_media.wait();await query()
+    assert value(ws.sent[-1],original)['type']=='answer-preparing'
+    assert s.unpack(packet,route) is None and len(allocations)==1
+    finish.set();await creating;await query()
+    assert value(ws.sent[-1],original)['sdp']=='v=0-once' and len(allocations)==1
+    # A new broker registration cannot admit an offer made using the previous
+    # epoch, even when the original offer never reached the old registration.
+    unseen_id='mc_'+'e'*32
+    unseen,unseen_digest=pack(offer,unseen_id)
+    assert s.unpack(unseen,None) is None
+    await dispatch(unseen,replacement,other_ws)
+    assert value(other_ws.sent.pop(),unseen_id)=={'type':'offer-epoch-expired','offerReplayEpoch':route.epoch,'fingerprint':unseen_digest}
+    assert len(allocations)==1 and not replacement.missing and s.unpack(unseen,replacement) is None
+    late=s.unpack(pack(offer,'mc_'+'6'*32)[0],route);assert late
+    route.close()
+    await s.respond(ws,*late,copies=route)
+    assert len(allocations)==1 and not route.missing
+    replacement.close()
+    print('First SDP loss: encrypted exact retry created one peer; late originals, different grants, socket changes, stale epochs and competing fingerprints were rejected.')
+
+
 async def main():
     owner='d-'+'a'*32
     other='d-'+'b'*32
@@ -169,6 +264,7 @@ async def main():
     assert ws.sent[-1]=={**answer,'dst':inbox}
     assert s.stats['offers']==s.stats['answers']==2
     cache.close()
+    await verify_lost_offer(s,owner,other,keys,src,other_src)
     print('Confirmed four encrypted primary progress receipts per offer, an inbox cannot consume them, and the last inbox poll recovers the exact final answer.')
     print('Verified pending, complete, exact ciphertext, two resend cap, expiry, grant revocation, key rotation, socket and peer isolation, cache cap and original replay protection. One synthetic negotiation per offer.')
 

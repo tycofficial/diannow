@@ -10,6 +10,7 @@ import hashlib
 import hmac
 import importlib
 import json
+import math
 import msvcrt
 import os
 from pathlib import Path
@@ -33,6 +34,7 @@ STUN = {'urls': 'stun:stun.cloudflare.com:3478'}
 ID = re.compile(r'dn-ipad-[0-9a-f]{32}\Z')
 CONNECTION = re.compile(r'mc_[0-9a-f]{32}\Z')
 ANSWER_INBOX = re.compile(r'dn-answer-[0-9a-f]{32}\Z')
+REGISTRATION_EPOCH = re.compile(r'[0-9a-f]{32}\Z')
 MAX_SDP = 100000
 
 
@@ -121,8 +123,34 @@ class AnswerCopies:
 
     def __init__(self,ws):
         self.ws=ws
+        self.epoch=secrets.token_hex(16)
         self.records={}
         self.preparing={}
+        self.missing={}
+
+    def registered(self,ws,epoch):
+        return self.ws is ws and ws is not None and not ws.closed and epoch==self.epoch
+
+    def reserved(self,req,now):
+        self.missing={k:v for k,v in self.missing.items() if v[1]>now}
+        return self.missing.get(req)
+
+    def confirm_missing(self,ws,epoch,binding,seen):
+        """Authorize one byte-identical retry, only to its original source."""
+        if not self.registered(ws,epoch):return False
+        req=binding[3]
+        if any(previous==req for _,previous in seen):return False
+        now=time.monotonic()
+        item=self.reserved(req,now)
+        if item:
+            if item[0]!=binding or not item[2]:return False
+            item[2]-=1
+            return True
+        if len(self.missing)>=self.capacity:return False
+        # Keep the binding for the entire validity window of the original
+        # encrypted packet, including the maximum accepted client clock skew.
+        self.missing[req]=[binding,now+245,1]
+        return True
 
     def report_preparing(self,ws,binding):
         item=self.preparing.get(binding)
@@ -165,6 +193,7 @@ class AnswerCopies:
     def close(self):
         self.ws=None
         self.preparing.clear()
+        self.missing.clear()
         for binding in list(self.records):self.forget(binding)
 
 
@@ -202,7 +231,7 @@ class Service:
         self.apps = DesktopApps()
         self.pad_prep_job = None
         self.last_used = time.monotonic()
-        self.stats = {'registered': False, 'offers': 0, 'answers': 0, 'nativeErrors': 0, 'pid': os.getpid(), 'passwordLogin':bool(self.browsers.password.config), 'mediaBuild':48,'sharedMicrophone':1}
+        self.stats = {'registered': False, 'offers': 0, 'answers': 0, 'nativeErrors': 0, 'pid': os.getpid(), 'passwordLogin':bool(self.browsers.password.config), 'mediaBuild':50,'sharedMicrophone':1}
 
     def status(self, **values):
         self.stats.update(values)
@@ -219,7 +248,7 @@ class Service:
         from shared_microphone import primary_process_alive
         try:
             primary=json.loads((self.state/'status.json').read_text(encoding='utf8'))
-            return (primary.get('registered') is True and primary.get('mediaBuild',0)>=48
+            return (primary.get('registered') is True and primary.get('mediaBuild',0)>=50
                     and 0<=time.time()-primary.get('updated',0)<25
                     and primary_process_alive(self.state,primary.get('pid')))
         except (ValueError,OSError,TypeError,AttributeError):
@@ -242,7 +271,7 @@ class Service:
         timings[key]=item
         with contextlib.suppress(OSError):self.status()
 
-    def unpack(self, wire):
+    def unpack(self, wire, copies=None):
         if wire.get('type') != 'OFFER':
             return None
         src = wire.get('src')
@@ -271,19 +300,35 @@ class Service:
         ciphertext=dec(packet.get('box'))
         plain = offer_key.decrypt(iv, ciphertext, aad('OFFER', src, self.host, req))
         obj = json.loads(plain)
-        if not isinstance(obj, dict) or not isinstance(obj.get('at'), (int, float)) or abs(time.time()*1000-obj['at']) > 120000:
+        if (not isinstance(obj, dict) or type(obj.get('at')) not in (int, float)
+                or not math.isfinite(obj['at']) or abs(time.time()*1000-obj['at']) > 120000):
             return None
         desc = obj.get('value')
         if handle and handle.startswith('r-'):
             allowed=('request-access',)
         else:
-            allowed=('enroll',) if handle and handle.startswith('i-') else ('offer','ice-config','pad-config','runtime-query','answer-copy')
+            allowed=('enroll',) if handle and handle.startswith('i-') else ('offer','epoch-offer','ice-config','pad-config','runtime-query','answer-copy')
         if not isinstance(desc, dict) or desc.get('type') not in allowed:
             return None
+        epoch_offer=desc['type']=='epoch-offer'
+        if epoch_offer:
+            epoch=desc.get('offerReplayEpoch')
+            if (not copies or copies.ws is None or copies.ws.closed or not isinstance(epoch,str)
+                    or not REGISTRATION_EPOCH.fullmatch(epoch) or not handle or not handle.startswith('d-')
+                    or desc.get('answerCopy')!=1):
+                return None
+            if epoch!=copies.epoch:
+                if not isinstance(desc.get('sdp'),str) or not desc['sdp'].startswith('v=0') or len(desc['sdp'])>MAX_SDP:return None
+                binding=(src,handle,hashlib.sha256(key).digest(),req,enc(hashlib.sha256(ciphertext).digest()))
+                self.seen[(src,req)]=now+245
+                return src,req,{'type':'offer-epoch-expired','offerReplayEpoch':epoch,'_copyBinding':binding},handle,answer_key,packet.get('pub')
+            if any(previous==req for _,previous in self.seen):return None
+            desc['type']='offer'
         if desc['type']=='offer' and (not isinstance(desc.get('sdp'),str) or not desc['sdp'].startswith('v=0') or len(desc['sdp']) > MAX_SDP):
             return None
         # These fields are local provenance, never values supplied by a browser.
-        desc.pop('_copyBinding',None);desc.pop('_copyUntil',None)
+        desc.pop('_copyBinding',None);desc.pop('_copyUntil',None);desc.pop('_offerEpoch',None)
+        if epoch_offer:desc['_offerEpoch']=copies.epoch
         if desc['type']=='answer-copy':
             original=desc.get('original')
             fingerprint=desc.get('fingerprint')
@@ -294,6 +339,10 @@ class Service:
         elif desc['type']=='offer' and desc.get('answerCopy')==1 and handle and handle.startswith('d-'):
             desc['_copyBinding']=(src,handle,hashlib.sha256(key).digest(),req,enc(hashlib.sha256(ciphertext).digest()))
             desc['_copyUntil']=now+AnswerCopies.lifetime
+        if copies:
+            reservation=copies.reserved(req,now)
+            if reservation and (not epoch_offer or reservation[0]!=desc.get('_copyBinding')):return None
+            copies.missing.pop(req,None)
         self.seen[(src, req)] = now + 245
         return src, req, desc, handle, answer_key,packet.get('pub')
 
@@ -478,6 +527,20 @@ class Service:
     async def respond(self, ws, src, req, desc, handle, answer_key, public=None, enrollment_only=False,copies=None):
         binding=desc.pop('_copyBinding',None)
         deadline=desc.pop('_copyUntil',0)
+        epoch=desc.pop('_offerEpoch',None)
+        if epoch and (enrollment_only or not copies or not copies.registered(ws,epoch)):return
+        requested_epoch=desc.get('offerReplayEpoch')
+        stale_check=(desc['type']=='offer-epoch-expired' or
+            (desc['type']=='answer-copy' and desc.get('checkMissing') is True and desc.get('viaInbox') is not True))
+        if (stale_check and binding and copies and not enrollment_only and copies.ws is ws and not ws.closed
+                and isinstance(requested_epoch,str) and REGISTRATION_EPOCH.fullmatch(requested_epoch) and requested_epoch!=copies.epoch):
+            frame=self.answer_frame(src,binding[3],answer_key,{'value':{'type':'offer-epoch-expired',
+                'offerReplayEpoch':requested_epoch,'fingerprint':binding[4]}})
+            try:await ws.send_json(frame)
+            except (aiohttp.ClientError,OSError,RuntimeError):self.record_answer_write('epochExpiredWriteFailed')
+            else:self.record_answer_write('epochExpiredWritten')
+            return
+        if desc['type']=='offer-epoch-expired':return
         if desc['type']=='answer-copy':
             if copies and binding and not enrollment_only:
                 via_inbox=desc.get('viaInbox') is True
@@ -486,6 +549,11 @@ class Service:
                 if frame is None and not via_inbox and copies.report_preparing(ws,binding):
                     kind='preparing'
                     frame=self.answer_frame(src,binding[3],answer_key,{'value':{'type':'answer-preparing'}})
+                if (frame is None and not via_inbox and desc.get('checkMissing') is True
+                        and copies.confirm_missing(ws,desc.get('offerReplayEpoch'),binding,self.seen)):
+                    kind='missing'
+                    frame=self.answer_frame(src,binding[3],answer_key,{'value':{'type':'offer-missing',
+                        'offerReplayEpoch':copies.epoch,'fingerprint':binding[4]}})
                 if frame:
                     try:await ws.send_json(frame)
                     except (aiohttp.ClientError,OSError,RuntimeError):self.record_answer_write(kind+'WriteFailed')
@@ -494,7 +562,7 @@ class Service:
             return
         inbox=desc.get('answerInbox')
         if not isinstance(inbox,str) or not ANSWER_INBOX.fullmatch(inbox):inbox=None
-        if copies and binding and inbox and ws is copies.ws and len(copies.preparing)<4:
+        if copies and binding and (inbox or epoch) and ws is copies.ws and len(copies.preparing)<4:
             copies.preparing[binding]=[deadline,4]
         outcome={}
         try:
@@ -505,11 +573,15 @@ class Service:
                     outcome['value']['mediaBuild']=self.stats['mediaBuild']
                     outcome['value']['answerCopy']=1
                     outcome['value']['answerInbox']=1
+                    if copies and copies.ws is ws and not ws.closed:
+                        outcome['value']['offerReplayEpoch']=copies.epoch
                     self.prime_direct_soon()
             elif desc['type']=='runtime-query':
                 self.last_used=time.monotonic()
                 if not enrollment_only:self.prime_direct_soon()
-                outcome['value']={'type':'runtime','build':48,'answerCopy':1,'answerInbox':1}
+                outcome['value']={'type':'runtime','build':50,'answerCopy':1,'answerInbox':1}
+                if not enrollment_only and handle and handle.startswith('d-') and copies and copies.ws is ws and not ws.closed:
+                    outcome['value']['offerReplayEpoch']=copies.epoch
             elif desc['type']=='enroll':
                 outcome['value']=self.grants.enroll(handle,desc.get('device'))
             elif desc['type'] in ('ice-config','pad-config'):
@@ -592,12 +664,12 @@ class Service:
                                     continue
                                 try:
                                     wire = json.loads(frame.data)
-                                    obj = self.unpack(wire) if isinstance(wire, dict) else None
+                                    obj = self.unpack(wire,copies) if isinstance(wire, dict) else None
                                 except Exception:
                                     continue
                                 if obj:
                                     # Discovery never allocates media or consumes a negotiation slot.
-                                    if obj[2]['type'] in ('runtime-query','answer-copy'):
+                                    if obj[2]['type'] in ('runtime-query','answer-copy','offer-epoch-expired'):
                                         await self.respond(ws,*obj,copies=copies)
                                         continue
                                     if len(self.tasks)>=3:

@@ -36,10 +36,12 @@ class PcmPlaybackBuffer:
                 else:del self.data[:overflow]
             self.data.extend(data)
     def read(self, frame_count):
+        return self.read_with_pcm(frame_count)[0]
+    def read_with_pcm(self, frame_count):
         count=frame_count*self.block_align
         with self.lock:
             result=bytes(self.data[:count]);del self.data[:len(result)]
             if len(result)<count:self.underruns+=1
-        return result+bytes(count-len(result))
+        return result+bytes(count-len(result)), bool(result)
     def clear(self):
         with self.lock:self.data.clear()

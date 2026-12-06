@@ -28,4 +28,20 @@ events.length=0;mode='scroll';gestures.down(e(20,20));gestures.up(e(20,70));asse
 events.length=0;mode='native';gestures.down(e(20,20));gestures.down(e(20,20));gestures.up(e(20,20));assert.deepEqual(events.map(e=>e.phase),['down','up'],'Duplicate pointerdown must not start a second unreleased contact');
 events.length=0;gestures.down(e(20,20));gestures.move(e(40,20));gestures.down(e(80,20,2));gestures.up(e(40,20));gestures.up(e(80,20,2));assert(!events.some(e=>e.type==='button'),'Adding a second finger after a drag must not turn that drag into a right click');
 events.length=0;gestures.down(e(20,20));gestures.down(e(80,20,2));gestures.move(e(20,60));gestures.up(e(80,20,2));gestures.move(e(20,200));gestures.down(e(80,200,2));events.length=0;gestures.move(e(20,202));assert(events.every(e=>e.type!=='wheel'||Math.abs(e.delta)<=6),'Rejoining fingers must reset the scroll anchor');gestures.cancel();
-console.log('Immediate native touch, direct drag, scroll, two-finger midpoint right click, scroll suppression and cancellation passed.');
+events.length=0;mode='native';
+gestures.down(e(20,20));gestures.move(e(22,23));now+=60;gestures.keepAlive();
+now+=60;gestures.keepAlive();gestures.move(e(45,20));gestures.up(e(55,20));
+now+=80;gestures.keepAlive();
+assert.deepEqual(events.map(({phase,x,y})=>[phase,x,y]),
+  [['down',.2,.2],['move',.2,.2],['move',.2,.2],['move',.45,.2],['move',.55,.2],['up',.55,.2]]);
+events.length=0;
+pad.down(e(20,20));now+=240;pad.move(e(24,22));pad.up(e(24,22));
+assert.deepEqual(events,[],'A stationary hold cannot click the target');
+pad.down(e(20,20));now+=240;pad.move(e(40,20));pad.move(e(60,20));pad.up(e(70,20));
+assert.deepEqual(events.map(({type,down,dx})=>[type,down,dx]),
+  [['button',true,undefined],['relative',undefined,20],['relative',undefined,20],['relative',undefined,10],['button',false,undefined]]);
+events.length=0;pad.down(e(20,20));now+=70;pad.move({...e(35,20),pointerType:'touch',pressure:.5});now+=300;pad.move(e(45,20));pad.up(e(45,20));
+assert(events.every(event=>event.type==='relative'),'A move started before a hold stays cursor-only');
+events.length=0;pad.down(e(20,20));pad.move({...e(35,20),pointerType:'pen',pressure:.8});pad.cancel();
+assert.deepEqual(events.map(({type,down})=>[type,down]),[['button',true],['relative',undefined],['button',false]]);
+console.log('Stationary native updates, final drag position, short tap, hold-and-drag, pen pressure and cancellation passed.');

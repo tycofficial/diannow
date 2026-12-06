@@ -136,10 +136,13 @@ async def devices():
         first_stream=sink.stream;first_stream.active=False
         await wait_until(lambda:sink.stream is not None and sink.stream is not first_stream)
         assert first_stream.closes==1 and sink.recoveries>=2
+        assert sink.last_played_at==0
+        silent,status=sink.stream.callback(None,240,{},0)
+        assert silent==bytes(960) and sink.last_played_at==0,'An empty device callback is not a PCM playback receipt'
         sink.frames.put(frame(300*960))
         await wait_until(lambda:len(sink.playback.data)>0)
         data,status=sink.stream.callback(None,240,{},0)
-        assert len(data)==960 and status==audio.pyaudio.paContinue
+        assert len(data)==960 and status==audio.pyaudio.paContinue and sink.last_played_at>0
         # WASAPI can report active while no further callbacks are delivered.
         # Recover that silent endpoint too, without relying on network audio.
         stalled=sink.stream;sink.last_callback=time.monotonic()-2
@@ -152,7 +155,7 @@ async def devices():
         sink.frames.put(frame(301*960))
         await wait_until(lambda:len(sink.playback.data)>0)
         data,status=sink.stream.callback(None,240,{},0)
-        assert any(data) and status==audio.pyaudio.paContinue,'New output must resume actual PCM'
+        assert any(data) and status==audio.pyaudio.paContinue and sink.last_played_at>0,'New output must resume actual PCM'
         consume.cancel();await asyncio.gather(consume,return_exceptions=True)
         await asyncio.to_thread(sink.close)
         assert not sink.worker.is_alive() and all(instance.terminated for instance in FakeAudio.instances)
