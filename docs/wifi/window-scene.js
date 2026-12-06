@@ -242,11 +242,24 @@
     ++mutation;clearTimeout(firstFrameTimer);selecting=false;selected=null;token='';connection=null;renderChannel=null;
     $('desktopInput').inert=false;clear();mode(false);status('');
   }
+  let keyboardError=false;
+  const hardwareKeys=()=>window.diannowWindowHardwareKeys?.()===true;
+  window.diannowWindowSelecting=()=>selecting;
   async function act(data,quiet=false){
     const active=token;if(!active)return false;
-    const now=performance.now();if(!quiet)status('等待 Windows 回执');
-    try{await ui.request('winAct',{window:active,...data});if(token===active){lastSceneAt=performance.now();if(!quiet)status('Windows 已响应 · '+Math.round(performance.now()-now)+' ms');}return token===active;}
-    catch(e){if(token===active)status(e.message);return false;}
+    const now=performance.now(),keyboard=data.kind==='keyState';
+    if(!quiet)status('等待 Windows 回执');
+    try{
+      await ui.request('winAct',{window:active,...data});
+      if(token!==active)return false;
+      lastSceneAt=performance.now();
+      if(keyboard&&data.down&&keyboardError){keyboardError=false;status(selected?.name||'应用窗口');}
+      if(!quiet)status('Windows 已响应 · '+Math.round(lastSceneAt-now)+' ms');
+      return true;
+    }catch(e){
+      if(token===active&&data.kind!=='releaseKeys'){if(keyboard)keyboardError=true;status(e.message);}
+      return false;
+    }
   }
   function place(key,model){
     nodes.set(key,model);let el=buttons.get(key);
@@ -363,7 +376,7 @@
   video.addEventListener('resize',()=>{
     if(native&&!selecting&&typeof video.requestVideoFrameCallback!=='function')setNativeSize(video.videoWidth,video.videoHeight);
   });
-  async function select(item){
+  async function select(item,focus=false){
     savedWindow=null;
     const id=++mutation,ch=window.diannowAppChannel?.();if(!ch){status('等待电脑连接');return;}
     const wantNative=rendering.value==='video'&&window.diannowSharedWindow?.();
@@ -371,9 +384,9 @@
     observe(ch);connection=ch;renderChannel=wantNative?null:window.diannowRenderChannel?.();if(renderChannel)observe(renderChannel);
     clearTimeout(firstFrameTimer);token='';selected=item;clear();selecting=true;
     mode(false);back.hidden=false;zoom.hidden=true;
-    status('正在读取窗口…');
+    keyboardError=false;status('正在读取窗口…');
     try{
-      const reply=await ui.request('winSelect',{key:item.key,renderProtocol:wantNative?3:2,...pixels});
+      const reply=await ui.request('winSelect',{key:item.key,renderProtocol:wantNative?3:2,focus,...pixels});
       if(id!==mutation||ch!==connection)return;
       token=reply.window;lastSceneAt=performance.now();item.name=reply.name;remember(item.key);
       firstFrameTimer=setTimeout(()=>desktop('窗口首帧超时，已返回桌面'),10000);
@@ -401,7 +414,7 @@
       hint.textContent=reply.items.length?'':'电脑上没有打开的应用窗口';
       for(const item of reply.items){
         const row=make('button','window-option',item.name);row.type='button';
-        row.onclick=()=>{ui.closePanel();select(item);};list.append(row);
+        row.onclick=()=>{ui.closePanel();select(item,true);};list.append(row);
       }
     }catch(e){hint.textContent=e.message;}
   };
@@ -487,6 +500,7 @@
     const p=point(e);if(!p||!token)return;
     if(!e.target.closest('button')){
       e.preventDefault();
+      if(e.isPrimary&&document.activeElement!==viewport)viewport.focus({preventScroll:true});
       try{viewport.setPointerCapture(e.pointerId);}catch{}
     }
     if(e.pointerType==='touch'){
@@ -570,7 +584,11 @@
     if(!token||selecting)return false;
     if(event.type==='button'&&event.relativeSnapshot)applyRelative(event.relativeSnapshot);
     let operation;const p=cursorPoint;
-    if(event.type==='release'){endDrag(p,true);return true;}
+    if(event.type==='release'){
+      endDrag(p,true);
+      if(hardwareKeys())act({kind:'releaseKeys'},true);
+      return true;
+    }
     if(event.type==='move'){paintCursor({x:event.x,y:event.y});return true;}
     if(event.type==='relative'){applyRelative(event);return true;}
     if(event.type==='text'){
@@ -586,18 +604,21 @@
       operation={kind:event.button===2?'right':'click',...p};
     }
     else if(event.type==='wheel'){scheduleScroll(p,event.delta);return true;}
-    else if(event.type==='keyState')operation={kind:'key',code:event.code,down:event.down};
+    else if(event.type==='keyState')operation={kind:hardwareKeys()?'keyState':'key',code:event.code,down:event.down};
     else if(event.type==='key'&&!event.modifiers?.length){
       if(event.key.length===1)operation={kind:'insert',text:event.key};
       else{act({kind:'key',code:event.key,down:true}).then(ok=>ok&&act({kind:'key',code:event.key,down:false})).then(ok=>ack(!ok));return true;}
     }else{return false;}
-    act(operation,event.draft!==undefined).then(ok=>ack(!ok));return true;
+    act(operation,event.type==='keyState'||event.draft!==undefined).then(ok=>ack?.(!ok));return true;
   };
   viewport.addEventListener('keydown',e=>{
-    if(e.isComposing||e.metaKey||e.ctrlKey||e.altKey||e.key.length!==1)return;
+    if(hardwareKeys()||e.isComposing||e.metaKey||e.ctrlKey||e.altKey||e.key.length!==1)return;
     e.preventDefault();e.stopPropagation();act({kind:'insert',text:e.key});
   });
-  viewport.addEventListener('keyup',e=>{if(!e.ctrlKey&&!e.altKey&&!e.metaKey&&e.key.length===1)e.stopPropagation();});
+  viewport.addEventListener('keyup',e=>{if(!hardwareKeys()&&!e.ctrlKey&&!e.altKey&&!e.metaKey&&e.key.length===1)e.stopPropagation();});
+  viewport.addEventListener('focusout',e=>{
+    if(token&&hardwareKeys()&&!viewport.contains(e.relatedTarget))act({kind:'releaseKeys'},true);
+  });
   document.addEventListener('visibilitychange',()=>{
     if(document.hidden&&selected&&connection){
       ui.request('winEnd',{resume:false,anchor:window.diannowWindowPadAnchor?.()}).catch(()=>{});

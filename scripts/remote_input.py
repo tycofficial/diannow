@@ -241,6 +241,37 @@ class RemoteInput:
             self.pressed.difference_update(down)
     def apply(self,event):
         with self.state_lock:return self._apply(event)
+    def click_visible_window(self,hwnd,x,y,current):
+        with self.state_lock:
+            if not current() or not self.enabled or self.buttons or self.touch_owner is not None or user32.GetAsyncKeyState(1)&0x8000:
+                return False
+            target=user32.WindowFromPoint(POINT(x,y))
+            if not target or user32.GetAncestor(target,2)!=hwnd or elevated_window(hwnd):
+                return False
+            left,top,width,height=(user32.GetSystemMetrics(metric) for metric in (76,77,78,79))
+            if not left<=x<left+width or not top<=y<top+height:return False
+            position=mouse(0xc001,x=round((x-left)*65535/max(1,width-1)),y=round((y-top)*65535/max(1,height-1)))
+            emit([position,mouse(2),mouse(4)])
+            return True
+
+    def apply_window_key(self,event,owner,check_focus):
+        code=event.get('code')
+        down=event.get('down')
+        if not isinstance(code,str) or type(down) is not bool:
+            raise ValueError('按键无效')
+        vk=PHYSICAL.get(code,KEYS.get(code))
+        if vk is None:return
+        with self.state_lock:
+            if not self.enabled:raise ValueError('电脑的键盘连接已断开')
+            if down:
+                try:check_focus()
+                except ValueError:
+                    self.release_owner(owner,forget=False)
+                    raise
+            elif vk not in self.owners.get(owner,{}).get('keys',()):
+                return
+            self._apply({'type':'keyState','code':code,'down':down,'_owner':owner})
+
     def _touch_failed(self,error):
         # A failed UPDATE can leave the injected Windows contact held. Cancel
         # it before falling back to mouse input, while its state is available.

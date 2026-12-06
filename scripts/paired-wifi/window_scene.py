@@ -13,7 +13,7 @@ import zlib
 import cv2
 import numpy as np
 from draft_input import DraftInput
-from window_controls import ControlTree, bounds, identity, pixel_action, restore_if_minimized, reveal_window, window_keyboard_target, window_key, windows
+from window_controls import ControlTree, bounds, focus_window, identity, pixel_action, restore_if_minimized, reveal_window, window_keyboard_target, window_key, windows
 
 def flat_label(region,name):
     """Describe ordinary monochrome text if its original backdrop is flat."""
@@ -137,7 +137,7 @@ class WindowSource:
         if encoded:patch['tiles']=encoded
         return patch or None
 
-    def act(self,event,current=None):
+    def act(self,event,current=None,click_visible=None):
         if self.placement:
             with self.lock:raw=self.latest
             if raw is not None:self.box=bounds(self.hwnd,raw.shape[1],raw.shape[0])
@@ -147,6 +147,7 @@ class WindowSource:
         if kind in ('down','move','up','cancel'):
             if kind=='down':
                 self.release_drag()
+                focus_window(self.hwnd,self.ident)
                 target=pixel_action(self.hwnd,self.box,event)
                 self.drag=(target,event['gesture'],event['x'],event['y'])
                 self.drag_seq=0
@@ -187,6 +188,14 @@ class WindowSource:
             if self.tree.activate(key,kind,event.get('value')):self.scanned=0;return
             if kind=='text':raise ValueError('软件不支持直接编辑该控件')
             x,y,w,h=self.nodes[key]['r'];event={'kind':'click','x':(x+w/2)/self.box[2],'y':(y+h/2)/self.box[3]}
+        if event.get('kind') in ('click','right'):
+            focused=focus_window(self.hwnd,self.ident)
+            if not focused and click_visible:
+                # A real click can focus the selected window. Only use it
+                # if the exact point is still visible in that window.
+                pixel_action(self.hwnd,self.box,event,click_visible=click_visible)
+                self.scanned=0
+                return
         pixel_action(self.hwnd,self.box,event);self.scanned=0
 
     def release_drag(self):
@@ -231,6 +240,10 @@ class WindowSession:
         self.pending_scroll=None
         self.scroll_received=0
         self.motion_job=None
+        self.keyboard_owner=desktop.session_id+'/window'
+        self.keyboard_epoch=0
+        self.keyboard_jobs=set()
+        self.keyboard_reset=None
 
     async def run(self,func,*args):
         return await asyncio.get_running_loop().run_in_executor(self.pool,func,*args)
@@ -247,8 +260,26 @@ class WindowSession:
         def current():
             return self.epoch==epoch and self.source is source and not getattr(self.desktop,'input_retired',False) and not getattr(self.desktop,'closed',False)
         if not current():raise ValueError('应用窗口已经变化')
+        if event.get('kind')=='keyState':
+            if event['_keyboardEpoch']!=self.keyboard_epoch:return
+            if event.get('down') is True and time.monotonic()-event['_arrived']>.5:
+                self.desktop.input.release_owner(self.keyboard_owner,forget=False)
+                raise ValueError('按键排队超时，请重新键入')
+            def check_focus():
+                if not current() or event['_keyboardEpoch']!=self.keyboard_epoch or source.closed or identity(source.hwnd)!=source.ident:
+                    raise ValueError('应用窗口已经变化')
+                window_keyboard_target(source.hwnd)
+            self.desktop.input.apply_window_key(event,self.keyboard_owner,check_focus)
+            return
         if '_arrived' in event and time.monotonic()-event['_arrived']>.25:return
-        source.act(event,current)
+        if event.get('kind')=='click':
+            source.act(event,current,lambda x,y:self.desktop.input.click_visible_window(source.hwnd,x,y,current))
+        else:source.act(event,current)
+
+    def reset_keyboard(self):
+        self.keyboard_epoch+=1
+        if self.keyboard_reset is None or self.keyboard_reset.done():
+            self.keyboard_reset=self.pool.submit(self.desktop.input.release_owner,self.keyboard_owner,False)
 
     def send(self,value):
         target=self.render_target or self.channel
@@ -268,11 +299,15 @@ class WindowSession:
         self.scroll_received=0
         if self.motion_job:self.motion_job.cancel();self.motion_job=None
         source,self.source=self.source,None
-        if source and not self.disposed:self.pool.submit(source.close)
+        if source and not self.disposed:
+            self.reset_keyboard()
+            self.pool.submit(source.close)
 
     def close(self):
+        if self.disposed:return
         self.detach()
-        for job in list(self.jobs):job.cancel()
+        for job in self.jobs|self.keyboard_jobs:job.cancel()
+        self.pool.submit(self.desktop.input.release_owner,self.keyboard_owner)
         self.disposed=True;self.pool.shutdown(wait=False)
 
     def ended(self,reason=''):
@@ -372,12 +407,24 @@ class WindowSession:
                     self.pool.submit(reveal_current)
                 reply(ok=True)
             return True
-        if verb=='winAct' and event.get('kind')=='scrollBy':
+        kind=event.get('kind') if verb=='winAct' else None
+        keyboard=kind in ('keyState','releaseKeys')
+        jobs=self.keyboard_jobs if keyboard else self.jobs
+        if keyboard:
+            if channel is not self.channel or not self.source or event.get('window')!=self.token:
+                reply(error='应用窗口已经变化');return True
+            if kind=='releaseKeys':
+                self.reset_keyboard();reply(ok=True);return True
+            if len(jobs)>=24:
+                self.reset_keyboard()
+                reply(error='按键排队超时，请重新键入');return True
+            event={**event,'_arrived':time.monotonic(),'_keyboardEpoch':self.keyboard_epoch}
+        if kind=='scrollBy':
             event={**event,'_arrived':time.monotonic()}
-        release=verb=='winAct' and event.get('kind') in ('up','cancel')
+        release=kind in ('up','cancel')
         # Reserve space for an in-flight drag to release even when the
         # window worker is processing text and other window requests.
-        if len(self.jobs)>=(8 if release else 6):reply(error='请等待上一次窗口操作');return True
+        if not keyboard and len(jobs)>=(8 if release else 6):reply(error='请等待上一次窗口操作');return True
         async def handle():
             try:
                 if verb=='winList':
@@ -423,6 +470,11 @@ class WindowSession:
                             if placement:placement.close()
                             raise
                         if epoch!=self.epoch:src.close();raise ValueError('已取消切换窗口')
+                        if event.get('focus') is True:
+                            try:focus_window(hwnd,ident)
+                            except ValueError:
+                                src.close()
+                                raise
                         return src,name
                     src,name=await self.run(select)
                     if epoch!=self.epoch:self.pool.submit(src.close);return
@@ -442,4 +494,4 @@ class WindowSession:
                 finally:self.busy=False
             except ValueError as err:reply(error=str(err))
             except Exception:reply(error='Windows 无法完成窗口操作')
-        job=asyncio.create_task(handle());self.jobs.add(job);job.add_done_callback(self.jobs.discard);return True
+        job=asyncio.create_task(handle());jobs.add(job);job.add_done_callback(jobs.discard);return True

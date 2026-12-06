@@ -39,7 +39,8 @@ operations=[]
 def pointer(hwnd,box,event,target=None):
     operations.append((event['kind'],event.get('x'),event.get('delta'),event.get('moveFinal'),target))
     return 81
-with patch.object(scene,'bounds',return_value=src.box),patch.object(scene,'identity',return_value=src.ident),patch.object(scene,'pixel_action',side_effect=pointer):
+with patch.object(scene,'bounds',return_value=src.box),patch.object(scene,'identity',return_value=src.ident),\
+     patch.object(scene,'focus_window'),patch.object(scene,'pixel_action',side_effect=pointer):
     src.act(dict(kind='down',gesture=1,x=.1,y=.2))
     src.act(dict(kind='move',gesture=1,seq=3,x=.5,y=.2))
     src.act(dict(kind='move',gesture=1,seq=2,x=.4,y=.2))
@@ -98,8 +99,10 @@ async def verify_stale_terminal_scroll_and_ended_track():
     attach=[]
     session.__dict__.update(source=first,epoch=7,token='token',jobs=set(),
                             channel=channel,disposed=False,stream=SimpleNamespace(attach=attach.append),
-                            desktop=SimpleNamespace(track=None,set_video_enabled=lambda on:replies.append(on)),
-                            task=None,motion_job=None,pool=SimpleNamespace(submit=lambda _:None))
+                            desktop=SimpleNamespace(track=None,set_video_enabled=lambda on:replies.append(on),
+                                                    input=SimpleNamespace(release_owner=lambda *args:None)),
+                            keyboard_epoch=0,keyboard_owner='test/window',keyboard_reset=None,
+                            task=None,motion_job=None,pool=SimpleNamespace(submit=lambda *args:None))
     async def queue(fun,*args):
         event=args[-1]
         assert isinstance(event['_arrived'],float) and event['_arrived']!=-500

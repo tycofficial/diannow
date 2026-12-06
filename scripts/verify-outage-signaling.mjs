@@ -187,10 +187,10 @@ async function newestHostKeepsPriority(){
   console.log('A faster legacy host cannot steal a session from the current registered host.');
 }
 async function rotatedHostDiscovery(){
-  for(const fallback of [false,true]){
-    const f=await fixture(),alternate=f.host+'-media65';
+  for(const path of ['current','primary','previous']){
+    const f=await fixture(),current=f.host+'-media67',previous=f.host+'-media65';
     f.secret.authEpoch='a'.repeat(32);
-    f.route.target=fallback?alternate:f.host;
+    f.route.target={current,primary:f.host,previous}[path];
     f.route.receive=async ({value,socket,id,dst})=>{
       if(value.type!=='runtime-query')return false;
       await socket.deliver(await socket.sealAnswer(id,dst,{type:'runtime',build:65}));
@@ -200,19 +200,19 @@ async function rotatedHostDiscovery(){
     const response=await offer();
     assert(response.ok);
     assert.deepEqual(f.events.filter(event=>event.type==='runtime-query').map(event=>event.dst),
-      fallback?[f.host,alternate]:[f.host]);
+      {current:[current],primary:[current,f.host],previous:[current,f.host,previous]}[path]);
     assert.deepEqual(f.events.filter(event=>event.type==='offer').map(event=>event.dst),[f.route.target]);
-    if(fallback){
+    if(path==='current'){
       f.route.target=f.host;f.events.length=0;
       await assert.rejects(offer(),/线路未注册/);
       assert((await offer()).ok);
       assert.deepEqual(f.events.map(event=>[event.type,event.dst]),[
-        ['offer',alternate],['runtime-query',f.host],['offer',f.host],
+        ['offer',current],['runtime-query',current],['runtime-query',f.host],['offer',f.host],
       ]);
     }
     f.api.resetTransport(f.secret);
   }
-  console.log('Rotated credentials use the main host immediately and the active deployment slot as the only backup.');
+  console.log('Rotated credentials prefer the updated host, fall back to the main host and forget a retired route.');
 }
 async function resumeExistingOffer(){
   const f=await fixture(),sent=deferred();

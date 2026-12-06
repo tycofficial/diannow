@@ -5,6 +5,7 @@
   const decoder = new TextDecoder();
   const endpoint = 'wss://0.peerjs.com/peerjs';
   const rotatedHostBuild = 65;
+  const currentHostBuild = 67;
   const ice = {iceServers:window.diannowRoute.stun,relayAvailable:true};
 
   function binary(bytes) {
@@ -421,9 +422,10 @@
       .finally(()=>{settled=true;clearTimeout(timer);});
   }
   function rotatedHost(host,ask){
-    // Rotated credentials work only on the current host generation. The
-    // temporary deployment slot can disappear while the main host is active.
-    return withBackup(ask(host),()=>ask(host+'-media'+rotatedHostBuild),350);
+    // Prefer the updated host during a staged release. The current primary
+    // remains reachable when the temporary slot has retired or is offline.
+    return withBackup(ask(host+'-media'+currentHostBuild),
+      ()=>withBackup(ask(host),()=>ask(host+'-media'+rotatedHostBuild),350),250);
   }
   async function browserStatus(state,request,device){
     const canonical=request.host,rolling=canonical+'-media41';
@@ -516,7 +518,8 @@
         if(!reply)reply=await browserStatus(state,request,device);
         request.accessTarget=reply.address;
         if(reply.value.approved&&reply.value.mediaBuild>=41&&
-           [request.host,request.host+'-media41',request.host+'-media'+rotatedHostBuild].includes(reply.address)){
+           [request.host,request.host+'-media41',request.host+'-media'+rotatedHostBuild,
+            request.host+'-media'+currentHostBuild].includes(reply.address)){
           rememberMediaHost(state,reply.address,reply.value);
           // Enrollment on a draining process does not pin subsequent media
           // to it. Discover the current peer using the same device grant.

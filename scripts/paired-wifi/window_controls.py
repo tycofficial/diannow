@@ -11,6 +11,7 @@ user=c.windll.user32
 user.ChildWindowFromPointEx.argtypes=[w.HWND,w.POINT,w.UINT]
 user.ChildWindowFromPointEx.restype=w.HWND
 user.GetForegroundWindow.restype=w.HWND
+user.SetForegroundWindow.argtypes=[w.HWND];user.SetForegroundWindow.restype=w.BOOL
 user.GetAncestor.argtypes=[w.HWND,w.UINT];user.GetAncestor.restype=w.HWND
 user.WindowFromPoint.argtypes=[w.POINT];user.WindowFromPoint.restype=w.HWND
 user.GetWindow.argtypes=[w.HWND,w.UINT];user.GetWindow.restype=w.HWND
@@ -55,6 +56,15 @@ def bounds(hwnd,width,height):
 
 def restore_if_minimized(hwnd):
     if user.IsIconic(hwnd):user.ShowWindowAsync(hwnd,9)
+
+def focus_window(hwnd, expected_identity):
+    if identity(hwnd)!=expected_identity:
+        raise ValueError('应用窗口已经关闭')
+    if user.GetAncestor(user.GetForegroundWindow(),2)==hwnd:
+        return True
+    restore_if_minimized(hwnd)
+    user.SetForegroundWindow(hwnd)
+    return user.GetAncestor(user.GetForegroundWindow(),2)==hwnd
 
 def reveal_window(hwnd, expected_identity):
     if identity(hwnd)!=expected_identity:
@@ -127,10 +137,11 @@ class ControlTree:
             getattr(pat,method)();return True
         return False
 
-def pixel_action(hwnd,box,event,held=None):
+def pixel_action(hwnd,box,event,held=None,click_visible=None):
     kind=event.get('kind');x=event.get('x');y=event.get('y')
     if type(x) not in (int,float) or type(y) not in (int,float) or not (math.isfinite(x) and math.isfinite(y) and 0<=x<=1 and 0<=y<=1):raise ValueError('窗口坐标无效')
     sx=box[0]+round(x*(box[2]-1));sy=box[1]+round(y*(box[3]-1));pt=w.POINT(sx,sy)
+    if click_visible and click_visible(sx,sy):return
     target=held or user.WindowFromPoint(pt)
     if not target or user.GetAncestor(target,2)!=hwnd:
         # WGC can show a covered window. Resolve a point only within that
@@ -176,7 +187,7 @@ class ThreadInfo(c.Structure):
 def window_keyboard_target(hwnd):
     info=ThreadInfo();info.size=c.sizeof(info);thread=user.GetWindowThreadProcessId(hwnd,None)
     user.GetGUIThreadInfo(thread,c.byref(info));target=info.focus or hwnd
-    if user.GetAncestor(target,2)!=hwnd or user.GetAncestor(user.GetForegroundWindow(),2)!=hwnd:raise ValueError('请先点选此应用窗口')
+    if user.GetAncestor(target,2)!=hwnd or user.GetAncestor(user.GetForegroundWindow(),2)!=hwnd:raise ValueError('请点一下应用内的输入框，让 Windows 聚焦后再键入')
     return target
 
 def window_key(hwnd,event,target=None,current=None):

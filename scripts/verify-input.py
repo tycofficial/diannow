@@ -83,6 +83,25 @@ for _ in range(10):other.apply({'type':'relative','dx':.2,'dy':.1,'_owner':'phon
 assert sum(e.mi.dx for e in captured)==2 and sum(e.mi.dy for e in captured)==1
 print('Cooperating viewers retain independent held keys/buttons, and trackpad motion preserves subpixel deltas.')
 
+# App typing must never send a new key to an unrelated foreground app.
+other.enabled=True
+captured.clear()
+window_owner='ipad/window'
+no_check=lambda:None
+def focus_lost():
+    raise ValueError('Window lost focus')
+other.apply_window_key({'code':'ShiftLeft','down':True},window_owner,no_check)
+other.apply_window_key({'code':'KeyA','down':True},window_owner,no_check)
+other.apply_window_key({'code':'KeyA','down':False},window_owner,no_check)
+assert other.pressed=={160}
+try:other.apply_window_key({'code':'KeyB','down':True},window_owner,focus_lost)
+except ValueError:pass
+else:raise AssertionError('A key was sent after window focus changed')
+assert not other.pressed and len(captured)==4 and captured[-1].ki.dwFlags&2
+other.apply_window_key({'code':'KeyB','down':False},window_owner,focus_lost)
+assert len(captured)==4
+print('Physical app keys follow the selected window and held modifiers are released on focus loss.')
+
 # A blocked administrator dialog must not leave a phantom button or touch held.
 other._pointer_target=lambda event:42 if event.get('x')==.8 else 17
 module.elevated_window=lambda hwnd:hwnd==42

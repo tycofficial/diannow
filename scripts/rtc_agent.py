@@ -723,6 +723,7 @@ class DesktopSession:
         callback_at=getattr(self.mic_sink,'last_callback',0)
         now=time.monotonic()
         features=['keyState','nativeTouch','relativePointer','cooperativeViewers','inputStreamRetirement','textStreaming','windowScrollV2']
+        if getattr(self.owner,'wifi_apps',None):features.append('windowHardwareKeys')
         if getattr(self.owner,'wifi_files',None):features.append('fileTransfer')
         if getattr(self.owner,'wifi_files',None):features.extend(('speakerPlayback','speakerPlayer'))
         if getattr(self,'accessory_access',None) is not None:features.append('accessoryLock')

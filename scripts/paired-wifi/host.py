@@ -29,7 +29,7 @@ from browser_access import BrowserAccess
 SCRIPTS = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(SCRIPTS))
 BROKER = 'wss://0.peerjs.com/peerjs'
-MEDIA_BUILD = 65
+MEDIA_BUILD = 67
 PAGE = 'https://tycofficial.github.io/diannow/'
 STUN = {'urls': 'stun:stun.cloudflare.com:3478'}
 ID = re.compile(r'dn-ipad-[0-9a-f]{32}\Z')
@@ -265,7 +265,13 @@ class Service:
         self.stats['desktopSessions'] = sum(not peer.closed for peer in getattr(self.agent,'sessions',()))
         self.stats['padSessions'] = len(getattr(self.pad,'sessions',()))
         self.stats['pendingRequests'] = len(self.tasks)
-        write_json(self.state / (f'rolling-v{self.rolling_slot}-status.json' if self.rolling else 'status.json'), {**self.stats, 'updated': int(time.time())})
+        path=self.state/(f'rolling-v{self.rolling_slot}-status.json' if self.rolling else 'status.json')
+        try:
+            write_json(path,{**self.stats,'updated':int(time.time())})
+        except OSError:
+            # Diagnostic snapshots can be held open by another Windows process.
+            # Retain the counters in memory and retry on the next status write.
+            self.stats['statusWriteErrors']=self.stats.get('statusWriteErrors',0)+1
 
     def rolling_can_retire(self):
         if not self.rolling or time.monotonic()-self.last_used<120 or self.tasks:
@@ -653,7 +659,10 @@ class Service:
                 outcome['value']=await self.create_answer(req,desc)
                 self.status(answers=self.stats['answers']+1,lastNativeError=None,lastAnswer=int(time.time()))
         except Exception as error:
-            if not enrollment_only:self.status(nativeErrors=self.stats['nativeErrors']+1, lastNativeError=type(error).__name__)
+            if not enrollment_only:
+                failure=type(error).__name__
+                self.status(nativeErrors=self.stats['nativeErrors']+1,lastNativeError=failure,
+                            lastNativeFailure={'at':int(time.time()),'operation':desc.get('type'),'error':failure})
             outcome['error'] = 'media-unavailable'
         finally:
             if copies and binding:copies.preparing.pop(binding,None)
@@ -791,7 +800,7 @@ if __name__ == '__main__':
     args.add_argument('--approve-browser',metavar='REQUEST_ID')
     args.add_argument('--password-upgrade',type=int,metavar='PREVIOUS_PID',help='Serve password enrollment while a previous running host drains')
     args.add_argument('--rolling',action='store_true',help='Accept new sessions while the previous host drains')
-    args.add_argument('--rolling-slot',type=int,choices=(41,51,52,54,55,56,57,58,59,60,61,62,63,64,MEDIA_BUILD),default=41)
+    args.add_argument('--rolling-slot',type=int,choices=(41,51,52,54,55,56,57,58,59,60,61,62,63,64,65,MEDIA_BUILD),default=41)
     opt = args.parse_args()
     if opt.password_upgrade:
         from password_upgrade import serve

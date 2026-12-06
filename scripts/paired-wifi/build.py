@@ -41,7 +41,7 @@ once('  const offer=active.localDescription;', r'''  const offer=active.localDes
 once("let reply;\n try{reply=await api('/api/ice',{cache:'no-store'})}catch{return}","const reply=await api('/api/ice',{cache:'no-store'});")
 once("viewerRelayTransport:tcpFallback?'tcp':undefined", 'wifiRelay:fullGather')
 once('12.02 · 23</small>','v45 · 远程桌面</small>')
-once('const VIEWER_BUILD=24;','const VIEWER_BUILD=66;')
+once('const VIEWER_BUILD=24;','const VIEWER_BUILD=67;')
 once("const mode=document.getElementById('deviceMode').value;pad.hidden=mode!=='trackpad';",
      """const mode=document.getElementById('deviceMode').value;
  if(mode==='trackpad'){window.diannowRecovery.discard();window.diannowMode.select('pad');return;}
@@ -392,6 +392,7 @@ once("videoRequestedEnabled:document.hidden?0:1", "videoRequestedEnabled:wantsDe
 once("function send(event,fast=false,legacyState=false){","""function send(event,fast=false,legacyState=false){
  if(window.diannowWindowActive&&['relative','move','release'].includes(event.type)&&window.diannowWindowInput?.(event))
   return event.type==='release'?writeInput(control,event):true;
+ if(window.diannowWindowSelecting?.()&&['key','keyState','text'].includes(event.type))return false;
  if(window.diannowWindowActive&&['key','keyState','text','button','wheel'].includes(event.type)){
   if(!event.id)event.id=++inputId;
   return !!window.diannowWindowInput?.(event,error=>typingAck({id:event.id,error:error?'Windows 未执行此操作':null}));
@@ -471,6 +472,7 @@ window.diannowDesktopFrameReady=()=>connected&&primed&&wantsDesktopVideo()&&vide
 window.diannowSharedWindow=()=>connected&&backendFeatures.includes('sharedWindowVideo');
 window.diannowWindowPadAnchor=()=>motionQueue&&({seq:motionQueue.relativeSeq,totalX:motionQueue.relativeX,totalY:motionQueue.relativeY});
 window.diannowWindowScrollV2=()=>backendFeatures.includes('windowScrollV2');
+window.diannowWindowHardwareKeys=()=>backendFeatures.includes('windowHardwareKeys');
 window.diannowWindowMotion=event=>{
  const ch=motion?.readyState==='open'?motion:control;
  return ch?.readyState==='open'&&ch.bufferedAmount<2048&&writeInput(ch,event);
@@ -517,6 +519,8 @@ once("else if(value.type==='inputAck'){const sentAt=", "else if(value.type==='in
 once("function resetInputRepair(){repairStarted=0;", "function resetInputRepair(){actionFeedback.reset();repairStarted=0;")
 once("if(!backendFeatures.includes('keyState')&&event.type==='keyState')",
      "if(backendFeatures.length&&!backendFeatures.includes('keyState')&&event.type==='keyState')")
+once("if((e.code==='Escape'||e.key==='Escape')&&e.ctrlKey&&e.shiftKey)",
+     "if(!window.diannowWindowActive&&!window.diannowWindowSelecting?.()&&(e.code==='Escape'||e.key==='Escape')&&e.ctrlKey&&e.shiftKey)")
 once("target&&target!==hardwareInput&&(['INPUT','TEXTAREA','SELECT','BUTTON'].includes(target.tagName)||target.isContentEditable)",
      "target&&target!==hardwareInput&&(['INPUT','TEXTAREA','SELECT'].includes(target.tagName)||target.isContentEditable||target.closest?.('#glassPane')||target.closest?.('button')&&['Space','Enter','Tab'].includes(e.code))")
 once("let remoteCursorPoint={x:.5,y:.5},cursorMovedAt=0;",
@@ -949,12 +953,12 @@ once("const current=actualDisplay?'当前画面：'+displayName(actualDisplay):'
 once("document.getElementById('displayMode').onchange=()=>requestDisplay(document.getElementById('displayMode').value);",
      "document.getElementById('displayMode').onchange=chooseDisplayMode;")
 once("displayPong(value);if(value.inputError)", "displayPong(value);updateMirrorFit();if(value.inputError)")
-once('</head>','<meta name="apple-mobile-web-app-capable" content="yes"><meta name="mobile-web-app-capable" content="yes"><link rel="stylesheet" href="./glass.css?v=66"><script defer src="./glass.js?v=66"></script><script defer src="./window-scene.js?v=66"></script><script src="./accessory-lock.js" defer></script><script src="./files.js" defer></script><script src="./camera.js" defer></script><script src="./speaker.js" defer></script></head>')
-page=re.sub(r'(<script src="\./[a-z-]+\.js)"',r'\1?v=66"',page)
+once('</head>','<meta name="apple-mobile-web-app-capable" content="yes"><meta name="mobile-web-app-capable" content="yes"><link rel="stylesheet" href="./glass.css?v=67"><script defer src="./glass.js?v=67"></script><script defer src="./window-scene.js?v=67"></script><script src="./accessory-lock.js" defer></script><script src="./files.js" defer></script><script src="./camera.js" defer></script><script src="./speaker.js" defer></script></head>')
+page=re.sub(r'(<script src="\./[a-z-]+\.js)"',r'\1?v=67"',page)
 for folder in (root/'wifi',root/'docs'/'wifi'):
     folder.mkdir(parents=True,exist_ok=True)
     (folder/'index.html').write_text(page,encoding='utf8',newline='\n')
-    (folder/'version.json').write_text('{"build":66}\n',encoding='utf8',newline='\n')
+    (folder/'version.json').write_text('{"build":67}\n',encoding='utf8',newline='\n')
     if folder != root/'wifi':
         for asset in ('signal.js','access.js','input-health.js','recovery.js','mode.js','pad.js','pad-gestures.js','host-directory.json','glass.js','glass.css','window-scene.js'):
             (folder/asset).write_bytes((root/'wifi'/asset).read_bytes())
