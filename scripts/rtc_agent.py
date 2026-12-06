@@ -759,6 +759,9 @@ class DesktopSession:
             result['turnTcpRoutes']=sorted({route for pair in getattr(connection,'_nominated',{}).values() if (route:=getattr(pair.protocol.transport,'_desktop_turn_route',None))})
             result['turnFastPath']=[dict(state) for pair in getattr(connection,'_nominated',{}).values() if (state:=getattr(pair.protocol.transport,'_desktop_turn_fast_path',None)) is not None]
         if encoder is not None:result.update(targetBitrate=getattr(encoder,'target_bitrate',None),fixedProfile=getattr(encoder,'fixed_profile',False),codecGenerations=getattr(encoder,'codec_generations',0))
+        window_frames=getattr(getattr(self,'track',None),'window_frames',None)
+        if window_frames and window_frames.source is not None:
+            result['windowFrames']={'fresh':window_frames.fresh_frames,'repeated':window_frames.repeated_frames}
         group=getattr(encoder,'shared_stream',None)
         if group is not None:result.update(sharedEncodeCalls=group.requests,sharedPayloadReuses=group.reused)
         pipeline=getattr(sender,'_encoded_pipeline',None)

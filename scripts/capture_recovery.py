@@ -66,8 +66,12 @@ class RecoveringCamera:
         self._stats['consecutiveFailures'] += 1
         self._stats['lastError'] = type(error).__name__
         if self._log:
-            self._log({'captureRecoveryError': type(error).__name__,
-                       'consecutiveFailures': self._stats['consecutiveFailures']})
+            details = {'captureRecoveryError': type(error).__name__,
+                       'consecutiveFailures': self._stats['consecutiveFailures']}
+            code = getattr(error, 'hresult', None)
+            if isinstance(code, int):
+                details['hresult'] = f'0x{code & 0xffffffff:08X}'
+            self._log(details)
 
     def _release_inner(self):
         camera = self._camera

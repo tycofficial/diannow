@@ -41,7 +41,7 @@ once('  const offer=active.localDescription;', r'''  const offer=active.localDes
 once("let reply;\n try{reply=await api('/api/ice',{cache:'no-store'})}catch{return}","const reply=await api('/api/ice',{cache:'no-store'});")
 once("viewerRelayTransport:tcpFallback?'tcp':undefined", 'wifiRelay:fullGather')
 once('12.02 · 23</small>','v45 · 远程桌面</small>')
-once('const VIEWER_BUILD=24;','const VIEWER_BUILD=59;')
+once('const VIEWER_BUILD=24;','const VIEWER_BUILD=60;')
 once("const mode=document.getElementById('deviceMode').value;pad.hidden=mode!=='trackpad';",
      """const mode=document.getElementById('deviceMode').value;
  if(mode==='trackpad'){window.diannowRecovery.discard();window.diannowMode.select('pad');return;}
@@ -357,9 +357,15 @@ once("writeState:event=>stateChannel?.readyState==='open'&&stateChannel.buffered
  return !!target&&target.bufferedAmount<2048&&writeInput(target,event);
 }""")
 once("function syncVideoState(force=false){const enabled=!document.hidden,now=Date.now();",
-     """window.diannowSetWindowView=active=>{
+     """window.diannowSetWindowView=(active,shared=false)=>{
  const changed=window.diannowWindowActive!==active;
+ const windowVideo=active&&shared,switchedVideo=Boolean(window.diannowWindowVideoActive)!==windowVideo;
  window.diannowWindowActive=active;
+ window.diannowWindowVideoActive=windowVideo;
+ if(switchedVideo){
+  lastWindowPresentedFrame=windowVideo?Date.now():0;previousPresentation=null;previousStats=null;
+  window.diannowRecovery.resetReceiverDelay?.(pc,video.srcObject?.getVideoTracks?.()[0]);
+ }
  if(active){window.diannowRecovery.discard();window.diannowRecovery.clearStill();}
  syncVideoState(true);
  if(changed&&!active)resumeDesktopView();
@@ -414,12 +420,12 @@ once("if(!event.id&&(['key','text','button','wheel','keyState'].includes(event.t
 once("if(event.type==='move'||event.type==='button'&&event.x!==undefined){cursorMovedAt",
      "if(event.type==='move'||event.type==='touch'&&event.phase!=='cancel'||event.type==='button'&&event.x!==undefined){cursorMovedAt")
 once("function resetVideoProgress(){frameObserverGeneration++;try{if(frameObserverId!==null)video.cancelVideoFrameCallback?.(frameObserverId)}catch{}frameObserverId=null;frameObserverActive=false;compositorFrames=0;",
-     """let lastDecodedFrame=0,videoRebound=false;
+     """let lastDecodedFrame=0,videoRebound=false,lastWindowPresentedFrame=0;
 function resetFrameObserver(){
  frameObserverGeneration++;try{if(frameObserverId!==null)video.cancelVideoFrameCallback?.(frameObserverId)}catch{}
  frameObserverId=null;frameObserverActive=false;compositorFrames=0;previousPresentation=null;
 }
-function resetVideoProgress(){resetFrameObserver();lastDecodedFrame=0;videoRebound=false;lastVideoRecovery=0;""")
+function resetVideoProgress(){resetFrameObserver();lastDecodedFrame=0;videoRebound=false;lastVideoRecovery=0;lastWindowPresentedFrame=0;""")
 once("function observeVideoFrames(){", '''function recordFirstDesktopFrame(metadata){
  if(firstFrameMs!==null||frameTimingStart===null)return;
  const width=metadata?.width??video.videoWidth,height=metadata?.height??video.videoHeight;
@@ -428,9 +434,14 @@ once("function observeVideoFrames(){", '''function recordFirstDesktopFrame(metad
   window.diannowInputHealth?.recovery?.presented();
  }
 }
-function desktopFramePresented(metadata){
+function wantsWindowVideo(){
+ return !document.hidden&&window.diannowWindowVideoActive===true&&!window.diannowCameraActive;
+}
+function visibleVideoFramePresented(metadata){
  const width=metadata?.width??video.videoWidth,height=metadata?.height??video.videoHeight;
- if(!wantsDesktopVideo()||!(width>0&&height>0))return;
+ if(!(width>0&&height>0))return;
+ if(wantsWindowVideo()){lastWindowPresentedFrame=Date.now();return;}
+ if(!wantsDesktopVideo())return;
  recordFirstDesktopFrame(metadata);
  window.diannowRecovery.clearStill();
  lastPresentedFrame=Date.now();videoRebound=false;decoderRecoveryAttempts=0;
@@ -438,9 +449,17 @@ function desktopFramePresented(metadata){
 }
 function observeVideoFrames(){''')
 once("lastFrame=lastPresentedFrame=Date.now();decoderRecoveryAttempts=0;if(overlay.textContent)overlay.textContent='';schedule()",
-     "desktopFramePresented(metadata);schedule()")
+     "visibleVideoFramePresented(metadata);schedule()")
 once("if(source===2&&(!previous||count>previous.count)&&count>0){lastFrame=lastPresentedFrame=Date.now();decoderRecoveryAttempts=0}",
-     "if(source===2&&previous?.source===2&&change>0)desktopFramePresented()")
+     "if(source===2&&previous?.source===2&&change>0)visibleVideoFramePresented()")
+once("function presentationMetrics(playbackQuality){\n let count=", """function presentationMetrics(playbackQuality){
+ const windowVideo=wantsWindowVideo();
+ if(!windowVideo&&!wantsDesktopVideo()){presentationKnown=false;previousPresentation=null;return {fps:null,delta:null,source:null,age:null};}
+ let count=""")
+once("age:presentationKnown&&videoWatchStarted?Math.max(0,Date.now()-(lastPresentedFrame||videoWatchStarted)):null",
+     "age:presentationKnown&&lastFrameAt?Math.max(0,Date.now()-lastFrameAt):null")
+once("return {fps:change!==null?change/elapsed:null,delta:change,source,age:",
+     "const lastFrameAt=windowVideo?lastWindowPresentedFrame:(lastPresentedFrame||videoWatchStarted);\n return {fps:change!==null?change/elapsed:null,delta:change,source,age:")
 once("lastFrame=Date.now();lastPresentedFrame=Date.now();lastReceivedFrame=Date.now();decoderRecoveryAttempts=0;videoWatchStarted=Date.now();observeVideoFrames();",
      "beginVideoWatch();")
 once('async function closeConnection(){resetInputRepair();','async function closeConnection(){if(intentional)window.diannowRecovery.clearStill();else if(lastPresentedFrame&&wantsDesktopVideo())window.diannowRecovery.holdStill(video);window.diannowMediaOfferAbort?.abort();window.diannowMediaOfferAbort=null;discardPreviousInput();resetInputRepair();')
@@ -608,6 +627,7 @@ once("if(!local||!remote)return;", """if(!local?.candidateType||!remote?.candida
  routeDescription=(relay?'中继':'直连')+(protocol?' · '+protocol:'');""")
 once("let pickedFps=false,observedRoute=null;", "let pickedFps=false,observedRoute=null,routeDescription='线路测量中';")
 once("statsEl.textContent=(video.videoWidth?", "window.diannowRecovery.tuneReceiver(statsPeer,videoTrack,inbound,receiverReport,observedRoute);statsEl.textContent=routeDescription+' · '+(video.videoWidth?")
+once("+' · '+(mbps===null?'—':mbps.toFixed(1))+' Mbps'", "+' · 画面接收 '+(mbps===null?'—':mbps.toFixed(1))+' Mbps'")
 once("' ms · 视频往返 '","' ms · ICE 网络往返 '")
 once("' ms · 画面缓冲 '","' ms · 本秒丢帧 '+(receiverReport.videoDroppedDelta??'—')+' · 画面缓冲 '")
 once("audio:{echoCancellation:true,noiseSuppression:true,autoGainControl:true}", "audio:{channelCount:{ideal:1},sampleRate:{ideal:48000},latency:{ideal:0.01},echoCancellation:true,noiseSuppression:true,autoGainControl:true}")
@@ -662,7 +682,7 @@ once("if(!request&&actual===desiredDisplay)displayError='';renderDisplay();", "r
 once("const actual=video.videoHeight>1080?'2160':video.videoHeight>720?'1080':video.videoHeight>480?'720':'480';", "const side=Math.min(video.videoWidth,video.videoHeight);const actual=side>1080?'2160':side>720?'1080':side>480?'720':'480';")
 once("Boolean(sourceHeight&&h>sourceHeight)", "Boolean(sourceHeight&&h>Math.min(sourceHeight,sourceWidth||sourceHeight))")
 begin=page.index("function recoverVideo(){")
-end=page.index("window.diannowSetWindowView=active=>{",begin)
+end=page.index("window.diannowSetWindowView=",begin)
 page=page[:begin]+"""function desktopFrameAge(now){
  return now-(lastPresentedFrame||videoWatchStarted||now);
 }
@@ -926,12 +946,12 @@ once("const current=actualDisplay?'当前画面：'+displayName(actualDisplay):'
 once("document.getElementById('displayMode').onchange=()=>requestDisplay(document.getElementById('displayMode').value);",
      "document.getElementById('displayMode').onchange=chooseDisplayMode;")
 once("displayPong(value);if(value.inputError)", "displayPong(value);updateMirrorFit();if(value.inputError)")
-once('</head>','<meta name="apple-mobile-web-app-capable" content="yes"><meta name="mobile-web-app-capable" content="yes"><link rel="stylesheet" href="./glass.css?v=59"><script defer src="./glass.js?v=59"></script><script defer src="./window-scene.js?v=59"></script><script src="./files.js" defer></script><script src="./camera.js" defer></script><script src="./speaker.js" defer></script></head>')
-page=re.sub(r'(<script src="\./[a-z-]+\.js)"',r'\1?v=59"',page)
+once('</head>','<meta name="apple-mobile-web-app-capable" content="yes"><meta name="mobile-web-app-capable" content="yes"><link rel="stylesheet" href="./glass.css?v=60"><script defer src="./glass.js?v=60"></script><script defer src="./window-scene.js?v=60"></script><script src="./files.js" defer></script><script src="./camera.js" defer></script><script src="./speaker.js" defer></script></head>')
+page=re.sub(r'(<script src="\./[a-z-]+\.js)"',r'\1?v=60"',page)
 for folder in (root/'wifi',root/'docs'/'wifi'):
     folder.mkdir(parents=True,exist_ok=True)
     (folder/'index.html').write_text(page,encoding='utf8',newline='\n')
-    (folder/'version.json').write_text('{"build":59}\n',encoding='utf8',newline='\n')
+    (folder/'version.json').write_text('{"build":60}\n',encoding='utf8',newline='\n')
     if folder != root/'wifi':
         for asset in ('signal.js','access.js','input-health.js','recovery.js','mode.js','pad.js','pad-gestures.js','host-directory.json','glass.js','glass.css','window-scene.js'):
             (folder/asset).write_bytes((root/'wifi'/asset).read_bytes())

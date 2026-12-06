@@ -100,6 +100,43 @@ async def verify_still():
     assert not frames.request_refresh(first) and frames.request_refresh(second)
     assert (await asyncio.wait_for(frames.next_frame(second), 1)).opaque['windowRefresh']
 
+async def verify_idle_cadence():
+    pixels=np.arange(7*13*4,dtype=np.uint8).reshape(7,13,4)
+    pixels.setflags(write=False)
+    source=SimpleNamespace(latest=pixels,serial=0,captured=0.1,lock=Lock(),
+                           placement=SimpleNamespace(target_fps=60),closed=False)
+    frames=viewport.NativeWindowFrames(settle_refresh=5, idle_interval=.03)
+    frames.attach(source)
+    first=await asyncio.wait_for(frames.next_frame(source),1)
+    assert (first.height,first.width)==(6,12)
+    assert first.planes[0].buffer_ptr==pixels.ctypes.data
+    assert np.array_equal(first.to_ndarray(),pixels[:6,:12])
+    for _ in range(3):
+        repeat=await asyncio.wait_for(frames.next_frame(source),.3)
+        assert not repeat.opaque['windowRefresh'] and repeat.planes[0].buffer_ptr==pixels.ctypes.data
+    assert (frames.fresh_frames,frames.repeated_frames)==(1,3)
+    source.latest=np.zeros_like(pixels)
+    source.serial+=1
+    frames.wake()
+    resumed=await asyncio.wait_for(frames.next_frame(source),.3)
+    assert not resumed.opaque['windowRefresh'] and not resumed.to_ndarray().any()
+    assert frames.fresh_frames==2
+    source.serial+=1
+    assert not (await frames.next_frame(source)).opaque['windowRefresh']
+
+    relay=viewport.NativeWindowFrames(relayed=True,settle_refresh=5,idle_interval=.03)
+    relay.attach(source)
+    await relay.next_frame(source)
+    try:
+        await asyncio.wait_for(relay.next_frame(source),.12)
+    except TimeoutError:
+        pass
+    else:
+        raise AssertionError('A relayed window emitted extra idle traffic')
+    source.serial+=1
+    assert not (await relay.next_frame(source)).opaque['windowRefresh']
+
 
 asyncio.run(verify_still())
-print('Verified phone workspace sizing, shared window placement ownership, and static frame refresh without new source pixels.')
+asyncio.run(verify_idle_cadence())
+print('Verified shared window placement, zero-copy BGRA, steady direct idle cadence, immediate fresh-frame priority and relay isolation.')

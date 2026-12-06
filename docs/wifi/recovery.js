@@ -125,6 +125,19 @@
     });
   }
   const jitterTargets=new WeakMap();
+  function setReceiverDelay(receiver,target){
+    try{
+      if('jitterBufferTarget' in receiver)receiver.jitterBufferTarget=target;
+      else if('playoutDelayHint' in receiver)receiver.playoutDelayHint=target/1000;
+      else return;
+      jitterTargets.set(receiver,target);
+    }catch{}
+  }
+  function resetReceiverDelay(peer,track){
+    if(!track)return;
+    const receiver=peer?.getReceivers?.().find(r=>r.track===track);
+    if(receiver)setReceiverDelay(receiver,0);
+  }
   function desktopInbound(peer,track,report){
     if(!track)return null;
     const mid=peer.getTransceivers?.().find(t=>t.receiver?.track===track)?.mid;
@@ -151,12 +164,7 @@
     const late=stats.videoDroppedDelta>0||stats.videoFreezeDelta>0;
     const desired=Math.round(Math.min(relay?35:20,Math.max(0,jitterMs*1.25-2)+(late&&jitterMs>2?frameMs*.35:0)));
     const target=desired>=previous?desired:Math.max(desired,previous-2);
-    if(target===previous)return;
-    try{
-      if('jitterBufferTarget' in receiver)receiver.jitterBufferTarget=target;
-      else if('playoutDelayHint' in receiver)receiver.playoutDelayHint=target/1000;
-      jitterTargets.set(receiver,target);
-    }catch{}
+    if(target!==previous)setReceiverDelay(receiver,target);
   }
   let still;
   function clearStill(){if(still){still.remove();still=null;}}
@@ -200,7 +208,7 @@
       }catch{/* A browser without pair statistics uses the normal ICE deadline. */}
     },empty?1200:2200);
   }
-  window.diannowRecovery={take,canTake,prime,gather,desktopInbound,tuneReceiver,discard,healthy,holdStill,clearStill,watchHandshake,afterProof,prepareReconnect,preparedFor,cancelReconnect};
+  window.diannowRecovery={take,canTake,prime,gather,desktopInbound,tuneReceiver,resetReceiverDelay,discard,healthy,holdStill,clearStill,watchHandshake,afterProof,prepareReconnect,preparedFor,cancelReconnect};
   window.addEventListener('pagehide',()=>{discard();clearStill();});
   window.addEventListener('offline',discard);
 })();

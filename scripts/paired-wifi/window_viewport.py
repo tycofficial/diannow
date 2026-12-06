@@ -134,7 +134,8 @@ class WindowPlacement:
 
 
 class NativeWindowFrames:
-    def __init__(self, relayed=False, session_id=None, *, settle_refresh=1.2, refresh_interval=12):
+    def __init__(self, relayed=False, session_id=None, *, settle_refresh=1.2, refresh_interval=12,
+                 idle_interval=1/12):
         self.source = None
         self.previous = None
         self.serial = -1
@@ -143,9 +144,12 @@ class NativeWindowFrames:
         self.relayed = relayed
         self.session_id = session_id
         self.settle_refresh, self.refresh_interval = settle_refresh, refresh_interval
+        self.idle_interval = idle_interval
         self.refresh_requested = False
         self.next_refresh = self.settle_at = math.inf
         self.last_refresh = -math.inf
+        self.last_sent = -math.inf
+        self.fresh_frames = self.repeated_frames = 0
 
     def wake(self):
         if not self.loop.is_closed():
@@ -153,8 +157,9 @@ class NativeWindowFrames:
 
     def attach(self, source):
         self.source = source
+        self.previous, self.serial = None, -1
         self.refresh_requested = False
-        self.last_refresh = -math.inf
+        self.last_refresh = self.last_sent = -math.inf
         self.settle_at = math.inf
         self.next_refresh = self.loop.time() + self.settle_refresh
         self.changed.set()
@@ -162,9 +167,8 @@ class NativeWindowFrames:
     def request_refresh(self, source):
         if source is not self.source or source.closed:
             return False
-        if self.loop.time() - self.last_refresh >= .75:
-            self.refresh_requested = True
-            self.changed.set()
+        self.refresh_requested = True
+        self.changed.set()
         return True
 
     async def next_frame(self, source):
@@ -175,16 +179,23 @@ class NativeWindowFrames:
                     pixels, serial, captured = source.latest, source.serial, source.captured
                 now = self.loop.time()
                 changed = source is not self.previous or serial != self.serial
-                deadline = min(self.next_refresh, self.settle_at)
-                refresh = self.refresh_requested or now >= deadline
-                if pixels is not None and (changed or refresh):
+                manual_at = self.last_refresh+.75 if self.refresh_requested else math.inf
+                refresh_at = min(self.next_refresh, self.settle_at, manual_at)
+                # Window Capture may emit very few frames while an app is
+                # idle. Keep the direct receiver clock fed with cheap P-frames
+                # from the last buffer. A fresh capture always wins.
+                idle_at = math.inf if self.relayed else self.last_sent + self.idle_interval
+                refresh = now >= refresh_at
+                if pixels is not None and (changed or refresh or now >= idle_at):
                     height, width = pixels.shape[:2]
                     if min(width, height) >= 2:
-                        frame = await asyncio.to_thread(VideoFrame.from_ndarray,
-                                                        pixels[:height & ~1, :width & ~1], 'bgra')
-                        if source is not self.source:
-                            return None
+                        frame = VideoFrame.from_numpy_buffer(pixels[:height & ~1], format='bgra', width=width & ~1)
                         self.previous, self.serial = source, serial
+                        self.last_sent = now
+                        if changed:
+                            self.fresh_frames += 1
+                        else:
+                            self.repeated_frames += 1
                         if refresh:
                             self.refresh_requested = False
                             self.last_refresh = now
@@ -197,6 +208,7 @@ class NativeWindowFrames:
                                         'windowVideo': True, 'sessionId': self.session_id,
                                         'windowRefresh': refresh}
                         return frame
+                deadline = min(refresh_at, idle_at)
                 if pixels is not None and deadline > now:
                     try:
                         await asyncio.wait_for(self.changed.wait(), deadline - now)

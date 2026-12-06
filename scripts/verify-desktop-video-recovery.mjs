@@ -30,9 +30,16 @@ assert.equal(helpers.desktopInbound(peer,desktop,report(desk,repair,{id:'codec',
 helpers.tuneReceiver(peer,desktop,desk,{receivedFps:60},false);
 assert(desktopReceiver.jitterBufferTarget>0);
 assert.equal(cameraReceiver.jitterBufferTarget,0);
+helpers.resetReceiverDelay(peer,desktop);
+assert.equal(desktopReceiver.jitterBufferTarget,0);
+helpers.tuneReceiver(peer,desktop,desk,{receivedFps:60},false);
+assert(desktopReceiver.jitterBufferTarget>0,'The next real sample can tune after a source change');
+const legacyReceiver={track:desktop,playoutDelayHint:.030};
+helpers.resetReceiverDelay({getReceivers:()=>[legacyReceiver]},desktop);
+assert.equal(legacyReceiver.playoutDelayHint,0);
 
 const begin=html.indexOf('let lastDecodedFrame=');
-const end=html.indexOf('window.diannowSetWindowView=active=>{',begin);
+const end=html.indexOf('window.diannowSetWindowView=',begin);
 assert(begin>=0&&end>begin,'Generated paired viewer must use presentation recovery');
 let now=1000,callback,token=0,plays=0,held=0,cleared=0;
 const sent=[],stages=[];
@@ -43,14 +50,16 @@ class MediaStream {
 const originalStream=new MediaStream([desktop]);
 const video={videoWidth:1920,videoHeight:1080,srcObject:originalStream,readyState:2,paused:false,
   requestVideoFrameCallback(fn){callback=fn;return ++token;},cancelVideoFrameCallback(){}};
-const scope={Date:{now:()=>now},performance:{now:()=>now},video,MediaStream,overlay:{textContent:''},
-  window:{diannowRecovery:{holdStill(){held++;},clearStill(){cleared++;}},desktopBoot:{stage(value){stages.push(value);}}},
+const scope={Date:{now:()=>now},performance:{now:()=>now},video,MediaStream,pc:peer,document:{hidden:false},overlay:{textContent:''},
+  window:{diannowRecovery:{holdStill(){held++;},clearStill(){cleared++;},discard(){},
+    resetReceiverDelay:helpers.resetReceiverDelay},desktopBoot:{stage(value){stages.push(value);}}},
   connected:true,primed:true,intentional:false,lastVideoStateSent:true,lastVideoRecovery:0,
   frameObserverGeneration:0,frameObserverId:null,frameObserverActive:false,compositorFrames:0,
   lastPresentedFrame:0,lastReceivedFrame:0,decoderRecoveryAttempts:0,videoWatchStarted:0,
   previousPresentation:null,presentationKnown:false,videoPlaybackBlocked:false,
   firstFrameMs:null,frameTimingStart:1000,remoteStream:originalStream,previousStats:null,
   wantsDesktopVideo:()=>true,resumeVideoPlayback(){plays++;},send(event){sent.push(event);return true;},
+  syncVideoState(){},
   connect(){assert.fail('A video-only failure closed the current WebRTC peer');},
 };
 vm.runInNewContext(html.slice(begin,end),scope);
@@ -90,4 +99,24 @@ assert.equal(scope.lastPresentedFrame,0,'A resumed player can initially report i
 now+=100;
 scope.presentationMetrics({totalVideoFrames:42,droppedVideoFrames:1});
 assert.equal(scope.lastPresentedFrame,now);
-console.log('Verified desktop-specific RTP metrics, bounded same-peer recovery, safe cached frames, and playback counters.');
+const desktopFrameAt=scope.lastPresentedFrame;
+scope.wantsDesktopVideo=()=>!scope.document.hidden&&!scope.window.diannowWindowActive;
+video.requestVideoFrameCallback=fn=>{callback=fn;return ++token;};
+scope.observeVideoFrames();
+const setWindowViewEnd=html.indexOf('window.diannowSetCameraView=',end);
+vm.runInNewContext(html.slice(end,setWindowViewEnd),scope);
+desktopReceiver.jitterBufferTarget=18;
+scope.previousStats=desk;
+scope.window.diannowSetWindowView(true,true);
+assert.equal(desktopReceiver.jitterBufferTarget,0);
+assert.equal(scope.previousStats,null);
+now+=500;frame();now+=80;
+let snapshot=scope.presentationMetrics();
+assert.equal(snapshot.age,80,'A shared window reports the age of its own compositor frame');
+assert.equal(scope.lastPresentedFrame,desktopFrameAt);
+assert.equal(scope.firstFrameMs,0);
+scope.document.hidden=true;now+=300;frame();
+assert.equal(scope.presentationMetrics().age,null);
+scope.document.hidden=false;scope.window.diannowSetWindowView(true,false);frame();
+assert.equal(scope.presentationMetrics().age,null,'A tile window does not report stale video age');
+console.log('Verified source-specific RTP and compositor metrics, bounded same-peer recovery, cached frames and receiver-delay reset.');

@@ -113,7 +113,7 @@
     refresh.hidden=!on||!native||!refreshAvailable;
     if(on)padAnchor=window.diannowWindowPadAnchor?.();
     video.setAttribute('aria-label',on&&native?'Windows 应用窗口画面':'远程电脑完整桌面，支持点击和拖动');
-    window.diannowSetWindowView(on);
+    window.diannowSetWindowView(on,native);
   }
   function desktop(message=''){
     savedWindow=null;

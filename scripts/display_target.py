@@ -1,4 +1,4 @@
-"""Select a real DXGI desktop; never interpolate a 60Hz source into fake 120fps."""
+"""Select a real desktop output and keep capture on that display."""
 import ctypes as c,json,os,tempfile,threading
 from contextlib import contextmanager
 from ctypes import wintypes as w
@@ -135,8 +135,21 @@ def capture_target(preference=None):
     return target,device_index,output_index
 
 def open_capture(target):
+    from comtypes import COMError
+    from dxcam.core.dxgi_errors import com_error_hresult_u32
+
     with physical_pixels():
-        return _open_capture(target)
+        try:
+            return _open_capture(target)
+        except COMError as error:
+            # The system has reached its desktop duplication process limit.
+            # Do not retry access denied or any protected-desktop failure.
+            hresult = com_error_hresult_u32(error)
+            if hresult != 0x887A0022:
+                raise
+            from wgc_desktop import GraphicsDesktopCapture
+            print(json.dumps({'desktopCaptureBackend':'wgc','dxgiHresult':f'0x{hresult:08X}'}),flush=True)
+            return GraphicsDesktopCapture(target)
 
 def _open_capture(target):
     # DXcam's public factory snapshots its output list at import time. After

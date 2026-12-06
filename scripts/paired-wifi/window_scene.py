@@ -50,6 +50,7 @@ class WindowSource:
         def on_frame_arrived(frame,control):
             if self.closed:return
             captured=time.perf_counter();pixels=frame.frame_buffer.copy()
+            pixels.setflags(write=False)
             with self.lock:self.latest=pixels;self.serial+=1;self.captured=captured
             self.first.set()
             if wake:wake()
