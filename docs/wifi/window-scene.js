@@ -25,7 +25,7 @@
   const info=make('span','window-state');info.id='windowState';$('status').after(info);
   let token='',selected=null,connection=null,renderChannel=null,size=null,serial=0,mutation=0,processing=Promise.resolve(),recovering=false,lastSceneAt=-Infinity;
   window.diannowWindowAlive=(ch,age)=>ch===connection&&!!token&&performance.now()-lastSceneAt<age;
-  let targetPoint=null,firstFrameTimer=0,selecting=false;
+  let targetPoint=null,firstFrameTimer=0,firstFrameRetry=0,selecting=false;
   let pendingScroll=null,scrollBusy=false,scrollFrame=0,scrollEndTimer=0;
   let scrollCommit=null;
   let scrollTotal=0,scrollSequence=0,suppressTapUntil=0;
@@ -70,11 +70,11 @@
     if(!size||viewport.hidden)return;
     const r=viewport.getBoundingClientRect();
     if(!r.width||!r.height)return;
-    const scale=Math.min(fill?Infinity:1,r.width/size[0],r.height/size[1]);
-    const width=native?r.width:size[0]*scale,height=native?r.height:size[1]*scale;
+    const scale=Math.min(native||fill?Infinity:1,r.width/size[0],r.height/size[1]);
+    const width=size[0]*scale,height=size[1]*scale;
     paper.style.width=size[0]+'px';paper.style.height=size[1]+'px';
     paper.style.left=(r.width-width)/2+'px';paper.style.top=(r.height-height)/2+'px';
-    paper.style.transform='scale('+width/size[0]+','+height/size[1]+')';
+    paper.style.transform='scale('+scale+')';
     paintCursor();
   }
   function targetPixels(){
@@ -82,11 +82,11 @@
     return {width:Math.max(2,2*Math.round(r.width*dpr/2)),height:Math.max(2,2*Math.round(r.height*dpr/2))};
   }
   function requestFit(){
-    if(!native||selecting||!token)return;
     clearTimeout(resizeTimer);
+    if(!native||selecting||!token||main.closest('.with-panel'))return;
     const active=token;
     resizeTimer=setTimeout(()=>{
-      if(active!==token||!native)return;
+      if(active!==token||!native||main.closest('.with-panel'))return;
       const pixels=targetPixels(),signature=pixels.width+'×'+pixels.height;
       if(signature===layoutSignature)return;
       layoutSignature=signature;
@@ -95,6 +95,7 @@
   }
   new ResizeObserver(()=>{fit();requestFit();}).observe(main);
   function clear(){
+    clearTimeout(firstFrameRetry);firstFrameRetry=0;
     pendingScroll=null;cancelAnimationFrame(scrollFrame);scrollFrame=0;targetPoint=null;
     clearTimeout(scrollEndTimer);scrollEndTimer=0;scrollTotal=0;scrollSequence=0;
     scrollCommit=null;
@@ -216,6 +217,10 @@
       processing=processing.then(()=>apply(p,ch)).catch(()=>{if(p.window===token)desktop('窗口画面未能显示，已返回桌面');});
     });
   }
+  function setNativeSize(width,height){
+    if(!(width>0&&height>0)||(size?.[0]===width&&size?.[1]===height))return;
+    size=[width,height];fit();status((selected?.name||'应用窗口')+' · '+size.join(' × '));
+  }
   function showNative(reply,id,previous){
     native=true;canvas.hidden=true;widgets.hidden=true;
     const started=performance.now();
@@ -226,12 +231,10 @@
       const newFrame=width>0&&height>0;
       const sharedSize=newFrame&&width===reply.size?.[0]&&height===reply.size?.[1];
       if(selecting&&newFrame&&(sharedSize||width!==previous[0]||height!==previous[1]||now-started>=450)){
-        clearTimeout(firstFrameTimer);selecting=false;$('desktopInput').inert=false;
-        size=[width,height];mode(true);fit();status((selected?.name||'应用窗口')+' · '+size.join(' × '));
+        clearTimeout(firstFrameTimer);clearTimeout(firstFrameRetry);selecting=false;$('desktopInput').inert=false;
+        mode(true);setNativeSize(width,height);
         viewport.focus({preventScroll:true});requestFit();
-      }else if(!selecting&&newFrame&&(size?.[0]!==width||size?.[1]!==height)){
-        size=[width,height];fit();
-      }
+      }else if(!selecting&&newFrame)setNativeSize(width,height);
       if(!selecting&&newFrame){
         lastSceneAt=now;
         const request=refreshPending;
@@ -246,7 +249,7 @@
     else setTimeout(()=>{if(id===mutation&&video.readyState>=2)frame(performance.now());},600);
   }
   video.addEventListener('resize',()=>{
-    if(native&&!selecting&&video.videoWidth&&video.videoHeight){size=[video.videoWidth,video.videoHeight];fit();}
+    if(native&&!selecting&&typeof video.requestVideoFrameCallback!=='function')setNativeSize(video.videoWidth,video.videoHeight);
   });
   async function select(item){
     savedWindow=null;
@@ -264,6 +267,9 @@
       firstFrameTimer=setTimeout(()=>desktop('窗口首帧超时，已返回桌面'),10000);
       if(reply.video==='shared'){
         refreshAvailable=reply.refresh===true;layoutSignature=pixels.width+'×'+pixels.height;showNative(reply,id,previous);
+        if(refreshAvailable)firstFrameRetry=setTimeout(()=>{
+          if(id===mutation&&selecting&&native)ui.request('winRefresh',{window:token,reveal:true}).catch(()=>{});
+        },4200);
       }
       if(ch.readyState==='open')ch.send(JSON.stringify({type:'winConsumed',window:token,seq:0}));
     }catch(e){if(id===mutation)desktop(e.message+'，已返回桌面');}

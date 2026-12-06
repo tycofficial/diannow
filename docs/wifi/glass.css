@@ -127,11 +127,17 @@ body.glass-pad{display:flex!important;flex-direction:column;gap:8px;height:100dv
 .glass-pad nav:not(.glass-side){display:flex;flex-wrap:nowrap;gap:4px;padding:4px;border-radius:17px}.glass-pad nav:not(.glass-side) button{flex:1;min-height:42px}
 .glass-pad footer{display:flex;justify-content:space-between}.glass-pad #stats{color:var(--muted);font-size:11px}
 @media(max-width:650px){#glassWorkspace{--rail-width:50px;column-gap:3px;padding-inline:max(3px,env(safe-area-inset-left)) max(3px,env(safe-area-inset-right))}#glassWorkspace .glass-rail,#glassWorkspace #tools{padding:2px!important;border-radius:15px}#glassWorkspace .glass-rail button{font-size:11px!important;min-height:48px;padding:4px 0!important;gap:2px}#glassWorkspace .glass-top{gap:5px}.glass-brand h1{font-size:13px!important}.glass-summary{gap:1px 6px}#glassWorkspace .glass-summary>:is(#status,#notice,#overlay){font-size:10px}#glassWorkspace #glassScreen{border-radius:8px}.glass-pane .glass-dialog,.glass-pane .glass-panel{padding:8px!important}.glass-pane .oskRow{gap:1px}.glass-pane .oskRow button{font-size:10px;padding:2px;min-height:28px}}
+@media (orientation:portrait) and (min-width:651px){
+ #glassWorkspace{--rail-width:clamp(56px,6.2vw,64px);column-gap:4px}
+ #glassWorkspace .glass-rail,#glassWorkspace #tools{padding:2px!important;border-radius:18px}
+ #glassWorkspace .glass-rail button{font-size:11px!important;min-height:48px;padding-inline:0!important;gap:2px}
+ #glassWorkspace .glass-rail .glass-label{overflow-wrap:anywhere}
+}
 @media(max-height:530px){#glassWorkspace .glass-rail button{min-height:43px;gap:1px;padding-block:3px!important}#glassWorkspace .glass-rail .glass-icon{width:15px;height:15px}#glassWorkspace .glass-top{min-height:24px}.glass-logo{width:22px;height:22px}#glassWorkspace.with-panel{--panel-h:44%}}
 @media(prefers-reduced-transparency:reduce),(prefers-contrast:more){.glass-rail,.glass-pane,.glass-pad nav,.glass-pad #surface,#glassWorkspace #restoreTools{background:#233242!important;border-color:#a9bfd0!important}}
 @media(prefers-reduced-motion:reduce){:is(.glass-desktop,.glass-pad) *{scroll-behavior:auto!important;transition:none!important}}
 .window-view #glassScreen>:is(#screen,#desktopInput,#remoteCursor,canvas),.window-view #actionReceipt{visibility:hidden!important;pointer-events:none!important}
-.window-view.window-video #glassScreen>#screen{visibility:visible!important;object-fit:fill}
+.window-view.window-video #glassScreen>#screen{visibility:visible!important}
 .window-viewport{position:absolute;inset:0;z-index:4;overflow:hidden;background:#0a121b;touch-action:none;user-select:none;-webkit-user-select:none;-webkit-touch-callout:none;outline:none}
 .window-video .window-viewport,.window-video .window-paper{background:transparent}
 .window-render-label{display:flex;align-items:center;gap:10px;justify-content:space-between}

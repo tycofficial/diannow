@@ -12,6 +12,12 @@ from display_target import displays, physical_pixels
 from window_controls import identity, user
 
 
+PORTRAIT_LAYOUT_WIDTH = 960
+WINDOW_RESIZE_TOLERANCE = 6
+MAX_CAPTURE_DIMENSION = 3840
+MAX_CAPTURE_PIXELS = 3840 * 2160
+
+
 class Placement(c.Structure):
     _fields_ = [('length', w.UINT), ('flags', w.UINT), ('show', w.UINT),
                 ('minimum', w.POINT), ('maximum', w.POINT), ('normal', w.RECT)]
@@ -28,19 +34,27 @@ user.MonitorFromPoint.argtypes = [w.POINT, w.DWORD]
 user.MonitorFromPoint.restype = w.HMONITOR
 user.GetMonitorInfoW.argtypes = [w.HMONITOR, c.POINTER(MonitorInfo)]
 user.GetMonitorInfoW.restype = w.BOOL
+get_window_dpi = getattr(user, 'GetDpiForWindow', None)
+if get_window_dpi:
+    get_window_dpi.argtypes = [w.HWND]
+    get_window_dpi.restype = w.UINT
 
 
 def fitted_size(width, height, usable_width=3840, usable_height=3840, *, minimum_width=320):
     if any(type(n) is not int or not 1 <= n <= 16384 for n in (width, height)):
         raise ValueError('显示区尺寸无效')
     scale = min(max(1, minimum_width / width, 240 / height), usable_width / width, usable_height / height,
-                3840 / max(width, height), math.sqrt((3840 * 2160) / (width * height)))
-    fit = int(width * scale + 1e-6) & ~1, int(height * scale + 1e-6) & ~1
+                MAX_CAPTURE_DIMENSION / max(width, height),
+                math.sqrt(MAX_CAPTURE_PIXELS / (width * height)))
+    fit_width = int(width * scale + 1e-6) & ~1
+    fit_height = int(height * scale + 1e-6) & ~1
     if minimum_width > 320:
-        fit = max(fit[0], min(usable_width, minimum_width) & ~1), fit[1]
-    if min(fit) < 2:
+        fit_width = max(fit_width, min(usable_width, minimum_width, MAX_CAPTURE_DIMENSION) & ~1)
+        if fit_width >= 2:
+            fit_height = min(fit_height, MAX_CAPTURE_PIXELS // fit_width) & ~1
+    if min(fit_width, fit_height) < 2:
         raise ValueError('显示区尺寸比例无效')
-    return fit
+    return fit_width, fit_height
 
 
 def monitor_work_area(bounds):
@@ -100,22 +114,33 @@ class WindowPlacement:
             if not screen:
                 raise ValueError('当前没有可用显示器')
             x, y, usable_width, usable_height = monitor_work_area(screen['bounds'])
-            # Keep the app in a desktop-width layout even on narrow phone
-            # viewports. An independent tall workspace can retain the aspect.
-            minimum = 960 if virtual and height > width else 720 if height > width else 320
+            portrait = height > width
+            dpi = (get_window_dpi(self.hwnd) or 96) if portrait and get_window_dpi else 96
+            minimum = math.ceil(PORTRAIT_LAYOUT_WIDTH * dpi / 96) if portrait else 320
             width, height = fitted_size(width, height, usable_width, usable_height, minimum_width=minimum)
             self.target_fps = max(15, min(120, screen.get('sourceHz', screen['refresh']) or 60))
             self.output = 'virtual' if virtual else 'desktop'
             x += (usable_width - width) // 2
             y += (usable_height - height) // 2
-            if user.IsZoomed(self.hwnd):
+            geometry = (x, y, width, height)
+            layout = (screen.get('name'), tuple(screen['bounds']), portrait)
+            previous_layout, previous_geometry = self.lease.get('geometry', (None, geometry))
+            zoomed = user.IsZoomed(self.hwnd)
+            if (layout == previous_layout and not zoomed and
+                    all(abs(old - new) <= WINDOW_RESIZE_TOLERANCE
+                        for old, new in zip(previous_geometry, geometry))):
+                # Browser chrome can change the requested viewport by a few pixels.
+                # Another physical resize would restart the WGC/H.264 raster.
+                return
+            if zoomed:
                 user.ShowWindowAsync(self.hwnd, 4)  # SW_SHOWNOACTIVATE
                 deadline = time.monotonic()+.3
                 while user.IsZoomed(self.hwnd) and time.monotonic()<deadline:
                     time.sleep(.01)
             flags = 0x0004 | 0x0010 | 0x4000  # no z-order, no focus, asynchronous
-            if not user.SetWindowPos(self.hwnd, None, x, y, width, height, flags):
+            if not user.SetWindowPos(self.hwnd, None, *geometry, flags):
                 raise ValueError('此应用不允许调整窗口大小')
+            self.lease['geometry'] = layout, geometry
 
     def close(self):
         with self.lock:

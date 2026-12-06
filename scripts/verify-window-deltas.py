@@ -52,3 +52,37 @@ with patch.object(scene,'bounds',return_value=src.box),patch.object(scene,'ident
         src.act(dict(kind='scrollBy',seq=seq,total=total,x=.5,y=.5))
     assert [(kind,delta) for kind,_,delta,_,_ in operations]==[('scroll',70),('scroll',200),('scroll',-45)]
 print('Window drag final position, discarded stale motion, and cumulative scroll checkpoints verified.')
+
+
+class FirstFrame:
+    def __init__(self, results, placement):
+        self.closed=False
+        self.placement=placement
+        self.first=SimpleNamespace(wait=lambda _:next(self.results))
+        self.results=iter(results)
+        self.latest=np.zeros((2,2,4),dtype=np.uint8)
+
+    def close(self):
+        self.closed=True
+        if self.placement:self.placement.close()
+
+
+original=SimpleNamespace(closed=False)
+original.close=lambda:setattr(original,'closed',True)
+waiting, ready=FirstFrame([False,False],original),FirstFrame([True],original)
+with patch.object(scene,'WindowSource',side_effect=[waiting,ready]) as create,patch.object(scene,'reveal_window') as reveal:
+    assert scene.open_selected_window(1,(10,20),original,None,lambda:True) is ready
+    reveal.assert_called_once_with(1,(10,20))
+    assert waiting.closed and not original.closed and create.call_count==2
+with patch.object(scene,'WindowSource',return_value=FirstFrame([True],None)),patch.object(scene,'reveal_window') as reveal:
+    assert scene.open_selected_window(1,(10,20),None,None,lambda:True)
+    reveal.assert_not_called()
+with patch.object(scene,'WindowSource',return_value=FirstFrame([False],None)),patch.object(scene,'reveal_window') as reveal:
+    try:
+        scene.open_selected_window(1,(10,20),None,None,lambda:False)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError('A cancelled selection must stop before raising the window')
+    reveal.assert_not_called()
+print('Covered-window retry raises only the selected current window, reopens capture once and preserves placement.')

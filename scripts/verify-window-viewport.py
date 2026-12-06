@@ -26,13 +26,17 @@ verify_fit((2800,1800),(1280,1024),(1280,822))
 verify_fit((1800,2800),(1080,1920),(1080,1680))
 verify_fit((120,240),(1920,1032),(320,640))
 assert viewport.fitted_size(390, 810, 1080, 2160, minimum_width=960) == (960, 1992)
+assert viewport.fitted_size(420, 850, 800, 1080, minimum_width=1200) == (800, 1080)
+wide, tall = viewport.fitted_size(960, 2800, 5000, 5000, minimum_width=3900)
+assert wide == 3840 and tall % 2 == 0 and wide * tall <= 3840 * 2160
 
 
 class Windows:
-    def __init__(self):
+    def __init__(self, work_area=(0, 0, 1920, 1032)):
         self.placed=[]
         self.restored=[]
         self.monitor_center=None
+        self.work_area=work_area
 
     def MonitorFromPoint(self,center,mode):
         self.monitor_center=(center.x,center.y)
@@ -42,7 +46,7 @@ class Windows:
     def GetMonitorInfoW(self,monitor,info):
         assert monitor==7
         work=info._obj.work
-        work.left,work.top,work.right,work.bottom=0,0,1920,1032
+        work.left,work.top,work.right,work.bottom=self.work_area
         return True
 
     def IsZoomed(self,handle):
@@ -63,10 +67,13 @@ class Windows:
 win=Windows()
 with patch.object(viewport,'user',win),patch.object(viewport,'identity',return_value='window'), \
      patch.object(viewport,'physical_pixels',nullcontext), \
+     patch.object(viewport,'get_window_dpi',return_value=0), \
      patch.object(viewport,'displays',return_value=[{'primary':True,'virtual':False,'attached':True,
                                                     'bounds':(0,0,1920,1080),'refresh':60}]):
     window=viewport.WindowPlacement(12,'window')
     window.resize(1800,2800)
+    window.resize(962,1028)
+    assert len(win.placed)==1, 'Small viewport jitter must not resize the native window'
     second=viewport.WindowPlacement(12,'window')
     second.resize(2800,1800)
     window.resize(1200,600)
@@ -77,8 +84,25 @@ with patch.object(viewport,'user',win),patch.object(viewport,'identity',return_v
     second.close()
     assert win.restored==[12]
 assert win.monitor_center==(960,540)
-assert win.placed==[(600,0,720,1032)]
+assert win.placed==[(480,0,960,1032)]
 assert window.output=='desktop' and window.target_fps==60
+
+
+win = Windows((-1920, 16, 0, 1048))
+with patch.object(viewport,'user',win), patch.object(viewport,'identity',return_value='window'), \
+     patch.object(viewport,'physical_pixels',nullcontext), \
+     patch.object(viewport,'get_window_dpi',return_value=120) as dpi, \
+     patch.object(viewport,'displays',return_value=[{'primary':True,'virtual':False,'attached':True,
+                                                    'bounds':(-1920,0,1920,1080),'refresh':60}]):
+    window = viewport.WindowPlacement(17,'window')
+    window.resize(1800,2800)
+    dpi.assert_called_once_with(17)
+    window.resize(1400,760)
+    dpi.assert_called_once_with(17)
+    window.close()
+assert win.monitor_center == (-960,540)
+assert win.placed == [(-1560,16,1200,1032), (-1660,152,1400,760)]
+assert win.restored == [17]
 
 
 async def verify_still():

@@ -5,7 +5,7 @@ import vm from 'node:vm';
 const source=fs.readFileSync(new URL('../wifi/window-scene.js',import.meta.url),'utf8');
 const section=(start,end)=>source.slice(source.indexOf(start),source.indexOf(end,source.indexOf(start)));
 const code=section('function status(', 'function fit(')+section('function mode(', 'function desktop(')+
-  section('function showNative(', "  video.addEventListener('resize'");
+  section('function setNativeSize(', "  video.addEventListener('resize'");
 
 function fixture({capable=true,native=true,hasFrameCallback=true}={}){
   const calls=[],timers=new Map(),ch={},noop=()=>{};let now=100,callback,nextTimer=0;

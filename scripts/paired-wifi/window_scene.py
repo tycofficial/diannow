@@ -13,7 +13,7 @@ import zlib
 import cv2
 import numpy as np
 from draft_input import DraftInput
-from window_controls import ControlTree, bounds, identity, pixel_action, restore_if_minimized, window_keyboard_target, window_key, windows
+from window_controls import ControlTree, bounds, identity, pixel_action, restore_if_minimized, reveal_window, window_keyboard_target, window_key, windows
 
 def flat_label(region,name):
     """Describe ordinary monochrome text if its original backdrop is flat."""
@@ -196,6 +196,30 @@ class WindowSource:
             with contextlib.suppress(OSError,ValueError):
                 pixel_action(self.hwnd,self.box,{'kind':'up','x':x,'y':y},target)
 
+def open_selected_window(hwnd, ident, placement, wake, current):
+    deadline=time.monotonic()+3
+    def ready(source, wait):
+        return (source.first.wait(max(0,min(wait,deadline-time.monotonic())))
+                and not source.closed and source.latest is not None)
+
+    source=WindowSource(hwnd,ident,placement,wake)
+    try:
+        if ready(source,.85):return source
+        if not current():raise ValueError('已取消切换窗口')
+        reveal_window(hwnd,ident)
+        if ready(source,.65):return source
+        if not current():raise ValueError('已取消切换窗口')
+        # Keep the window placement while recreating the selected capture.
+        # The previous capture never owns the new capture's saved position.
+        source.placement=None
+        source.close()
+        source=WindowSource(hwnd,ident,placement,wake)
+        if ready(source,3):return source
+        raise ValueError('Windows 未提供此窗口的画面')
+    except BaseException:
+        source.close()
+        raise
+
 class WindowSession:
     def __init__(self,desktop):
         import comtypes
@@ -323,7 +347,14 @@ class WindowSession:
             source=self.source
             if channel is not self.channel or event.get('window')!=self.token or not source or not source.placement or not self.stream.request_refresh(source):
                 reply(error='窗口画面已切换，请重新选择应用')
-            else:reply(ok=True)
+            else:
+                if event.get('reveal') is True and getattr(self,'revealed_epoch',None)!=self.epoch:
+                    epoch=self.revealed_epoch=self.epoch
+                    def reveal_current():
+                        if self.epoch==epoch and self.source is source and not source.closed:
+                            reveal_window(source.hwnd,source.ident)
+                    self.pool.submit(reveal_current)
+                reply(ok=True)
             return True
         release=verb=='winAct' and event.get('kind') in ('up','cancel')
         # Reserve space for an in-flight drag to release even when the
@@ -363,11 +394,11 @@ class WindowSession:
                         try:
                             restore_if_minimized(hwnd)
                             if placement:placement.resize(event.get('width'),event.get('height'))
-                            src=WindowSource(hwnd,ident,placement,self.stream.wake) if placement else WindowSource(hwnd,ident)
+                            src=open_selected_window(hwnd,ident,placement,self.stream.wake if placement else None,
+                                                     lambda:epoch==self.epoch)
                         except BaseException:
                             if placement:placement.close()
                             raise
-                        if not src.first.wait(3) or src.closed:src.close();raise ValueError('Windows 未提供此窗口的画面')
                         if epoch!=self.epoch:src.close();raise ValueError('已取消切换窗口')
                         return src,name
                     src,name=await self.run(select)

@@ -14,6 +14,7 @@ user.GetForegroundWindow.restype=w.HWND
 user.GetAncestor.argtypes=[w.HWND,w.UINT];user.GetAncestor.restype=w.HWND
 user.WindowFromPoint.argtypes=[w.POINT];user.WindowFromPoint.restype=w.HWND
 user.GetWindow.argtypes=[w.HWND,w.UINT];user.GetWindow.restype=w.HWND
+user.SetWindowPos.argtypes=[w.HWND,w.HWND,c.c_int,c.c_int,c.c_int,c.c_int,w.UINT]
 user.SendMessageTimeoutW.argtypes=[w.HWND,w.UINT,w.WPARAM,w.LPARAM,w.UINT,w.UINT,c.POINTER(c.c_size_t)]
 enumproc=c.WINFUNCTYPE(w.BOOL,w.HWND,w.LPARAM)
 roles={50000:'button',50002:'check',50003:'combo',50004:'edit',50007:'listitem',50011:'menuitem',
@@ -54,6 +55,14 @@ def bounds(hwnd,width,height):
 
 def restore_if_minimized(hwnd):
     if user.IsIconic(hwnd):user.ShowWindowAsync(hwnd,9)
+
+def reveal_window(hwnd, expected_identity):
+    if identity(hwnd)!=expected_identity:
+        raise ValueError('应用窗口已经关闭')
+    # Bring the chosen window forward without making it permanently topmost
+    # or transferring the current keyboard focus.
+    flags=0x0001|0x0002|0x0010|0x0200|0x4000
+    return bool(user.SetWindowPos(hwnd,None,0,0,0,0,flags))
 
 class ControlTree:
     def __init__(self):
