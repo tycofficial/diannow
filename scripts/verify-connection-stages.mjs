@@ -106,11 +106,11 @@ if(!process.argv.includes('--baseline')){
    'progress from the expired first request must not extend its successor');
 }
 
-async function silentRoute({direct,iceState='connected',recovered=false,foreground=true}){
+async function silentRoute({direct,iceState='connected',recovered=false,foreground=true,primed=true}){
  const channel={readyState:'open'},peer={iceConnectionState:iceState},credential={};
  let tick,complete,waitMs=null,warm=0,retries=0;
  const context={
-  connected:true,connecting:false,intentional:false,document:{hidden:!foreground},navigator:{onLine:true},
+  connected:true,connecting:false,intentional:false,primed,document:{hidden:!foreground},navigator:{onLine:true},
   checkInput(){},control:channel,motion:{},pc:peer,observedRoute:direct?false:true,pairingKey:credential,
   performance:{now:()=>7000},Date:{now:()=>7000},inputConnectedAt:0,lastPong:1,lastPresentedFrame:1,pingRtt:10,
   setInterval(f){tick=f;},queueReconnect(){retries++;},
@@ -132,6 +132,7 @@ assert.equal(recovered.retries,0);
 assert.equal(failed.retries,1);
 assert(failed.waitMs>relayLoss.waitMs&&failed.waitMs>brokenIce.waitMs);
 assert.deepEqual(await silentRoute({direct:true,foreground:false}),{waitMs:null,warm:0,retries:0});
+assert.deepEqual(await silentRoute({direct:true,primed:false}),{waitMs:null,warm:0,retries:0});
 console.log('A viable direct peer can recover during signaling warmup. A failed path retries, and a hidden page stays idle.');
 
 function verifyFirstPresentation(){

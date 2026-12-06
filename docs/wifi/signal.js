@@ -482,7 +482,7 @@
       return entry.config||entry.ready;
     },
     async api(path,options,secret){
-      if(path==='/api/version')return response({build:51});
+      if(path==='/api/version')return response({build:53});
       if(!secret)return response({},401);
       if(path==='/api/ice'&&window.diannowRoute.directOnly){
         const state=open(secret);
@@ -493,7 +493,7 @@
         const state=open(secret);
         const entry=prepareRelay(state);
         if(options.relayAttempt){
-          const config=entry.config||await Promise.race([entry.ready,new Promise(resolve=>setTimeout(()=>resolve(null),2200))]);
+          const config=entry.config||await Promise.race([entry.ready,new Promise(resolve=>setTimeout(()=>resolve(null),5000))]);
           return response(config||{...ice,relayAvailable:false});
         }
         // Gather direct candidates immediately while the relay credentials load

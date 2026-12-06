@@ -105,7 +105,7 @@
     slot.input.addEventListener('open',()=>{if(spare===slot){ping();slot.beacon=setInterval(ping,1800);}}, {once:true});
     try{await slot.negotiated;}catch{if(spare===slot)discard();}
   }
-  async function gather(slot,relay){
+  async function gather(slot,relay,retry=false){
     const pc=slot.peer;
     await slot.local;
     if(pc.iceGatheringState==='complete')return;
@@ -119,7 +119,7 @@
         const used=slot.separate?media.filter((m,i)=>i===0||m.startsWith('application ')):media.slice(0,1);
         if(used.length&&used.every(section=>pattern.test(section))&&!settle)settle=setTimeout(finish,relay?110:40);
       };
-      timer=setTimeout(finish,relay?3400:1350);
+      timer=setTimeout(finish,relay||retry?3400:1350);
       pc.addEventListener('icecandidate',check);pc.addEventListener('icegatheringstatechange',check);pc.addEventListener('signalingstatechange',check);check();
     });
   }

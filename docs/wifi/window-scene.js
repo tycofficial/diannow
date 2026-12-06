@@ -19,6 +19,11 @@
   window.diannowWindowAlive=(ch,age)=>ch===connection&&!!token&&performance.now()-lastSceneAt<age;
   let targetPoint=null,flashTimer=null,lastPointer=null,firstFrameTimer=0,selecting=false;
   let pendingScroll=null,scrollBusy=false,scrollFrame=0,suppressTapUntil=0;
+  let savedWindow=null;
+  try{
+    const key=sessionStorage.getItem('diannow.selected-window');
+    if(/^[a-f0-9]{20}$/.test(key||''))savedWindow=key;
+  }catch{}
   function remember(key){try{if(key)sessionStorage.setItem('diannow.selected-window',key);else sessionStorage.removeItem('diannow.selected-window');}catch{}}
   const editor=ui.modal('编辑文本'),field=make('textarea'),commit=make('button','window-return','提交到 Windows');
   field.setAttribute('aria-label','窗口控件文本');field.maxLength=2048;editor.append(field,commit);
@@ -37,12 +42,19 @@
     document.body.classList.toggle('window-view',on);viewport.hidden=!on;back.hidden=!on;zoom.hidden=!on;window.diannowSetWindowView(on);
   }
   function desktop(message=''){
+    savedWindow=null;
     ++mutation;clearTimeout(firstFrameTimer);selecting=false;selected=null;token='';connection=null;renderChannel=null;
     $('desktopInput').inert=false;
     remember(null);mode(false);clear();status(message);
     ui.request('winEnd').catch(()=>{});$('desktopInput').focus({preventScroll:true});
   }
   window.diannowReturnToDesktop=desktop;
+  function pauseWindow(){
+    if(!selected)return;
+    savedWindow=selected.key;
+    ++mutation;clearTimeout(firstFrameTimer);selecting=false;selected=null;token='';connection=null;renderChannel=null;
+    $('desktopInput').inert=false;clear();mode(false);status('');
+  }
   async function act(data){
     const active=token;if(!active)return false;
     const now=performance.now();status('等待 Windows 回执');
@@ -117,6 +129,7 @@
   function observe(ch){
     if(!ch||watched.has(ch))return;watched.add(ch);
     ch.addEventListener('close',()=>{
+      if(ch===connection){pauseWindow();return;}
       if(ch===renderChannel&&token&&selected){token='';status('正在恢复窗口图块');}
     },{once:true});
     ch.addEventListener('message',event=>{
@@ -129,6 +142,7 @@
     });
   }
   async function select(item){
+    savedWindow=null;
     const id=++mutation,ch=window.diannowAppChannel?.();if(!ch){status('等待电脑连接');return;}
     observe(ch);connection=ch;renderChannel=window.diannowRenderChannel?.();if(renderChannel)observe(renderChannel);
     clearTimeout(firstFrameTimer);token='';selected=item;clear();selecting=true;
@@ -145,6 +159,7 @@
   back.onclick=()=>{ui.closePanel();desktop();};
   button.onclick=async()=>{
     if(!ui.openDialog(dialog))return;
+    savedWindow=null;
     list.replaceChildren();hint.textContent='正在读取打开的 Windows 窗口…';
     try{
       const reply=await ui.request('winList');if(!dialog.open)return;
@@ -217,17 +232,30 @@
   viewport.addEventListener('keyup',e=>{if(!e.ctrlKey&&!e.altKey&&!e.metaKey&&e.key.length===1)e.stopPropagation();});
   document.addEventListener('visibilitychange',()=>{
     if(document.hidden&&selected&&connection){
-      ++mutation;clearTimeout(firstFrameTimer);selecting=false;connection=null;token='';status('窗口已暂停');
       ui.request('winEnd',{resume:false}).catch(()=>{});
+      pauseWindow();
     }
   });
-  if(window.diannowWindowActive){
-    try{const key=sessionStorage.getItem('diannow.selected-window');if(key){selected={key};mode(true);status('正在找回上次的应用窗口');}}catch{}
-  }
-  // A replacement reliable channel starts a fresh snapshot for this window.
+  // A remembered window may no longer exist. Keep the desktop usable while
+  // looking it up, and ignore a reply from a replaced session or user choice.
   setInterval(async()=>{
-    if(!selected||selecting||recovering||document.hidden)return;
-    const ch=window.diannowAppChannel?.();if(!ch||ch===connection&&token||!window.diannowInputHealth.ready(ch))return;
+    if(selecting||recovering||document.hidden||dialog.open)return;
+    const ch=window.diannowAppChannel?.();if(!ch||!window.diannowInputHealth.ready(ch))return;
+    if(savedWindow){
+      if(!window.diannowDesktopFrameReady?.())return;
+      const key=savedWindow,id=mutation;recovering=true;
+      try{
+        const reply=await ui.request('winList');
+        if(id!==mutation||savedWindow!==key||ch!==window.diannowAppChannel?.()||document.hidden||dialog.open)return;
+        const item=reply.items.find(item=>item.key===key);
+        savedWindow=null;
+        if(item)await select(item);else remember(null);
+      }catch{
+        if(id===mutation&&ch===window.diannowAppChannel?.()&&savedWindow===key){savedWindow=null;remember(null);}
+      }finally{recovering=false;}
+      return;
+    }
+    if(!selected||ch===connection&&token)return;
     if(ch===connection&&info.textContent==='正在读取窗口…')return;
     recovering=true;try{await select(selected);}finally{recovering=false;}
   },800);
