@@ -160,7 +160,26 @@ async def verify_idle_cadence():
     source.serial+=1
     assert not (await relay.next_frame(source)).opaque['windowRefresh']
 
+async def verify_window_quality():
+    source=SimpleNamespace(latest=np.zeros((2400,1200,4),np.uint8),serial=1,captured=.1,lock=Lock(),
+                           placement=SimpleNamespace(target_fps=60,quality='4k'),closed=False)
+    frames=viewport.NativeWindowFrames(settle_refresh=5)
+    frames.attach(source)
+    high=await frames.next_frame(source)
+    assert (high.width,high.height)==(1200,2400)
+    source.placement.quality='hd'
+    frames.wake()
+    standard=await asyncio.wait_for(frames.next_frame(source),1)
+    assert (standard.width,standard.height)==(960,1920) and standard.opaque['windowRefresh']
+    repeated=await asyncio.wait_for(frames.next_frame(source),1)
+    assert repeated.planes[0].buffer_ptr==standard.planes[0].buffer_ptr
+    source.placement.quality='4k'
+    restored=await asyncio.wait_for(frames.next_frame(source),1)
+    assert (restored.width,restored.height)==(1200,2400) and restored.opaque['windowRefresh']
+    assert source.latest.shape==(2400,1200,4)
+
 
 asyncio.run(verify_still())
 asyncio.run(verify_idle_cadence())
+asyncio.run(verify_window_quality())
 print('Verified shared window placement, zero-copy BGRA, steady direct idle cadence, immediate fresh-frame priority and relay isolation.')

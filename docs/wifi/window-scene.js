@@ -7,14 +7,26 @@
   $('quickApps').after(button);
   const dialog=ui.modal('应用窗口');dialog.id='windowPicker';
   const back=make('button','window-return','返回原桌面'),list=make('div','window-list'),hint=make('p','glass-hint');
+  const workspaceHint=make('p','glass-hint');workspaceHint.hidden=true;
   const zoom=make('button','window-return','放大到可用空间');let fill=false;
   const refresh=make('button','window-return','刷新窗口画面');
   const rendering=make('select'),renderLabel=make('label','window-render-label','窗口画面');
+  const quality=make('select'),qualityLabel=make('label','window-render-label','窗口清晰度');
+  const qualityKey='diannow.window-quality';
   for(const [value,label] of [['video','连续画面'],['tiles','控件和图块']]){
     const option=make('option','',label);option.value=value;rendering.append(option);
   }
+  for(const [value,label] of [['auto','自动（优先 4K）'],['hd','高清（1080P）'],['4k','4K']]){
+    const option=make('option','',label);option.value=value;quality.append(option);
+  }
+  try{
+    const saved=sessionStorage.getItem(qualityKey);
+    quality.value=saved==='hd'||saved==='4k'?saved:'auto';
+  }catch{}
+  qualityLabel.append(quality);
+  rendering.onchange=()=>{qualityLabel.hidden=rendering.value!=='video';};
   renderLabel.append(rendering);back.type=zoom.type=refresh.type='button';back.hidden=zoom.hidden=refresh.hidden=true;
-  dialog.append(back,refresh,zoom,renderLabel,hint,list);
+  dialog.append(back,refresh,zoom,renderLabel,qualityLabel,workspaceHint,hint,list);
   zoom.onclick=()=>{fill=!fill;zoom.textContent=fill?'使用原窗口尺寸':'放大到可用空间';fit();ui.closePanel();};
   const viewport=make('div','window-viewport'),paper=make('div','window-paper'),canvas=make('canvas'),widgets=make('div','window-widgets');
   viewport.id='windowSurface';viewport.hidden=true;viewport.tabIndex=0;viewport.setAttribute('aria-label','Windows 应用窗口');
@@ -30,6 +42,8 @@
   let scrollCommit=null;
   let scrollTotal=0,scrollSequence=0,suppressTapUntil=0;
   let native=false,resizeTimer=0,frameCallback=null,layoutSignature='';
+  let workspace='';
+  let autoQuality='4k',congestedSamples=0,healthySince=null,lastQualitySample=null,qualityNotice=null;
   let refreshAvailable=false,refreshPending=null;
   let cursorPoint={x:.5,y:.5},padAnchor=null,drag=null,gestureSequence=0;
   let pendingDrag=null,dragFrame=0;
@@ -44,6 +58,19 @@
   const editor=ui.modal('编辑文本'),field=make('textarea'),commit=make('button','window-return','提交到 Windows');
   field.setAttribute('aria-label','窗口控件文本');field.maxLength=2048;editor.append(field,commit);
   function status(text){if(info.textContent!==text)info.textContent=text;}
+  function windowStatus(){
+    return (selected?.name||'应用窗口')+(size?' · '+size.join(' × '):'')+(workspace?' · '+workspace:'');
+  }
+  function updateWorkspace(reply){
+    const label=reply?.monitor==='virtual'?'独立屏':reply?.monitor==='desktop'?'主屏':'';
+    const pixels=reply?.monitorSize,fps=reply?.targetFps;
+    const dimensions=Array.isArray(pixels)&&pixels.length===2&&pixels.every(n=>Number.isSafeInteger(n)&&n>0)?pixels.join(' × '):'';
+    const rate=Number.isFinite(fps)&&fps>0?'目标 '+Math.round(fps)+' fps':'';
+    const changed=workspace!==label;workspace=label;
+    workspaceHint.hidden=!workspace;
+    workspaceHint.textContent=workspace?[label,dimensions,rate].filter(Boolean).join(' · '):'';
+    if(changed&&size&&!selecting&&!refreshPending)status(windowStatus());
+  }
   function clearRefresh(){
     if(refreshPending)clearTimeout(refreshPending.timer);
     refreshPending=null;refresh.disabled=false;
@@ -79,20 +106,60 @@
   }
   function targetPixels(){
     const r=main.getBoundingClientRect(),dpr=Math.min(window.devicePixelRatio||1,4);
-    return {width:Math.max(2,2*Math.round(r.width*dpr/2)),height:Math.max(2,2*Math.round(r.height*dpr/2))};
+    return {width:Math.max(2,2*Math.round(r.width*dpr/2)),height:Math.max(2,2*Math.round(r.height*dpr/2)),
+      quality:quality.value==='hd'?'hd':quality.value==='4k'?'4k':autoQuality};
   }
+  function fitSignature({width,height,quality}){return quality+' '+width+'×'+height;}
   function requestFit(){
     clearTimeout(resizeTimer);
     if(!native||selecting||!token||main.closest('.with-panel'))return;
     const active=token;
     resizeTimer=setTimeout(()=>{
       if(active!==token||!native||main.closest('.with-panel'))return;
-      const pixels=targetPixels(),signature=pixels.width+'×'+pixels.height;
+      const pixels=targetPixels(),signature=fitSignature(pixels);
       if(signature===layoutSignature)return;
       layoutSignature=signature;
-      ui.request('winFit',{window:active,...pixels}).catch(()=>{if(active===token)layoutSignature='';});
+      ui.request('winFit',{window:active,...pixels}).then(reply=>{
+        if(active!==token||signature!==layoutSignature)return;
+        updateWorkspace(reply);
+        if(qualityNotice===pixels.quality){
+          qualityNotice=null;
+          window.diannowNotice?.(pixels.quality==='hd'?'网络拥堵，应用窗口已自动切换至 1080P':'网络已稳定，应用窗口已自动恢复 4K');
+        }
+      }).catch(()=>{if(active===token&&signature===layoutSignature)layoutSignature='';});
     },200);
   }
+  function resetQualitySamples(){
+    congestedSamples=0;healthySince=lastQualitySample=null;
+  }
+  window.diannowWindowQualitySample=report=>{
+    if(quality.value!=='auto'||!native||selecting||!token||document.hidden){
+      resetQualitySamples();return;
+    }
+    const now=performance.now();
+    if(lastQualitySample!==null&&now-lastQualitySample>2500)resetQualitySamples();
+    lastQualitySample=now;
+    const buffered=report.videoReceivedDelta>0&&Number.isFinite(report.bufferMs);
+    const lost=report.lossDelta>0,frozen=report.videoFreezeDelta>0;
+    if(autoQuality==='4k'){
+      congestedSamples=buffered&&report.bufferMs>220||lost&&frozen?congestedSamples+1:0;
+      if(congestedSamples<3)return;
+      autoQuality='hd';
+    }else{
+      const healthy=buffered&&report.bufferMs<=100&&!lost&&!frozen;
+      healthySince=healthy?(healthySince??now):null;
+      if(healthySince===null||now-healthySince<12000)return;
+      autoQuality='4k';
+    }
+    qualityNotice=autoQuality;resetQualitySamples();requestFit();
+  };
+  quality.onchange=()=>{
+    try{sessionStorage.setItem(qualityKey,quality.value);}catch{}
+    autoQuality='4k';qualityNotice=null;resetQualitySamples();
+    if(native&&!selecting&&token){
+      ui.closePanel();requestFit();
+    }
+  };
   new ResizeObserver(()=>{fit();requestFit();}).observe(main);
   function clear(){
     clearTimeout(firstFrameRetry);firstFrameRetry=0;
@@ -103,9 +170,11 @@
     clearTimeout(resizeTimer);
     if(frameCallback!==null)video.cancelVideoFrameCallback?.(frameCallback);
     frameCallback=null;native=false;layoutSignature='';drag=null;touches.clear();cursor.hidden=true;
+    qualityNotice=null;resetQualitySamples();
     clearRefresh();refreshAvailable=false;refresh.hidden=true;
     canvas.hidden=false;widgets.hidden=false;
     size=null;nodes.clear();buttons.clear();widgets.replaceChildren();ctx.clearRect(0,0,canvas.width,canvas.height);serial=0;processing=Promise.resolve();
+    updateWorkspace(null);
   }
   function mode(on){
     document.body.classList.toggle('window-view',on);
@@ -219,7 +288,7 @@
   }
   function setNativeSize(width,height){
     if(!(width>0&&height>0)||(size?.[0]===width&&size?.[1]===height))return;
-    size=[width,height];fit();status((selected?.name||'应用窗口')+' · '+size.join(' × '));
+    size=[width,height];fit();status(windowStatus());
   }
   function showNative(reply,id,previous){
     native=true;canvas.hidden=true;widgets.hidden=true;
@@ -266,7 +335,8 @@
       token=reply.window;lastSceneAt=performance.now();item.name=reply.name;remember(item.key);
       firstFrameTimer=setTimeout(()=>desktop('窗口首帧超时，已返回桌面'),10000);
       if(reply.video==='shared'){
-        refreshAvailable=reply.refresh===true;layoutSignature=pixels.width+'×'+pixels.height;showNative(reply,id,previous);
+        updateWorkspace(reply);
+        refreshAvailable=reply.refresh===true;layoutSignature=fitSignature(pixels);showNative(reply,id,previous);
         if(refreshAvailable)firstFrameRetry=setTimeout(()=>{
           if(id===mutation&&selecting&&native)ui.request('winRefresh',{window:token,reveal:true}).catch(()=>{});
         },4200);
@@ -280,6 +350,7 @@
     savedWindow=null;
     rendering.options[0].disabled=!window.diannowSharedWindow?.();
     if(rendering.options[0].disabled)rendering.value='tiles';
+    rendering.onchange();
     list.replaceChildren();hint.textContent='正在读取打开的 Windows 窗口…';
     try{
       const reply=await ui.request('winList');if(!dialog.open)return;

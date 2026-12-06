@@ -41,7 +41,7 @@ once('  const offer=active.localDescription;', r'''  const offer=active.localDes
 once("let reply;\n try{reply=await api('/api/ice',{cache:'no-store'})}catch{return}","const reply=await api('/api/ice',{cache:'no-store'});")
 once("viewerRelayTransport:tcpFallback?'tcp':undefined", 'wifiRelay:fullGather')
 once('12.02 · 23</small>','v45 · 远程桌面</small>')
-once('const VIEWER_BUILD=24;','const VIEWER_BUILD=61;')
+once('const VIEWER_BUILD=24;','const VIEWER_BUILD=62;')
 once("const mode=document.getElementById('deviceMode').value;pad.hidden=mode!=='trackpad';",
      """const mode=document.getElementById('deviceMode').value;
  if(mode==='trackpad'){window.diannowRecovery.discard();window.diannowMode.select('pad');return;}
@@ -626,7 +626,8 @@ once("if(!local||!remote)return;", """if(!local?.candidateType||!remote?.candida
  const protocol=(relay?.relayProtocol||local.protocol||remote.protocol||'').toUpperCase();
  routeDescription=(relay?'中继':'直连')+(protocol?' · '+protocol:'');""")
 once("let pickedFps=false,observedRoute=null;", "let pickedFps=false,observedRoute=null,routeDescription='线路测量中';")
-once("statsEl.textContent=(video.videoWidth?", "window.diannowRecovery.tuneReceiver(statsPeer,videoTrack,inbound,receiverReport,observedRoute);statsEl.textContent=routeDescription+' · '+(video.videoWidth?")
+once("statsEl.textContent=(video.videoWidth?", "window.diannowWindowQualitySample?.(receiverReport);window.diannowRecovery.tuneReceiver(statsPeer,videoTrack,inbound,receiverReport,observedRoute);statsEl.textContent=routeDescription+' · '+(video.videoWidth?")
+once("function notice(message)", "window.diannowNotice=notice;\nfunction notice(message)")
 once("+' · '+(mbps===null?'—':mbps.toFixed(1))+' Mbps'", "+' · 画面接收 '+(mbps===null?'—':mbps.toFixed(1))+' Mbps'")
 once("' ms · 视频往返 '","' ms · ICE 网络往返 '")
 once("' ms · 画面缓冲 '","' ms · 本秒丢帧 '+(receiverReport.videoDroppedDelta??'—')+' · 画面缓冲 '")
@@ -946,12 +947,12 @@ once("const current=actualDisplay?'当前画面：'+displayName(actualDisplay):'
 once("document.getElementById('displayMode').onchange=()=>requestDisplay(document.getElementById('displayMode').value);",
      "document.getElementById('displayMode').onchange=chooseDisplayMode;")
 once("displayPong(value);if(value.inputError)", "displayPong(value);updateMirrorFit();if(value.inputError)")
-once('</head>','<meta name="apple-mobile-web-app-capable" content="yes"><meta name="mobile-web-app-capable" content="yes"><link rel="stylesheet" href="./glass.css?v=61"><script defer src="./glass.js?v=61"></script><script defer src="./window-scene.js?v=61"></script><script src="./files.js" defer></script><script src="./camera.js" defer></script><script src="./speaker.js" defer></script></head>')
-page=re.sub(r'(<script src="\./[a-z-]+\.js)"',r'\1?v=61"',page)
+once('</head>','<meta name="apple-mobile-web-app-capable" content="yes"><meta name="mobile-web-app-capable" content="yes"><link rel="stylesheet" href="./glass.css?v=62"><script defer src="./glass.js?v=62"></script><script defer src="./window-scene.js?v=62"></script><script src="./files.js" defer></script><script src="./camera.js" defer></script><script src="./speaker.js" defer></script></head>')
+page=re.sub(r'(<script src="\./[a-z-]+\.js)"',r'\1?v=62"',page)
 for folder in (root/'wifi',root/'docs'/'wifi'):
     folder.mkdir(parents=True,exist_ok=True)
     (folder/'index.html').write_text(page,encoding='utf8',newline='\n')
-    (folder/'version.json').write_text('{"build":61}\n',encoding='utf8',newline='\n')
+    (folder/'version.json').write_text('{"build":62}\n',encoding='utf8',newline='\n')
     if folder != root/'wifi':
         for asset in ('signal.js','access.js','input-health.js','recovery.js','mode.js','pad.js','pad-gestures.js','host-directory.json','glass.js','glass.css','window-scene.js'):
             (folder/asset).write_bytes((root/'wifi'/asset).read_bytes())

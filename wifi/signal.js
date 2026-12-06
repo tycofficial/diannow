@@ -375,12 +375,12 @@
     if(state.routeLookup)return state.routeLookup;
     const ask=address=>exchange(state,{type:'runtime-query'},'runtime',address,2500);
     let legacy,timer;
-    const older=()=>legacy||=withBackup(ask(host+'-media60'),
-      ()=>Promise.any([host,host+'-media59',host+'-media58',host+'-media57',host+'-media56',host+'-media55',host+'-media54',host+'-media51',host+'-media41'].map(ask)),350);
+    const older=()=>legacy||=withBackup(ask(host+'-media61'),
+      ()=>Promise.any([host,host+'-media60',host+'-media59',host+'-media58',host+'-media57',host+'-media56',host+'-media55',host+'-media54',host+'-media51',host+'-media41'].map(ask)),350);
     // Probe older registrations in parallel on a slow route. A reply from
     // an older host cannot win while the preferred registration is pending.
     timer=setTimeout(()=>older().catch(()=>{}),400);
-    const query=ask(host+'-media61').catch(older).finally(()=>clearTimeout(timer));
+    const query=ask(host+'-media62').catch(older).finally(()=>clearTimeout(timer));
     // Keep the current route usable during a speculative refresh. Repeat
     // only the read-only lookup. A media offer is submitted exactly once.
     const lookup=query.then(address=>{
@@ -499,7 +499,7 @@
           rememberMediaHost(state,reply.address,reply.value);
           // Enrollment on a draining process does not pin subsequent media
           // to it. Discover the current peer using the same device grant.
-          if(reply.value.mediaBuild>=61){
+          if(reply.value.mediaBuild>=62){
             state.routeExpiry=performance.now()+12000;
             state.mediaRoute=Promise.resolve(reply.address);
           }
@@ -535,7 +535,7 @@
       return entry.config||entry.ready;
     },
     async api(path,options,secret){
-      if(path==='/api/version')return response({build:61});
+      if(path==='/api/version')return response({build:62});
       if(!secret)return response({},401);
       if(path==='/api/ice'&&window.diannowRoute.directOnly){
         const state=open(secret);

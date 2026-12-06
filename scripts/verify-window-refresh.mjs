@@ -12,7 +12,7 @@ function fixture({capable=true,native=true,hasFrameCallback=true}={}){
   const e={token:'current',connection:ch,native,refreshAvailable:capable,refreshPending:null,mutation:1,selecting:false,
     clearTimeout:id=>timers.delete(id),setTimeout:(fn,delay)=>{const id=++nextTimer;timers.set(id,{fn,delay});return id;},
     performance:{now:()=>now},window:{diannowAppChannel:()=>ch,diannowSetWindowView:noop},
-    document:{body:{classList:{toggle:noop}}},refresh:{},info:{},back:{},zoom:{},viewport:{},canvas:{},widgets:{},
+    document:{body:{classList:{toggle:noop}}},refresh:{},info:{},back:{},zoom:{},viewport:{},canvas:{},widgets:{},workspace:'',workspaceHint:{},
     size:[1508,1080],video:{setAttribute:noop},fit:noop,
     ui:{closePanel:noop,request:(type,data)=>new Promise(resolve=>{calls.push({type,data,resolve});})}};
   if(hasFrameCallback)e.video.requestVideoFrameCallback=fn=>{callback=fn;return 1;};

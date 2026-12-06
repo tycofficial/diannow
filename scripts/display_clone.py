@@ -106,9 +106,9 @@ def describe():
         topology = paths(QDC_DATABASE)[-1]
     except OSError:
         topology = 0
-    both = any(x['virtual'] for x in targets) and any(not x['virtual'] for x in targets)
-    shared = len({t['source'] for t in targets}) == 1
-    return {'mirrored':both and shared, 'topology':topology, 'targets':targets}
+    physical_sources = {target['source'] for target in targets if not target['virtual']}
+    mirrored = any(target['virtual'] and target['source'] in physical_sources for target in targets)
+    return {'mirrored':mirrored, 'topology':topology, 'targets':targets}
 
 
 def restore(snapshot):
@@ -122,6 +122,10 @@ def ensure_clone(preferred_hz=120):
     before = paths()
     initial = describe()
     if len(initial['targets']) > 2:
+        if initial['mirrored']:
+            # Keep the existing clone alongside an independent app monitor.
+            # The automatic Windows clone operation would replace both.
+            return initial
         raise RuntimeError('请先选定要复制的两台显示器')
     if not initial['mirrored']:
         code = api.SetDisplayConfig(0, None, 0, None, CLONE | VALIDATE)

@@ -5,12 +5,14 @@ import vm from 'node:vm';
 const source=fs.readFileSync(new URL('../wifi/window-scene.js',import.meta.url),'utf8');
 const styles=fs.readFileSync(new URL('../wifi/glass.css',import.meta.url),'utf8');
 const section=(start,end)=>source.slice(source.indexOf(start),source.indexOf(end,source.indexOf(start)));
-const code=section('function fit(', '  new ResizeObserver(')+section('function point(', 'function paintCursor(')+
+const code=section('function windowStatus(', 'function clearRefresh(')+
+  section('function fit(', '  new ResizeObserver(')+section('function point(', 'function paintCursor(')+
   section('function setNativeSize(', 'function showNative(');
 const near=(actual,expected)=>assert.ok(Math.abs(actual-expected)<1e-8,actual+' ≠ '+expected);
 const bounds={x:83,y:167,width:795,height:1090};
-const timers=new Map(),sent=[],labels=[];
-let panel=false,sequence=0;
+const timers=new Map(),sent=[],labels=[],notices=[];
+const saved=new Map();
+let panel=false,sequence=0,closed=0,now=0;
 const paper={style:{},getBoundingClientRect(){
   const scale=Number(this.style.transform.match(/^scale\(([^,()]+)\)$/)?.[1]);
   return {x:bounds.x+parseFloat(this.style.left),y:bounds.y+parseFloat(this.style.top),
@@ -18,8 +20,14 @@ const paper={style:{},getBoundingClientRect(){
 }};
 const env={paper,size:[1508,1080],native:true,fill:false,viewport:{getBoundingClientRect:()=>bounds},
   main:{getBoundingClientRect:()=>bounds,closest:selector=>selector==='.with-panel'&&panel},
-  window:{devicePixelRatio:2},paintCursor(){},selecting:false,token:'window-a',layoutSignature:'',resizeTimer:0,
-  ui:{request:async(type,event)=>{sent.push({type,event});}},selected:{name:'Codex'},status:message=>labels.push(message),
+  window:{devicePixelRatio:2,diannowNotice:message=>notices.push(message)},document:{hidden:false},performance:{now:()=>now},
+  paintCursor(){},selecting:false,token:'window-a',layoutSignature:'',resizeTimer:0,
+  quality:{value:'hd'},qualityKey:'diannow.window-quality',
+  autoQuality:'4k',congestedSamples:0,healthySince:null,lastQualitySample:null,qualityNotice:null,
+  sessionStorage:{setItem:(key,value)=>saved.set(key,value)},
+  ui:{closePanel(){panel=false;closed++;},
+    request:async(type,event)=>{sent.push({type,event});return {monitor:'virtual',monitorSize:[2160,3840],targetFps:60};}},
+  selected:{name:'Codex'},status:message=>labels.push(message),workspace:'',workspaceHint:{},refreshPending:null,
   setTimeout:callback=>{const id=++sequence;timers.set(id,callback);return id;},clearTimeout:id=>timers.delete(id)};
 vm.createContext(env);vm.runInContext(code,env);
 assert.match(styles,/#glassScreen #screen\{[^}]*object-fit:contain/);
@@ -52,9 +60,67 @@ for(const [id,callback] of timers){timers.delete(id);callback();}
 assert.equal(sent.length,1);
 assert.equal(sent[0].type,'winFit');assert.equal(sent[0].event.window,'window-a');
 assert.equal(sent[0].event.width,2048);assert.equal(sent[0].event.height,950);
+assert.equal(sent[0].event.quality,'hd');
+await Promise.resolve();
+assert.equal(env.workspaceHint.textContent,'独立屏 · 2160 × 3840 · 目标 60 fps');
+assert.equal(env.workspaceHint.hidden,false);
+assert.equal(labels.at(-1),'Codex · 786 × 1080 · 独立屏');
+env.updateWorkspace({monitor:'unknown',monitorSize:[720,1280],targetFps:60});
+assert.equal(env.workspaceHint.hidden,true);
+assert.equal(labels.at(-1),'Codex · 786 × 1080');
+env.updateWorkspace({monitor:'desktop',monitorSize:[0,Infinity],targetFps:59.94});
+assert.equal(env.workspaceHint.textContent,'主屏 · 目标 60 fps');
 env.requestFit();
 for(const [id,callback] of timers){timers.delete(id);callback();}
 assert.equal(sent.length,1,'An unchanged layout does not resize Windows again');
+panel=true;
+env.quality.value='4k';env.quality.onchange();
+assert.equal(closed,1,'Changing quality closes the local picker before measuring');
+assert.equal(saved.get('diannow.window-quality'),'4k');
+for(const [id,callback] of timers){timers.delete(id);callback();}
+assert.equal(sent.length,2,'Changing quality requests a fit even at unchanged geometry');
+assert.equal(sent[1].event.quality,'4k');
+assert.equal(sent[1].event.width,2048);assert.equal(sent[1].event.height,950);
+env.quality.value='hd';env.quality.onchange();
+for(const [id,callback] of timers){timers.delete(id);callback();}
+assert.equal(sent[2].event.quality,'hd');
+assert.equal(saved.get('diannow.window-quality'),'hd');
+
+const optionSetup=section("const quality=make('select')","  renderLabel.append(");
+for(const [savedValue,expected] of [[null,'auto'],['unexpected','auto'],['hd','hd'],['4k','4k']]){
+  const initial={rendering:{append(){}},make:()=>({append(){}}),sessionStorage:{getItem:()=>savedValue}};
+  vm.createContext(initial);vm.runInContext(optionSetup,initial);
+  assert.equal(vm.runInContext('quality.value',initial),expected);
+}
+assert.match(section('async function select(', '  back.onclick='),
+  /const pixels=targetPixels\(\)[\s\S]*ui\.request\('winSelect',\{[^}]*\.\.\.pixels\}/);
+const settle=async()=>{
+  for(const [id,callback] of timers){timers.delete(id);callback();}
+  await Promise.resolve();
+};
+const samples=(report,times)=>{
+  for(let i=0;i<times;i++){now+=1000;env.window.diannowWindowQualitySample(report);}
+};
+const buffered={videoReceivedDelta:24,bufferMs:300};
+const smooth={videoReceivedDelta:24,bufferMs:30};
+samples(buffered,8);await settle();
+assert.equal(sent.length,3,'Manual HD ignores adaptive samples');
+env.quality.value='auto';env.quality.onchange();await settle();
+assert.equal(sent.at(-1).event.quality,'4k','Automatic starts at 4K');
+samples(buffered,2);samples({fps:0,bufferMs:300,videoReceivedDelta:0},1);
+samples({fps:0},5);await settle();
+assert.equal(sent.length,4,'Idle or partially congested samples cannot reduce image quality');
+env.document.hidden=true;samples(buffered,5);env.document.hidden=false;
+samples(buffered,2);await settle();
+assert.equal(sent.length,4);
+samples({lossDelta:6,videoFreezeDelta:1},1);await settle();
+assert.equal(sent.at(-1).event.quality,'hd');
+assert.match(notices.at(-1),/1080P/);
+samples(smooth,9);samples(buffered,1);samples(smooth,12);await settle();
+assert.equal(sent.length,5,'A brief healthy spell cannot immediately restore 4K');
+samples(smooth,1);await settle();
+assert.equal(sent.at(-1).event.quality,'4k');
+assert.match(notices.at(-1),/4K/);
 
 Object.assign(bounds,{width:3,height:11});
 env.fit();painted=paper.getBoundingClientRect();
@@ -62,4 +128,4 @@ near(painted.width,3);near(painted.width/painted.height,786/1080);
 env.native=false;env.size=[300,200];Object.assign(bounds,{width:800,height:800});
 env.fit();near(paper.getBoundingClientRect().width,300);
 env.fill=true;env.fit();near(paper.getBoundingClientRect().width,800);
-console.log('Verified uniform native and tile geometry, aligned input, presented dimensions, and deferred host fitting while using local panels.');
+console.log('Verified uniform geometry, aligned input, host fitting, and default/optional app-window quality.');

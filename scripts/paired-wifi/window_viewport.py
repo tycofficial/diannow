@@ -16,6 +16,7 @@ PORTRAIT_LAYOUT_WIDTH = 960
 WINDOW_RESIZE_TOLERANCE = 6
 MAX_CAPTURE_DIMENSION = 3840
 MAX_CAPTURE_PIXELS = 3840 * 2160
+WINDOW_QUALITY = {'hd': (1920, 1080), '4k': (3840, 2160)}
 
 
 class Placement(c.Structure):
@@ -68,6 +69,12 @@ def monitor_work_area(bounds):
     return bounds
 
 
+def rendition_size(width, height, quality):
+    long_side, short_side = WINDOW_QUALITY[quality]
+    scale = min(1, long_side / max(width, height), short_side / min(width, height))
+    return max(2, int(width * scale) & ~1), max(2, int(height * scale) & ~1)
+
+
 class WindowPlacement:
     claimed = {}
     lock = threading.Lock()
@@ -76,6 +83,8 @@ class WindowPlacement:
         self.hwnd, self.ident = hwnd, ident
         self.lease = None
         self.output = None
+        self.monitor_size = None
+        self.quality = 'hd'
         self.target_fps = 60
         with self.lock:
             key = hwnd, ident
@@ -90,17 +99,22 @@ class WindowPlacement:
                     raise ValueError('Windows 无法读取窗口位置')
             self.lease = self.claimed[key] = {'viewers': 1, 'saved': previous, 'display': None}
 
-    def resize(self, width, height):
+    def resize(self, width, height, quality='hd'):
+        if any(type(n) is not int or not 1 <= n <= 16384 for n in (width, height)):
+            raise ValueError('显示区尺寸无效')
+        if not isinstance(quality,str) or quality not in WINDOW_QUALITY:
+            raise ValueError('窗口清晰度无效')
         with self.lock:
             if self.lease is None or identity(self.hwnd) != self.ident:
                 return
+            self.quality = quality
             if self.lease['viewers'] > 1:
                 mode = self.lease['display']
                 if mode:
-                    self.output, self.target_fps = mode
+                    self.output, self.target_fps, self.monitor_size = mode
                 return
             self._resize(width, height)
-            self.lease['display'] = self.output, self.target_fps
+            self.lease['display'] = self.output, self.target_fps, self.monitor_size
 
     def _resize(self, width, height):
         with physical_pixels():
@@ -113,13 +127,21 @@ class WindowPlacement:
             screen = virtual or next((display for display in outputs if display['primary']), None)
             if not screen:
                 raise ValueError('当前没有可用显示器')
-            x, y, usable_width, usable_height = monitor_work_area(screen['bounds'])
             portrait = height > width
+            x, y, usable_width, usable_height = monitor_work_area(screen['bounds'])
             dpi = (get_window_dpi(self.hwnd) or 96) if portrait and get_window_dpi else 96
             minimum = math.ceil(PORTRAIT_LAYOUT_WIDTH * dpi / 96) if portrait else 320
+            if virtual and portrait:
+                # If another app is using the same landscape workspace, a
+                # portrait app can still fill its viewer at an exact ratio.
+                # Preserve the full layout floor when there is enough height.
+                ratio_width = usable_height * width // height
+                if ratio_width >= PORTRAIT_LAYOUT_WIDTH:
+                    minimum = min(minimum, ratio_width)
             width, height = fitted_size(width, height, usable_width, usable_height, minimum_width=minimum)
             self.target_fps = max(15, min(120, screen.get('sourceHz', screen['refresh']) or 60))
             self.output = 'virtual' if virtual else 'desktop'
+            self.monitor_size = tuple(screen['bounds'][2:])
             x += (usable_width - width) // 2
             y += (usable_height - height) // 2
             geometry = (x, y, width, height)
@@ -175,6 +197,8 @@ class NativeWindowFrames:
         self.last_refresh = -math.inf
         self.last_sent = -math.inf
         self.fresh_frames = self.repeated_frames = 0
+        self.scaled = None
+        self.quality = None
 
     def wake(self):
         if not self.loop.is_closed():
@@ -183,6 +207,7 @@ class NativeWindowFrames:
     def attach(self, source):
         self.source = source
         self.previous, self.serial = None, -1
+        self.scaled = self.quality = None
         self.refresh_requested = False
         self.last_refresh = self.last_sent = -math.inf
         self.settle_at = math.inf
@@ -204,18 +229,34 @@ class NativeWindowFrames:
                     pixels, serial, captured = source.latest, source.serial, source.captured
                 now = self.loop.time()
                 changed = source is not self.previous or serial != self.serial
+                quality = getattr(source.placement,'quality','hd')
+                quality_changed = self.quality is not None and quality != self.quality
                 manual_at = self.last_refresh+.75 if self.refresh_requested else math.inf
                 refresh_at = min(self.next_refresh, self.settle_at, manual_at)
                 # Window Capture may emit very few frames while an app is
                 # idle. Keep the direct receiver clock fed with cheap P-frames
                 # from the last buffer. A fresh capture always wins.
                 idle_at = math.inf if self.relayed else self.last_sent + self.idle_interval
-                refresh = now >= refresh_at
+                refresh = now >= refresh_at or quality_changed
                 if pixels is not None and (changed or refresh or now >= idle_at):
                     height, width = pixels.shape[:2]
                     if min(width, height) >= 2:
-                        frame = VideoFrame.from_numpy_buffer(pixels[:height & ~1], format='bgra', width=width & ~1)
+                        encode_width, encode_height = rendition_size(width,height,quality)
+                        if (encode_width,encode_height)!=(width & ~1,height & ~1):
+                            if changed or self.scaled is None or quality_changed:
+                                import cv2
+                                scaled=await asyncio.to_thread(cv2.resize,pixels,(encode_width,encode_height),
+                                                               interpolation=cv2.INTER_AREA)
+                                if source is not self.source:
+                                    return None
+                                scaled.setflags(write=False)
+                                self.scaled=scaled
+                            pixels=self.scaled
+                        else:
+                            self.scaled=None
+                        frame = VideoFrame.from_numpy_buffer(pixels[:encode_height], format='bgra', width=encode_width)
                         self.previous, self.serial = source, serial
+                        self.quality = quality
                         self.last_sent = now
                         if changed:
                             self.fresh_frames += 1

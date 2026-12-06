@@ -235,6 +235,13 @@ class WindowSession:
     async def run(self,func,*args):
         return await asyncio.get_running_loop().run_in_executor(self.pool,func,*args)
 
+    @staticmethod
+    def workspace(placement):
+        if placement is None:
+            return {}
+        return {'monitor':placement.output,'monitorSize':getattr(placement,'monitor_size',None),
+                'targetFps':placement.target_fps}
+
     def act_current(self,source,epoch,event):
         def current():
             return self.epoch==epoch and self.source is source and not getattr(self.desktop,'input_retired',False) and not getattr(self.desktop,'closed',False)
@@ -374,10 +381,12 @@ class WindowSession:
                     if event.get('window')!=self.token or self.source is None:raise ValueError('应用窗口已经变化')
                     if verb=='winAct':
                         await self.run(self.act_current,self.source,self.epoch,event);reply(ok=True);return
-                    placement=self.source.placement
+                    source=self.source;epoch=self.epoch;placement=source.placement
                     if not placement:raise ValueError('此窗口使用原窗口尺寸')
-                    await self.run(placement.resize,event.get('width'),event.get('height'))
-                    reply(ok=True,monitor=placement.output,targetFps=placement.target_fps);return
+                    await self.run(placement.resize,event.get('width'),event.get('height'),event.get('quality','hd'))
+                    self.stream.wake()
+                    if epoch!=self.epoch or source is not self.source:raise ValueError('应用窗口已经变化')
+                    reply(ok=True,**self.workspace(placement));return
                 if self.busy:raise ValueError('正在切换窗口')
                 self.busy=True
                 try:
@@ -393,7 +402,7 @@ class WindowSession:
                             placement=WindowPlacement(hwnd,ident)
                         try:
                             restore_if_minimized(hwnd)
-                            if placement:placement.resize(event.get('width'),event.get('height'))
+                            if placement:placement.resize(event.get('width'),event.get('height'),event.get('quality','hd'))
                             src=open_selected_window(hwnd,ident,placement,self.stream.wake if placement else None,
                                                      lambda:epoch==self.epoch)
                         except BaseException:
@@ -409,7 +418,8 @@ class WindowSession:
                     with src.lock:
                         height,width=src.latest.shape[:2]
                     reply(window=self.token,name=name,video='shared' if native else False,
-                          size=[width&~1,height&~1] if native else None,refresh=native)
+                          size=[width&~1,height&~1] if native else None,refresh=native,
+                          **self.workspace(src.placement))
                     if not self.separate and not native:self.task=asyncio.create_task(self.push(epoch))
                 finally:self.busy=False
             except ValueError as err:reply(error=str(err))
