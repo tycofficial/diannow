@@ -31,17 +31,17 @@ begin = page.index('  const attemptServers=tcpFallback?')
 end = page.index('pc=new RTCPeerConnection', begin)
 page = page[:begin] + '  const attemptServers=iceServers;' + page[end:]
 once('await gatherForOffer(active,relayAvailable,!fullGather);','await gatherForOffer(active,relayAvailable&&fullGather,true);')
-once('  const offer=active.localDescription;', '''  const offer=active.localDescription;
-  if(!fullGather&&!/^a=candidate:/m.test(offer.sdp)){
-   const relay=await window.diannowWifi.waitForRelay(pairingKey);if(!current())return;
-   fullGatherNext=true;relayNext=true;
-   if(relay){connecting=false;return connect();}
+once('  const offer=active.localDescription;', r'''  const offer=active.localDescription;
+  const candidatePattern=forceRelay?/^a=candidate:[^\r\n]+ typ relay\b/im:/^a=candidate:/m;
+  if(!candidatePattern.test(offer.sdp)){
+   if(window.diannowRoute.directOnly)throw Error('当前网络尚未找到直连路径');
+   if(forceRelay)throw Error('TCP/TLS 中继未提供可用地址');
    throw Error('当前网络未取得可用线路，正在重新连接');
   }''')
 once("let reply;\n try{reply=await api('/api/ice',{cache:'no-store'})}catch{return}","const reply=await api('/api/ice',{cache:'no-store'});")
 once("viewerRelayTransport:tcpFallback?'tcp':undefined", 'wifiRelay:fullGather')
 once('12.02 · 23</small>','v45 · 远程桌面</small>')
-once('const VIEWER_BUILD=24;','const VIEWER_BUILD=57;')
+once('const VIEWER_BUILD=24;','const VIEWER_BUILD=58;')
 once("const mode=document.getElementById('deviceMode').value;pad.hidden=mode!=='trackpad';",
      """const mode=document.getElementById('deviceMode').value;
  if(mode==='trackpad'){window.diannowRecovery.discard();window.diannowMode.select('pad');return;}
@@ -83,9 +83,9 @@ once('else if(pairCount>1)pair=null;let playbackQuality=null;', 'else if(pairCou
 once('autoRetry=setTimeout(connect,1000)}},12000);','autoRetry=setTimeout(connect,1000)}},fullGather?12000:5500);')
 begin=page.index('pc=new RTCPeerConnection({iceServers:attemptServers')
 end=page.index('active=pc;connectionDeadline',begin)
-page=page[:begin]+"""const fallbackServers=fullGather&&(window.diannowRoute.relayOnly||failedIceCount%3===2)?window.diannowRoute.compatibleRelays?.(iceServers)||[]:[];
-  const forceRelay=fallbackServers.length>0;
-  if(forceRelay){statusEl.textContent='正在尝试 TCP/TLS 中继';}
+page=page[:begin]+"""const forceRelay=attemptRoute==='tcp';
+  const fallbackServers=forceRelay&&fullGather?window.diannowRoute.compatibleRelays(iceServers):[];
+  if(forceRelay&&!fallbackServers.length)throw Error('电脑未提供 TCP/TLS 中继，正在重新尝试');
   const slot=window.diannowRecovery.take(forceRelay?fallbackServers:attemptServers,routeLost,fullGather||separateOnRetry,retryDirect?previousPeer:null,forceRelay);pc=slot.peer;"""+page[end:]
 begin=page.index("  control=pc.createDataChannel('input'")
 end=page.index('remoteStream=new MediaStream();',begin)
@@ -120,12 +120,17 @@ function queueReconnect(){
  if(intentional||document.hidden||connecting||navigator.onLine===false)return;
  clearTimeout(autoRetry);autoRetry=setTimeout(()=>{if(!intentional)connect()},100);
 }
-let attemptUntil=0,attemptedMedia=false,resumeProbe=0,failedIceCount=0;
-function restartPending(resetSignal=false){
+let attemptUntil=0,attemptedMedia=false,resumeProbe=0,attemptRoute='direct',nextAutomaticRoute=null;
+function advanceConnectionRoute(){
+ const {directOnly,relayOnly}=window.diannowRoute;
+ if(!directOnly&&!relayOnly)nextAutomaticRoute={direct:'mixed',mixed:'tcp',tcp:'direct'}[attemptRoute];
+ fullGatherNext=relayOnly||nextAutomaticRoute==='mixed'||nextAutomaticRoute==='tcp';
+ relayNext=fullGatherNext;
+}
+function restartPending(resetSignal=false,rotate=true){
  if(!connecting||!attemptUntil||document.hidden||navigator.onLine===false||intentional)return;
- if(pc?.remoteDescription)failedIceCount++;
  attemptUntil=0;if(resetSignal)window.diannowWifi.resetTransport(pairingKey);
- fullGatherNext=!window.diannowRoute.directOnly;relayNext=fullGatherNext;
+ if(rotate)advanceConnectionRoute();
  connecting=false;connect();
 }
 function waitForLink(peer){
@@ -140,7 +145,7 @@ function waitForLink(peer){
 }
 function checkNetwork(changed){
  if(document.hidden||navigator.onLine===false||intentional)return;
- if(connecting){if(attemptUntil&&Date.now()>=attemptUntil||changed&&!pc?.remoteDescription)restartPending();return;}
+ if(connecting){if(attemptUntil&&Date.now()>=attemptUntil||changed&&!pc?.remoteDescription)restartPending(false,!changed);return;}
  if(pc?.connectionState==='disconnected'){waitForLink(pc);return;}
  if(!connected){
   if(pairingKey)window.diannowWifi.warmForReconnect?.(pairingKey);
@@ -268,7 +273,7 @@ function checkInput(){
   }
   repairStarted=0;
   if(statusEl.textContent!=='已连接 · 操作可用')statusEl.textContent='已连接 · 操作可用';
-  if(!primed){primed=true;sessionConnectMs=now-(outageAt??now);outageAt=null;inputHealth.recovery?.ready();syncVideoState(true);}
+ if(!primed){primed=true;nextAutomaticRoute=null;sessionConnectMs=now-(outageAt??now);outageAt=null;inputHealth.recovery?.ready();syncVideoState(true);}
   return;
  }
  statusEl.textContent=video.videoWidth?'画面已连 · 等待电脑确认操作':'已连接电脑 · 正在确认操作';
@@ -278,7 +283,7 @@ function checkInput(){
  const videoActive=Date.now()-lastPresentedFrame<2500;
  const repairBudget=window.diannowRecovery.healthy()?1500:videoActive?4500:3000;
  if(now-repairStarted<=repairBudget||!primed&&now-inputConnectedAt<12000)return;
- if(!primed&&!window.diannowRoute.directOnly){fullGatherNext=true;relayNext=true;}
+ if(!primed)advanceConnectionRoute();
  queueReconnect();
 }
 """+page[end:]
@@ -576,7 +581,7 @@ once("if(performance.now()-cursorMovedAt>150)paintCursor(value.cursor);",
      "if(performance.now()-cursorMovedAt>Math.max(180,(pingRtt||0)*1.5))paintCursor(value.cursor);")
 once("if(performance.now()-cursorMovedAt>100)paintCursor(value.cursor)",
      "if(performance.now()-cursorMovedAt>Math.max(180,(pingRtt||0)*1.5))paintCursor(value.cursor)")
-once("if(!primed){primed=true;sessionConnectMs=", "if(!primed){primed=true;paintCursor(remoteCursorPoint);sessionConnectMs=")
+once("if(!primed){primed=true;nextAutomaticRoute=null;sessionConnectMs=", "if(!primed){primed=true;nextAutomaticRoute=null;paintCursor(remoteCursorPoint);sessionConnectMs=")
 once("document.getElementById('right').onclick=()=>{send({type:'move',...lastPoint});send({type:'button',button:2,down:true});",
      "document.getElementById('right').onclick=()=>{if(!requireInput())return;send({type:'button',button:2,down:true,...remoteCursorPoint});")
 once('<option value="virtual">虚拟桌面 · 1080P / 120Hz</option><option value="virtual4k">虚拟桌面 · 4K / 120Hz</option>',
@@ -716,7 +721,7 @@ once('<label>声音播放 ',route_option+'<label>声音播放 ')
 once('function primeRecovery(){','function primeRecovery(){if(window.diannowRoute.directOnly||window.diannowRoute.relayOnly||observedRoute!==true||!transportLost())return;')
 once("function usedRelayRecently(){","""window.addEventListener('diannow-network-change',event=>{
  if(event.detail?.authenticatedAfterOffline===true){checkNetwork(false);return;}
- fullGatherNext=false;relayNext=false;failedIceCount=0;observedRoute=null;routeDescription='线路测量中';
+ fullGatherNext=false;relayNext=false;nextAutomaticRoute=null;observedRoute=null;routeDescription='线路测量中';
  window.diannowRecovery.discard();checkNetwork(true);
 });
 function usedRelayRecently(){""")
@@ -738,25 +743,36 @@ once("if(usedRelayRecently())fullGatherNext=true;observedRoute=null;", """if(!pa
    window.diannowRecovery.watchHandshake(active,answer,fullGather,ms=>armDeadline(ms,false),
      ()=>current()&&!attemptConnected&&connecting,()=>restartPending(false));
   }
-  if(window.diannowRoute.relayOnly)fullGatherNext=true;
+  const {directOnly,relayOnly}=window.diannowRoute;
+  attemptRoute=directOnly?'direct':relayOnly?'tcp':nextAutomaticRoute??
+   (fullGatherNext||!retryDirect&&usedRelayRecently()?'mixed':'direct');
+  routeSelected=true;
+  fullGatherNext=attemptRoute!=='direct';
+  if(fullGatherNext)statusEl.textContent=attemptRoute==='tcp'?'正在尝试 TCP/TLS 中继…':'正在尝试直连或中继…';
+  if(nextAutomaticRoute==='direct')window.diannowRecovery.discard();
   armDeadline(budget+(fullGatherNext&&!window.diannowRoute.directOnly?5000:0),false);
-  if(!retryDirect&&usedRelayRecently())fullGatherNext=true;observedRoute=null;routeDescription='线路测量中';
+  observedRoute=null;routeDescription='线路测量中';
   if(retryDirect)iceServers=window.diannowRoute.stun;""")
 once("const iceReady=window.diannowRecovery.canTake(routeLost)||await loadIce();",
-     "const iceReady=retryDirect||(!window.diannowRoute.relayOnly&&failedIceCount%3!==2&&window.diannowRecovery.canTake(routeLost))||await loadIce();")
+     "const iceReady=retryDirect||(attemptRoute!=='tcp'&&window.diannowRecovery.canTake(routeLost))||await loadIce();")
 once("connecting=true;intentional=false;clearTimeout(autoRetry);\n const generation=",
-     "const previousPeer=pc;const retryDirect=!!pc&&observedRoute===false&&!fullGatherNext&&(routeLost||window.diannowRecovery.preparedFor?.(pc));connecting=true;intentional=false;clearTimeout(autoRetry);\n const generation=")
+     "const previousPeer=pc;const retryDirect=!!pc&&observedRoute===false&&!window.diannowRoute.relayOnly&&!fullGatherNext&&(routeLost||window.diannowRecovery.preparedFor?.(pc));connecting=true;intentional=false;clearTimeout(autoRetry);\n const generation=")
+once("let active,attemptConnected=false;const current=", "let active,attemptConnected=false,routeSelected=false;const current=")
 once("relayNext=relayAvailable&&!tcpFallback;fullGatherNext=true;clearTimeout(autoRetry);autoRetry=setTimeout(connect,1000)",
-     "if(attemptConnected)window.diannowWifi.warmForReconnect?.(pairingKey);else if(active.remoteDescription)failedIceCount++;fullGatherNext=!(attemptConnected&&observedRoute===false);relayNext=fullGatherNext&&relayAvailable&&!tcpFallback;clearTimeout(autoRetry);autoRetry=setTimeout(connect,fullGatherNext?1000:100)")
+     """if(attemptConnected){
+     window.diannowWifi.warmForReconnect?.(pairingKey);
+     fullGatherNext=observedRoute!==false;relayNext=fullGatherNext&&relayAvailable&&!tcpFallback;
+    }else advanceConnectionRoute();
+    clearTimeout(autoRetry);autoRetry=setTimeout(connect,fullGatherNext?1000:100)""")
 once("}catch(error){if(!current())return;window.desktopBoot.stage('connection-error',error.message);",
-     "}catch(error){if(!current())return;clearTimeout(connectionDeadline);attemptUntil=0;if(pairingKey&&attemptedMedia&&!window.diannowRoute.directOnly){fullGatherNext=true;relayNext=true;}window.desktopBoot.stage('connection-error',error.message);")
+     "}catch(error){if(!current())return;clearTimeout(connectionDeadline);attemptUntil=0;if(routeSelected)advanceConnectionRoute();window.desktopBoot.stage('connection-error',error.message);")
 once("  const response=await api('/api/offer',{method:'POST',", """  armDeadline(budget);
   const offerDeadline=attemptUntil;
   function onAnswerPreparing(){
    if(!current()||!connecting||attemptConnected||active.remoteDescription||attemptUntil!==offerDeadline)return;
    const left=offerDeadline-Date.now();
    // Only a verified progress reply near this offer's deadline earns one grace.
-   if(left>0&&left<=2500){armDeadline(left+1500);return true;}
+   if(left>0&&left<=2500){armDeadline(left+(fullGather?2500:1500));return true;}
   }
   const offerAbort=typeof AbortController==='function'?new AbortController():null;
   window.diannowMediaOfferAbort=offerAbort;
@@ -767,7 +783,7 @@ once("if(active.connectionState==='connected'){active.onconnectionstatechange();
 begin=page.index('  answerRecoveryTimer=setTimeout(()=>{if(current()&&!attemptConnected)')
 end=page.index('\n',begin)
 page=page[:begin]+page[end:]
-once("attemptConnected=true;relayNext=false;", "attemptConnected=true;attemptUntil=0;failedIceCount=0;window.diannowRecovery.cancelReconnect?.(active);relayNext=false;")
+once("attemptConnected=true;relayNext=false;", "attemptConnected=true;attemptUntil=0;window.diannowRecovery.cancelReconnect?.(active);relayNext=false;")
 once("if(connecting)return;if(outageAt===null)", "if(connecting||document.hidden||navigator.onLine===false)return;window.diannowInputHealth?.recovery?.begin(control,!!pc&&primed&&!intentional);if(outageAt===null)")
 once("const routeLost=transportLost()", "attemptUntil=0;const routeLost=transportLost()")
 once("Number.isInteger(info.build)&&info.build>VIEWER_BUILD", "Number.isSafeInteger(Number(info.build))&&Number(info.build)>VIEWER_BUILD")
@@ -781,7 +797,6 @@ once("if(manualCheck||connecting)return;\n if(!connected", "if(manualCheck||conn
 once("window.desktopBoot.stage('ready');checkForUpdate();connect();setInterval(checkForUpdate,60000);","window.desktopBoot.stage('ready');if(stoppedHistoryReturn()){intentional=true;showDesktopStopped();}else{rememberDesktopStop(false);checkForUpdate();connect();}setInterval(checkForUpdate,60000);")
 once("if(!connected&&!connecting&&Number.isSafeInteger(Number(info.build))", "if(!intentional&&!document.hidden&&releaseCanReplaceDesktop()&&Number.isSafeInteger(Number(info.build))")
 once("window.addEventListener('pagehide',()=>{intentional=true;connectionGeneration++;clearTimeout(autoRetry);clearTimeout(recoveryTimer);release();writeInput(control,{type:'disconnect'})});\nwindow.addEventListener('pageshow',event=>{if(event.persisted)location.reload()});","")
-once("if(!fullGather&&!/^a=candidate:/m.test(offer.sdp)){", "if(!fullGather&&!/^a=candidate:/m.test(offer.sdp)){\n   if(window.diannowRoute.directOnly)throw Error('当前网络尚未找到直连路径');")
 once('<label>声音播放 <select id="audioMode">','<label>麦克风收音 <select id="micMode"><option value="speech">语音增强</option><option value="original">原声收音</option></select></label><p id="micInfo" role="status" aria-live="polite">麦克风 · 已关闭</p><label>声音播放 <select id="audioMode">')
 begin=page.index('function resetMicrophone(){')
 end=page.index('\n',begin)
@@ -911,12 +926,12 @@ once("const current=actualDisplay?'当前画面：'+displayName(actualDisplay):'
 once("document.getElementById('displayMode').onchange=()=>requestDisplay(document.getElementById('displayMode').value);",
      "document.getElementById('displayMode').onchange=chooseDisplayMode;")
 once("displayPong(value);if(value.inputError)", "displayPong(value);updateMirrorFit();if(value.inputError)")
-once('</head>','<meta name="apple-mobile-web-app-capable" content="yes"><meta name="mobile-web-app-capable" content="yes"><link rel="stylesheet" href="./glass.css?v=57"><script defer src="./glass.js?v=57"></script><script defer src="./window-scene.js?v=57"></script><script src="./files.js" defer></script><script src="./camera.js" defer></script><script src="./speaker.js" defer></script></head>')
-page=re.sub(r'(<script src="\./[a-z-]+\.js)"',r'\1?v=57"',page)
+once('</head>','<meta name="apple-mobile-web-app-capable" content="yes"><meta name="mobile-web-app-capable" content="yes"><link rel="stylesheet" href="./glass.css?v=58"><script defer src="./glass.js?v=58"></script><script defer src="./window-scene.js?v=58"></script><script src="./files.js" defer></script><script src="./camera.js" defer></script><script src="./speaker.js" defer></script></head>')
+page=re.sub(r'(<script src="\./[a-z-]+\.js)"',r'\1?v=58"',page)
 for folder in (root/'wifi',root/'docs'/'wifi'):
     folder.mkdir(parents=True,exist_ok=True)
     (folder/'index.html').write_text(page,encoding='utf8',newline='\n')
-    (folder/'version.json').write_text('{"build":57}\n',encoding='utf8',newline='\n')
+    (folder/'version.json').write_text('{"build":58}\n',encoding='utf8',newline='\n')
     if folder != root/'wifi':
         for asset in ('signal.js','access.js','input-health.js','recovery.js','mode.js','pad.js','pad-gestures.js','host-directory.json','glass.js','glass.css','window-scene.js'):
             (folder/asset).write_bytes((root/'wifi'/asset).read_bytes())

@@ -23,6 +23,7 @@ class SessionDouble(rtc_agent.DesktopSession):
 async def main():
     rtc_agent.DesktopSession=SessionDouble
     agent=rtc_agent.DesktopAgent.__new__(rtc_agent.DesktopAgent)
+    agent.closed=False
     agent.camera=None;agent.input=None;agent.source_width=1920;agent.source_height=1080;agent.refresh=60;agent.sessions=[]
     offer={'type':'offer','sdp':'synthetic-offer'}
     answer=await agent.answer(offer,session_id='retry-session')

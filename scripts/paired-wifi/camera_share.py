@@ -39,9 +39,10 @@ def measure_camera(camera, clock=time.perf_counter, stopped=lambda: False):
 
 def open_windows_camera(stopped=lambda: False):
     import cv2
-    # Prefer full-height camera modes over the common 16:9 crop, with
-    # a 30 fps cadence before trying a larger or slower frame.
-    profiles = ((1280, 960, 30), (1920, 1080, 30), (1280, 720, 60), (640, 480, 30))
+    # Try full-height modes first. Request 60 so a 60 fps driver can use
+    # its faster mode, but accept a full 30 if that is what arrives.
+    profiles = ((1600, 1200, 60), (1280, 960, 60), (1280, 960, 30),
+                (1920, 1080, 60), (1920, 1080, 30), (1280, 720, 60), (640, 480, 30))
     best = None
     deadline = time.perf_counter() + 6
     for api in (cv2.CAP_DSHOW, cv2.CAP_MSMF):

@@ -324,7 +324,7 @@
     if(!e.isPrimary)return;
     paintCursor(p);
     suppressTapUntil=0;targetPoint={id:e.pointerId,x:e.clientX,y:e.clientY,lastY:e.clientY,p,moved:false,button:e.button,
-      started:performance.now(),dragging:false};
+      started:e.timeStamp,firstMotion:null,dragging:false};
   });
   function travel(e){
     if(touches.has(e.pointerId)){
@@ -333,9 +333,20 @@
     }
     const p=point(e,true);
     const start=targetPoint;if(!start||start.id!==e.pointerId)return;
-    if(!start.moved&&Math.hypot(e.clientX-start.x,e.clientY-start.y)<=6)return;
+    if(!start.moved){
+      // Safari can batch moves while decoding video. Use the time the
+      // finger first moved, including samples coalesced into this event.
+      for(const sample of [...(e.getCoalescedEvents?.()||[]),e]){
+        if(Math.hypot(sample.clientX-start.x,sample.clientY-start.y)>2){
+          start.firstMotion??=sample.timeStamp;
+          break;
+        }
+      }
+      if(Math.hypot(e.clientX-start.x,e.clientY-start.y)<=6)return;
+    }
     if(!p)return;
-    if(!start.moved&&native&&start.button===0&&(e.pointerType==='mouse'||performance.now()-start.started>=240)){
+    if(!start.moved&&native&&start.button===0&&e.type==='pointermove'&&
+        (e.pointerType==='mouse'||(start.firstMotion??e.timeStamp)-start.started>=240)){
       start.dragging=true;beginDrag(start.p);
     }
     start.moved=true;paintCursor(p);
@@ -362,6 +373,7 @@
   viewport.addEventListener('click',e=>{
     if(e.detail&&performance.now()<suppressTapUntil){e.preventDefault();e.stopImmediatePropagation();}
   },true);
+  viewport.addEventListener('selectstart',e=>e.preventDefault());
   viewport.onpointercancel=e=>{
     touches.delete(e.pointerId);
     if(targetPoint?.id===e.pointerId){targetPoint=null;endDrag(cursorPoint,true);}

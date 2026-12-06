@@ -2,10 +2,11 @@
 import asyncio
 import json
 import time
+from threading import Event
 from types import SimpleNamespace
 import av
 import numpy as np
-from rtc_agent import DesktopCaptureUnavailable,DesktopSession,DesktopTrack
+from rtc_agent import DesktopAgent,DesktopCaptureUnavailable,DesktopSession,DesktopTrack
 
 def session():
     value=DesktopSession.__new__(DesktopSession)
@@ -42,7 +43,52 @@ assert stalled.media_failure(now=10) is None
 assert stalled.media_failure(now=18)=='video-sender-stalled','A transient capture recovery gets bounded extra time'
 
 
+async def verify_capture_shutdown():
+    agent = DesktopAgent.__new__(DesktopAgent)
+    agent.sessions = []
+    agent.capture_job = agent.capture_idle_timer = None
+    agent.refresh = 60
+    agent.capture_ready_rate = 0
+    order = []
+    entered, finish = Event(), Event()
+
+    async def close_media_devices():
+        pass
+
+    def slow_stop():
+        entered.set()
+        assert finish.wait(2), 'DXcam stop blocked the event loop'
+        order.append('camera stopped')
+
+    agent.media_devices = SimpleNamespace(close=close_media_devices)
+    agent.audio_router = SimpleNamespace(close=lambda: None)
+    agent.input = SimpleNamespace(disable=lambda: None)
+    agent.frame_source = SimpleNamespace(close=lambda: order.append('source closed'))
+    agent.camera = SimpleNamespace(stop=slow_stop, release=lambda: order.append('camera released'))
+    close = asyncio.create_task(agent.close())
+    try:
+        assert await asyncio.to_thread(entered.wait, 1) and not close.done()
+        close.cancel()
+        await asyncio.sleep(0)
+        assert not close.done(), 'The device gate must wait for the native producer to stop'
+    finally:
+        finish.set()
+        result = await asyncio.gather(close, return_exceptions=True)
+    assert isinstance(result[0], asyncio.CancelledError)
+    assert order == ['source closed', 'camera stopped', 'camera released']
+
+
 async def main():
+    await verify_capture_shutdown()
+    closed_agent = DesktopAgent.__new__(DesktopAgent)
+    closed_agent.closed = True
+    try:
+        await closed_agent.answer({'viewerId': 'after-failed-idle-cleanup'})
+    except RuntimeError as error:
+        assert 'closing' in str(error)
+    else:
+        raise AssertionError('The stopped capture owner must reject new offers.')
+
     track=DesktopTrack(None,64,48,60,frame_source=SimpleNamespace())
     track.frame_timeout=.02
     track.prefetch=asyncio.get_running_loop().create_future()

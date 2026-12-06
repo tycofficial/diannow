@@ -4,30 +4,34 @@ import vm from 'node:vm';
 
 const html=fs.readFileSync(process.argv[2]||'wifi/index.html','utf8');
 const section=(a,b)=>html.slice(html.indexOf(a),html.indexOf(b,html.indexOf(a)));
-const main=section('async function connect(){','function point(event)'),restart=section('function restartPending(',"window.addEventListener('pagehide'"),queue=section('function queueReconnect(){','let attemptUntil=');
-async function scenario({answer=0,ice=0,dtls=0,strict=false,relay=false,gather=0,retry=false,silent=false,empty=false,pair='in-progress',loss,measured=false,secondFails=false,noCandidates=false,handoff,progress=[]},duration=26000){
+const main=section('async function connect(){','function point(event)'),restart=section('function advanceConnectionRoute(',"window.addEventListener('pagehide'"),queue=section('function queueReconnect(){','let attemptUntil=');
+async function scenario({answer=0,ice=0,dtls=0,strict=false,relay=false,gather=0,retry=false,silent=false,empty=false,pair='in-progress',loss,measured=false,secondFails=false,noCandidates=false,handoff,progress=[],relayOnly=false,tcpAvailable=true,rememberRelay=false,confirmOnAttempt=0},duration=26000){
  let now=0,seq=0,peers=0;const timers=new Map(),trace=[];
  const defer=(callback,delay)=>{const id=++seq;timers.set(id,{at:now+delay,callback});return id;};
  const delay=ms=>new Promise(resolve=>defer(resolve,ms));
  const noop=()=>{};
  const env={setTimeout:defer,clearTimeout:id=>timers.delete(id),Date:{now:()=>100000+now},performance:{now:()=>now},console,
-   window:{addEventListener(){},desktopBoot:{stage:(s,detail)=>{if(s==='connection-error'&&detail?.includes('defined'))throw Error(detail);trace.push([s,now]);}},diannowRoute:{directOnly:strict,stun:[{urls:'stun:test'}]},diannowMode:{clientKind:'iPad'},
+   window:{addEventListener(){},desktopBoot:{stage:(s,detail)=>{if(s==='connection-error'&&detail?.includes('defined'))throw Error(detail);trace.push([s,now]);}},diannowRoute:{directOnly:strict,relayOnly,stun:[{urls:'stun:test'}],compatibleRelays:()=>tcpAvailable?[{urls:'turns:test'}]:[]},diannowMode:{clientKind:'iPad'},
     diannowWifi:{waitForRelay:async()=>true,resetTransport:()=>trace.push(['socket-reset',now])}},document:{hidden:false,getElementById:()=>({})},navigator:{onLine:true},
    overlay:{},statusEl:{},MediaStream:class{},video:{},desktopAudio:{},VIEWER_BUILD:40,RTCPeerConnection:class{},
-   connecting:false,intentional:false,connected:false,outageAt:null,frameTimingStart:0,firstFrameMs:null,pc:null,connectionGeneration:0,attemptedMedia:retry,pairingKey:{},failedIceCount:0,
+   connecting:false,intentional:false,connected:false,outageAt:null,frameTimingStart:0,firstFrameMs:null,pc:null,connectionGeneration:0,attemptedMedia:retry,pairingKey:{},attemptRoute:'direct',nextAutomaticRoute:null,
    fullGatherNext:relay,relayNext:false,relayAvailable:!strict,iceServers:[],audioEnabled:false,qualitySelect:{value:'1080'},fpsSelect:{value:'60'},viewerId:'test',desiredDisplay:'original',
-   autoRetry:0,recoveryTimer:0,connectionDeadline:0,answerRecoveryTimer:0,bindChannel:noop,usedRelayRecently:()=>false,transportLost:()=>false,
+   autoRetry:0,recoveryTimer:0,connectionDeadline:0,answerRecoveryTimer:0,bindChannel:noop,usedRelayRecently:()=>rememberRelay,transportLost:()=>false,
    observeVideoFrames:noop,initialFrameRate:noop,loadIce:async()=>{trace.push(['ice-config',peers+1]);return true;},checkInput:noop,send:noop,applyVideoVisibility:noop,tryDesktopRecovery:noop,
    inputHealth:{ready:()=>false,confirm:async()=>true},resumeProbe:0,release:noop,addEventListener:noop,windowRenderPeer:null};
- env.closeConnection=async()=>{if(env.pc){trace.push(['closed',now]);env.pc.connectionState='closed';env.pc=null;}env.connected=false;for(const id of [env.connectionDeadline,env.answerRecoveryTimer,env.recoveryTimer])timers.delete(id);};
+ env.closeConnection=async()=>{if(env.pc){trace.push(['closed',now]);env.pc.connectionState='closed';env.pc=null;}env.connected=false;env.primed=false;env.inputConnectedAt=env.repairStarted=0;for(const id of [env.connectionDeadline,env.answerRecoveryTimer,env.recoveryTimer])timers.delete(id);};
  vm.createContext(env);vm.runInContext(fs.readFileSync('wifi/recovery.js','utf8'),env);
- Object.assign(env.window.diannowRecovery,{prepareReconnect:()=>trace.push(['prepare-direct',now]),canTake:()=>false,take:()=>{
+ Object.assign(env.window.diannowRecovery,{prepareReconnect:()=>trace.push(['prepare-direct',now]),canTake:()=>false,take:(_servers,_routeLost,_separate,_previous,forced)=>{
    const n=++peers;
-   const p={connectionState:'new',iceConnectionState:'new',iceGatheringState:'complete',localDescription:{sdp:noCandidates&&n===2?'v=0':'a=candidate:1',type:'offer'},_listeners:{},addEventListener(name,cb){this._listeners[name]=cb;},
+   trace.push(['route',now,forced?'tcp':env.fullGatherNext?'mixed':'direct']);
+   const candidate=forced?'a=candidate:1 1 UDP 2122260223 192.0.2.1 30001 typ relay':'a=candidate:1';
+   const p={connectionState:'new',iceConnectionState:'new',iceGatheringState:'complete',localDescription:{sdp:noCandidates&&n===2?'v=0':candidate,type:'offer'},_listeners:{},addEventListener(name,cb){this._listeners[name]=cb;},
     async getStats(){return new Map(pair?[['pair',{type:'candidate-pair',state:pair}]]:[]);},
     async setRemoteDescription(d){this.remoteDescription=d;trace.push(['answerApplied',now]);this.connectionState='connecting';this.iceConnectionState='checking';if(silent||n===2&&secondFails)return;
       defer(()=>{if(this.connectionState==='closed')return;this.iceConnectionState='connected';this.oniceconnectionstatechange?.();this._listeners.iceconnectionstatechange?.();},ice);
       defer(()=>{if(this.connectionState==='closed')return;this.connectionState='connected';this.onconnectionstatechange();},ice+dtls);
+      if(confirmOnAttempt)for(const ms of [6800,11999,12001])
+        defer(()=>{if(env.pc===this)env.checkInput();},ice+dtls+ms);
       if(n===1&&handoff){
         if(handoff==='checking'){
           defer(()=>{env.checkNetwork(true);env.checkNetwork(false);},50);
@@ -48,6 +52,13 @@ async function scenario({answer=0,ice=0,dtls=0,strict=false,relay=false,gather=0
    await delay(answer);
    return {ok:true,status:200,json:async()=>({type:'answer',sdp:(empty?'':'a=candidate:1\r\n')+'a=end-of-candidates\r\n'})};
  };
+ if(confirmOnAttempt){
+  Object.assign(env,{primed:false,inputConnectedAt:0,repairChannel:null,repairStarted:0,inputOpenedAt:0,lastPresentedFrame:0,
+   pingRtt:0,backendFeatures:[],startInputRepair:ms=>{env.repairStarted=ms;},paintCursor:noop,remoteCursorPoint:{},
+   syncVideoState:()=>trace.push(['input-confirmed',now])});
+  Object.assign(env.inputHealth,{ready:()=>peers===confirmOnAttempt,probe:noop,rtt:()=>0});
+  vm.runInContext(section('function checkInput(){','async function closeConnection('),env);
+ }
  vm.runInContext(queue+restart+main,env);env.connect();
  async function drain(){for(let i=0;i<24;i++)await Promise.resolve();}
  while(now<=duration){await drain();const next=[...timers].sort((a,b)=>a[1].at-b[1].at)[0];if(!next||next[1].at>duration)break;now=next[1].at;timers.delete(next[0]);next[1].callback();}
@@ -104,6 +115,23 @@ if(!process.argv.includes('--baseline')){
  const trace=await scenario({retry:true,answer:Infinity,progress:[6800,15100,15400]},18000);
  assert.deepEqual(trace.filter(e=>e[0]==='offer').map(e=>e[1]),[0,9000,16500],
    'progress from the expired first request must not extend its successor');
+ const routeAttempts=result=>result.filter(e=>e[0]==='route').map(e=>e[2]);
+ assert.deepEqual(routeAttempts(await scenario({answer:Infinity},32000)),['direct','mixed','tcp','direct','mixed'],
+   'Silent signaling must cycle routes even without a first remote description.');
+ assert.deepEqual(routeAttempts(await scenario({answer:Infinity,rememberRelay:true},26000)),['mixed','tcp','direct','mixed'],
+   'A previously saved relay hint only affects the first attempt.');
+ assert.deepEqual(routeAttempts(await scenario({answer:Infinity,tcpAvailable:false},25500)),['direct','mixed','direct','mixed'],
+   'Missing TCP configuration should skip that attempt before making a peer.');
+ assert.deepEqual(routeAttempts(await scenario({answer:Infinity,strict:true},22000)),['direct','direct','direct']);
+ assert.deepEqual(routeAttempts(await scenario({answer:Infinity,relayOnly:true},22000)),['tcp','tcp','tcp']);
+ const slowRelay=await scenario({relay:true,retry:true,answer:9200,progress:[6700]},11000);
+ assert.deepEqual(slowRelay.filter(e=>e[0]==='connected').map(e=>e[1]),[9200],
+   'Authenticated preparation progress gives a relay response time to finish.');
+ const unconfirmed=await scenario({ice:1,confirmOnAttempt:4},60000);
+ assert.deepEqual(routeAttempts(unconfirmed),['direct','mixed','tcp','direct'],
+   'A WebRTC connection with no Windows input confirmation advances routes after the repair budget.');
+ assert.deepEqual(unconfirmed.filter(e=>e[0]==='input-confirmed').map(e=>e[1]),[36307],
+   'Actual Windows confirmation ends route cycling.');
 }
 
 async function silentRoute({direct,iceState='connected',recovered=false,foreground=true,primed=true}){

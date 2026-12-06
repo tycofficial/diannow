@@ -29,7 +29,7 @@ from browser_access import BrowserAccess
 SCRIPTS = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(SCRIPTS))
 BROKER = 'wss://0.peerjs.com/peerjs'
-MEDIA_BUILD = 57
+MEDIA_BUILD = 58
 PAGE = 'https://tycofficial.github.io/diannow/'
 STUN = {'urls': 'stun:stun.cloudflare.com:3478'}
 ID = re.compile(r'dn-ipad-[0-9a-f]{32}\Z')
@@ -216,6 +216,9 @@ class AnswerCopies:
 
 
 class Service:
+    heartbeat_interval = 5
+    desktop_gate_timeout = 6
+
     def __init__(self, state):
         self.state = state
         self.rolling = False
@@ -232,6 +235,7 @@ class Service:
         self.tasks = set()
         self.media_tasks = set()
         self.gate = asyncio.Lock()
+        self.media_cleanup_task = None
         self.native = None
         self.warming = None
         self.clock = None
@@ -467,14 +471,20 @@ class Service:
         self.pad_prep_job=asyncio.create_task(prepare())
         self.pad_prep_job.add_done_callback(lambda task: None if task.cancelled() else task.exception())
 
+    async def close_desktop(self):
+        # The caller holds self.gate until native cleanup has returned.
+        try:
+            await self.agent.close()
+        finally:
+            self.agent = None
+            clock, self.clock = self.clock, None
+            if clock is not None:
+                clock.__exit__(None,None,None)
+
     async def reload_capture(self, previous):
         async with self.gate:
             if self.agent is not previous:return
-            await previous.close()
-            self.agent=None
-            if self.clock:
-                self.clock.__exit__(None,None,None)
-                self.clock=None
+            await self.close_desktop()
 
     async def create_answer(self, req, desc):
         if desc.get('mode')=='pad':
@@ -498,9 +508,15 @@ class Service:
             config=self.selected_ice.result() if self.selected_ice.done() else self.ice
         else:
             self.prime_direct_soon()
-        async with self.gate:
+        # A stalled idle teardown must not keep all the negotiation slots
+        # occupied by offers whose browsers have already given up.
+        async with asyncio.timeout(self.desktop_gate_timeout):
+            await self.gate.acquire()
+        try:
             self.last_used=time.monotonic()
             if self.native is None:self.native=await self.warming
+            if self.agent is not None and self.agent.closed:
+                await self.close_desktop()
             if self.agent is None:
                 self.agent=self.native.DesktopAgent()
                 from shared_microphone import SharedMicrophone
@@ -526,6 +542,8 @@ class Service:
             self.status(lastRouteAttempt='relay' if use_relay else 'direct',
                         lastOfferCandidates=candidate_types(desc['sdp']),lastAnswerCandidates=candidate_types(ans['sdp']))
             return {'sdp':ans['sdp'],'type':ans['type']}
+        finally:
+            self.gate.release()
 
     def live_media_peer(self,req):
         peer=getattr(self.pad,'sessions',{}).get(req)
@@ -642,33 +660,41 @@ class Service:
                     self.record_answer_write('originalWritten' if transport is ws else 'replacementWritten')
         elif desc['type']=='offer':self.record_answer_write('originalSocketClosed')
 
+    async def clean_idle_media(self):
+        if self.direct_warm is not None and self.direct_warm.peer is not None and time.monotonic()-self.direct_last_used>90:
+            await self.direct_warm.close()
+        if time.monotonic()-self.relay_last_used < 90:
+            self.prime_soon()
+        elif self.warm is not None and self.warm.peer is not None and not self.gate.locked():
+            await self.warm.close()
+        if self.agent is not None and not self.gate.locked() and time.monotonic()-self.last_used > 60:
+            async with self.gate:
+                for session in list(self.agent.sessions):
+                    if not session.closed and session.pc and session.pc.connectionState!='connected' and session.expired():
+                        await session.close()
+                if not any(not s.closed for s in self.agent.sessions):
+                    await self.close_desktop()
+
+    def media_cleanup_finished(self, task):
+        if not task.cancelled() and (error := task.exception()) is not None:
+            print(json.dumps({'mediaCleanupError':type(error).__name__}),flush=True)
+
     async def maintain(self, ws):
         last_announcement=time.monotonic()
         while not ws.closed:
-            await asyncio.sleep(5)
+            await asyncio.sleep(self.heartbeat_interval)
+            if ws.closed:return
             if self.rolling_can_retire():
                 self.drained=True;await ws.close();return
             await ws.send_json({'type':'HEARTBEAT'})
-            if time.monotonic()-last_announcement>=10:
+            if time.monotonic()-last_announcement>=2*self.heartbeat_interval:
                 last_announcement=time.monotonic()
                 with contextlib.suppress(OSError):self.status()
-            if self.direct_warm is not None and self.direct_warm.peer is not None and time.monotonic()-self.direct_last_used>90:
-                await self.direct_warm.close()
-            if time.monotonic()-self.relay_last_used < 90:
-                self.prime_soon()
-            elif self.warm is not None and self.warm.peer is not None and not self.gate.locked():
-                await self.warm.close()
-            if self.agent is not None and not self.gate.locked() and time.monotonic()-self.last_used > 60:
-                async with self.gate:
-                    for session in list(self.agent.sessions):
-                        if not session.closed and session.pc and session.pc.connectionState!='connected' and session.expired():
-                            await session.close()
-                    if self.agent is not None and not any(not s.closed for s in self.agent.sessions):
-                        await self.agent.close()
-                        self.agent = None
-                        if self.clock is not None:
-                            self.clock.__exit__(None,None,None)
-                            self.clock=None
+            if self.media_cleanup_task is None or self.media_cleanup_task.done():
+                # One service-owned cleanup survives broker reconnects. A
+                # slow TURN or Windows teardown cannot stall socket heartbeats.
+                self.media_cleanup_task=asyncio.create_task(self.clean_idle_media())
+                self.media_cleanup_task.add_done_callback(self.media_cleanup_finished)
 
     async def run(self):
         delay = .35
@@ -743,7 +769,7 @@ if __name__ == '__main__':
     args.add_argument('--approve-browser',metavar='REQUEST_ID')
     args.add_argument('--password-upgrade',type=int,metavar='PREVIOUS_PID',help='Serve password enrollment while a previous running host drains')
     args.add_argument('--rolling',action='store_true',help='Accept new sessions while the previous host drains')
-    args.add_argument('--rolling-slot',type=int,choices=(41,51,52,54,55,56,MEDIA_BUILD),default=41)
+    args.add_argument('--rolling-slot',type=int,choices=(41,51,52,54,55,56,57,MEDIA_BUILD),default=41)
     opt = args.parse_args()
     if opt.password_upgrade:
         from password_upgrade import serve

@@ -41,11 +41,21 @@ def verify_probe():
     # the tall mode. Selection uses the measured 1080p30 mode instead.
     def measured(camera, **_):
         size = tuple(camera.settings[key] for key in (cv2.CAP_PROP_FRAME_WIDTH,cv2.CAP_PROP_FRAME_HEIGHT))
-        return size, 15 if size[1] == 960 else 29.8
+        return size, 15 if size[1] in (960, 1200) else 29.8
 
     with patch.object(cv2,'VideoCapture',side_effect=lambda *args:Camera()), patch.object(camera_share,'measure_camera',side_effect=measured):
         camera, fps = camera_share.open_windows_camera()
     assert fps == 30 and camera.settings[cv2.CAP_PROP_FRAME_HEIGHT] == 1080
+
+    for full_height in (1200, 960):
+        def native_60(camera, **_):
+            width, height, requested = (camera.settings[key] for key in
+                (cv2.CAP_PROP_FRAME_WIDTH, cv2.CAP_PROP_FRAME_HEIGHT, cv2.CAP_PROP_FPS))
+            return ((width, height), 59.7) if height == full_height and requested == 60 else (None, 0)
+
+        with patch.object(cv2,'VideoCapture',side_effect=lambda *args:Camera()), patch.object(camera_share,'measure_camera',side_effect=native_60):
+            camera, fps = camera_share.open_windows_camera()
+        assert fps == 60 and camera.settings[cv2.CAP_PROP_FRAME_HEIGHT] == full_height
 
 
 class SimulatedCamera:

@@ -1089,7 +1089,17 @@ class DesktopSession:
                 await asyncio.sleep(1)
                 failure=self.media_failure()
                 if failure:
-                    print(json.dumps({'sessionId':self.session_id,'mediaFailure':failure}),flush=True)
+                    print(json.dumps({
+                        'sessionId': self.session_id,
+                        'mediaFailure': failure,
+                        'captureReadyFps': self.owner.capture_ready_rate,
+                        'captureOwnerClosed': self.owner.closed,
+                        'captureTransitionPending': self.owner.capture_job is not None,
+                        'trackStreaming': self.track.streaming.is_set(),
+                        'readFrames': getattr(self.track, 'read_frames', 0),
+                        'preparedFrames': self.track.sent,
+                        'sentRtpPackets': getattr(self.video_sender, '_RTCRtpSender__packet_count', None),
+                    }),flush=True)
                     await self.close(failure);return
                 if self.expired():
                     print(json.dumps({'sessionId':self.session_id,'expired':True,'connection':pc.connectionState}),flush=True)
@@ -1368,6 +1378,8 @@ class DesktopAgent:
         if any(session.pc and session.pc.connectionState=='connected' for session in self.sessions):self.input.enabled=True
         else:self.input.disable()
     async def answer(self,offer,session_id=None):
+        if self.closed:
+            raise RuntimeError('Desktop capture service is closing.')
         viewer=offer.get('viewerId')
         has_viewer=isinstance(viewer,str) and len(viewer)<=80
         retiring=[s for s in self.sessions if not s.closed and (s.expired() or
@@ -1398,7 +1410,21 @@ class DesktopAgent:
         for session in list(self.sessions):await session.close()
         await self.media_devices.close()
         await asyncio.to_thread(self.audio_router.close)
-        self.input.disable();self.frame_source.close();self.camera.stop();self.camera.release()
+        self.input.disable()
+
+        def release_capture():
+            self.frame_source.close()
+            self.camera.stop()
+            self.camera.release()
+
+        # DXcam.stop() joins its native producer. Keep signaling responsive
+        # while it returns, and retain the caller's device gate on cancellation.
+        teardown = asyncio.create_task(asyncio.to_thread(release_capture))
+        try:
+            await asyncio.shield(teardown)
+        except asyncio.CancelledError:
+            await asyncio.gather(teardown, return_exceptions=True)
+            raise
 
 async def main():
     with WindowsTimerResolution():
