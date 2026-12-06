@@ -1,0 +1,93 @@
+import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
+import vm from 'node:vm';
+
+const html=readFileSync(process.argv[2]||'wifi/index.html','utf8');
+const recovery=readFileSync('wifi/recovery.js','utf8');
+const desktop={id:'desktop',kind:'video'},camera={id:'camera',kind:'video'};
+const desktopReceiver={track:desktop,jitterBufferTarget:0},cameraReceiver={track:camera,jitterBufferTarget:0};
+const peer={
+  getTransceivers:()=>[{mid:'0',receiver:desktopReceiver},{mid:'2',receiver:cameraReceiver}],
+  getReceivers:()=>[cameraReceiver,desktopReceiver],
+};
+const window={addEventListener(){}};
+vm.runInNewContext(recovery,{window});
+const helpers=window.diannowRecovery;
+const inbound=(id,extra={})=>({id,type:'inbound-rtp',kind:'video',...extra});
+const report=(...rows)=>new Map(rows.map(row=>[row.id,row]));
+const desk=inbound('d',{trackIdentifier:'desktop',mid:'0',jitter:.018});
+const cam=inbound('c',{trackIdentifier:'camera',mid:'2',jitter:.3});
+const legacy=inbound('l');
+assert.equal(helpers.desktopInbound(peer,desktop,report(desk,cam)),desk,'The last video entry can belong to the camera');
+assert.equal(helpers.desktopInbound(peer,desktop,report(cam,desk)),desk);
+assert.equal(helpers.desktopInbound(peer,desktop,report(cam)),null);
+const byMid=inbound('m',{mid:'0'});
+assert.equal(helpers.desktopInbound(peer,desktop,report(byMid,cam)),byMid);
+assert.equal(helpers.desktopInbound(peer,desktop,report(legacy)),legacy);
+assert.equal(helpers.desktopInbound(peer,desktop,report(legacy,inbound('another'))),null);
+const repair=inbound('r',{mid:'0',codecId:'codec',lastPacketReceivedTimestamp:200});
+assert.equal(helpers.desktopInbound(peer,desktop,report(desk,repair,{id:'codec',mimeType:'video/rtx'})),desk);
+helpers.tuneReceiver(peer,desktop,desk,{receivedFps:60},false);
+assert(desktopReceiver.jitterBufferTarget>0);
+assert.equal(cameraReceiver.jitterBufferTarget,0);
+
+const begin=html.indexOf('let lastDecodedFrame=');
+const end=html.indexOf('window.diannowSetWindowView=active=>{',begin);
+assert(begin>=0&&end>begin,'Generated paired viewer must use presentation recovery');
+let now=1000,callback,token=0,plays=0,held=0,cleared=0;
+const sent=[],stages=[];
+class MediaStream {
+  constructor(tracks){this.tracks=tracks}
+  getVideoTracks(){return this.tracks}
+}
+const originalStream=new MediaStream([desktop]);
+const video={videoWidth:1920,videoHeight:1080,srcObject:originalStream,readyState:2,paused:false,
+  requestVideoFrameCallback(fn){callback=fn;return ++token;},cancelVideoFrameCallback(){}};
+const scope={Date:{now:()=>now},performance:{now:()=>now},video,MediaStream,overlay:{textContent:''},
+  window:{diannowRecovery:{holdStill(){held++;},clearStill(){cleared++;}},desktopBoot:{stage(value){stages.push(value);}}},
+  connected:true,primed:true,intentional:false,lastVideoStateSent:true,lastVideoRecovery:0,
+  frameObserverGeneration:0,frameObserverId:null,frameObserverActive:false,compositorFrames:0,
+  lastPresentedFrame:0,lastReceivedFrame:0,decoderRecoveryAttempts:0,videoWatchStarted:0,
+  previousPresentation:null,presentationKnown:false,videoPlaybackBlocked:false,
+  firstFrameMs:null,frameTimingStart:1000,remoteStream:originalStream,previousStats:null,
+  wantsDesktopVideo:()=>true,resumeVideoPlayback(){plays++;},send(event){sent.push(event);return true;},
+  connect(){assert.fail('A video-only failure closed the current WebRTC peer');},
+};
+vm.runInNewContext(html.slice(begin,end),scope);
+scope.beginVideoWatch();
+assert.equal(scope.lastPresentedFrame,0,'Visibility alone must not claim a fresh frame');
+const frame=()=>callback(now,{width:1920,height:1080});
+frame();assert.equal(scope.lastPresentedFrame,1000);assert.equal(scope.firstFrameMs,0);
+const tick=(time,decoded=false)=>{
+  now=time;
+  if(decoded)vm.runInNewContext('lastDecodedFrame=Date.now()',scope);
+  scope.recoverVideo();
+};
+tick(4100,true);assert.equal(sent.length,0,'Active decoder with stalled presentation only needs a player retry');
+const originalCallback=callback;
+tick(9000,true);assert.equal(held,1);assert.notEqual(video.srcObject,originalStream);
+assert.equal(video.srcObject.getVideoTracks()[0],desktop);
+const afterRebind=cleared;
+originalCallback(now,{width:1920,height:1080});
+assert.equal(cleared,afterRebind,'A retired callback cannot remove the cached picture');
+callback(now,{width:0,height:0});
+assert.equal(cleared,afterRebind,'A callback without a picture must not clear the cache');
+frame();assert.equal(cleared,afterRebind+1);assert.equal(scope.lastPresentedFrame,9000);
+assert.equal(plays,2);
+
+for(const time of [13100,18100,23100,28100,33100])tick(time);
+assert.deepEqual(sent.map(event=>event.type),Array(3).fill('video-recover'),'An unresponsive decoder receives bounded keyframe requests');
+assert.match(scope.overlay.textContent,/重新连接/);
+scope.videoPlaybackBlocked=true;
+const attempts=plays;tick(50000);assert.equal(plays,attempts,'Playback denial waits for the user gesture');
+scope.videoPlaybackBlocked=false;scope.wantsDesktopVideo=()=>false;tick(60000);assert.equal(plays,attempts);
+
+scope.wantsDesktopVideo=()=>true;
+video.requestVideoFrameCallback=undefined;
+scope.beginVideoWatch();
+scope.presentationMetrics({totalVideoFrames:41,droppedVideoFrames:1});
+assert.equal(scope.lastPresentedFrame,0,'A resumed player can initially report its old lifetime count');
+now+=100;
+scope.presentationMetrics({totalVideoFrames:42,droppedVideoFrames:1});
+assert.equal(scope.lastPresentedFrame,now);
+console.log('Verified desktop-specific RTP metrics, bounded same-peer recovery, safe cached frames, and playback counters.');

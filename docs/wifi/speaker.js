@@ -21,9 +21,9 @@
   document.getElementById('workspaceTools').append(tab);
   const picker=make('input');
   picker.type='file';
-  picker.accept='audio/*,.m4a,.mp4,.wav,.flac,.opus,.ogg,.webm,.aiff,.aac,.caf,.wma';
+  picker.accept='audio/*,video/quicktime,video/mp4,.mov,.m4a,.mp4,.wav,.flac,.opus,.ogg,.webm,.aiff,.aac,.caf,.wma';
   picker.hidden=true;
-  const choose=button('选择音频'),record=button('网页录音'),send=button('发送并播放'),stop=button('取消');
+  const choose=button('选择音频或录像'),record=button('网页录音'),send=button('发送并播放'),stop=button('取消');
   const controls=make('div');
   controls.className='transfer-tools';
   controls.append(choose,record,send,stop);
@@ -41,20 +41,25 @@
   meter.setAttribute('aria-label','音频发送进度');
   panel.append(picker,controls,details,preview,meter,status);
 
-  let selection=null, previewUrl=null, capture=null, transfer=null;
+  let selection=null, previewUrl=null, capture=null, transfer=null, extraction=null;
+  const AudioContextClass=window.AudioContext||window.webkitAudioContext;
+  const OfflineAudioContextClass=window.OfflineAudioContext||window.webkitOfflineAudioContext;
   function render(){
     const active=Boolean(transfer), playing=transfer?.stage==='playing';
-    choose.disabled=active||!!capture;
-    record.disabled=active||(!capture&&typeof window.MediaRecorder!=='function');
-    record.textContent=capture?'停止录音':'网页录音';
+    choose.disabled=active||!!capture||!!extraction;
+    record.disabled=active||!!extraction||!!capture?.stopping||(!capture&&typeof window.MediaRecorder!=='function'&&!AudioContextClass);
+    record.textContent=capture?.stopping?'保存录音…':capture?'停止录音':'网页录音';
     record.setAttribute('aria-pressed',String(!!capture));
-    send.disabled=!selection||active||!!capture;
+    send.disabled=!selection||active||!!capture||!!extraction;
     stop.hidden=!active;
     stop.textContent=playing?'停止电脑播放':'取消发送';
     meter.hidden=!active||playing;
     meter.max=transfer?.size||1;
     meter.value=transfer?.offset||0;
     tab.textContent=playing?'电脑在播放':'发送音频';
+  }
+  function cancelExtraction(){
+    if(extraction){extraction=null;render();}
   }
   function setSelection(file,name,format){
     preview.pause();
@@ -68,66 +73,150 @@
     render();
   }
   choose.onclick=()=>picker.click();
-  picker.onchange=()=>{
+  picker.onchange=async()=>{
     const file=picker.files?.[0];
     picker.value='';
     if(!file?.size)return;
     const suffix=/\.([a-z0-9]{1,8})$/i.exec(file.name)?.[1]?.toLowerCase();
+    if(suffix==='mov'||suffix==='mp4'&&(file.type.startsWith('video/')||!file.type)){
+      const current={};
+      extraction=current;setSelection(null,'','');
+      status.textContent='正在从录像提取音轨…';
+      try{
+        if(file.size>32*1024*1024||!OfflineAudioContextClass)throw Error('use host decoder');
+        const bytes=await file.arrayBuffer();
+        if(extraction!==current||!panel.open)return;
+        const decoder=new OfflineAudioContextClass(1,1,48000);
+        const audio=await decoder.decodeAudioData(bytes);
+        if(extraction!==current||!panel.open)return;
+        if(audio.length*audio.numberOfChannels>8*1024*1024)throw Error('use host decoder');
+        const channels=Array.from({length:audio.numberOfChannels},(_,i)=>audio.getChannelData(i));
+        setSelection(wave(channels,audio.sampleRate),file.name+' · 音轨','wav');
+        status.textContent='已在本机提取音轨，可以预听再发送。';
+      }catch{
+        if(extraction!==current||!panel.open)return;
+        setSelection(file,file.name,suffix||'mov');
+        status.textContent='此录像将由电脑提取并播放音轨。';
+      }finally{if(extraction===current){extraction=null;render();}}
+      return;
+    }
     setSelection(file,file.name,suffix||file.type.split(';')[0]);
     status.textContent='可先预听，再发送到电脑扬声器。';
   };
 
+  function wave(channels,rate){
+    const count=channels[0].length,block=channels.length*4,bytes=count*block;
+    const buffer=new ArrayBuffer(44+bytes),view=new DataView(buffer);
+    function tag(offset,value){for(let i=0;i<value.length;i++)view.setUint8(offset+i,value.charCodeAt(i));}
+    tag(0,'RIFF');view.setUint32(4,36+bytes,true);tag(8,'WAVE');tag(12,'fmt ');
+    view.setUint32(16,16,true);view.setUint16(20,3,true);view.setUint16(22,channels.length,true);
+    view.setUint32(24,rate,true);view.setUint32(28,rate*block,true);view.setUint16(32,block,true);
+    view.setUint16(34,32,true);tag(36,'data');view.setUint32(40,bytes,true);
+    for(let i=0,offset=44;i<count;i++)for(const samples of channels){view.setFloat32(offset,samples[i],true);offset+=4;}
+    return new Blob([buffer],{type:'audio/wav'});
+  }
+  function completeRecording(current,file,format){
+    if(capture!==current)return;
+    capture=null;clearInterval(current.clock);clearTimeout(current.stopTimer);clearTimeout(current.pcmTimer);
+    current.stream?.getTracks().forEach(track=>track.stop());
+    current.context?.close().catch(()=>{});
+    if(current.keep&&file?.size){
+      setSelection(file,'网页录音',format);status.textContent='录音已完成，可先预听。';
+    }else if(current.keep)status.textContent='没有录到声音，请重试。';
+    render();
+  }
+  function recordPCM(current){
+    const context=current.context;
+    if(!context?.createScriptProcessor)throw Error('audio format unavailable');
+    const source=context.createMediaStreamSource(current.stream),reader=context.createScriptProcessor(2048,1,1);
+    const mute=context.createGain();
+    mute.gain.value=0;
+    let count=0;
+    reader.onaudioprocess=event=>{
+      if(capture!==current)return;
+      clearTimeout(current.pcmTimer);
+      const samples=event.inputBuffer.getChannelData(0).slice();
+      current.parts.push(samples);count+=samples.length;
+      if(count>=context.sampleRate*600)finishRecording(true);
+    };
+    source.connect(reader);reader.connect(mute);mute.connect(context.destination);
+    current.stopPCM=()=>{
+      source.disconnect();reader.disconnect();mute.disconnect();
+      reader.onaudioprocess=null;
+      if(!current.keep||!count){completeRecording(current,null,'wav');return;}
+      const captured=new Float32Array(count);
+      let offset=0;for(const part of current.parts){captured.set(part,offset);offset+=part.length;}
+      completeRecording(current,wave([captured],context.sampleRate),'wav');
+    };
+    void context.resume().catch(()=>{});
+    current.pcmTimer=setTimeout(()=>{
+      if(capture===current&&!count){finishRecording(false);status.textContent='麦克风未提供录音信号，请重试。';}
+    },5000);
+  }
   function finishRecording(keep){
     const current=capture;
     if(!current)return;
+    if(keep&&current.stopping)return;
     current.keep=keep;
     clearInterval(current.clock);
-    if(current.recorder?.state==='recording')current.recorder.stop();
-    else {capture=null;render();}
-    current.stream?.getTracks().forEach(track=>track.stop());
+    if(!keep){
+      if(current.stopPCM){current.stopPCM();return;}
+      try{if(current.recorder&&current.recorder.state!=='inactive')current.recorder.stop();}catch{}
+      completeRecording(current,null,'');
+      return;
+    }
+    if(current.stopPCM)current.stopPCM();
+    else if(current.recorder&&current.recorder.state!=='inactive'){
+      current.stopping=true;render();
+      current.stopTimer=setTimeout(()=>completeRecording(current,null,''),2500);
+      try{current.recorder.stop();}catch{completeRecording(current,null,'');}
+      current.stream?.getTracks().forEach(track=>track.stop());
+    }else completeRecording(current,null,'');
   }
   record.onclick=async()=>{
     if(capture){finishRecording(true);return;}
-    if(!navigator.mediaDevices?.getUserMedia||!window.MediaRecorder){
+    if(!navigator.mediaDevices?.getUserMedia||(!window.MediaRecorder&&!AudioContextClass)){
       status.textContent='此浏览器暂时无法录音，可以选择已有的音频文件。';
       return;
     }
     preview.pause();
-    const current={stream:null,recorder:null,parts:[],keep:true,clock:null};
+    const current={stream:null,recorder:null,parts:[],keep:true,clock:null,context:null};
     capture=current;
     render();status.textContent='正在打开设备麦克风…';
     try{
-      const stream=await navigator.mediaDevices.getUserMedia({audio:{
-        sampleRate:{ideal:48000},channelCount:{ideal:2},
-        autoGainControl:false,echoCancellation:false,noiseSuppression:false
-      }});
-      if(capture!==current||!panel.open){stream.getTracks().forEach(track=>track.stop());return;}
+      if(AudioContextClass){try{current.context=new AudioContextClass();void current.context.resume().catch(()=>{});}catch{}}
+      const stream=await navigator.mediaDevices.getUserMedia({audio:true});
       current.stream=stream;
-      const selected=['audio/webm;codecs=opus','audio/mp4','audio/ogg;codecs=opus']
-        .find(type=>MediaRecorder.isTypeSupported?.(type));
-      const options={audioBitsPerSecond:192000,...(selected?{mimeType:selected}:{})};
-      try{current.recorder=new MediaRecorder(stream,options);}
-      catch{current.recorder=new MediaRecorder(stream);}
-      const recorder=current.recorder;
-      recorder.ondataavailable=event=>{if(event.data.size)current.parts.push(event.data);};
-      recorder.onerror=()=>{if(capture===current){finishRecording(false);status.textContent='录音中断，请重试。';}};
-      recorder.onstop=()=>{
-        if(capture!==current)return;
-        capture=null;
-        clearInterval(current.clock);
-        stream.getTracks().forEach(track=>track.stop());
-        if(current.keep&&current.parts.length){
-          const format=(recorder.mimeType||current.parts[0].type||selected||'').split(';')[0];
-          setSelection(new Blob(current.parts,{type:format}),'网页录音',format);
-          status.textContent='录音已完成，可先预听。';
-        }
-        render();
-      };
-      recorder.start(1000);
+      if(capture!==current||!panel.open){
+        stream.getTracks().forEach(track=>track.stop());completeRecording(current,null,'');return;
+      }
+      if(window.MediaRecorder)for(const format of ['audio/mp4;codecs=mp4a.40.2','audio/mp4','audio/webm;codecs=opus','']){
+        if(format&&MediaRecorder.isTypeSupported&&!MediaRecorder.isTypeSupported(format))continue;
+        try{
+          const recorder=format?new MediaRecorder(stream,{mimeType:format,audioBitsPerSecond:192000}):new MediaRecorder(stream);
+          current.recorder=recorder;
+          recorder.ondataavailable=event=>{if(capture===current&&current.recorder===recorder&&event.data.size)current.parts.push(event.data);};
+          recorder.onerror=()=>{
+            if(capture!==current||current.recorder!==recorder||current.stopping)return;
+            current.recorder=null;current.parts=[];
+            try{recordPCM(current);}
+            catch{completeRecording(current,null,'');status.textContent='录音中断，请重试。';}
+          };
+          recorder.onstop=()=>{
+            if(capture!==current||current.recorder!==recorder)return;
+            const selected=(recorder.mimeType||current.parts[0]?.type||format).split(';')[0];
+            completeRecording(current,current.parts.length?new Blob(current.parts,{type:selected}):null,selected);
+          };
+          recorder.start();
+          break;
+        }catch{current.recorder=null;}
+      }
+      if(!current.recorder)recordPCM(current);
       const started=Date.now();
       function tick(){
         const seconds=Math.floor((Date.now()-started)/1000);
         status.textContent='正在录音 · '+Math.floor(seconds/60)+':'+String(seconds%60).padStart(2,'0');
+        if(seconds>=600)finishRecording(true);
       }
       tick();current.clock=setInterval(tick,1000);
     }catch(error){
@@ -221,11 +310,12 @@
   };
   stop.onclick=()=>finishTransfer(transfer?.stage==='playing'?'已请求停止电脑播放。':'已取消音频发送。');
   tab.onclick=()=>tools.openDialog(panel);
-  panel.addEventListener('close',()=>{if(!panel.open){finishRecording(false);preview.pause();}});
-  document.addEventListener('visibilitychange',()=>{if(document.hidden)finishRecording(false);});
+  panel.addEventListener('close',()=>{if(!panel.open){finishRecording(false);cancelExtraction();preview.pause();}});
+  document.addEventListener('visibilitychange',()=>{if(document.hidden){finishRecording(false);cancelExtraction();}});
   window.addEventListener('pagehide',()=>{
     finishRecording(false);
     finishTransfer('音频发送已取消。');
+    cancelExtraction();
     setSelection(null,'','');
   });
   render();

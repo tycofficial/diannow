@@ -15,7 +15,7 @@ FORMATS = {
     'wav': 'wav', 'wave': 'wav', 'x-wav': 'wav', 'x-pn-wav': 'wav', 'vnd.wave': 'wav',
     'flac': 'flac', 'x-flac': 'flac',
     'mpeg': 'mp3', 'mp3': 'mp3', 'x-mp3': 'mp3', 'mpga': 'mp3',
-    'mp4': 'mov', 'm4a': 'mov', 'x-m4a': 'mov', 'm4b': 'mov',
+    'mp4': 'mov', 'mov': 'mov', 'quicktime': 'mov', 'm4a': 'mov', 'x-m4a': 'mov', 'm4b': 'mov',
     'aacp': 'aac', 'aac': 'aac', 'adts': 'aac',
     'ogg': 'ogg', 'oga': 'ogg', 'opus': 'ogg',
     'webm': 'matroska', 'mka': 'matroska', 'x-matroska': 'matroska',

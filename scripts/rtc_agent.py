@@ -160,6 +160,8 @@ class DeliveryPolicy:
             self.fps=min(self.max_fps,self.fps+5);self.updated=now;self.reason='recovering-receiver-probe'
 
 class FastH264Encoder(H264Encoder):
+    minimum_idr_interval = .25
+
     def __init__(self):
         super().__init__()
         self.ready_pictures = deque()
@@ -168,6 +170,17 @@ class FastH264Encoder(H264Encoder):
         self.submitted_stamps = deque(maxlen=128)
         self.last_picture_stamp = None
         self.single_refresh_from = None
+        self.strict_refresh = False
+
+    def require_keyframe(self):
+        # A source switch or deliberate playback resume invalidates pixels
+        # already in the pipeline even if an IDR was just sent.
+        self.last_keyframe_seconds = None
+        self.strict_refresh = True
+
+    def may_refresh(self, frame):
+        previous = getattr(self, 'last_keyframe_seconds', None)
+        return previous is None or self.input_stamp(frame)/90000 - previous >= self.minimum_idr_interval
 
     def input_stamp(self, frame):
         if frame.pts is not None and frame.time_base:
@@ -203,6 +216,8 @@ class FastH264Encoder(H264Encoder):
         return payloads,self.shared_pts
     def encode(self,frame,force_keyframe=False):
         meta=frame.opaque if isinstance(frame.opaque,dict) else {}
+        force_keyframe=force_keyframe or meta.get('captureResumed') is True
+        strict_refresh,self.strict_refresh=self.strict_refresh,False
         pool=meta.get('sharedVideo') if meta.get('fixedProfile') else None
         profile=(frame.width,frame.height,meta.get('fps'),bool(meta.get('wifiRelayVideo')),frame.format.name)
         if pool is not None:
@@ -215,7 +230,8 @@ class FastH264Encoder(H264Encoder):
                 self.wait_shared_idr=True
                 self.shared_origin=meta['capturedAt']-float(frame.pts*frame.time_base)
                 self.shared_pts=round(frame.pts*frame.time_base*90000)-1
-            self.wait_shared_idr|=force_keyframe
+            if force_keyframe and (strict_refresh or not self.shared_stream.recently_delivered_idr(self.shared_serial,meta['capturedAt'])):
+                self.wait_shared_idr=True
             entry=self.shared_stream.read(self.shared_serial,frame,meta['capturedAt'],self.wait_shared_idr,FastH264Encoder.encode_native)
             self.fixed_profile=True
             self.profile_bitrate=self.shared_stream.encoder.profile_bitrate
@@ -227,7 +243,9 @@ class FastH264Encoder(H264Encoder):
             self.shared_stream=self.shared_key=self.shared_pool=None
             self.last_keyframe_seconds=None
             force_keyframe=True
-        if force_keyframe and self.single_refresh_from is None:
+        # RTCP can repeat a PLI for the IDR just sent. Starting a new gate
+        # during the throttle window used to discard .25s of valid P-frames.
+        if force_keyframe and self.single_refresh_from is None and (strict_refresh or self.may_refresh(frame)):
             self.ready_pictures.clear()
             self.single_refresh_from = self.input_stamp(frame)
         if self.single_refresh_from is None:
@@ -266,15 +284,16 @@ class FastH264Encoder(H264Encoder):
         self.delivery=metadata.get('delivery')
         if self.delivery:self.delivery.bandwidth=self.target_bitrate
         profile=(frame.width,frame.height,int(metadata['fps']),self.fixed_profile)
-        if self.codec and getattr(self,'applied_profile',None)!=profile:self.codec=None;force_keyframe=True
+        if self.codec and getattr(self,'applied_profile',None)!=profile:
+            self.codec=None;force_keyframe=True;self.last_keyframe_seconds=None
         if self.codec and self.codec.name=='h264_amf' and not self.fixed_profile:
             applied=getattr(self,'applied_bitrate',self.codec.bit_rate)
             if not getattr(self,'rate_stability',None):self.rate_stability=BitrateStability()
             if self.rate_stability.should_change(applied,self.target_bitrate,time.monotonic(),self.created):
-                self.codec=None;force_keyframe=True
-        frame_seconds=float(frame.pts*frame.time_base) if frame.pts is not None and frame.time_base else time.monotonic()
+                self.codec=None;force_keyframe=True;self.last_keyframe_seconds=None
+        frame_seconds=self.input_stamp(frame)/90000
         last_refresh=getattr(self,'last_keyframe_seconds',None)
-        force_keyframe=last_refresh is None or frame_seconds-last_refresh>=30 or (force_keyframe and frame_seconds-last_refresh>=.25)
+        force_keyframe=last_refresh is None or frame_seconds-last_refresh>=30 or (force_keyframe and frame_seconds-last_refresh>=self.minimum_idr_interval)
         if force_keyframe:self.last_keyframe_seconds=frame_seconds
         frame.pict_type=av.video.frame.PictureType.I if force_keyframe else av.video.frame.PictureType.NONE
         if self.codec is None:
@@ -341,6 +360,10 @@ def hardware_bgra_available():
         return bool(codec.encode(frame)+codec.encode(None))
     except Exception:return False
 
+class DesktopCaptureUnavailable(RuntimeError):
+    """Recoverable lack of a fresh desktop frame."""
+
+
 class SharedFrameSource:
     """One latest immutable raw/converted snapshot per source refresh tick."""
     def __init__(self,camera,refresh=60,clock=time.perf_counter,hardware=False):
@@ -374,7 +397,7 @@ class SharedFrameSource:
             # Leave headroom for bounded output-loss recovery before the
             # track's eight-second frame watchdog tears down a healthy peer.
             if not self.condition.wait_for(lambda:self.closed or (self.raw is not None and (after is None or self.captured_at>after) and self.clock()-self.captured_at<2),timeout=6):
-                raise RuntimeError(self.reader_error or 'Desktop capture stopped producing frames; reconnecting.')
+                raise DesktopCaptureUnavailable(self.reader_error or 'Desktop capture is temporarily unavailable.')
             if self.closed:raise RuntimeError('Desktop frame source is closed.')
             return self.raw,self.captured_at,self.generation
     def get_yuv(self,width,height,after=None):
@@ -388,7 +411,7 @@ class SharedFrameSource:
         with conversion_lock:
             with self.lock:
                 if self.closed:raise RuntimeError('Desktop frame source is closed.')
-                if not self.camera.is_capturing:raise RuntimeError('Desktop capture stopped.')
+                if not self.camera.is_capturing:raise DesktopCaptureUnavailable('Desktop capture is restarting.')
                 if self.tick is None or tick>self.tick:self.tick=tick;self.converted.clear()
                 ready=self.clock()
                 if tick==self.tick and key in self.converted:
@@ -427,12 +450,14 @@ class SharedFrameSource:
 
 class DesktopTrack(VideoStreamTrack):
     frame_timeout=8
+    capture_recovery_limit=12
     def __init__(self,camera,width,height,fps,session_id=None,frame_source=None,fixed_profile=False):
         super().__init__();self.camera=camera;self.width=width;self.height=height;self.fps=fps;self.fixed_profile=bool(fixed_profile);self.session_id=session_id;self.delivery=DeliveryPolicy(fps,fixed=self.fixed_profile);self.last_delivery=0;self.first=None;self.sent=0;self.frame_samples=deque(maxlen=1024);self.frame_source=frame_source or SharedFrameSource(camera,max(60,fps));self.owns_frame_source=frame_source is None;self.capture_pool=concurrent.futures.ThreadPoolExecutor(max_workers=1,thread_name_prefix='FrameRead')
         self.streaming=asyncio.Event();self.streaming.set()
         self.desktop_streaming=True
         self.window_frames=None
         self.last_output_pts=-1
+        self.capture_recovery_started=None
     def set_streaming(self,enabled):
         self.desktop_streaming=enabled
         if enabled or self.window_frames is not None and self.window_frames.source is not None:
@@ -442,6 +467,7 @@ class DesktopTrack(VideoStreamTrack):
             self.invalidate_source()
     def invalidate_source(self):
         self.stream_epoch = getattr(self, 'stream_epoch', 0) + 1
+        self.capture_recovery_started=None
         pending, self.prefetch = getattr(self, 'prefetch', None), None
         if pending is not None:
             pending.add_done_callback(lambda f: None if f.cancelled() else f.exception())
@@ -478,11 +504,26 @@ class DesktopTrack(VideoStreamTrack):
             source=self.window_frames.source if self.window_frames else None
             try:
                 frame = await self.window_frames.next_frame(source) if source else await self._read_streaming(epoch)
+            except (DesktopCaptureUnavailable,MemoryError) as error:
+                if epoch!=getattr(self,'stream_epoch',0):continue
+                now=time.perf_counter()
+                if self.capture_recovery_started is None:
+                    self.capture_recovery_started=now
+                    print(json.dumps({'sessionId':self.session_id,'videoRecovery':'waiting-for-capture'}),flush=True)
+                elif now-self.capture_recovery_started>=self.capture_recovery_limit:
+                    raise RuntimeError('Desktop capture did not recover.') from error
+                self.prefetch=None
+                await asyncio.sleep(.05)
+                continue
             except RuntimeError:
                 if epoch == getattr(self, 'stream_epoch', 0):
                     raise
                 continue
             if frame is not None and epoch == getattr(self, 'stream_epoch', 0):
+                if self.capture_recovery_started is not None:
+                    self.capture_recovery_started=None
+                    frame.opaque={**frame.opaque,'captureResumed':True}
+                    print(json.dumps({'sessionId':self.session_id,'videoRecovery':'capture-resumed'}),flush=True)
                 if source:
                     now=time.perf_counter()
                     self.first=self.first or now
@@ -520,6 +561,7 @@ class DesktopTrack(VideoStreamTrack):
             self.prefetch=loop.run_in_executor(self.capture_pool,self.read_frame)
             try:frame=await asyncio.wait_for(asyncio.shield(self.prefetch),self.frame_timeout)
             except asyncio.TimeoutError:raise RuntimeError('Desktop frame refresh stalled; reconnecting.') from None
+        if epoch != getattr(self, 'stream_epoch', 0):return None
         self.sent+=1;self.frame_samples.append((time.perf_counter(),self.sent))
         # A single prepared frame overlaps conversion with the previous
         # frame's AMF encoder. Never accumulate a queue under CPU load.
@@ -629,7 +671,7 @@ class DesktopSession:
         # later acknowledgement to wait for a lost status fragment.
         track=self.track
         played_at=getattr(self.mic_sink,'last_played_at',0)
-        features=['keyState','nativeTouch','relativePointer','cooperativeViewers','inputStreamRetirement','textStreaming']
+        features=['keyState','nativeTouch','relativePointer','cooperativeViewers','inputStreamRetirement','textStreaming','windowScrollV2']
         if getattr(self.owner,'wifi_files',None):features.append('fileTransfer')
         if getattr(self.owner,'wifi_files',None):features.append('speakerPlayback')
         if getattr(self,'camera_send',None):features.append('cameraShare')
@@ -747,10 +789,12 @@ class DesktopSession:
             track=self.track
             self.requested_quality=event.get('quality','480')
             self.requested_fps=int(event.get('fps',60))
-            track.width,track.height=stream_dimensions(self.source_width,self.source_height,self.requested_quality)
-            track.fps=max(15,min(120,self.refresh,self.requested_fps))
-            track.fixed_profile=event.get('fixedProfile',track.fixed_profile) is True
-            track.delivery=DeliveryPolicy(track.fps,fixed=track.fixed_profile)
+            width,height=stream_dimensions(self.source_width,self.source_height,self.requested_quality)
+            fps=max(15,min(120,self.refresh,self.requested_fps))
+            fixed=event.get('fixedProfile',track.fixed_profile) is True
+            if (width,height,fps,fixed)==(track.width,track.height,track.fps,track.fixed_profile):return
+            track.width,track.height,track.fps,track.fixed_profile=width,height,fps,fixed
+            track.delivery=DeliveryPolicy(fps,fixed=fixed)
             if hasattr(self.owner, 'update_capture_demand'):
                 self.owner.update_capture_demand()
             else:
@@ -794,10 +838,16 @@ class DesktopSession:
         if task is not None and task.done():return 'video-sender-ended'
         if track.readyState=='ended':return 'video-track-ended'
         now=time.perf_counter() if now is None else now
-        progress=(track.sent,getattr(sender,'_RTCRtpSender__packet_count',None))
+        packet_count=getattr(sender,'_RTCRtpSender__packet_count',None)
+        # Capture can advance while an encoder emits no usable pictures.
+        # Use delivered RTP as the primary liveness signal.
+        progress=track.sent if packet_count is None else packet_count
         previous=getattr(self,'media_progress',None)
         if previous is None or progress!=previous[0]:self.media_progress=(progress,now)
-        elif now-previous[1]>=8:return 'video-sender-stalled'
+        elif now-previous[1]>=8:
+            recovering=getattr(track,'capture_recovery_started',None)
+            if recovering is None or now-recovering>=track.capture_recovery_limit:
+                return 'video-sender-stalled'
         return None
     async def answer(self,offer):
         self.owner.audio_router.start()

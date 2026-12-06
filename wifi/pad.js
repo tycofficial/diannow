@@ -145,7 +145,9 @@
       credential=credential||await window.diannowAccess.get();
       if(!current())return;
       if(!credential){el('status').textContent='等待此浏览器获得设备授权';return;}
-      const strict=window.diannowRoute.directOnly;if(strict)needsRelay=false;
+      const strict=window.diannowRoute.directOnly,compatibility=window.diannowRoute.relayOnly;
+      if(strict)needsRelay=false;
+      else if(compatibility)needsRelay=true;
       const budget=attemptedMedia?7500:9000;attemptedMedia=true;
       function retryStage(resetSignal){
         if(!current()||opened||document.hidden||navigator.onLine===false)return;
@@ -166,7 +168,8 @@
         }
       }
       if(!current())return;
-      const pc=new RTCPeerConnection({iceServers:servers,iceTransportPolicy:'all',bundlePolicy:'max-bundle'});peer=pc;
+      const fallback=compatibility?window.diannowRoute.compatibleRelays(servers):[];
+      const pc=new RTCPeerConnection({iceServers:fallback.length?fallback:servers,iceTransportPolicy:fallback.length?'relay':'all',bundlePolicy:'max-bundle'});peer=pc;
       negotiated=!legacyOnly&&window.diannowWifi.padVersion(credential)===2;
       let ch;
       if(negotiated){

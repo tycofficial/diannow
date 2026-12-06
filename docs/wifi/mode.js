@@ -11,8 +11,9 @@
     location.replace(root.href);
   }
   const directKey='diannow.direct-only';
-  let directOnly=false;
-  try{directOnly=localStorage.getItem(directKey)==='1';}catch{}
+  let policy='auto';
+  try{const saved=localStorage.getItem(directKey);policy=saved==='1'?'direct':saved==='tcp'?'tcp':'auto';}catch{}
+  const directOnly=policy==='direct';
   function channelRoutes(pc,report,videoPair,micOn){
     const transports=Array.from(report.values());
     const selected=record=>report.get(report.get(record?.transportId)?.selectedCandidatePairId);
@@ -51,6 +52,14 @@
   window.diannowRoute={
     channelRoutes,
     directOnly,
+    relayOnly:policy==='tcp',
+    compatibleRelays(servers){
+      return servers.flatMap(server=>{
+        const urls=(Array.isArray(server.urls)?server.urls:[server.urls])
+          .filter(url=>/^turns:/i.test(url)||/^turn:.*[?]transport=tcp$/i.test(url));
+        return urls.length?[{...server,urls}]:[];
+      });
+    },
     stun:[{urls:'stun:stun.cloudflare.com:3478'},{urls:'stun:stun.l.google.com:19302'}],
     description(desc){
       if(!directOnly||!desc?.sdp)return desc;
@@ -58,8 +67,8 @@
     },
     bind(){
       const selector=document.getElementById('routePolicy');if(!selector)return;
-      selector.value=directOnly?'direct':'auto';
-      selector.onchange=()=>{const value=selector.value==='direct';try{localStorage.setItem(directKey,value?'1':'0');}catch{selector.value=directOnly?'direct':'auto';return;}location.reload();};
+      selector.value=[...selector.options].some(option=>option.value===policy)?policy:directOnly?'direct':'auto';
+      selector.onchange=()=>{try{localStorage.setItem(directKey,selector.value==='direct'?'1':selector.value==='tcp'?'tcp':'0');}catch{selector.value=policy;return;}location.reload();};
     }
   };
   function forgetPreviousNetwork(event){

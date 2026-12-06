@@ -77,6 +77,28 @@ def encode_for_test(format, codec, rate=48000):
     return source
 
 
+def mov_with_video(with_audio=True):
+    target = io.BytesIO()
+    with av.open(target, 'w', format='mov') as container:
+        video = container.add_stream('mpeg4', rate=24)
+        video.width, video.height, video.pix_fmt = 48, 32, 'yuv420p'
+        audio = container.add_stream('aac', rate=48000) if with_audio else None
+        picture = av.VideoFrame.from_ndarray(np.zeros((32, 48, 3), dtype=np.uint8), format='rgb24')
+        for packet in video.encode(picture):
+            container.mux(packet)
+        for packet in video.encode(None):
+            container.mux(packet)
+        if audio:
+            sound = av.AudioFrame.from_ndarray(np.full((1, 8192), 1024, dtype=np.int16), format='s16', layout='stereo')
+            sound.sample_rate = 48000
+            for packet in audio.encode(sound):
+                container.mux(packet)
+            for packet in audio.encode(None):
+                container.mux(packet)
+    target.seek(0)
+    return target
+
+
 class TestOutput:
     events = []
     name = 'Test Speakers'
@@ -111,6 +133,8 @@ with patch.object(playback, 'WindowsSpeaker', TestOutput), patch.object(playback
         ('audio/wav', make_wav()),
         ('audio/mp4;codecs=mp4a.40.2', encode_for_test('mp4', 'aac')),
         ('audio/webm;codecs=opus', encode_for_test('webm', 'libopus')),
+        ('video/quicktime', mov_with_video()),
+        ('.mov', mov_with_video()),
     ]
     for mime, source in descriptions:
         alerts = []
@@ -123,6 +147,12 @@ with patch.object(playback, 'WindowsSpeaker', TestOutput), patch.object(playback
     cancelled = threading.Event()
     assert not playback.play_audio(make_wav(), 'wav', cancelled, lambda name: cancelled.set())
     assert TestOutput.events[-2:] == ['stopped', 'closed']
+    try:
+        playback.play_audio(mov_with_video(False), 'mov', threading.Event(), lambda name: None)
+    except playback.SpeakerError as error:
+        assert '音轨' in str(error)
+    else:
+        raise AssertionError('A video without an audio track must not start playback')
 
 
 class Channel:

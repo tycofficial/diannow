@@ -74,7 +74,11 @@ export class TouchGestures {
     this.pointers.set(event.pointerId,event);const g=this.gesture;
     if(g.multi){
       const origin=g.origins.get(event.pointerId);if(origin&&Math.hypot(event.clientX-origin.x,event.clientY-origin.y)>8)g.moved=true;
-      if(this.pointers.size===2){const y=this.averageY(),delta=(y-g.lastY)*3;if(g.moved&&delta)this.emit({type:'wheel',delta:Math.round(delta),...g.mid});g.lastY=y}
+      if(this.pointers.size===2){
+        const y=this.averageY(),delta=Math.round((y-g.lastY)*3);
+        if(g.moved&&delta){this.emit({type:'wheel',delta,...g.mid});g.lastY+=delta/3;}
+        else if(!g.moved)g.lastY=y;
+      }
     }else{
       if(Math.hypot(event.clientX-g.startClientX,event.clientY-g.startClientY)>8)g.moved=true;
       if(Math.hypot(event.clientX-g.last.clientX,event.clientY-g.last.clientY)>0){
@@ -145,7 +149,13 @@ export class TrackpadGestures {
         this.emit({type:'button',button:0,down:true});this.showHold(true);this.haptic();
       }
     }
-    if(g.multi){if(this.pointers.size===2){const y=this.averageY(),delta=(y-g.lastY)*3;if(g.moved&&delta)this.emit({type:'wheel',delta:Math.round(delta)});g.lastY=y}}
+    if(g.multi){
+      if(this.pointers.size===2){
+        const y=this.averageY(),delta=Math.round((y-g.lastY)*3);
+        if(g.moved&&delta){this.emit({type:'wheel',delta});g.lastY+=delta/3;}
+        else if(!g.moved)g.lastY=y;
+      }
+    }
     else if(g.moved){
       const speed=this.speed();
       const dx=(event.clientX-g.lastX)*(speed.x??speed),dy=(event.clientY-g.lastY)*(speed.y??speed);

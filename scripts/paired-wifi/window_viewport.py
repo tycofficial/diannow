@@ -17,16 +17,39 @@ class Placement(c.Structure):
                 ('minimum', w.POINT), ('maximum', w.POINT), ('normal', w.RECT)]
 
 
+class MonitorInfo(c.Structure):
+    _fields_ = [('size', w.DWORD), ('monitor', w.RECT), ('work', w.RECT), ('flags', w.DWORD)]
+
+
 user.GetWindowPlacement.argtypes = [w.HWND, c.POINTER(Placement)]
 user.SetWindowPlacement.argtypes = [w.HWND, c.POINTER(Placement)]
 user.SetWindowPos.argtypes = [w.HWND, w.HWND, c.c_int, c.c_int, c.c_int, c.c_int, w.UINT]
+user.MonitorFromPoint.argtypes = [w.POINT, w.DWORD]
+user.MonitorFromPoint.restype = w.HMONITOR
+user.GetMonitorInfoW.argtypes = [w.HMONITOR, c.POINTER(MonitorInfo)]
+user.GetMonitorInfoW.restype = w.BOOL
 
 
-def fitted_size(width, height):
+def fitted_size(width, height, usable_width=3840, usable_height=3840):
     if any(type(n) is not int or not 1 <= n <= 16384 for n in (width, height)):
         raise ValueError('显示区尺寸无效')
-    scale = min(1, 3840 / max(width, height), math.sqrt((3840 * 2160) / (width * height)))
-    return max(320, int(width * scale) & ~1), max(240, int(height * scale) & ~1)
+    scale = min(max(1, 320 / width, 240 / height), usable_width / width, usable_height / height,
+                3840 / max(width, height), math.sqrt((3840 * 2160) / (width * height)))
+    fit = int(width * scale + 1e-6) & ~1, int(height * scale + 1e-6) & ~1
+    if min(fit) < 2:
+        raise ValueError('显示区尺寸比例无效')
+    return fit
+
+
+def monitor_work_area(bounds):
+    x, y, width, height = bounds
+    monitor = user.MonitorFromPoint(w.POINT(x+width//2,y+height//2),0)
+    info = MonitorInfo(size=c.sizeof(MonitorInfo))
+    if monitor and user.GetMonitorInfoW(monitor,c.byref(info)):
+        work = info.work
+        if work.right>work.left and work.bottom>work.top:
+            return work.left,work.top,work.right-work.left,work.bottom-work.top
+    return bounds
 
 
 class WindowPlacement:
@@ -49,26 +72,26 @@ class WindowPlacement:
             self.saved = previous
 
     def resize(self, width, height):
-        width, height = fitted_size(width, height)
         if not self.saved or identity(self.hwnd) != self.ident:
             return
         with physical_pixels():
-            outputs = [display for display in displays() if display['attached']]
+            outputs = [display for display in displays() if display['attached'] and min(display['bounds'][2:])>0]
             virtual = next((display for display in outputs if display['virtual'] and
                             not display['primary'] and not display.get('mirrored')), None)
             screen = virtual or next((display for display in outputs if display['primary']), None)
             if not screen:
                 raise ValueError('当前没有可用显示器')
-            x, y, usable_width, usable_height = screen['bounds']
+            x, y, usable_width, usable_height = monitor_work_area(screen['bounds'])
+            width, height = fitted_size(width, height, usable_width, usable_height)
             self.target_fps = max(15, min(120, screen.get('sourceHz', screen['refresh']) or 60))
             self.output = 'virtual' if virtual else 'desktop'
-            if virtual:
-                scale = min(1, usable_width / width, usable_height / height)
-                width, height = int(width * scale) & ~1, int(height * scale) & ~1
-            x += max(0, (usable_width - width) // 2)
-            y += max(0, (usable_height - height) // 2)
+            x += (usable_width - width) // 2
+            y += (usable_height - height) // 2
             if user.IsZoomed(self.hwnd):
                 user.ShowWindowAsync(self.hwnd, 4)  # SW_SHOWNOACTIVATE
+                deadline = time.monotonic()+.3
+                while user.IsZoomed(self.hwnd) and time.monotonic()<deadline:
+                    time.sleep(.01)
             flags = 0x0004 | 0x0010 | 0x4000  # no z-order, no focus, asynchronous
             if not user.SetWindowPos(self.hwnd, None, x, y, width, height, flags):
                 raise ValueError('此应用不允许调整窗口大小')

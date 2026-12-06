@@ -119,7 +119,7 @@ async function run(mode){
   assert(baseline?lookupOrder>graceOrder:lookupOrder<graceOrder);
   assert(offers[0].order>graceOrder);
   assert(queries.every(q=>baseline?q.order>graceOrder:q.order<graceOrder));
-  assert.equal(queries.length,baseline?2:6); // one idempotent request to each published address
+  assert.equal(queries.length,baseline?2:7); // one idempotent request to each published address
   f.api.resetTransport(f.secret);
   console.log(mode,baseline?'baseline':'candidate','SDP dispatched',Math.round(lag),'ms after grace, authenticated broker RTT',rtt,'ms');
 }
@@ -139,8 +139,8 @@ async function edges(){
   await send();
   refresh.release.resolve();await refresh.answered.promise;
   const queries=f.events.filter(e=>e.type==='runtime-query');
-  assert.equal(queries.length,6);
-  assert.deepEqual(new Set(queries.map(e=>e.dst)),new Set([f.host+'-media56',f.host+'-media55',f.host+'-media54',f.host+'-media51',f.host,f.rolling]));
+  assert.equal(queries.length,7);
+  assert.deepEqual(new Set(queries.map(e=>e.dst)),new Set([f.host+'-media57',f.host+'-media56',f.host+'-media55',f.host+'-media54',f.host+'-media51',f.host,f.rolling]));
   assert.equal(f.events.filter(e=>e.type==='offer').length,1);
   f.clock.now+=21000;const old=holdDiscovery(f);
   f.api.warmForReconnect(f.secret);await old.entered.promise;
@@ -166,7 +166,7 @@ async function canceledOfferKeepsRegistration(){
   console.log('Abort retires one offer while keeping the existing authenticated signaling socket.');
 }
 async function newestHostKeepsPriority(){
-  const f=await fixture(), preferred=f.host+'-media56',older=f.host+'-media55';
+  const f=await fixture(), preferred=f.host+'-media57',older=f.host+'-media56';
   f.route.target=preferred;f.route.additional=[older];
   const preferredRead=deferred(),oldRead=deferred(),sendPreferred=deferred();
   let probe;
@@ -174,7 +174,7 @@ async function newestHostKeepsPriority(){
   f.route.receive=async m=>{
     if(m.value.type!=='runtime-query')return false;
     if(m.dst===preferred){preferredRead.resolve();await sendPreferred.promise;}
-    await m.socket.deliver(await m.socket.sealAnswer(m.id,m.dst,{type:'runtime',build:m.dst===preferred?56:55}));
+    await m.socket.deliver(await m.socket.sealAnswer(m.id,m.dst,{type:'runtime',build:m.dst===preferred?57:56}));
     if(m.dst===older)oldRead.resolve();
     return true;
   };
@@ -298,7 +298,7 @@ async function offerDelivery(mode){
   f.env.clearTimeout=t=>{if(t)t.canceled=true;};
   f.route.receive=async m=>{
     if(m.value.type==='runtime-query'||m.value.type==='request-access'){
-      const value=m.value.type==='runtime-query'?{type:'runtime',build:56}:{type:'access',approved:true,mediaBuild:56};
+      const value=m.value.type==='runtime-query'?{type:'runtime',build:57}:{type:'access',approved:true,mediaBuild:57};
       await m.socket.deliver(await m.socket.sealAnswer(m.id,m.dst,{...value,...hello}));return true;
     }
     if(m.value.type==='answer-copy'){reads.push(m.value);firstRead.resolve();return true;}

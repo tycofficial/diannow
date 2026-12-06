@@ -2,6 +2,8 @@
 import fractions,time,json
 import av
 from rtc_agent import FastH264Encoder
+from aiortc.codecs.h264 import h264_depayload
+from shared_video import SharedVideoProfiles
 
 encoder=FastH264Encoder();decoder=None;refreshes=[];recovered=[];switched=False
 for index in range(80):
@@ -28,3 +30,31 @@ assert any(20<=value<=22 for value in refreshes) and any(60<=value<=62 for value
 assert any(20<=value<=22 for value in recovered) and any(60<=value<=62 for value in recovered)
 assert encoder.codec.name=='h264_amf' and switched,'Hardware bitrate decrease must actually reopen at the lower configuration'
 print(json.dumps({'hardwareEncoder':encoder.codec.name,'refreshFrames':refreshes,'freshDecoderRecoveryAt':[value for value in recovered if value in refreshes],'appliedBitrate':encoder.applied_bitrate,'desktopInputInjected':False}))
+
+
+def duplicate_pli_preserves_live_pictures(shared):
+    encoder=FastH264Encoder()
+    decoder=av.CodecContext.create('h264','r')
+    decoder.thread_count=1
+    pool=SharedVideoProfiles()
+    refreshes=[]
+    for index in range(51):
+        frame=av.VideoFrame(320,180,'yuv420p')
+        for plane in frame.planes:plane.update(bytes([64+index])*plane.buffer_size)
+        frame.pts=index*1500
+        frame.time_base=fractions.Fraction(1,90000)
+        frame.opaque={'fps':60,'fixedProfile':shared,'capturedAt':1000+index/60}
+        if shared:frame.opaque['sharedVideo']=pool
+        if not shared and index==40:encoder.require_keyframe()
+        payloads,stamp=encoder.encode(frame,36<=index<=39 or not shared and index==40)
+        assert payloads and stamp==frame.pts, (index, shared, stamp)
+        decoded=decoder.decode(av.Packet(b''.join(h264_depayload(p) for p in payloads)))
+        assert len(decoded)==1 and not decoded[0].is_corrupt,(index,shared)
+        if decoded[0].key_frame:refreshes.append(index)
+    assert refreshes==([0,36] if shared else [0,36,40])
+    assert encoder.codec_generations==1
+
+
+duplicate_pli_preserves_live_pictures(False)
+duplicate_pli_preserves_live_pictures(True)
+print('Repeated near-IDR PLIs preserved continuous decoded pictures on single and shared senders.')

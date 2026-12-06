@@ -23,7 +23,7 @@ def main(state):
     s.agent=None
     s.host='test-primary'
     s.last_used=time.monotonic()-121
-    current={'mediaBuild':56,'registered':True,'pid':os.getpid(),'updated':int(time.time())}
+    current={'mediaBuild':57,'registered':True,'pid':os.getpid(),'updated':int(time.time())}
     def status(**changes):
         (state/'status.json').write_text(json.dumps({**current,**changes}),encoding='utf8')
     status()
@@ -68,7 +68,7 @@ def main(state):
             asyncio.run(s.respond(SimpleNamespace(closed=False,send_json=send),*request))
             response=sent[0]['payload']['metadata']
             body=json.loads(s.answer.decrypt(dec(response['iv']),dec(response['box']),aad('ANSWER',s.host,device,req)))
-            assert body['value']=={'type':'runtime','build':56,'answerCopy':1,'answerInbox':1,'answerAcrossRegistration':1} and not s.rolling_can_retire()
+            assert body['value']=={'type':'runtime','build':57,'answerCopy':1,'answerInbox':1,'answerAcrossRegistration':1} and not s.rolling_can_retire()
     print('Verified old and dead hosts, fresh matching PID, stale state, pending tasks, pad and desktop survival, authenticated discovery and the post-probe grace period.')
 
 

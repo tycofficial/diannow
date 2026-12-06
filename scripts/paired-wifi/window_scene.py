@@ -4,6 +4,7 @@ import base64
 import concurrent.futures
 import contextlib
 import json
+import math
 import secrets
 import threading
 import time
@@ -147,16 +148,31 @@ class WindowSource:
                 self.release_drag()
                 target=pixel_action(self.hwnd,self.box,event)
                 self.drag=(target,event['gesture'],event['x'],event['y'])
+                self.drag_seq=0
             elif self.drag and self.drag[1]==event.get('gesture'):
                 target,gesture,x,y=self.drag
                 if kind=='move':
+                    seq=event.get('seq')
+                    if seq is not None:
+                        if type(seq) is not int or not self.drag_seq<seq<=2**53-1:return
+                        self.drag_seq=seq
                     pixel_action(self.hwnd,self.box,event,target)
                     self.drag=(target,gesture,event['x'],event['y'])
                 else:
                     self.drag=None
                     if kind=='cancel':event={**event,'kind':'up','x':x,'y':y}
+                    elif (x,y)!=(event.get('x'),event.get('y')):event={**event,'moveFinal':True}
                     pixel_action(self.hwnd,self.box,event,target)
             return
+        if kind=='scrollBy':
+            seq,total=event.get('seq'),event.get('total')
+            previous,applied=getattr(self,'scroll_progress',(0,0))
+            if type(seq) is not int or not previous<seq<=2**53-1:return
+            if type(total) not in (int,float) or not math.isfinite(total) or abs(total)>=10**9:return
+            self.scroll_progress=(seq,total)
+            if total==applied:return
+            event={**event,'kind':'scroll','delta':total-applied}
+            kind='scroll'
         if kind=='insert' and 'draft' in event:
             draft=getattr(self,'draft_input',None)
             if draft is None:self.draft_input=draft=DraftInput()
@@ -187,6 +203,8 @@ class WindowSession:
         self.task=None;self.jobs=set();self.busy=False;self.disposed=False;self.separate=False;self.render_target=None
         self.stream=getattr(desktop.track,'window_frames',None)
         self.pending_motion=None
+        self.pending_scroll=None
+        self.scroll_received=0
         self.motion_job=None
 
     async def run(self,func,*args):
@@ -194,8 +212,9 @@ class WindowSession:
 
     def act_current(self,source,epoch,event):
         def current():
-            return self.epoch==epoch and self.source is source and not getattr(self.desktop,'input_retired',False)
+            return self.epoch==epoch and self.source is source and not getattr(self.desktop,'input_retired',False) and not getattr(self.desktop,'closed',False)
         if not current():raise ValueError('应用窗口已经变化')
+        if '_arrived' in event and time.monotonic()-event['_arrived']>.25:return
         source.act(event,current)
 
     def send(self,value):
@@ -207,6 +226,8 @@ class WindowSession:
         if self.task:self.task.cancel();self.task=None
         if self.stream:self.desktop.track.set_window_source(None)
         self.pending_motion=None
+        self.pending_scroll=None
+        self.scroll_received=0
         if self.motion_job:self.motion_job.cancel();self.motion_job=None
         source,self.source=self.source,None
         if source and not self.disposed:self.pool.submit(source.close)
@@ -229,12 +250,13 @@ class WindowSession:
             await asyncio.sleep(.4)
 
     async def apply_motion(self,epoch):
-        while epoch==self.epoch and self.pending_motion is not None:
-            event,self.pending_motion=self.pending_motion,None
-            try:
-                await self.run(self.source.act,event)
-            except (OSError,ValueError):
-                return
+        while epoch==self.epoch and (self.pending_motion is not None or self.pending_scroll is not None):
+            move,self.pending_motion=self.pending_motion,None
+            scroll,self.pending_scroll=self.pending_scroll,None
+            for event in (move,scroll):
+                if event is None or epoch!=self.epoch:continue
+                try:await self.run(self.act_current,self.source,epoch,event)
+                except (OSError,ValueError):continue
 
     async def push(self,epoch):
         try:
@@ -263,7 +285,17 @@ class WindowSession:
         verb=event.get('type')
         if verb=='winMotion':
             if not self.disposed and self.source and event.get('window')==self.token and channel.label in ('input','pointer'):
-                self.pending_motion={**event,'kind':'move'}
+                if event.get('kind')=='scrollBy':
+                    seq=event.get('seq')
+                    if type(seq) is not int or not self.scroll_received<seq<=2**53-1:return True
+                    self.scroll_received=seq
+                    self.pending_scroll={**event,'_arrived':time.monotonic()}
+                else:
+                    seq=event.get('seq')
+                    queued=self.pending_motion
+                    if queued and event.get('gesture')==queued.get('gesture') and type(seq) is int and type(queued.get('seq')) is int and seq<=queued['seq']:
+                        return True
+                    self.pending_motion={**event,'kind':'move','_arrived':time.monotonic()}
                 if self.motion_job is None or self.motion_job.done():
                     self.motion_job=asyncio.create_task(self.apply_motion(self.epoch))
             return True
@@ -286,7 +318,10 @@ class WindowSession:
         if not isinstance(req,str) or not 1<=len(req)<=64:return True
         def reply(**fields):
             if channel.readyState=='open':channel.send(json.dumps({'type':'appsReply','id':req,**fields},ensure_ascii=False,separators=(',',':')))
-        if len(self.jobs)>=6:reply(error='请等待上一次窗口操作');return True
+        release=verb=='winAct' and event.get('kind') in ('up','cancel')
+        # Reserve space for an in-flight drag to release even when the
+        # window worker is processing text and other window requests.
+        if len(self.jobs)>=(8 if release else 6):reply(error='请等待上一次窗口操作');return True
         async def handle():
             try:
                 if verb=='winList':

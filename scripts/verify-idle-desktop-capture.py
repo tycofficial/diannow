@@ -154,8 +154,7 @@ async def main():
     cleanup.cancel();await asyncio.gather(cleanup,return_exceptions=True)
     # An old in-flight raw read can fail during suspension. The sender must
     # survive and return a new frame on resume, even with the old job still running.
-    track=DesktopTrack.__new__(DesktopTrack)
-    track.streaming=asyncio.Event();track.streaming.set()
+    track=DesktopTrack(None,64,48,60,frame_source=SimpleNamespace())
     began=asyncio.Event();release=asyncio.Event()
     async def read(epoch):
         if epoch==0:
@@ -168,6 +167,7 @@ async def main():
     assert not pending.done()
     track.set_streaming(True)
     assert await asyncio.wait_for(pending,1)=='fresh'
+    track.stop()
     print('Verified last-hidden DXGI stop, independent foreground capture, window mode, '
           'debounce, resume during stop, stale-prefetch recovery, display exclusion, prewarm and close.')
 

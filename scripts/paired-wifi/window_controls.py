@@ -150,7 +150,11 @@ def pixel_action(hwnd,box,event,held=None):
     elif kind=='move':
         if held:send(0x200,1,lp)
     elif kind=='up':
-        if held:send(0x202,0,lp)
+        if held:
+            try:
+                if event.get('moveFinal'):send(0x200,1,lp)
+            finally:
+                send(0x202,0,lp)
     elif kind=='scroll':
         delta=event.get('delta')
         if type(delta) not in (int,float) or not math.isfinite(delta):raise ValueError('滚动量无效')

@@ -2,8 +2,8 @@
 (() => {
   'use strict';
   let spare=null,epoch=0,preparing=null,directPreparation=null;
-  function newPeer(iceServers,separate){
-    return new RTCPeerConnection({iceServers,iceTransportPolicy:'all',bundlePolicy:separate?'balanced':'max-bundle'});
+  function newPeer(iceServers,separate,relayOnly=false){
+    return new RTCPeerConnection({iceServers,iceTransportPolicy:relayOnly?'relay':'all',bundlePolicy:separate?'balanced':'max-bundle'});
   }
   function create(iceServers,separate=false,peer=newPeer(iceServers,separate)){
     const input=peer.createDataChannel('input',{ordered:true});
@@ -74,7 +74,8 @@
       (Date.now()-spare.at<14000||window.diannowInputHealth.recent(spare.input,10000))&&
       !['failed','closed','disconnected'].includes(spare.peer.connectionState));
   }
-  function take(servers,routeLost=false,separate=false,previous=null){
+  function take(servers,routeLost=false,separate=false,previous=null,relayOnly=false){
+    if(relayOnly){discard();return create(servers,false,newPeer(servers,false,true));}
     if(directPreparation){
       const urls=servers.flatMap(s=>s.urls);
       const entry=directPreparation;
@@ -124,9 +125,25 @@
     });
   }
   const jitterTargets=new WeakMap();
-  function tuneReceiver(peer,inbound,stats,relay){
-    if(!Number.isFinite(inbound.jitter))return;
-    const receiver=peer.getReceivers().find(r=>r.track?.kind==='video');
+  function desktopInbound(peer,track,report){
+    if(!track)return null;
+    const mid=peer.getTransceivers?.().find(t=>t.receiver?.track===track)?.mid;
+    const candidates=[...report.values()].filter(item=>
+      item.type==='inbound-rtp'&&(item.kind||item.mediaType)==='video'&&
+      !/\/(rtx|red|ulpfec|flexfec-03)$/i.test(report.get(item.codecId)?.mimeType||''));
+    let unidentified=null,desktop=null;
+    for(const item of candidates){
+      const id=item.trackIdentifier||report.get(item.trackId)?.trackIdentifier;
+      if(id&&id!==track.id||item.mid!=null&&mid!=null&&item.mid!==mid)continue;
+      if(id&&id===track.id||mid!=null&&item.mid===mid){
+        if(!desktop||(item.lastPacketReceivedTimestamp??0)>(desktop.lastPacketReceivedTimestamp??0))desktop=item;
+      }else if(candidates.length===1)unidentified=item;
+    }
+    return desktop||unidentified;
+  }
+  function tuneReceiver(peer,track,inbound,stats,relay){
+    if(!Number.isFinite(inbound?.jitter))return;
+    const receiver=peer.getReceivers().find(r=>r.track===track);
     if(!receiver)return;
     const previous=jitterTargets.get(receiver)||0;
     const frameMs=1000/Math.max(24,stats.receivedFps||60);
@@ -144,11 +161,14 @@
   let still;
   function clearStill(){if(still){still.remove();still=null;}}
   function holdStill(video){
-    if(still||!video.videoWidth||video.readyState<2)return;
+    if(still||!video.videoWidth||!video.videoHeight||video.readyState<2)return;
     try{
-      const canvas=document.createElement('canvas');canvas.width=video.videoWidth;canvas.height=video.videoHeight;
-      canvas.getContext('2d').drawImage(video,0,0);
-      canvas.style.cssText='position:absolute;inset:0;width:100%;height:100%;object-fit:contain;pointer-events:none';
+      const canvas=document.createElement('canvas');
+      const scale=Math.min(1,1920/Math.max(video.videoWidth,video.videoHeight));
+      canvas.width=Math.round(video.videoWidth*scale);
+      canvas.height=Math.round(video.videoHeight*scale);
+      canvas.getContext('2d').drawImage(video,0,0,canvas.width,canvas.height);
+      canvas.style.cssText='position:absolute;z-index:1;inset:0;width:100%;height:100%;object-fit:contain;pointer-events:none';
       canvas.setAttribute('aria-hidden','true');video.after(canvas);still=canvas;
     }catch{}
   }
@@ -180,7 +200,7 @@
       }catch{/* A browser without pair statistics uses the normal ICE deadline. */}
     },empty?1200:2200);
   }
-  window.diannowRecovery={take,canTake,prime,gather,tuneReceiver,discard,healthy,holdStill,clearStill,watchHandshake,afterProof,prepareReconnect,preparedFor,cancelReconnect};
-  window.addEventListener('pagehide',discard);
+  window.diannowRecovery={take,canTake,prime,gather,desktopInbound,tuneReceiver,discard,healthy,holdStill,clearStill,watchHandshake,afterProof,prepareReconnect,preparedFor,cancelReconnect};
+  window.addEventListener('pagehide',()=>{discard();clearStill();});
   window.addEventListener('offline',discard);
 })();

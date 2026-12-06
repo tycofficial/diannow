@@ -31,3 +31,24 @@ with patch.object(scene,'bounds',return_value=(60,80,192,128)),patch.object(scen
     controls.clear();src.scanned=0
     assert src.changes()=={'remove':['current']}
 print('Semantic changes, stable frames, isolated visual tiles and removed controls verified.')
+
+# Window input can use the newer unordered lane for motion while the
+# reliable release controls the final Windows pointer position.
+src.placement=None;src.box=(50,60,192,128);src.drag=None
+operations=[]
+def pointer(hwnd,box,event,target=None):
+    operations.append((event['kind'],event.get('x'),event.get('delta'),event.get('moveFinal'),target))
+    return 81
+with patch.object(scene,'bounds',return_value=src.box),patch.object(scene,'identity',return_value=src.ident),patch.object(scene,'pixel_action',side_effect=pointer):
+    src.act(dict(kind='down',gesture=1,x=.1,y=.2))
+    src.act(dict(kind='move',gesture=1,seq=3,x=.5,y=.2))
+    src.act(dict(kind='move',gesture=1,seq=2,x=.4,y=.2))
+    src.act(dict(kind='up',gesture=1,x=.8,y=.2))
+    src.act(dict(kind='move',gesture=1,seq=4,x=.9,y=.2))
+    assert [(kind,x) for kind,x,_,_,_ in operations]==[('down',.1),('move',.5),('up',.8)]
+    assert operations[-1][-2:]==(True,81) and src.drag is None
+    operations.clear()
+    for seq,total in ((1,70),(4,270),(3,135),(5,270),(6,225)):
+        src.act(dict(kind='scrollBy',seq=seq,total=total,x=.5,y=.5))
+    assert [(kind,delta) for kind,_,delta,_,_ in operations]==[('scroll',70),('scroll',200),('scroll',-45)]
+print('Window drag final position, discarded stale motion, and cumulative scroll checkpoints verified.')

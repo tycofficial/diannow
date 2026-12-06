@@ -152,7 +152,7 @@ class RemoteInput:
         with self.submission_lock:
             if not self.enabled:return
             owner=event.get('_owner','legacy')
-            event={**event,'_inputEpoch':self.input_epoch,'_ownerEpoch':self.owner_epochs.get(owner,0)}
+            event={**event,'_inputEpoch':self.input_epoch,'_ownerEpoch':self.owner_epochs.get(owner,0),'_queuedAt':time.monotonic()}
             superseded=None
             try:superseded=self.events.put_latest((event,callback))
             except queue.Full:
@@ -219,7 +219,9 @@ class RemoteInput:
                     if not self.enabled:raise OSError('The desktop input channel is not connected.')
                     if event.get('_inputEpoch',self.input_epoch)!=self.input_epoch or event.get('_ownerEpoch',self.owner_epochs.get(event.get('_owner','legacy'),0))!=self.owner_epochs.get(event.get('_owner','legacy'),0):
                         raise OSError('The input session was released before this action was applied.')
-                    result=self.apply(event)
+                    if time.monotonic()-event.get('_queuedAt',time.monotonic())>.25 and self.events.motion_key((event,on_result)):
+                        result=MOTION_SUPERSEDED
+                    else:result=self.apply(event)
                 # Pointer movement and an empty release do not prove that the
                 # user's failed click or key reached its target program.
                 if event.get('type') in ['button','wheel','key','text','touch','keyState']:self.error=None

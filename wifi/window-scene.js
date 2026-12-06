@@ -24,9 +24,12 @@
   let token='',selected=null,connection=null,renderChannel=null,size=null,serial=0,mutation=0,processing=Promise.resolve(),recovering=false,lastSceneAt=-Infinity;
   window.diannowWindowAlive=(ch,age)=>ch===connection&&!!token&&performance.now()-lastSceneAt<age;
   let targetPoint=null,firstFrameTimer=0,selecting=false;
-  let pendingScroll=null,scrollBusy=false,scrollFrame=0,suppressTapUntil=0;
+  let pendingScroll=null,scrollBusy=false,scrollFrame=0,scrollEndTimer=0;
+  let scrollCommit=null;
+  let scrollTotal=0,scrollSequence=0,suppressTapUntil=0;
   let native=false,resizeTimer=0,frameCallback=null,layoutSignature='';
   let cursorPoint={x:.5,y:.5},padAnchor=null,drag=null,gestureSequence=0;
+  let pendingDrag=null,dragFrame=0;
   const touches=new Map();
   window.diannowWindowPointerRange=()=>window.diannowWindowActive?paper.getBoundingClientRect():null;
   let savedWindow=null;
@@ -40,8 +43,13 @@
   function status(text){if(info.textContent!==text)info.textContent=text;}
   function fit(){
     if(!size||viewport.hidden)return;
-    const r=viewport.getBoundingClientRect(),scale=Math.min(native||fill?Infinity:1,r.width/size[0],r.height/size[1]);if(!scale)return;
-    paper.style.width=size[0]+'px';paper.style.height=size[1]+'px';paper.style.left=(r.width-size[0]*scale)/2+'px';paper.style.top=(r.height-size[1]*scale)/2+'px';paper.style.transform='scale('+scale+')';
+    const r=viewport.getBoundingClientRect();
+    if(!r.width||!r.height)return;
+    const scale=Math.min(fill?Infinity:1,r.width/size[0],r.height/size[1]);
+    const width=native?r.width:size[0]*scale,height=native?r.height:size[1]*scale;
+    paper.style.width=size[0]+'px';paper.style.height=size[1]+'px';
+    paper.style.left=(r.width-width)/2+'px';paper.style.top=(r.height-height)/2+'px';
+    paper.style.transform='scale('+width/size[0]+','+height/size[1]+')';
     paintCursor();
   }
   function targetPixels(){
@@ -63,6 +71,9 @@
   new ResizeObserver(()=>{fit();requestFit();}).observe(main);
   function clear(){
     pendingScroll=null;cancelAnimationFrame(scrollFrame);scrollFrame=0;targetPoint=null;
+    clearTimeout(scrollEndTimer);scrollEndTimer=0;scrollTotal=0;scrollSequence=0;
+    scrollCommit=null;
+    pendingDrag=null;cancelAnimationFrame(dragFrame);dragFrame=0;
     clearTimeout(resizeTimer);
     if(frameCallback!==null)video.cancelVideoFrameCallback?.(frameCallback);
     frameCallback=null;native=false;layoutSignature='';drag=null;touches.clear();cursor.hidden=true;
@@ -252,42 +263,68 @@
     cursor.hidden=false;
   }
   function beginDrag(p){
-    const gesture=++gestureSequence;drag=gesture;
+    if(drag)return;
+    const gesture=++gestureSequence;drag={gesture,seq:0};
     void act({kind:'down',gesture,...p},true);
   }
+  function flushDrag(){
+    dragFrame=0;
+    const next=pendingDrag;pendingDrag=null;
+    if(next&&next.window===token&&drag?.gesture===next.gesture)window.diannowWindowMotion?.(next);
+  }
   function moveDrag(p){
-    if(drag!==null)window.diannowWindowMotion?.({type:'winMotion',window:token,gesture:drag,...p});
+    if(!drag)return;
+    pendingDrag={type:'winMotion',window:token,gesture:drag.gesture,seq:++drag.seq,...p};
+    if(!dragFrame)dragFrame=requestAnimationFrame(flushDrag);
   }
   function endDrag(p,cancel=false){
-    if(drag===null)return false;
-    const gesture=drag;drag=null;
+    if(!drag)return false;
+    const {gesture}=drag;drag=null;
+    pendingDrag=null;cancelAnimationFrame(dragFrame);dragFrame=0;
     void act({kind:cancel?'cancel':'up',gesture,...p},true);
     return true;
   }
   function scheduleScroll(p,delta){
-    if(!delta||!token)return;
-    pendingScroll={p,delta:Math.max(-960,Math.min(960,(pendingScroll?.delta||0)+delta)),window:token};
-    if(!scrollBusy&&!scrollFrame)scrollFrame=requestAnimationFrame(flushScroll);
+    if(!Number.isFinite(delta)||!delta||!token)return;
+    const streaming=window.diannowWindowScrollV2?.();
+    if(streaming)scrollTotal+=delta;
+    pendingScroll={p,delta:Math.max(-960,Math.min(960,(pendingScroll?.delta||0)+delta)),window:token,at:performance.now()};
+    if((streaming||!scrollBusy)&&!scrollFrame)scrollFrame=requestAnimationFrame(flushScroll);
+    if(streaming){
+      clearTimeout(scrollEndTimer);
+      const active=token;
+      scrollEndTimer=setTimeout(()=>{
+        if(active!==token||scrollCommit)return;
+        const flight={window:active};scrollCommit=flight;
+        void act({kind:'scrollBy',seq:++scrollSequence,total:Math.round(scrollTotal),...p},true)
+          .finally(()=>{if(scrollCommit===flight)scrollCommit=null;});
+      },110);
+    }
   }
   async function flushScroll(){
     scrollFrame=0;const next=pendingScroll;pendingScroll=null;
-    if(!next||next.window!==token)return;
-    scrollBusy=true;try{await act({kind:'scroll',...next.p,delta:Math.round(next.delta)});}
+    if(!next||next.window!==token||performance.now()-next.at>250)return;
+    if(window.diannowWindowScrollV2?.()){
+      window.diannowWindowMotion?.({type:'winMotion',kind:'scrollBy',window:token,seq:++scrollSequence,total:Math.round(scrollTotal),...next.p});
+      return;
+    }
+    scrollBusy=true;try{await act({kind:'scroll',...next.p,delta:Math.round(next.delta)},true);}
     finally{scrollBusy=false;if(pendingScroll&&!scrollFrame)scrollFrame=requestAnimationFrame(flushScroll);}
   }
   viewport.addEventListener('pointerdown',e=>{
     const p=point(e);if(!p||!token)return;
+    if(!e.target.closest('button')){
+      e.preventDefault();
+      try{viewport.setPointerCapture(e.pointerId);}catch{}
+    }
     if(e.pointerType==='touch'){
       touches.set(e.pointerId,e.clientY);
       if(touches.size>1){endDrag(cursorPoint,true);targetPoint=null;suppressTapUntil=performance.now()+650;return;}
     }
     if(!e.isPrimary)return;
     paintCursor(p);
-    suppressTapUntil=0;targetPoint={id:e.pointerId,x:e.clientX,y:e.clientY,lastY:e.clientY,p,moved:false,button:e.button};
-    if(!e.target.closest('button')){
-      e.preventDefault();
-      try{viewport.setPointerCapture(e.pointerId);}catch{}
-    }
+    suppressTapUntil=0;targetPoint={id:e.pointerId,x:e.clientX,y:e.clientY,lastY:e.clientY,p,moved:false,button:e.button,
+      started:performance.now(),dragging:false};
   });
   function travel(e){
     if(touches.has(e.pointerId)){
@@ -298,11 +335,13 @@
     const start=targetPoint;if(!start||start.id!==e.pointerId)return;
     if(!start.moved&&Math.hypot(e.clientX-start.x,e.clientY-start.y)<=6)return;
     if(!p)return;
-    if(!start.moved&&native&&start.button===0)beginDrag(start.p);
+    if(!start.moved&&native&&start.button===0&&(e.pointerType==='mouse'||performance.now()-start.started>=240)){
+      start.dragging=true;beginDrag(start.p);
+    }
     start.moved=true;paintCursor(p);
     const delta=(e.clientY-start.lastY)*3;start.lastY=e.clientY;
     e.preventDefault();
-    if(native)moveDrag(p);
+    if(start.dragging)moveDrag(p);
     else if(e.pointerType==='touch'||e.pointerType==='pen')scheduleScroll(start.p,delta);
   }
   viewport.addEventListener('pointermove',e=>{
@@ -316,7 +355,7 @@
     touches.delete(e.pointerId);
     if(!start||start.id!==e.pointerId)return;
     targetPoint=null;
-    if(native)endDrag(point(e,true)||cursorPoint);
+    if(start.dragging)endDrag(point(e,true)||cursorPoint);
     if(start.moved){suppressTapUntil=performance.now()+650;return;}
     paintCursor(start.p);if(!e.target.closest('button'))act({kind:start.button===2?'right':'click',...start.p});
   });
@@ -329,23 +368,26 @@
   };
   viewport.onlostpointercapture=viewport.onpointercancel;viewport.oncontextmenu=e=>e.preventDefault();
   viewport.addEventListener('wheel',e=>{const p=point(e);if(!p)return;e.preventDefault();scheduleScroll(p,-e.deltaY*(e.deltaMode===1?16:e.deltaMode===2?viewport.clientHeight:1));},{passive:false});
+  function applyRelative(event){
+    let dx=event.dx,dy=event.dy;
+    if(event.seq&&padAnchor){
+      if(event.seq<=padAnchor.seq)return;
+      dx=event.totalX-padAnchor.totalX;dy=event.totalY-padAnchor.totalY;
+      padAnchor={seq:event.seq,totalX:event.totalX,totalY:event.totalY};
+    }
+    if(!Number.isFinite(dx)||!Number.isFinite(dy))return;
+    const r=paper.getBoundingClientRect(),limit=n=>Math.min(1,Math.max(0,n));
+    const next={x:limit(cursorPoint.x+dx/Math.max(1,r.width)),y:limit(cursorPoint.y+dy/Math.max(1,r.height))};
+    paintCursor(next);moveDrag(next);
+  }
   window.diannowWindowTypingTarget=()=>!selecting&&token||null;
   window.diannowWindowInput=(event,ack)=>{
     if(!token||selecting)return false;
+    if(event.type==='button'&&event.relativeSnapshot)applyRelative(event.relativeSnapshot);
     let operation;const p=cursorPoint;
     if(event.type==='release'){endDrag(p,true);return true;}
     if(event.type==='move'){paintCursor({x:event.x,y:event.y});return true;}
-    if(event.type==='relative'){
-      let dx=event.dx,dy=event.dy;
-      if(event.seq&&padAnchor){
-        if(event.seq<=padAnchor.seq)return true;
-        dx=event.totalX-padAnchor.totalX;dy=event.totalY-padAnchor.totalY;
-        padAnchor={seq:event.seq,totalX:event.totalX,totalY:event.totalY};
-      }
-      const r=paper.getBoundingClientRect(),limit=n=>Math.min(1,Math.max(0,n));
-      const next={x:limit(p.x+dx/Math.max(1,r.width)),y:limit(p.y+dy/Math.max(1,r.height))};
-      paintCursor(next);moveDrag(next);return true;
-    }
+    if(event.type==='relative'){applyRelative(event);return true;}
     if(event.type==='text'){
       operation={kind:'insert',text:event.text};
       if(event.draft!==undefined)Object.assign(operation,{draft:event.draft,offset:event.offset,final:event.final});

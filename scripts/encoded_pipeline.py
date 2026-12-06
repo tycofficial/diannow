@@ -52,7 +52,8 @@ class EncodedPipeline:
         # A discarded encoded P-frame may be referenced by the next P-frame.
         # Force a fresh IDR instead; merely skipping its packets breaks H264.
         encoder=getattr(self.sender,'_RTCRtpSender__encoder',None)
-        if encoder is not None and hasattr(encoder,'last_keyframe_seconds'):encoder.last_keyframe_seconds=None
+        if hasattr(encoder,'require_keyframe'):encoder.require_keyframe()
+        elif hasattr(encoder,'last_keyframe_seconds'):encoder.last_keyframe_seconds=None
         self.sender._send_keyframe();self.stats['keyframeRefreshes']+=1
 
     def invalidate(self):

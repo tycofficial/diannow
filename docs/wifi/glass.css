@@ -130,7 +130,7 @@ body.glass-pad{display:flex!important;flex-direction:column;gap:8px;height:100dv
 @media(prefers-reduced-transparency:reduce),(prefers-contrast:more){.glass-rail,.glass-pane,.glass-pad nav,.glass-pad #surface,#glassWorkspace #restoreTools{background:#233242!important;border-color:#a9bfd0!important}}
 @media(prefers-reduced-motion:reduce){:is(.glass-desktop,.glass-pad) *{scroll-behavior:auto!important;transition:none!important}}
 .window-view #glassScreen>:is(#screen,#desktopInput,#remoteCursor,canvas),.window-view #actionReceipt{visibility:hidden!important;pointer-events:none!important}
-.window-view.window-video #glassScreen>#screen{visibility:visible!important}
+.window-view.window-video #glassScreen>#screen{visibility:visible!important;object-fit:fill}
 .window-viewport{position:absolute;inset:0;z-index:4;overflow:hidden;background:#0a121b;touch-action:none;user-select:none;-webkit-user-select:none;-webkit-touch-callout:none;outline:none}
 .window-video .window-viewport,.window-video .window-paper{background:transparent}
 .window-render-label{display:flex;align-items:center;gap:10px;justify-content:space-between}

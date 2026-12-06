@@ -79,7 +79,8 @@ inputSurface.onpointerup=e=>{
   touchHandler().up(e);if(relativeMode)motionQueue.checkpointRelative();scheduleMotion();return;
  }
  if(!pointers.has(e.pointerId))return;
- pendingMove=null;send({type:'button',button:pointers.get(e.pointerId),down:false,...point(e)});
+ lastPoint=point(e);previewPointer(lastPoint);
+ pendingMove=null;send({type:'button',button:pointers.get(e.pointerId),down:false,...lastPoint});
  pointers.delete(e.pointerId);mouseDown=!!pointers.size;
 };
 function captured(id){return pointers.has(id)||touchGestures.pointers.has(id)||padGestures.pointers.has(id);}

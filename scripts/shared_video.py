@@ -4,6 +4,8 @@ from threading import Lock
 from weakref import WeakValueDictionary
 from aiortc.rtcrtpsender import RTCEncodedFrame
 
+MINIMUM_SHARED_IDR_INTERVAL = .5
+
 
 class SharedVideoProfiles:
     def __init__(self):
@@ -32,6 +34,12 @@ class ProfileStream:
         self.last_capture = float('-inf')
         self.want_idr = True
         self.last_idr = float('-inf')
+        self.last_idr_serial = 0
+
+    def recently_delivered_idr(self, serial, captured):
+        with self.lock:
+            return (self.last_idr_serial > 0 and serial >= self.last_idr_serial
+                    and captured-self.last_idr < MINIMUM_SHARED_IDR_INTERVAL)
 
     def cached(self, last, want_idr=False, *, reused=True):
         """Caller holds the profile lock. Never send a P frame across a gap."""
@@ -68,7 +76,7 @@ class ProfileStream:
             pts = frame.pts
             frame.pts = round((captured - self.start) / float(frame.time_base))
             try:
-                payloads, stamp = encode(self.encoder, frame, self.want_idr and captured-self.last_idr>=.5)
+                payloads, stamp = encode(self.encoder, frame, self.want_idr and captured-self.last_idr>=MINIMUM_SHARED_IDR_INTERVAL)
             finally:
                 frame.pts = pts
             if not payloads:
@@ -83,6 +91,7 @@ class ProfileStream:
                     if keyframe:
                         self.want_idr=False
                         self.last_idr=picture_time
+                        self.last_idr_serial=self.serial+1
                     self.serial+=1
                     self.frames.append((self.serial,tuple(payloads),keyframe,picture_time))
                     if not getattr(self.encoder,'ready_pictures',None):break
