@@ -1,7 +1,6 @@
 """Reproduce WinError 87 without sending any input to the actual desktop."""
 import remote_input as module
 captured=[];module.emit=lambda values:captured.extend(values)
-module.elevated_window=lambda hwnd:False
 remote=module.RemoteInput();remote.bounds=(0,0,1920,1080);remote._touch_drag_target=lambda x,y:False
 attempts=[]
 def reject(event):attempts.append(event);raise OSError(87,'The parameter is incorrect')

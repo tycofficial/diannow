@@ -103,10 +103,12 @@ def independent_media_sender(sender,identity):
 
 def independent_media_description(description,cnames,wifi_microphone=False):
     parsed=sdp.SessionDescription.parse(description.sdp)
-    video_keys=iter(key for key in ('video','camera','window') if key in cnames)
+    video_count=0
     for media in parsed.media:
         key=media.kind
-        if key=='video':key=next(video_keys,None)
+        if key=='video':
+            video_count+=1
+            if video_count>1 and 'camera' in cnames:key='camera'
         if key in cnames:
             for source in media.ssrc:source.cname=cnames[key]
         if wifi_microphone and media.kind=='audio':
@@ -605,7 +607,6 @@ class DesktopSession:
         features=['keyState','nativeTouch','relativePointer','cooperativeViewers','inputStreamRetirement']
         if getattr(self.owner,'wifi_files',None):features.append('fileTransfer')
         if getattr(self,'camera_send',None):features.append('cameraShare')
-        if getattr(self,'window_video',None):features.append('nativeWindowVideo')
         value={'type':'pong','time':event.get('time'),'sent':track.sent,'stateProtocol':1,'displayProtocol':1,
                'fps':self.recent_fps(track),'videoEnabled':self.video_enabled,
                'inputError':self.input.error,'touchInputMode':'native' if self.input.native_touch else 'compatible',
@@ -825,11 +826,8 @@ class DesktopSession:
                 self.mic_sink=sink
             except Exception as error:print(json.dumps({'microphoneSetupError':type(error).__name__,'message':str(error)}),flush=True)
         camera_transceiver=None
-        video_media=[media for media in offered.media if media.kind=='video']
-        native_window=(getattr(self.owner,'wifi_apps',None) is not None and offer.get('wifiWindowVideo') is True
-                       and len(video_media)==3 and video_media[-1].direction=='recvonly')
         if (getattr(self.owner,'wifi_camera',None) is not None and offer.get('wifiCamera') is True
-                and (len(video_media)==2 or native_window)):
+                and sum(m.kind=='video' for m in offered.media)==2):
             from camera_share import IncomingCamera, WindowsCameraTrack
             self.camera_receive=IncomingCamera()
             self.camera_send=WindowsCameraTrack(self.owner.wifi_camera)
@@ -837,14 +835,6 @@ class DesktopSession:
             cnames['camera']=self.session_id+'-camera'
             independent_media_sender(camera_transceiver.sender,cnames['camera'])
             install_media_encoder(camera_transceiver.sender)
-        if native_window and camera_transceiver is not None:
-            from window_viewport import NativeWindowVideo
-            self.window_video=NativeWindowVideo()
-            self.window_video_sender=pc.addTransceiver(self.window_video,direction='sendonly').sender
-            cnames['window']=self.session_id+'-window'
-            independent_media_sender(self.window_video_sender,cnames['window'])
-            install_media_encoder(self.window_video_sender)
-            install_video_retransmission(self.window_video_sender)
         @pc.on('track')
         def on_remote_track(remote_track):
             if camera_transceiver and camera_transceiver.receiver.track is remote_track:
@@ -922,7 +912,7 @@ class DesktopSession:
                         self.primary_input=channel
                     self.last_activity=time.monotonic()
                     apps=getattr(self.owner,'wifi_apps',None)
-                    if apps and channel.label=='input' and event.get('type') in ('winList','winSelect','winEnd','winAct','winConsumed','winFit'):
+                    if apps and channel.label=='input' and event.get('type') in ('winList','winSelect','winEnd','winAct','winConsumed'):
                         if not getattr(self,'window_scene',None):
                             from window_scene import WindowSession
                             self.window_scene=WindowSession(self)
@@ -989,7 +979,6 @@ class DesktopSession:
                 if pc.connectionState=='connected' and offer.get('wifiFast') and self.video_sender:
                     primary=self.video_sender.transport.transport._connection._nominated.values()
                     self.track.wifi_relay_video=any('relay' in (p.local_candidate.type,p.remote_candidate.type) for p in primary)
-                    if getattr(self,'window_video',None):self.window_video.relayed=self.track.wifi_relay_video
                 self.owner.update_capture_demand()
             if pc.connectionState=='connected':self.last_activity=time.monotonic()
             self.owner.update_input_state()
@@ -1038,7 +1027,6 @@ class DesktopSession:
             # desktop consumer has already left, even if teardown is pending.
             self.owner.update_capture_demand(immediate=True)
         if getattr(self,'window_scene',None):self.window_scene.close()
-        if getattr(self,'window_video',None):self.window_video.stop()
         if getattr(self,'camera_send',None):
             self.camera_send.stop()
             self.camera_receive.stop()

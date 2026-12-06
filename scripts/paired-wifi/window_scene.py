@@ -35,21 +35,19 @@ def flat_label(region,name):
     return {'bg':hexcolor(bg),'fg':hexcolor(fg),'font':round(glyph_h*1.18),'indent':int(xs.min())}
 
 class WindowSource:
-    def __init__(self,hwnd,ident,placement=None,wake=None):
+    def __init__(self,hwnd,ident):
         from windows_capture import WindowsCapture
         self.hwnd=hwnd;self.ident=ident;self.latest=None;self.closed=False;self.lock=threading.Lock()
-        self.placement=placement;self.captured=0
         self.first=threading.Event();self.nodes={};self.sent_nodes={};self.hashes={};self.size=None
         self.scanned=0;self.serial=0;self.processed=-1;self.pending=[];self.box=None;self.model={}
-        self.tree=None if placement else ControlTree()
-        self.capture=WindowsCapture(window_hwnd=hwnd,cursor_capture=False,minimum_update_interval=8 if placement else 32)
+        self.tree=ControlTree()
+        self.capture=WindowsCapture(window_hwnd=hwnd,cursor_capture=False,minimum_update_interval=32)
         @self.capture.event
         def on_frame_arrived(frame,control):
             if self.closed:return
-            captured=time.perf_counter();pixels=frame.frame_buffer.copy()
-            with self.lock:self.latest=pixels;self.serial+=1;self.captured=captured
+            pixels=frame.frame_buffer.copy()
+            with self.lock:self.latest=pixels;self.serial+=1
             self.first.set()
-            if wake:wake()
         @self.capture.event
         def on_closed():
             self.closed=True;self.first.set()
@@ -58,9 +56,7 @@ class WindowSource:
     def close(self):
         self.closed=True
         with contextlib.suppress(Exception):self.control.stop()
-        if self.tree:self.tree.entries.clear()
-        self.latest=None
-        if self.placement:self.placement.close()
+        self.tree.entries.clear();self.latest=None
 
     def changes(self):
         if self.closed or identity(self.hwnd)!=self.ident:raise ValueError('应用窗口已关闭')
@@ -133,9 +129,6 @@ class WindowSource:
         return patch or None
 
     def act(self,event):
-        if self.placement:
-            with self.lock:raw=self.latest
-            if raw is not None:self.box=bounds(self.hwnd,raw.shape[1],raw.shape[0])
         if self.closed or identity(self.hwnd)!=self.ident or not self.box:raise ValueError('窗口已经变化')
         self.box=bounds(self.hwnd,*self.box[2:])
         kind=event.get('kind');key=event.get('node')
@@ -154,7 +147,6 @@ class WindowSession:
         self.desktop=desktop;self.pool=concurrent.futures.ThreadPoolExecutor(max_workers=1,thread_name_prefix='WindowUI',initializer=comtypes.CoInitialize)
         self.source=None;self.active=False;self.channel=None;self.epoch=0;self.token='';self.seq=0;self.consumed=0
         self.task=None;self.jobs=set();self.busy=False;self.disposed=False;self.separate=False;self.render_target=None
-        self.stream=getattr(desktop,'window_video',None)
 
     async def run(self,func,*args):
         return await asyncio.get_running_loop().run_in_executor(self.pool,func,*args)
@@ -166,7 +158,6 @@ class WindowSession:
     def detach(self):
         self.epoch+=1;self.active=False;self.token='';self.render_target=None
         if self.task:self.task.cancel();self.task=None
-        if self.stream:self.stream.attach(None)
         source,self.source=self.source,None
         if source and not self.disposed:self.pool.submit(source.close)
 
@@ -174,18 +165,6 @@ class WindowSession:
         self.detach()
         for job in list(self.jobs):job.cancel()
         self.disposed=True;self.pool.shutdown(wait=False)
-
-    def ended(self):
-        if self.channel.readyState=='open':
-            self.channel.send(json.dumps({'type':'windowDelta','window':self.token,'ended':True}))
-        self.detach()
-        self.desktop.set_video_enabled(True)
-
-    async def watch_native(self,epoch):
-        while epoch==self.epoch and self.channel.readyState=='open':
-            if self.source.closed:
-                self.ended();return
-            await asyncio.sleep(.4)
 
     async def push(self,epoch):
         try:
@@ -208,21 +187,18 @@ class WindowSession:
                 await asyncio.sleep(.025 if diff or self.seq>self.consumed else .075)
         except asyncio.CancelledError:raise
         except Exception:
-            if epoch==self.epoch:self.ended()
+            if epoch==self.epoch:
+                try:self.channel.send(json.dumps({'type':'windowDelta','window':self.token,'ended':True}))
+                finally:self.detach();self.desktop.set_video_enabled(True)
 
     def dispatch(self,event,channel):
         verb=event.get('type')
-        if verb not in ('winList','winSelect','winEnd','winAct','winConsumed','winFit'):return False
+        if verb not in ('winList','winSelect','winEnd','winAct','winConsumed'):return False
         if channel.label!='input' or self.disposed:return True
         if verb=='winConsumed':
             n=event.get('seq')
             if channel is self.channel and event.get('window')==self.token and type(n) is int:
-                if n==0 and self.source and not self.task:
-                    if self.source.placement:
-                        self.stream.attach(self.source)
-                        self.desktop.window_video_sender._send_keyframe()
-                        self.task=asyncio.create_task(self.watch_native(self.epoch))
-                    else:self.task=asyncio.create_task(self.push(self.epoch))
+                if n==0 and self.source and not self.task:self.task=asyncio.create_task(self.push(self.epoch))
                 if self.consumed<n<=self.seq:self.consumed=n
             return True
         req=event.get('id')
@@ -235,39 +211,19 @@ class WindowSession:
                 if verb=='winList':
                     options=await self.run(windows);reply(items=[{'key':k,'name':v[2]} for k,v in options.items()]);return
                 if verb=='winEnd':
-                    anchor=event.get('anchor')
-                    if isinstance(anchor,dict):
-                        self.desktop.input.submit({'type':'relativeAnchor','_owner':self.desktop.session_id,
-                                                   'seq':anchor.get('seq'),'totalX':anchor.get('totalX'),'totalY':anchor.get('totalY')})
                     self.detach();self.desktop.set_video_enabled(event.get('resume') is not False);reply(ok=True);return
-                if verb in ('winAct','winFit'):
+                if verb=='winAct':
                     if event.get('window')!=self.token or self.source is None:raise ValueError('应用窗口已经变化')
-                    if verb=='winAct':
-                        await self.run(self.source.act,event);reply(ok=True);return
-                    placement=self.source.placement
-                    if not placement:raise ValueError('此窗口使用原窗口尺寸')
-                    await self.run(placement.resize,event.get('width'),event.get('height'))
-                    reply(ok=True,monitor=placement.output,targetFps=placement.target_fps);return
+                    await self.run(self.source.act,event);reply(ok=True);return
                 if self.busy:raise ValueError('正在切换窗口')
                 self.busy=True
                 try:
                     self.detach();epoch=self.epoch
-                    native=self.stream is not None and event.get('renderProtocol')==3
                     def select():
                         found=windows().get(event.get('key'))
                         if not found:raise ValueError('应用窗口已经关闭')
-                        hwnd,ident,name=found
-                        placement=None
-                        if native:
-                            from window_viewport import WindowPlacement
-                            placement=WindowPlacement(hwnd,ident)
-                        try:
-                            restore_if_minimized(hwnd)
-                            if placement:placement.resize(event.get('width'),event.get('height'))
-                            src=WindowSource(hwnd,ident,placement,self.stream.wake) if placement else WindowSource(hwnd,ident)
-                        except BaseException:
-                            if placement:placement.close()
-                            raise
+                        hwnd,ident,name=found;restore_if_minimized(hwnd)
+                        src=WindowSource(hwnd,ident)
                         if not src.first.wait(3) or src.closed:src.close();raise ValueError('Windows 未提供此窗口的画面')
                         if epoch!=self.epoch:src.close();raise ValueError('已取消切换窗口')
                         return src,name
@@ -275,9 +231,8 @@ class WindowSession:
                     if epoch!=self.epoch:self.pool.submit(src.close);return
                     self.source=src;self.channel=channel;self.active=True;self.token=secrets.token_hex(8);self.seq=self.consumed=0
                     self.separate=event.get('renderProtocol')==2
-                    self.desktop.set_video_enabled(False)
-                    reply(window=self.token,name=name,video=native)
-                    if not self.separate and not native:self.task=asyncio.create_task(self.push(epoch))
+                    self.desktop.set_video_enabled(False);reply(window=self.token,name=name)
+                    if not self.separate:self.task=asyncio.create_task(self.push(epoch))
                 finally:self.busy=False
             except ValueError as err:reply(error=str(err))
             except Exception:reply(error='Windows 无法完成窗口操作')

@@ -118,7 +118,7 @@ async function run(mode){
   assert(baseline?lookupOrder>graceOrder:lookupOrder<graceOrder);
   assert(offers[0].order>graceOrder);
   assert(queries.every(q=>baseline?q.order>graceOrder:q.order<graceOrder));
-  assert.equal(queries.length,baseline?2:4); // one idempotent request to each published address
+  assert.equal(queries.length,baseline?2:3); // one idempotent request to each published address
   f.api.resetTransport(f.secret);
   console.log(mode,baseline?'baseline':'candidate','SDP dispatched',Math.round(lag),'ms after grace, authenticated broker RTT',rtt,'ms');
 }
@@ -137,7 +137,7 @@ async function edges(){
   // This offer must finish while the fresh route answer is deliberately held.
   await send();
   refresh.release.resolve();await refresh.answered.promise;
-  assert.equal(f.events.filter(e=>e.type==='runtime-query').length,4);assert.equal(f.events.filter(e=>e.type==='offer').length,1);
+  assert.equal(f.events.filter(e=>e.type==='runtime-query').length,3);assert.equal(f.events.filter(e=>e.type==='offer').length,1);
   f.clock.now+=21000;const old=holdDiscovery(f);
   f.api.warmForReconnect(f.secret);await old.entered.promise;
   f.listeners.get('diannow-network-change')(new Event('diannow-network-change'));f.route.target=f.host;f.route.gate=null;
@@ -228,7 +228,7 @@ async function offerDelivery(mode){
   f.env.clearTimeout=t=>{if(t)t.canceled=true;};
   f.route.receive=async m=>{
     if(m.value.type==='runtime-query'||m.value.type==='request-access'){
-      const value=m.value.type==='runtime-query'?{type:'runtime',build:52}:{type:'access',approved:true,mediaBuild:52};
+      const value=m.value.type==='runtime-query'?{type:'runtime',build:51}:{type:'access',approved:true,mediaBuild:51};
       await m.socket.deliver(await m.socket.sealAnswer(m.id,m.dst,{...value,...hello}));return true;
     }
     if(m.value.type==='answer-copy'){reads.push(m.value);firstRead.resolve();return true;}

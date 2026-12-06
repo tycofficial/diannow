@@ -2,7 +2,6 @@
 from types import SimpleNamespace
 import remote_input as module
 captured=[];module.emit=lambda events:captured.extend(events)
-module.elevated_window=lambda hwnd:False
 remote=module.RemoteInput();remote.bounds=None
 def relative(x,y,sequence):remote.apply({'type':'relative','totalX':x,'totalY':y,'seq':sequence,'_owner':'phone'})
 relative(20,5,2);relative(10,2,1);relative(20,5,2)
