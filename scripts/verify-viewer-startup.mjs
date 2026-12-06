@@ -110,7 +110,9 @@ for(const status of [503,200]){
 {
   const viewer=await start(true),{nodes,dispatch,sent}=viewer;
   const inputEvents=()=>sent.filter(event=>['text','key'].includes(event.type));
-  assert.equal(nodes.typingMode.value,'live');
+  assert.equal(nodes.typingMode.value,'draft');
+  assert.equal(nodes.sendTyping.hidden,false);
+  nodes.typingMode.value='live';nodes.typingMode.onchange();
   nodes.typing.value='实时';dispatch('typing','input');
   assert.equal(inputEvents().at(-1).text,'实时');assert.equal(nodes.typing.value,'');
   dispatch('typing','compositionstart');nodes.typing.value='中文';dispatch('typing','input',{isComposing:true});
@@ -188,7 +190,7 @@ for(const status of [503,200]){
 }
 {
   const viewer=await start(true),peer=viewer.peers[0],channel=viewer.channels.find(value=>value.label==='input');
-  viewer.nodes.typing.value='测量';viewer.dispatch('typing','input');const input=viewer.sent.findLast(event=>event.type==='text');
+  viewer.nodes.typing.value='测量';viewer.nodes.sendTyping.onclick();const input=viewer.sent.findLast(event=>event.type==='text');
   viewer.advanceTime(12);channel.onmessage({data:JSON.stringify({type:'inputAck',id:input.id})});
   let playback={totalVideoFrames:60,droppedVideoFrames:2};viewer.nodes.screen.getVideoPlaybackQuality=()=>playback;
   const richStats=second=>new Map([
@@ -412,6 +414,7 @@ console.log('Verified congested touch boundaries, stale-input expiry, lost point
 }
 {
  const viewer=await start(true);viewer.channels[0].bufferedAmount=65536;
+ viewer.nodes.typingMode.value='live';viewer.nodes.typingMode.onchange();
  viewer.nodes.typing.value='保留未发送的文字';viewer.dispatch('typing','input');
  assert.equal(viewer.nodes.typing.value,'保留未发送的文字');assert.equal(viewer.nodes.typingMode.value,'draft');
  viewer.channels[0].bufferedAmount=0;viewer.nodes.sendTyping.onclick();
@@ -512,7 +515,7 @@ console.log('Verified dead-decoder recovery despite incoming frames, unavailable
  assert.match(viewer.nodes.stats.textContent,/心跳往返 — ms · 最近操作确认 — ms/);
  const ping=viewer.sent.findLast(event=>event.type==='ping');
  viewer.advanceTime(.25);viewer.channels[0].onmessage({data:JSON.stringify({type:'pong',time:ping.time,fps:0})});
- viewer.nodes.typing.value='测试';viewer.dispatch('typing','input');
+ viewer.nodes.typing.value='测试';viewer.nodes.sendTyping.onclick();
  const input=viewer.sent.findLast(event=>event.type==='text');
  viewer.channels[0].onmessage({data:JSON.stringify({type:'inputAck',id:input.id})});
  const fast=stats(3);fast.get('video-pair').currentRoundTripTime=.0004;peer.stats=fast;await viewer.intervals[0]();

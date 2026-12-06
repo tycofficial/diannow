@@ -329,6 +329,7 @@
   };
   viewport.onlostpointercapture=viewport.onpointercancel;viewport.oncontextmenu=e=>e.preventDefault();
   viewport.addEventListener('wheel',e=>{const p=point(e);if(!p)return;e.preventDefault();scheduleScroll(p,-e.deltaY*(e.deltaMode===1?16:e.deltaMode===2?viewport.clientHeight:1));},{passive:false});
+  window.diannowWindowTypingTarget=()=>!selecting&&token||null;
   window.diannowWindowInput=(event,ack)=>{
     if(!token||selecting)return false;
     let operation;const p=cursorPoint;
@@ -345,7 +346,10 @@
       const next={x:limit(p.x+dx/Math.max(1,r.width)),y:limit(p.y+dy/Math.max(1,r.height))};
       paintCursor(next);moveDrag(next);return true;
     }
-    if(event.type==='text')operation={kind:'insert',text:event.text};
+    if(event.type==='text'){
+      operation={kind:'insert',text:event.text};
+      if(event.draft!==undefined)Object.assign(operation,{draft:event.draft,offset:event.offset,final:event.final});
+    }
     else if(event.type==='button'){
       if(native&&event.button===0){
         if(event.down)beginDrag(p);else endDrag(p);
@@ -360,7 +364,7 @@
       if(event.key.length===1)operation={kind:'insert',text:event.key};
       else{act({kind:'key',code:event.key,down:true}).then(ok=>ok&&act({kind:'key',code:event.key,down:false})).then(ok=>ack(!ok));return true;}
     }else{return false;}
-    act(operation).then(ok=>ack(!ok));return true;
+    act(operation,event.draft!==undefined).then(ok=>ack(!ok));return true;
   };
   viewport.addEventListener('keydown',e=>{
     if(e.isComposing||e.metaKey||e.ctrlKey||e.altKey||e.key.length!==1)return;

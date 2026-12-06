@@ -134,6 +134,7 @@ body.glass-pad{display:flex!important;flex-direction:column;gap:8px;height:100dv
 .window-viewport{position:absolute;inset:0;z-index:4;overflow:hidden;background:#0a121b;touch-action:none;user-select:none;-webkit-user-select:none;-webkit-touch-callout:none;outline:none}
 .window-video .window-viewport,.window-video .window-paper{background:transparent}
 .window-render-label{display:flex;align-items:center;gap:10px;justify-content:space-between}
+#speakerPanel audio{width:100%;min-width:0;flex:none}
 .camera-view #glassScreen>:is(#desktopInput,#remoteCursor,#screen,#overlay,#actionReceipt){visibility:hidden!important;pointer-events:none!important}
 #hostCameraView{position:absolute;inset:0;z-index:6;display:grid;grid-template-rows:minmax(0,1fr) auto;min-width:0;min-height:0;background:#0a121b}
 #hostCameraView video{width:100%;height:100%;object-fit:contain;border-radius:0;background:#080d13}

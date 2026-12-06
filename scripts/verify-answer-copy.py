@@ -264,6 +264,34 @@ async def main():
     assert ws.sent[-1]=={**answer,'dst':inbox}
     assert s.stats['offers']==s.stats['answers']==2
     cache.close()
+    # The real failure was a broker close while Windows built the answer.
+    # A read from the same encrypted device on the replacement registration
+    # must get the original result without allocating another Windows peer.
+    old,new=Socket(),Socket()
+    cache=AnswerCopies(old)
+    gated.clear();processing.clear()
+    late_id='mc_'+'2'*32
+    original_packet,digest=request(s.host,src,owner,prior,late_id,
+        {'type':'offer','sdp':'v=0-late','answerCopy':1,'answerInbox':inbox})
+    live=asyncio.create_task(s.respond(old,*s.unpack(original_packet),copies=cache))
+    await processing.wait()
+    epoch=cache.epoch
+    old.closed=True
+    cache.detach(old)
+    gated.set()
+    await live
+    assert not old.sent and len(cache.records)==1
+    cache.attach(new)
+    query,unused=request(s.host,src,owner,prior,'mc_'+'9'*32,
+        {'type':'answer-copy','original':late_id,'fingerprint':digest,'checkMissing':True,'offerReplayEpoch':epoch})
+    await s.respond(new,*s.unpack(query,copies=cache),copies=cache)
+    assert len(new.sent)==1 and new.sent[0]['payload']['connectionId']==late_id
+    message=new.sent[0]['payload']['metadata']
+    plain=cipher.decrypt(dec(message['iv']),dec(message['box']),aad('ANSWER',s.host,src,late_id))
+    assert json.loads(plain)['value']=={'type':'answer','sdp':'v=0-late'}
+    assert s.stats['offers']==s.stats['answers']==3
+    cache.close()
+    print('Recovered a completed encrypted answer after the host re-registered; Windows processed its SDP once.')
     await verify_lost_offer(s,owner,other,keys,src,other_src)
     print('Confirmed four encrypted primary progress receipts per offer, an inbox cannot consume them, and the last inbox poll recovers the exact final answer.')
     print('Verified pending, complete, exact ciphertext, two resend cap, expiry, grant revocation, key rotation, socket and peer isolation, cache cap and original replay protection. One synthetic negotiation per offer.')

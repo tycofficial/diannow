@@ -442,26 +442,34 @@ class RemoteInput:
                 self.focus_pointer_window()
             emit([mouse(0x0800,value)])
         elif kind=='text':
-            text=str(event.get('text',''))[:4096]
-            if len(text)==1 and 32<=ord(text)<127:
-                mapped=user32.VkKeyScanW(text)
-                if mapped!=-1:
-                    vk=mapped&255;bits=(mapped>>8)&255
-                    if text.isalpha() and user32.GetKeyState(20)&1:bits^=1
-                    self.tap(vk,[value for mask,value in [(1,16),(2,17),(4,18)] if bits&mask]);return
-            # Unicode LF produces VK_PACKET rather than the Enter key that
-            # Windows edit controls expect. Normalize line endings and keep
-            # the whole text submission in one SendInput batch.
-            units=text.replace('\r\n','\n').replace('\r','\n').encode('utf-16-le');inputs=[]
-            for offset in range(0,len(units),2):
-                code=int.from_bytes(units[offset:offset+2],'little')
-                if code==10:
-                    inputs.extend([key(KEYS['Enter']),key(KEYS['Enter'],True)]);continue
-                inputs.extend([INPUT(type=1,ki=KEYBDINPUT(wScan=code,dwFlags=4)),INPUT(type=1,ki=KEYBDINPUT(wScan=code,dwFlags=6))])
-            emit(inputs)
+            if 'draft' in event:
+                draft=state.get('draftInput')
+                if draft is None:
+                    from draft_input import DraftInput
+                    state['draftInput']=draft=DraftInput()
+                draft.apply(event,self.insert_text,user32.GetForegroundWindow())
+            else:
+                self.insert_text(str(event.get('text',''))[:4096],physical_key=True)
         elif kind=='key':
             name=str(event.get('key',''));vk=KEYS.get(name,KEYS.get(name.upper()))
             if vk is None:return
             modifiers=[KEYS[m] for m in event.get('modifiers',[]) if m in ['Control','Alt','Shift','Meta']]
             self.tap(vk,modifiers)
         elif kind=='release':self.release_owner(owner,forget=False)
+
+    def insert_text(self,text,physical_key=False):
+        if physical_key and len(text)==1 and 32<=ord(text)<127:
+            mapped=user32.VkKeyScanW(text)
+            if mapped!=-1:
+                vk=mapped&255;bits=(mapped>>8)&255
+                if text.isalpha() and user32.GetKeyState(20)&1:bits^=1
+                self.tap(vk,[value for mask,value in [(1,16),(2,17),(4,18)] if bits&mask]);return
+        # Windows expects Enter for a line break rather than a Unicode LF.
+        units=text.replace('\r\n','\n').replace('\r','\n').encode('utf-16-le')
+        inputs=[]
+        for offset in range(0,len(units),2):
+            code=int.from_bytes(units[offset:offset+2],'little')
+            if code==10:
+                inputs.extend([key(KEYS['Enter']),key(KEYS['Enter'],True)]);continue
+            inputs.extend([INPUT(type=1,ki=KEYBDINPUT(wScan=code,dwFlags=4)),INPUT(type=1,ki=KEYBDINPUT(wScan=code,dwFlags=6))])
+        emit(inputs)

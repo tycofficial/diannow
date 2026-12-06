@@ -10,8 +10,10 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 
 LABEL = 'diannow-files-v1'
+SPEAKER_LABEL = 'diannow-speaker-v1'
 CHUNK = 32 * 1024
 WINDOW = 2 * 1024 * 1024
 ACK_EVERY = 256 * 1024
@@ -125,9 +127,10 @@ class DesktopFiles:
 
 
 class FileChannel:
-    def __init__(self, channel, files):
+    def __init__(self, channel, files=None, *, speaker=False):
         self.channel=channel
         self.files=files
+        self.speaker=speaker
         self.messages=asyncio.Queue(maxsize=WINDOW//CHUNK+12)
         self.available={}
         self.task=asyncio.create_task(self.run())
@@ -165,7 +168,11 @@ class FileChannel:
                 if not isinstance(item,dict):
                     raise ValueError('未开始文件传输')
                 kind=item.get('type')
-                if kind=='list':
+                if self.speaker:
+                    if kind!='playAudio':
+                        raise ValueError('无效的扬声器操作。')
+                    await self.play_audio(item)
+                elif kind=='list':
                     self.available=await asyncio.to_thread(self.files.items)
                     self.send('list',files=[value for _,value in self.available.values()])
                 elif kind=='upload':
@@ -180,7 +187,12 @@ class FileChannel:
         except (OSError,ValueError,KeyError,TypeError,TimeoutError) as error:
             print(json.dumps({'fileTransferError':type(error).__name__}),file=sys.stderr,flush=True)
             if self.channel.readyState=='open':
-                message=str(error) if type(error) is ValueError and not isinstance(error,json.JSONDecodeError) else '文件传输中断。请检查磁盘空间或文件是否已移动，再重试。'
+                if isinstance(error,ValueError) and not isinstance(error,json.JSONDecodeError):
+                    message=str(error)
+                elif self.speaker:
+                    message='音频传输中断，请检查连接或电脑磁盘空间后重试。'
+                else:
+                    message='文件传输中断。请检查磁盘空间或文件是否已移动，再重试。'
                 self.send('error',message=message)
         finally:
             if self.channel.readyState=='open':
@@ -192,25 +204,8 @@ class FileChannel:
         # This also avoids losing the temp handle if the peer closes mid-open.
         out=self.files.new_upload(name,size)
         temp=Path(out.name)
-        offset=acked=0
-        batch=bytearray()
         try:
-            self.send('ready')
-            while offset+len(batch)<size:
-                chunk=await self.next()
-                if not isinstance(chunk,bytes) or not 0<len(chunk)<=CHUNK or offset+len(batch)+len(chunk)>size:
-                    raise ValueError('无效的文件分块')
-                batch.extend(chunk)
-                if len(batch)>=ACK_EVERY or offset+len(batch)==size:
-                    data=bytes(batch);batch.clear()
-                    written=await self.disk_io(out.write,data)
-                    if written!=len(data):
-                        raise OSError('文件分块未完整写入')
-                    offset+=written
-                    if offset-acked>=ACK_EVERY:
-                        self.send('ack',offset=offset);acked=offset
-            if await self.next()!={'type':'finish'}:
-                raise ValueError('文件未完整上传')
+            await self.receive_upload(out,size)
             await self.disk_io(out.close)
             path=self.files.finish_upload(temp,name)
             self.send('saved',name=path.name)
@@ -219,6 +214,58 @@ class FileChannel:
         finally:
             out.close()
             temp.unlink(missing_ok=True)
+
+    async def receive_upload(self,out,size):
+        offset=acked=0
+        batch=bytearray()
+        self.send('ready')
+        while offset+len(batch)<size:
+            chunk=await self.next()
+            if not isinstance(chunk,bytes) or not 0<len(chunk)<=CHUNK or offset+len(batch)+len(chunk)>size:
+                raise ValueError('无效的文件分块')
+            batch.extend(chunk)
+            if len(batch)>=ACK_EVERY or offset+len(batch)==size:
+                data=bytes(batch);batch.clear()
+                written=await self.disk_io(out.write,data)
+                if written!=len(data):
+                    raise OSError('文件分块未完整写入')
+                offset+=written
+                if offset-acked>=ACK_EVERY:
+                    self.send('ack',offset=offset);acked=offset
+        if await self.next()!={'type':'finish'}:
+            raise ValueError('文件未完整上传')
+        if self.speaker and acked<offset:
+            self.send('ack',offset=offset)
+
+    async def play_audio(self,item):
+        from speaker_playback import SpeakerError, audio_format, play_audio
+        size=item.get('size')
+        if type(size) is not int or not 0<size<=MAX_SIZE:
+            raise SpeakerError('音频文件大小无效。')
+        demuxer=audio_format(item.get('format'))
+        if shutil.disk_usage(tempfile.gettempdir()).free<size:
+            raise SpeakerError('电脑临时文件空间不足。')
+        loop=asyncio.get_running_loop()
+        cancelled=threading.Event()
+
+        def playing(name):
+            def report():
+                if not cancelled.is_set() and self.channel.readyState=='open':
+                    self.send('playing',device=name)
+            loop.call_soon_threadsafe(report)
+
+        with tempfile.TemporaryFile() as source:
+            await self.receive_upload(source,size)
+            await self.disk_io(source.seek,0)
+            job=asyncio.create_task(asyncio.to_thread(play_audio,source,demuxer,cancelled,playing))
+            try:
+                if not await asyncio.shield(job):
+                    raise SpeakerError('音频没有产生可播放的声音。')
+            except asyncio.CancelledError:
+                cancelled.set()
+                await asyncio.gather(job,return_exceptions=True)
+                raise
+        self.send('played')
 
     async def disk_io(self,function,*args):
         # Closing a channel waits for its current disk operation before

@@ -41,9 +41,9 @@
     }
     return JSON.parse(decoder.decode(body));
   }
-  function wsUrl(id) {
+  function wsUrl(id,token=hex(random(24))) {
     const u=new URL(endpoint);
-    u.search=new URLSearchParams({key:'peerjs',id,token:hex(random(24)),version:'1.5.5'}).toString();
+    u.search=new URLSearchParams({key:'peerjs',id,token,version:'1.5.5'}).toString();
     return u.href;
   }
 
@@ -113,7 +113,9 @@
     state.idleTimer=setTimeout(()=>{if(!state.pending.size)state.close();},90000);
   }
   function open(secret) {
-    if(active&&active.secret===secret&&active.socket.readyState<=WebSocket.OPEN){clearTimeout(active.idleTimer);return active;}
+    if(active&&active.secret===secret&&(active.socket?.readyState<=WebSocket.OPEN||active.recovering())){
+      clearTimeout(active.idleTimer);return active;
+    }
     // The bootstrap public key and the remembered device share the same ECDH key.
     // Keep the already registered WebSocket when this specific device is enrolled.
     if(active?.socket.readyState===WebSocket.OPEN&&Array.from(active.pending.values()).every(p=>p.expect==='access')&&active.secret.host===secret.host&&
@@ -122,36 +124,74 @@
     }
     if(active)active.close();
     const id='dn-ipad-'+hex(random(16));
-    const dialStarted=performance.now();
-    const socket=new WebSocket(wsUrl(id));
+    const token=hex(random(24));
     const pending=new Map();
-    let resolveOpen,rejectOpen,registered=false,heartbeat;
-    const ready=new Promise((resolve,reject)=>{resolveOpen=resolve;rejectOpen=reject});
-    ready.catch(()=>{});
+    let resolveOpen,rejectOpen,registered=false,heartbeat,timeout,dialStarted=0;
+    let socket,retryTimer,recoverUntil=0;
     const keyset=keys(secret);keyset.catch(()=>{});
     function settleClose(){
       if(state.closed)return;
       state.closed=true;
-      clearTimeout(timeout);clearInterval(heartbeat);clearTimeout(state.idleTimer);
+      clearTimeout(timeout);clearTimeout(retryTimer);clearInterval(heartbeat);clearTimeout(state.idleTimer);
       const error=Error(registered?'配对信令已断开，请重新连接':'无法连接配对信令，请检查 Wi-Fi');
       rejectOpen(error);for(const entry of pending.values())entry.reject(error);pending.clear();
       if(active===state)active=null;
     }
-    function close(){settleClose();try{socket.close();}catch{}}
-    const state={id,socket,secret,ready,keyset,pending,close,closed:false,copyHosts:new Set(),inboxHosts:new Set(),offerEpochs:new Map()};
-    const timeout=setTimeout(close,10000);
+    function close(){settleClose();try{socket?.close();}catch{}}
+    const state={id,get socket(){return socket;},secret,ready:null,keyset,pending,close,closed:false,
+      recovering:()=>recoverUntil!==0,copyHosts:new Set(),inboxHosts:new Set(),offerEpochs:new Map()};
+    function awaitRegistration(){
+      state.ready=new Promise((resolve,reject)=>{resolveOpen=resolve;rejectOpen=reject;});
+      state.ready.catch(()=>{});
+    }
+    function resume(current){
+      if(state.closed||socket!==current)return;
+      clearTimeout(timeout);clearInterval(heartbeat);
+      const useful=Array.from(pending.values()).some(entry=>entry.retryReply);
+      if(!registered||!useful||navigator.onLine===false){close();return;}
+      if(!recoverUntil){
+        recoverUntil=performance.now()+4300;
+        awaitRegistration();
+      }
+      if(performance.now()>=recoverUntil){close();return;}
+      clearTimeout(retryTimer);
+      retryTimer=setTimeout(dial,200);
+    }
+    function dial(){
+      if(state.closed)return;
+      if(recoverUntil&&performance.now()>=recoverUntil){close();return;}
+      let current;
+      try{current=new WebSocket(wsUrl(id,token));}catch{close();return;}
+      socket=current;dialStarted=performance.now();
+      current.onmessage=(event,viaInbox=false)=>{if(socket===current)return receive(event,viaInbox);};
+      current.onerror=()=>{try{current.close();}catch{resume(current);}};
+      current.onclose=()=>resume(current);
+      timeout=setTimeout(()=>{
+        if(socket!==current)return;
+        if(recoverUntil){try{current.close();}catch{}resume(current);}
+        else close();
+      },recoverUntil?Math.max(100,recoverUntil-performance.now()):10000);
+    }
     active=state;
-    socket.onmessage=async(event,viaInbox=false)=>{
+    async function receive(event,viaInbox=false){
       if(state.closed)return;
       let m;
       try { m=JSON.parse(event.data); } catch { return; }
       if(m.type==='EXPIRE'||m.type==='LEAVE'){const req=pending.get(m.payload?.connectionId);if(req&&req.host===m.src)req.reject(Error('线路未注册'));return;}
       if(m.type==='OPEN'){
+        const resumed=Boolean(recoverUntil);
+        recoverUntil=0;
         registered=true;state.registrationMs=performance.now()-dialStarted;clearTimeout(timeout);resolveOpen();
+        clearInterval(heartbeat);
         heartbeat=setInterval(()=>{if(socket.readyState===WebSocket.OPEN)socket.send('{"type":"HEARTBEAT"}')},5000);
+        if(resumed){for(const entry of pending.values())entry.retryReply?.();}
         return;
       }
-      if(m.type==='ERROR'||m.type==='ID-TAKEN'||m.type==='INVALID-KEY'){close();return;}
+      if(m.type==='ERROR'||m.type==='ID-TAKEN'||m.type==='INVALID-KEY'){
+        if(m.type==='ID-TAKEN'&&recoverUntil){const current=socket;try{current.close();}catch{}resume(current);}
+        else close();
+        return;
+      }
       if(m.type!=='ANSWER')return;
       const req=m.payload?.connectionId,entry=pending.get(req);
       if(!entry||m.src!==entry.host)return;
@@ -188,9 +228,9 @@
         if(entry.expect==='enrolled'&&value.value?.type==='enrolled')entry.resolve(value.value);
         if(entry.expect==='access'&&value.value?.type==='access')entry.resolve(value.value);
       }catch{if(entry.expect==='answer')answerSignals.invalid++;}
-    };
-    socket.onerror=close;
-    socket.onclose=settleClose;
+    }
+    state.receive=receive;
+    awaitRegistration();dial();
     return state;
   }
   async function exchange(state,offer,expect='answer',destination,timeoutMs,hooks={}) {
@@ -279,6 +319,7 @@
             if(!registeredInbox||latePrimarySent||!entry?.onPreparing||entry.graceApplied)return;
             latePrimarySent=true;ask();
           };
+          entry.retryReply=()=>ask();
           // Keep the existing request budget. On long round trips, ask for the
           // authenticated progress / copy early enough to precede a direct inbox.
           const directInbox=inbox&&!offer.separateControl&&!/\btyp relay\b/.test(offer.sdp);
@@ -295,7 +336,7 @@
                 if(original.preparingAt!==undefined||!original.redeliver)return;
                 const changed=typeof reply.offerReplayEpoch==='string'&&/^[0-9a-f]{32}$/.test(reply.offerReplayEpoch)&&reply.offerReplayEpoch!==epoch;
                 const legacy=Number.isInteger(reply.build)&&reply.build>=41&&reply.build<50&&reply.offerReplayEpoch===undefined;
-                if(changed||legacy)retireOffer();
+                if(changed&&reply.answerAcrossRegistration!==1||legacy)retireOffer();
               }).catch(()=>{});
             }
             if(ms===6800)askLatePrimary();
@@ -312,7 +353,7 @@
               if(m.type==='OPEN'&&!registeredInbox){
                 registeredInbox=true;answerSignals.inboxOpened++;ask(true);
               }else if(m.type==='ANSWER'&&m.src===destination&&m.payload?.connectionId===id){
-                state.socket.onmessage(event,true);
+                state.receive(event,true);
               }
             };
           };
@@ -334,12 +375,12 @@
     if(state.routeLookup)return state.routeLookup;
     const ask=address=>exchange(state,{type:'runtime-query'},'runtime',address,2500);
     let legacy,timer;
-    const older=()=>legacy||=(withBackup(ask(host+'-media54'),()=>withBackup(ask(host+'-media51'),
-      ()=>Promise.any([host,host+'-media41'].map(ask)),350),350));
+    const older=()=>legacy||=withBackup(ask(host+'-media55'),
+      ()=>Promise.any([host,host+'-media54',host+'-media51',host+'-media41'].map(ask)),350);
     // Probe older registrations in parallel on a slow route. A reply from
     // an older host cannot win while the preferred registration is pending.
     timer=setTimeout(()=>older().catch(()=>{}),400);
-    const query=ask(host+'-media55').catch(older).finally(()=>clearTimeout(timer));
+    const query=ask(host+'-media56').catch(older).finally(()=>clearTimeout(timer));
     // Keep the current route usable during a speculative refresh. Repeat
     // only the read-only lookup. A media offer is submitted exactly once.
     const lookup=query.then(address=>{
@@ -458,7 +499,7 @@
           rememberMediaHost(state,reply.address,reply.value);
           // Enrollment on a draining process does not pin subsequent media
           // to it. Discover the current peer using the same device grant.
-          if(reply.value.mediaBuild>=55){
+          if(reply.value.mediaBuild>=56){
             state.routeExpiry=performance.now()+12000;
             state.mediaRoute=Promise.resolve(reply.address);
           }
@@ -494,7 +535,7 @@
       return entry.config||entry.ready;
     },
     async api(path,options,secret){
-      if(path==='/api/version')return response({build:55});
+      if(path==='/api/version')return response({build:56});
       if(!secret)return response({},401);
       if(path==='/api/ice'&&window.diannowRoute.directOnly){
         const state=open(secret);

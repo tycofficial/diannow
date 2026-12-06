@@ -160,11 +160,16 @@ def pixel_action(hwnd,box,event,held=None):
 class ThreadInfo(c.Structure):
     _fields_=[('size',w.DWORD),('flags',w.DWORD)]+[(n,w.HWND) for n in ('active','focus','capture','menu','move','caret')]+[('rect',w.RECT)]
 
-def window_key(hwnd,event):
+def window_keyboard_target(hwnd):
     info=ThreadInfo();info.size=c.sizeof(info);thread=user.GetWindowThreadProcessId(hwnd,None)
     user.GetGUIThreadInfo(thread,c.byref(info));target=info.focus or hwnd
     if user.GetAncestor(target,2)!=hwnd or user.GetAncestor(user.GetForegroundWindow(),2)!=hwnd:raise ValueError('请先点选此应用窗口')
+    return target
+
+def window_key(hwnd,event,target=None,current=None):
+    if target is None:target=window_keyboard_target(hwnd)
     def send(msg,value,flags=1):
+        if current is not None and not current():raise ValueError('此窗口的文字发送已中断')
         res=c.c_size_t()
         if not user.SendMessageTimeoutW(target,msg,value,flags,2,150,c.byref(res)):raise ValueError('窗口没有接收按键')
     if event['kind']=='insert':

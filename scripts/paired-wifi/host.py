@@ -29,6 +29,7 @@ from browser_access import BrowserAccess
 SCRIPTS = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(SCRIPTS))
 BROKER = 'wss://0.peerjs.com/peerjs'
+MEDIA_BUILD = 56
 PAGE = 'https://tycofficial.github.io/diannow/'
 STUN = {'urls': 'stun:stun.cloudflare.com:3478'}
 ID = re.compile(r'dn-ipad-[0-9a-f]{32}\Z')
@@ -120,16 +121,28 @@ def init_pair(state):
 
 
 class AnswerCopies:
-    """Keep only recent encrypted media replies on this broker connection."""
+    """Keep recent encrypted replies through a reconnect of this host identity."""
     lifetime=12
     capacity=16
 
     def __init__(self,ws):
-        self.ws=ws
-        self.epoch=secrets.token_hex(16)
+        self.ws=None
+        self.epoch=None
+        self.registrations=[]
         self.records={}
         self.preparing={}
         self.missing={}
+        if ws is not None:self.attach(ws)
+
+    def attach(self,ws):
+        self.ws=ws
+        self.epoch=secrets.token_hex(16)
+        self.registrations=[*self.registrations[-2:],ws]
+        self.missing.clear()
+
+    def detach(self,ws):
+        if self.ws is ws:self.ws=None
+        self.missing.clear()
 
     def registered(self,ws,epoch):
         return self.ws is ws and ws is not None and not ws.closed and epoch==self.epoch
@@ -162,9 +175,10 @@ class AnswerCopies:
         return True
 
     def save(self,ws,binding,deadline,frame,peer,inbox=None):
-        if ws is not self.ws or ws.closed or not peer or time.monotonic()>=deadline:
+        if not any(ws is attached for attached in self.registrations) or not peer or time.monotonic()>=deadline:
             return
         if len(frame['payload']['metadata']['box'])>150000:return
+        self.forget(binding)
         if len(self.records)>=self.capacity:
             self.forget(next(iter(self.records)))
         timer=asyncio.get_running_loop().call_later(deadline-time.monotonic(),self.forget,binding)
@@ -195,6 +209,7 @@ class AnswerCopies:
 
     def close(self):
         self.ws=None
+        self.registrations.clear()
         self.preparing.clear()
         self.missing.clear()
         for binding in list(self.records):self.forget(binding)
@@ -236,7 +251,7 @@ class Service:
         self.apps = DesktopApps()
         self.pad_prep_job = None
         self.last_used = time.monotonic()
-        self.stats = {'registered': False, 'offers': 0, 'answers': 0, 'nativeErrors': 0, 'pid': os.getpid(), 'passwordLogin':bool(self.browsers.password.config), 'mediaBuild':55,'sharedMicrophone':1}
+        self.stats = {'registered': False, 'offers': 0, 'answers': 0, 'nativeErrors': 0, 'pid': os.getpid(), 'passwordLogin':bool(self.browsers.password.config), 'mediaBuild':MEDIA_BUILD,'sharedMicrophone':1}
 
     def status(self, **values):
         self.stats.update(values)
@@ -253,7 +268,7 @@ class Service:
         from shared_microphone import primary_process_alive
         try:
             primary=json.loads((self.state/'status.json').read_text(encoding='utf8'))
-            return (primary.get('registered') is True and primary.get('mediaBuild',0)>=55
+            return (primary.get('registered') is True and primary.get('mediaBuild',0)>=MEDIA_BUILD
                     and 0<=time.time()-primary.get('updated',0)<25
                     and primary_process_alive(self.state,primary.get('pid')))
         except (ValueError,OSError,TypeError,AttributeError):
@@ -540,7 +555,8 @@ class Service:
         if epoch and (enrollment_only or not copies or not copies.registered(ws,epoch)):return
         requested_epoch=desc.get('offerReplayEpoch')
         stale_check=(desc['type']=='offer-epoch-expired' or
-            (desc['type']=='answer-copy' and desc.get('checkMissing') is True and desc.get('viaInbox') is not True))
+            (desc['type']=='answer-copy' and desc.get('checkMissing') is True and desc.get('viaInbox') is not True
+             and copies is not None and binding not in copies.preparing and binding not in copies.records))
         if (stale_check and binding and copies and not enrollment_only and copies.ws is ws and not ws.closed
                 and isinstance(requested_epoch,str) and REGISTRATION_EPOCH.fullmatch(requested_epoch) and requested_epoch!=copies.epoch):
             frame=self.answer_frame(src,binding[3],answer_key,{'value':{'type':'offer-epoch-expired',
@@ -588,7 +604,7 @@ class Service:
             elif desc['type']=='runtime-query':
                 self.last_used=time.monotonic()
                 if not enrollment_only:self.prime_direct_soon()
-                outcome['value']={'type':'runtime','build':55,'answerCopy':1,'answerInbox':1}
+                outcome['value']={'type':'runtime','build':MEDIA_BUILD,'answerCopy':1,'answerInbox':1,'answerAcrossRegistration':1}
                 if not enrollment_only and handle and handle.startswith('d-') and copies and copies.ws is ws and not ws.closed:
                     outcome['value']['offerReplayEpoch']=copies.epoch
             elif desc['type']=='enroll':
@@ -614,14 +630,16 @@ class Service:
         finally:
             if copies and binding:copies.preparing.pop(binding,None)
         frame=self.answer_frame(src,req,answer_key,outcome,desc.get('acceptGzip') is True)
-        if not ws.closed:
-            if copies and binding and 'error' not in outcome and desc['type']=='offer':
-                copies.save(ws,binding,deadline,frame,self.live_media_peer(req),inbox)
-            try:await ws.send_json(frame)
+        if copies and binding and 'error' not in outcome and desc['type']=='offer':
+            copies.save(ws,binding,deadline,frame,self.live_media_peer(req),inbox)
+        transport=copies.ws if copies and copies.ws is not None else ws
+        if not transport.closed:
+            try:await transport.send_json(frame)
             except (aiohttp.ClientError,OSError,RuntimeError):
                 if desc['type']=='offer':self.record_answer_write('originalWriteFailed')
             else:
-                if desc['type']=='offer':self.record_answer_write('originalWritten')
+                if desc['type']=='offer':
+                    self.record_answer_write('originalWritten' if transport is ws else 'replacementWritten')
         elif desc['type']=='offer':self.record_answer_write('originalSocketClosed')
 
     async def maintain(self, ws):
@@ -657,6 +675,7 @@ class Service:
         registration_seconds = 4.5
         self.warming=asyncio.create_task(asyncio.to_thread(importlib.import_module,'rtc_agent'))
         self.status(registered=False)
+        copies=AnswerCopies(None)
         async with aiohttp.ClientSession(trust_env=False) as client:
             while True:
                 try:
@@ -666,7 +685,7 @@ class Service:
                         registration_seconds = 4.5
                         self.status(registered=True, lastRegistration=int(time.time()))
                         ping = asyncio.create_task(self.maintain(ws))
-                        copies=AnswerCopies(ws)
+                        copies.attach(ws)
                         try:
                             async for frame in ws:
                                 if frame.type != aiohttp.WSMsgType.TEXT:
@@ -695,7 +714,7 @@ class Service:
                                         self.media_tasks.add(task)
                                         task.add_done_callback(self.media_tasks.discard)
                         finally:
-                            copies.close()
+                            copies.detach(ws)
                             ping.cancel()
                             await asyncio.gather(ping, return_exceptions=True)
                         if not self.drained:
@@ -709,7 +728,7 @@ class Service:
                         registration_seconds = min(12,registration_seconds * 1.6)
                     self.status(lastTransportError=type(error).__name__)
                 self.status(registered=False)
-                if self.drained:return
+                if self.drained:copies.close();return
                 await asyncio.sleep(delay+random.uniform(0,.2))
                 delay = min(3, delay*2)
 
@@ -724,7 +743,7 @@ if __name__ == '__main__':
     args.add_argument('--approve-browser',metavar='REQUEST_ID')
     args.add_argument('--password-upgrade',type=int,metavar='PREVIOUS_PID',help='Serve password enrollment while a previous running host drains')
     args.add_argument('--rolling',action='store_true',help='Accept new sessions while the previous host drains')
-    args.add_argument('--rolling-slot',type=int,choices=(41,51,52,54,55),default=41)
+    args.add_argument('--rolling-slot',type=int,choices=(41,51,52,54,55,MEDIA_BUILD),default=41)
     opt = args.parse_args()
     if opt.password_upgrade:
         from password_upgrade import serve

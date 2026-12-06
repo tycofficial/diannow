@@ -41,7 +41,7 @@ once('  const offer=active.localDescription;', '''  const offer=active.localDesc
 once("let reply;\n try{reply=await api('/api/ice',{cache:'no-store'})}catch{return}","const reply=await api('/api/ice',{cache:'no-store'});")
 once("viewerRelayTransport:tcpFallback?'tcp':undefined", 'wifiRelay:fullGather')
 once('12.02 · 23</small>','v45 · 远程桌面</small>')
-once('const VIEWER_BUILD=24;','const VIEWER_BUILD=55;')
+once('const VIEWER_BUILD=24;','const VIEWER_BUILD=56;')
 once("const mode=document.getElementById('deviceMode').value;pad.hidden=mode!=='trackpad';",
      """const mode=document.getElementById('deviceMode').value;
  if(mode==='trackpad'){window.diannowRecovery.discard();window.diannowMode.select('pad');return;}
@@ -463,65 +463,13 @@ once("target&&target!==hardwareInput&&(['INPUT','TEXTAREA','SELECT','BUTTON'].in
      "target&&target!==hardwareInput&&(['INPUT','TEXTAREA','SELECT'].includes(target.tagName)||target.isContentEditable||target.closest?.('#glassPane')||target.closest?.('button')&&['Space','Enter','Tab'].includes(e.code))")
 once("let remoteCursorPoint={x:.5,y:.5},cursorMovedAt=0;",
      "let remoteCursorPoint={x:.5,y:.5},cursorMovedAt=0,sourceWidth=0;")
-begin=page.index('function typingAck(value){')
+once('<option value="live">实时发送</option><option value="draft">编辑后发送</option></select></label><button id="sendTyping" hidden>发送</button>',
+     '<option value="draft" selected>编辑后发送</option><option value="live">实时发送</option></select></label><button id="sendTyping">发送</button>')
+once('<select id="typingMode">','<select id="typingMode" autocomplete="off">')
+once('placeholder="在这里打字，内容会实时发送"', 'placeholder="在这里编辑或语音输入，完成后点击发送"')
+begin=page.index('function finishTyping(){')
 end=page.index('typing.addEventListener(\'compositionstart\'',begin)
-page=page[:begin]+"""function interruptTyping(message){
- if(!pendingTyping)return;
- const job=pendingTyping;
- typing.value=job.text.slice(job.offset);manualDraft=typing.value;
- finishTyping();
- if(message)notice(message);
-}
-function discardPreviousInput(){
- interruptTyping();
- resetInputQueue();motionQueue?.reset();pendingMove=null;pendingWheel=null;
- if(stateChannel?.readyState==='open')writeInput(stateChannel,{type:'dropPendingInput'});
- else if(control?.readyState==='open'&&control.bufferedAmount<2048)writeInput(control,{type:'dropPendingInput'});
-}
-function typingAck(value){
- const job=pendingTyping;
- if(!job||value.id!==job.id)return;
- if(value.error){interruptTyping('部分文字未确认，剩余草稿已保留');return;}
- clearTimeout(job.timer);job.offset=job.end;
- if(job.offset<job.text.length){sendTypingPart();return;}
- typing.value='';manualDraft='';finishTyping();notice('已发送');
-}
-function sendTypingPart(){
- const job=pendingTyping;
- if(!job)return;
- if(!connected||pc!==job.peer||control!==job.channel||Boolean(window.diannowWindowActive)!==job.inWindow||
-    control?.readyState!=='open'||control.bufferedAmount>4096||reliableInputs.length){
-  interruptTyping('连接或操作线路已变化，剩余草稿已保留');return;
- }
- job.end=Math.min(job.offset+192,job.text.length);
- if(job.end<job.text.length){
-  const last=job.text.charCodeAt(job.end-1),next=job.text.charCodeAt(job.end);
-  if(last>=0xd800&&last<=0xdbff&&next>=0xdc00&&next<=0xdfff||last===13&&next===10)job.end--;
- }
- job.id=++inputId;
- const accepted=send({type:'text',text:job.text.slice(job.offset,job.end),id:job.id});
- if(!accepted){interruptTyping('未能发出这段文字，剩余草稿已保留');return;}
- sendTyping.textContent='正在发送… '+Math.round(100*job.offset/job.text.length)+'%';
- job.timer=setTimeout(()=>interruptTyping('未收到 Windows 回执，请检查已收到的文字，剩余草稿已保留'),6500);
-}
-function submitTyping(){
- if(typingMode.value!=='draft'||pendingTyping)return;
- if(composing){notice('请先结束语音输入或选词');return;}
- const value=typing.value;
- if(!value)return;
- if(value.length>4096){notice('内容超过 4096 字，请分次发送');return;}
- if(!connected||!inputHealth.ready(control)){notice('等待 Windows 操作通道就绪，草稿已保留');return;}
- pendingTyping={text:value,offset:0,end:0,id:0,timer:0,peer:pc,channel:control,inWindow:Boolean(window.diannowWindowActive)};
- sendTyping.disabled=true;typing.readOnly=true;typingMode.disabled=true;sendTypingPart();
-}
-sendTyping.onclick=submitTyping;updateTypingMode();
-function sendLiveTyping(value){
- if(!value)return;
- if(value.length<=192&&text(value)){typing.value='';return;}
- typing.value=value;manualDraft=value;typingMode.value='draft';updateTypingMode();
- notice('文字已保留为草稿，可点发送分段传输');
-}
-"""+page[end:]
+page=page[:begin]+(root/'scripts/paired-wifi/viewer-typing.js').read_text(encoding='utf8')+'\n'+page[end:]
 begin=page.index('function point(event){')
 end=page.index('\n',begin)
 page=page[:begin]+"""function visibleVideoRect(){
@@ -878,12 +826,12 @@ once("const current=actualDisplay?'当前画面：'+displayName(actualDisplay):'
 once("document.getElementById('displayMode').onchange=()=>requestDisplay(document.getElementById('displayMode').value);",
      "document.getElementById('displayMode').onchange=chooseDisplayMode;")
 once("displayPong(value);if(value.inputError)", "displayPong(value);updateMirrorFit();if(value.inputError)")
-once('</head>','<meta name="apple-mobile-web-app-capable" content="yes"><meta name="mobile-web-app-capable" content="yes"><link rel="stylesheet" href="./glass.css?v=55"><script defer src="./glass.js?v=55"></script><script defer src="./window-scene.js?v=55"></script><script src="./files.js" defer></script><script src="./camera.js" defer></script></head>')
-page=re.sub(r'(<script src="\./[a-z-]+\.js)"',r'\1?v=55"',page)
+once('</head>','<meta name="apple-mobile-web-app-capable" content="yes"><meta name="mobile-web-app-capable" content="yes"><link rel="stylesheet" href="./glass.css?v=56"><script defer src="./glass.js?v=56"></script><script defer src="./window-scene.js?v=56"></script><script src="./files.js" defer></script><script src="./camera.js" defer></script><script src="./speaker.js" defer></script></head>')
+page=re.sub(r'(<script src="\./[a-z-]+\.js)"',r'\1?v=56"',page)
 for folder in (root/'wifi',root/'docs'/'wifi'):
     folder.mkdir(parents=True,exist_ok=True)
     (folder/'index.html').write_text(page,encoding='utf8',newline='\n')
-    (folder/'version.json').write_text('{"build":55}\n',encoding='utf8',newline='\n')
+    (folder/'version.json').write_text('{"build":56}\n',encoding='utf8',newline='\n')
     if folder != root/'wifi':
         for asset in ('signal.js','access.js','input-health.js','recovery.js','mode.js','pad.js','pad-gestures.js','host-directory.json','glass.js','glass.css','window-scene.js'):
             (folder/asset).write_bytes((root/'wifi'/asset).read_bytes())

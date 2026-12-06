@@ -629,8 +629,9 @@ class DesktopSession:
         # later acknowledgement to wait for a lost status fragment.
         track=self.track
         played_at=getattr(self.mic_sink,'last_played_at',0)
-        features=['keyState','nativeTouch','relativePointer','cooperativeViewers','inputStreamRetirement']
+        features=['keyState','nativeTouch','relativePointer','cooperativeViewers','inputStreamRetirement','textStreaming']
         if getattr(self.owner,'wifi_files',None):features.append('fileTransfer')
+        if getattr(self.owner,'wifi_files',None):features.append('speakerPlayback')
         if getattr(self,'camera_send',None):features.append('cameraShare')
         if getattr(self,'camera_send',None) and getattr(self,'wifi_audio',None):features.append('cameraAudio')
         if getattr(track,'window_frames',None):features.append('sharedWindowVideo')
@@ -861,11 +862,14 @@ class DesktopSession:
                 and sum(m.kind=='video' for m in offered.media)==2):
             from camera_share import IncomingCamera, WindowsCameraTrack
             self.camera_receive=IncomingCamera()
-            self.camera_send=WindowsCameraTrack(self.owner.wifi_camera)
+            self.camera_send=WindowsCameraTrack(self.owner.wifi_camera,session_id=self.session_id)
             camera_transceiver=pc.addTransceiver(self.camera_send,direction='sendrecv')
             cnames['camera']=self.session_id+'-camera'
             independent_media_sender(camera_transceiver.sender,cnames['camera'])
             install_media_encoder(camera_transceiver.sender)
+            install_encoded_pipeline(camera_transceiver.sender)
+            install_video_retransmission(camera_transceiver.sender)
+            self.camera_send.request_keyframe=camera_transceiver.sender._send_keyframe
         @pc.on('track')
         def on_remote_track(remote_track):
             if camera_transceiver and camera_transceiver.receiver.track is remote_track:
@@ -882,13 +886,15 @@ class DesktopSession:
         retired_inputs=WeakSet()
         @pc.on('datachannel')
         def on_channel(channel):
-            if channel.label=='diannow-files-v1':
+            if channel.label in ('diannow-files-v1','diannow-speaker-v1'):
                 factory=getattr(self.owner,'wifi_files',None)
-                existing=getattr(self,'file_channel',None)
+                speaker=channel.label=='diannow-speaker-v1'
+                slot='speaker_channel' if speaker else 'file_channel'
+                existing=getattr(self,slot,None)
                 if not factory or not channel.ordered or channel.maxRetransmits is not None or channel.maxPacketLifeTime is not None or (existing and existing.channel.readyState!='closed'):
                     channel.close();return
                 from file_transfer import FileChannel
-                try:self.file_channel=FileChannel(channel,factory())
+                try:setattr(self,slot,FileChannel(channel,speaker=True) if speaker else FileChannel(channel,factory()))
                 except OSError:channel.close()
                 return
             if channel.label=='window-render':
@@ -1077,6 +1083,8 @@ class DesktopSession:
             self.camera_receive.stop()
         if getattr(self,'file_channel',None):
             self.file_channel.channel.close()
+        if getattr(self,'speaker_channel',None):
+            self.speaker_channel.channel.close()
         self.owner.audio_router.set_microphone(self.session_id,False)
         try:await asyncio.to_thread(self.input.release_owner,self.session_id)
         except OSError as error:print(json.dumps({'releaseInputError':str(error)}),flush=True)

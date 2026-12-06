@@ -11,7 +11,8 @@ import zlib
 
 import cv2
 import numpy as np
-from window_controls import ControlTree, bounds, identity, pixel_action, restore_if_minimized, window_key, windows
+from draft_input import DraftInput
+from window_controls import ControlTree, bounds, identity, pixel_action, restore_if_minimized, window_keyboard_target, window_key, windows
 
 def flat_label(region,name):
     """Describe ordinary monochrome text if its original backdrop is flat."""
@@ -134,7 +135,7 @@ class WindowSource:
         if encoded:patch['tiles']=encoded
         return patch or None
 
-    def act(self,event):
+    def act(self,event,current=None):
         if self.placement:
             with self.lock:raw=self.latest
             if raw is not None:self.box=bounds(self.hwnd,raw.shape[1],raw.shape[0])
@@ -156,6 +157,12 @@ class WindowSource:
                     if kind=='cancel':event={**event,'kind':'up','x':x,'y':y}
                     pixel_action(self.hwnd,self.box,event,target)
             return
+        if kind=='insert' and 'draft' in event:
+            draft=getattr(self,'draft_input',None)
+            if draft is None:self.draft_input=draft=DraftInput()
+            target=window_keyboard_target(self.hwnd)
+            draft.apply(event,lambda value:window_key(self.hwnd,{**event,'text':value},target,current),target)
+            self.scanned=0;return
         if kind in ('insert','key'):
             window_key(self.hwnd,event);self.scanned=0;return
         if kind in ('activate','text'):
@@ -184,6 +191,12 @@ class WindowSession:
 
     async def run(self,func,*args):
         return await asyncio.get_running_loop().run_in_executor(self.pool,func,*args)
+
+    def act_current(self,source,epoch,event):
+        def current():
+            return self.epoch==epoch and self.source is source and not getattr(self.desktop,'input_retired',False)
+        if not current():raise ValueError('应用窗口已经变化')
+        source.act(event,current)
 
     def send(self,value):
         target=self.render_target or self.channel
@@ -287,7 +300,7 @@ class WindowSession:
                 if verb in ('winAct','winFit'):
                     if event.get('window')!=self.token or self.source is None:raise ValueError('应用窗口已经变化')
                     if verb=='winAct':
-                        await self.run(self.source.act,event);reply(ok=True);return
+                        await self.run(self.act_current,self.source,self.epoch,event);reply(ok=True);return
                     placement=self.source.placement
                     if not placement:raise ValueError('此窗口使用原窗口尺寸')
                     await self.run(placement.resize,event.get('width'),event.get('height'))

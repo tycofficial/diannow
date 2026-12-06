@@ -21,7 +21,7 @@
   document.getElementById('workspaceTools').append(tab);
 
   let connection=null,request=0,capture=null,hostOn=false,viewerOn=false,watching=null;
-  let frameCallback=null,firstFrameTimer=0;
+  let frameCallback=null,firstFrameTimer=0,statsTimer=0;
   function buttons(){
     host.textContent=hostOn?'关闭电脑摄像头':'开启电脑摄像头';
     viewer.textContent=viewerOn?'停止共享此设备':'共享此设备摄像头';
@@ -75,6 +75,7 @@
     if(!hostOn)return;
     send('host',false);hostOn=false;
     clearTimeout(firstFrameTimer);
+    clearInterval(statsTimer);
     if(frameCallback!==null)video.cancelVideoFrameCallback?.(frameCallback);
     frameCallback=null;video.onloadeddata=null;video.pause();video.srcObject=null;
     stage.hidden=true;window.diannowSetCameraView?.(false);
@@ -83,22 +84,62 @@
     status.textContent=message||'电脑摄像头已关闭。';
     if(message&&!document.hidden)document.getElementById('notice').textContent=message;
   }
-  function watchFrames(){
-    let start=null,count=0;
-    const info=rate=>live.textContent='电脑摄像头 · '+video.videoWidth+' × '+video.videoHeight+(rate?' · '+rate+' fps':'');
-    function first(){if(hostOn){clearTimeout(firstFrameTimer);if(video.videoWidth)info();}}
+  function watchFrames(stream,receiver){
+    let presentedCount=0,lastFrameAt=0,sampled=performance.now(),sampledFrames=0;
+    let delay=40,readingStats=false;
+    const active=()=>hostOn&&video.srcObject===stream;
+    function setDelay(ms){
+      try{
+        if(receiver&&'jitterBufferTarget' in receiver)receiver.jitterBufferTarget=ms;
+        else if(receiver&&'playoutDelayHint' in receiver)receiver.playoutDelayHint=ms/1000;
+      }catch{}
+    }
+    setDelay(delay);
+    function first(){
+      if(!active()||!video.videoWidth)return;
+      if(!lastFrameAt){
+        clearTimeout(firstFrameTimer);
+        live.textContent='电脑摄像头 · '+video.videoWidth+' × '+video.videoHeight;
+      }
+      lastFrameAt=performance.now();
+    }
     video.onloadeddata=first;
-    if(!video.requestVideoFrameCallback)return;
-    function presented(now,frame){
-      if(!hostOn)return;
-      if(start===null){first();start=now;count=frame.presentedFrames;}
-      else if(now-start>=1000){
-        const rate=Math.round((frame.presentedFrames-count)*1000/(now-start));
-        info(rate);start=now;count=frame.presentedFrames;
+    if(video.requestVideoFrameCallback){
+      function presented(now,frame){
+        if(!active())return;
+        first();lastFrameAt=now;presentedCount=frame.presentedFrames;
+        frameCallback=video.requestVideoFrameCallback(presented);
       }
       frameCallback=video.requestVideoFrameCallback(presented);
     }
-    frameCallback=video.requestVideoFrameCallback(presented);
+    statsTimer=setInterval(async()=>{
+      if(!active()||readingStats)return;
+      const now=performance.now();
+      if(!video.requestVideoFrameCallback){
+        const quality=video.getVideoPlaybackQuality?.();
+        const count=quality&&quality.totalVideoFrames-quality.droppedVideoFrames;
+        if(Number.isFinite(count)&&count>presentedCount){presentedCount=count;first();}
+      }
+      const rate=Math.max(0,Math.round((presentedCount-sampledFrames)*1000/Math.max(1,now-sampled)));
+      sampledFrames=presentedCount;sampled=now;
+      if(lastFrameAt){
+        live.textContent='电脑摄像头 · '+video.videoWidth+' × '+video.videoHeight+
+          (now-lastFrameAt>2000?' · 画面暂未更新':' · '+rate+' fps');
+      }
+      if(!receiver?.getStats)return;
+      readingStats=true;
+      try{
+        const stats=await receiver.getStats();
+        if(!active())return;
+        const inbound=Array.from(stats.values()).find(row=>row.type==='inbound-rtp'&&(row.kind||row.mediaType)==='video');
+        if(!Number.isFinite(inbound?.jitter))return;
+        // Camera video benefits from enough time for retransmits, while
+        // keeping the live view close to the newest decoded frames.
+        const target=Math.round(Math.min(96,Math.max(34,12+inbound.jitter*2000)));
+        delay=target>=delay?target:Math.max(target,delay-5);
+        setDelay(delay);
+      }catch{}finally{readingStats=false;}
+    },1000);
   }
   function load(){
     const next=window.diannowCameraConnection?.();
@@ -115,15 +156,15 @@
   host.onclick=()=>{
     if(hostOn){stopHost();return;}
     if(!load())return;
-    const track=connection.camera.receiver.track;
+    const receiver=connection.camera.receiver,track=receiver.track;
     if(!send('host',true)){status.textContent='电脑操作通道还未就绪。';return;}
     hostOn=true;buttons();
     sound.dataset.state='starting';sound.textContent=connection.withAudio?'正在开启电脑麦克风…':'';
     if(connection.withAudio)window.diannowCameraSound?.(true);
     panel.close();stage.hidden=false;window.diannowSetCameraView?.(true);
     close.focus({preventScroll:true});live.textContent='正在打开电脑摄像头…';
-    const stream=new MediaStream([track]);video.srcObject=stream;watchFrames();
     firstFrameTimer=setTimeout(()=>stopHost('电脑摄像头首帧超时，已返回桌面。'),12000);
+    const stream=new MediaStream([track]);video.srcObject=stream;watchFrames(stream,receiver);
     video.play().catch(()=>{if(video.srcObject===stream)stopHost('浏览器未能播放摄像头画面，已返回桌面。');});
   };
   close.onclick=()=>{stopHost();tab.focus({preventScroll:true});};
