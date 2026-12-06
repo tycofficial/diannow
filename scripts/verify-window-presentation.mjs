@@ -13,6 +13,10 @@ const bounds={x:83,y:167,width:795,height:1090};
 const timers=new Map(),sent=[],labels=[],notices=[];
 const saved=new Map();
 let panel=false,sequence=0,closed=0,now=0;
+const runTimers=()=>{
+  for(const [id,{callback}] of [...timers]){timers.delete(id);callback();}
+};
+const drain=async()=>{for(let i=0;i<8;i++)await Promise.resolve();};
 const paper={style:{},getBoundingClientRect(){
   const scale=Number(this.style.transform.match(/^scale\(([^,()]+)\)$/)?.[1]);
   return {x:bounds.x+parseFloat(this.style.left),y:bounds.y+parseFloat(this.style.top),
@@ -22,13 +26,14 @@ const env={paper,size:[1508,1080],native:true,fill:false,viewport:{getBoundingCl
   main:{getBoundingClientRect:()=>bounds,closest:selector=>selector==='.with-panel'&&panel},
   window:{devicePixelRatio:2,diannowNotice:message=>notices.push(message)},document:{hidden:false},performance:{now:()=>now},
   paintCursor(){},selecting:false,token:'window-a',layoutSignature:'',resizeTimer:0,
+  lastFullViewportPixels:null,fitFlight:null,fitOwner:false,correctionTimer:0,correctedFit:null,
   quality:{value:'hd'},qualityKey:'diannow.window-quality',
-  autoQuality:'4k',congestedSamples:0,healthySince:null,lastQualitySample:null,qualityNotice:null,
+  autoQuality:'4k',congestedSamples:0,healthySince:null,lastQualitySample:null,qualityNotice:null,qualitySamplesAfter:0,
   sessionStorage:{setItem:(key,value)=>saved.set(key,value)},
   ui:{closePanel(){panel=false;closed++;},
     request:async(type,event)=>{sent.push({type,event});return {monitor:'virtual',monitorSize:[2160,3840],targetFps:60};}},
   selected:{name:'Codex'},status:message=>labels.push(message),workspace:'',workspaceHint:{},refreshPending:null,
-  setTimeout:callback=>{const id=++sequence;timers.set(id,callback);return id;},clearTimeout:id=>timers.delete(id)};
+  setTimeout:(callback,delay)=>{const id=++sequence;timers.set(id,{callback,delay});return id;},clearTimeout:id=>timers.delete(id)};
 vm.createContext(env);vm.runInContext(code,env);
 assert.match(styles,/#glassScreen #screen\{[^}]*object-fit:contain/);
 assert.doesNotMatch(styles,/\.window-view\.window-video #glassScreen>#screen\{[^}]*object-fit:fill/);
@@ -55,13 +60,14 @@ assert.equal(timers.size,1);
 bounds.height=700;panel=true;env.fit();env.requestFit();
 assert.equal(timers.size,0,'Opening a local panel cancels pending host resize');
 near(paper.getBoundingClientRect().height,700);
+assert.equal(env.targetPixels().height,2180,'A local panel must not change the target used by a reopened app');
 panel=false;bounds.width=1024;bounds.height=475;env.fit();env.requestFit();
-for(const [id,callback] of timers){timers.delete(id);callback();}
+runTimers();
 assert.equal(sent.length,1);
 assert.equal(sent[0].type,'winFit');assert.equal(sent[0].event.window,'window-a');
 assert.equal(sent[0].event.width,2048);assert.equal(sent[0].event.height,950);
 assert.equal(sent[0].event.quality,'hd');
-await Promise.resolve();
+await drain();
 assert.equal(env.workspaceHint.textContent,'独立屏 · 2160 × 3840 · 目标 60 fps');
 assert.equal(env.workspaceHint.hidden,false);
 assert.equal(labels.at(-1),'Codex · 786 × 1080 · 独立屏');
@@ -71,18 +77,18 @@ assert.equal(labels.at(-1),'Codex · 786 × 1080');
 env.updateWorkspace({monitor:'desktop',monitorSize:[0,Infinity],targetFps:59.94});
 assert.equal(env.workspaceHint.textContent,'主屏 · 目标 60 fps');
 env.requestFit();
-for(const [id,callback] of timers){timers.delete(id);callback();}
+runTimers();
 assert.equal(sent.length,1,'An unchanged layout does not resize Windows again');
 panel=true;
 env.quality.value='4k';env.quality.onchange();
 assert.equal(closed,1,'Changing quality closes the local picker before measuring');
 assert.equal(saved.get('diannow.window-quality'),'4k');
-for(const [id,callback] of timers){timers.delete(id);callback();}
+runTimers();await drain();
 assert.equal(sent.length,2,'Changing quality requests a fit even at unchanged geometry');
 assert.equal(sent[1].event.quality,'4k');
 assert.equal(sent[1].event.width,2048);assert.equal(sent[1].event.height,950);
 env.quality.value='hd';env.quality.onchange();
-for(const [id,callback] of timers){timers.delete(id);callback();}
+runTimers();await drain();
 assert.equal(sent[2].event.quality,'hd');
 assert.equal(saved.get('diannow.window-quality'),'hd');
 
@@ -95,8 +101,7 @@ for(const [savedValue,expected] of [[null,'auto'],['unexpected','auto'],['hd','h
 assert.match(section('async function select(', '  back.onclick='),
   /const pixels=targetPixels\(\)[\s\S]*ui\.request\('winSelect',\{[^}]*\.\.\.pixels\}/);
 const settle=async()=>{
-  for(const [id,callback] of timers){timers.delete(id);callback();}
-  await Promise.resolve();
+  runTimers();await drain();
 };
 const samples=(report,times)=>{
   for(let i=0;i<times;i++){now+=1000;env.window.diannowWindowQualitySample(report);}
@@ -121,11 +126,78 @@ assert.equal(sent.length,5,'A brief healthy spell cannot immediately restore 4K'
 samples(smooth,1);await settle();
 assert.equal(sent.at(-1).event.quality,'4k');
 assert.match(notices.at(-1),/4K/);
+{
+  Object.assign(bounds,{x:71,y:166,width:818,height:1092});
+  env.size=[2156,2186];env.layoutSignature='';env.fitOwner=true;
+  const requests=[];
+  env.ui.request=(type,event)=>new Promise(resolve=>requests.push({type,event,resolve}));
+  env.fit();
+  const visible=paper.getBoundingClientRect();
+  near(visible.width,818);
+  near(visible.height,818*2186/2156);
+  near(visible.y,166+(1092-visible.height)/2);
+  env.requestFit();await settle();
+  assert.equal(requests.length,1);
+  assert.equal(requests[0].event.width,1636);assert.equal(requests[0].event.height,2184);
+
+  Object.assign(bounds,{width:1092,height:818});
+  env.requestFit();await settle();
+  assert.equal(requests.length,1,'A rotation waits for the previous Windows fit');
+  Object.assign(bounds,{width:1180,height:860});
+  env.requestFit();await settle();
+  requests[0].resolve({monitor:'virtual',fitOwner:true});await drain();
+  await settle();
+  assert.equal(requests.length,2);
+  assert.equal(requests[1].event.width,2360);assert.equal(requests[1].event.height,1720);
+
+  env.size=[1650,1200];
+  requests[1].resolve({monitor:'virtual',fitOwner:true});await drain();
+  assert.equal(timers.size,0);
+  env.setNativeSize(2156,2186);
+  assert.equal(timers.size,1);
+  assert.equal(timers.values().next().value.delay,1000);
+  await settle();
+  assert.equal(requests.length,2);
+  await settle();
+  assert.equal(requests.length,3,'One attempt corrects a sustained aspect drift in the unchanged viewport');
+  assert.equal(requests[2].event.width,2360);assert.equal(requests[2].event.height,1720);
+  requests[2].resolve({monitor:'virtual',fitOwner:true});await drain();
+  env.setNativeSize(2134,2174);env.fit();await settle();
+  assert.equal(requests.length,3,'A persistent mismatch cannot produce a resize loop');
+  env.fitOwner=false;env.correctedFit=null;env.fit();await settle();
+  assert.equal(requests.length,3,'A second or older viewer cannot correct the shared Windows layout');
+}
 
 Object.assign(bounds,{width:3,height:11});
-env.fit();painted=paper.getBoundingClientRect();
+env.size=[786,1080];env.fit();painted=paper.getBoundingClientRect();
 near(painted.width,3);near(painted.width/painted.height,786/1080);
 env.native=false;env.size=[300,200];Object.assign(bounds,{width:800,height:800});
 env.fit();near(paper.getBoundingClientRect().width,300);
 env.fill=true;env.fit();near(paper.getBoundingClientRect().width,800);
-console.log('Verified uniform geometry, aligned input, host fitting, and default/optional app-window quality.');
+
+{
+  const checkpoints=[],ends=[];
+  let blocked=false,confirm;
+  const scroll={token:'window-a',scrollTimer:null,scrollEndTimer:0,scrollTotal:0,scrollSequence:0,
+    scrollCommit:null,scrollTail:null,scrollBusy:false,pendingScroll:null,lastScrollSent:-Infinity,
+    performance:env.performance,setTimeout:env.setTimeout,clearTimeout:env.clearTimeout,
+    window:{diannowWindowScrollV2:()=>true,diannowWindowMotion:event=>{
+      if(blocked)return false;checkpoints.push(event);return true;
+    }},act:event=>new Promise(resolve=>{ends.push(event);confirm=resolve;})};
+  vm.createContext(scroll);vm.runInContext(section('function scheduleScroll(', "  viewport.addEventListener('pointerdown'"),scroll);
+  const p={x:.5,y:.5};
+  scroll.scheduleScroll(p,8);
+  assert.equal(checkpoints[0].total,8,'The first movement is independent of the paint schedule');
+  blocked=true;
+  now+=12;scroll.scheduleScroll(p,11);scroll.scheduleScroll(p,10);
+  assert.equal(checkpoints.length,1);
+  blocked=false;
+  const retry=timers.get(scroll.scrollTimer);timers.delete(scroll.scrollTimer);now+=12;retry.callback();
+  assert.equal(checkpoints.at(-1).total,29,'Backpressure collapses movement into the newest total');
+  scroll.finishScroll();assert.equal(ends[0].total,29);
+  now+=12;scroll.scheduleScroll(p,9);scroll.finishScroll();assert.equal(ends.length,1);
+  confirm();await drain();assert.equal(ends[1].total,38,'A new gesture keeps its final checkpoint behind one in-flight receipt');
+  now+=12;scroll.scheduleScroll(p,12);scroll.finishScroll();now+=300;
+  confirm();await drain();assert.equal(ends.length,2,'An expired scroll tail is dropped instead of replayed');
+}
+console.log('Verified coherent window fit, adaptive quality and bounded cumulative scroll.');

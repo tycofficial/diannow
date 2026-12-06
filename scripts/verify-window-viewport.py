@@ -32,11 +32,13 @@ assert wide == 3840 and tall % 2 == 0 and wide * tall <= 3840 * 2160
 
 
 class Windows:
-    def __init__(self, work_area=(0, 0, 1920, 1032)):
+    def __init__(self, work_area=(0, 0, 1920, 1032), actual=(100, 100, 620, 780)):
         self.placed=[]
         self.restored=[]
         self.monitor_center=None
         self.work_area=work_area
+        self.actual=actual
+        self.resize_override=None
 
     def MonitorFromPoint(self,center,mode):
         self.monitor_center=(center.x,center.y)
@@ -55,12 +57,20 @@ class Windows:
     def GetWindowPlacement(self,handle,placement):
         return True
 
+    def GetWindowRect(self,handle,pointer):
+        x,y,width,height=self.actual
+        rect=pointer._obj
+        rect.left,rect.top,rect.right,rect.bottom=x,y,x+width,y+height
+        return True
+
     def SetWindowPlacement(self,handle,placement):
         self.restored.append(handle)
         return True
 
     def SetWindowPos(self,handle,after,x,y,width,height,flags):
         self.placed.append((x,y,width,height))
+        self.actual=self.resize_override or self.placed[-1]
+        self.resize_override=None
         return True
 
 
@@ -74,21 +84,26 @@ with patch.object(viewport,'user',win),patch.object(viewport,'identity',return_v
     window.resize(1800,2800)
     window.resize(962,1028)
     assert len(win.placed)==1, 'Small viewport jitter must not resize the native window'
+    assert window.fit_owner and window.fitted_window_size==(960,1032)
+    win.actual=(480,0,1240,1032)
+    window.resize(1800,2800)
+    assert len(win.placed)==2 and window.fitted_window_size==(960,1032)
     second=viewport.WindowPlacement(12,'window')
     second.resize(2800,1800)
     window.resize(1200,600)
-    assert len(win.placed)==1
+    assert len(win.placed)==2
     assert second.output==window.output=='desktop'
+    assert second.fitted_window_size==(960,1032) and not second.fit_owner and not window.fit_owner
     window.close()
     assert win.restored==[]
     second.close()
     assert win.restored==[12]
 assert win.monitor_center==(960,540)
-assert win.placed==[(480,0,960,1032)]
+assert win.placed==[(480,0,960,1032)]*2
 assert window.output=='desktop' and window.target_fps==60
 
 
-win = Windows((-1920, 16, 0, 1048))
+win = Windows((-1920, 16, 0, 1048), (-1820, 100, 620, 780))
 with patch.object(viewport,'user',win), patch.object(viewport,'identity',return_value='window'), \
      patch.object(viewport,'physical_pixels',nullcontext), \
      patch.object(viewport,'get_window_dpi',return_value=120) as dpi, \
@@ -103,6 +118,23 @@ with patch.object(viewport,'user',win), patch.object(viewport,'identity',return_
 assert win.monitor_center == (-960,540)
 assert win.placed == [(-1560,16,1200,1032), (-1660,152,1400,760)]
 assert win.restored == [17]
+
+
+win = Windows((1920,0,5760,2160))
+win.resize_override=(3032,0,2156,2186)
+with patch.object(viewport,'user',win), patch.object(viewport,'identity',return_value='window'), \
+     patch.object(viewport,'physical_pixels',nullcontext), \
+     patch.object(viewport,'get_window_dpi',return_value=144), \
+     patch.object(viewport,'displays',return_value=[{'primary':False,'virtual':True,'independent':True,
+                                                    'attached':True,'bounds':(1920,0,3840,2160),'refresh':60}]):
+    window=viewport.WindowPlacement(18,'window')
+    window.resize(1636,2186,'4k')
+    assert len(win.placed)==2 and win.placed[0]==win.placed[1]
+    placed_width,placed_height=window.fitted_window_size
+    assert (placed_width,placed_height)==(1616,2160)
+    assert abs(placed_width/placed_height - 1636/2186)<.001
+    window.close()
+assert win.restored==[18]
 
 
 async def verify_still():

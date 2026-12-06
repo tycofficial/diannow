@@ -784,7 +784,8 @@ class DesktopSession:
         if state in ['closed','failed']:return True
         # A healthy transport must not be destroyed just because a mobile
         # timer or a busy event loop delayed the optional viewer heartbeat.
-        if state=='connected':return self.media_failure() is not None
+        if state=='connected':
+            return self.media_failure() not in (None,'window-video-sender-stalled')
         if state=='disconnected':return now-self.last_activity>90
         return now-self.created_at>35
     def set_video_enabled(self,enabled):
@@ -852,9 +853,15 @@ class DesktopSession:
                 acknowledge({**reply,'error':str(error)[:240]})
     def media_failure(self,now=None):
         """A live data channel cannot keep a dead video sender alive forever."""
-        if self.closed or not self.pc or self.pc.connectionState!='connected' or not getattr(self,'video_enabled',True) or getattr(getattr(self,'owner',None),'display_changing',False):
-            self.media_progress=None;return None
         track=getattr(self,'track',None);sender=getattr(self,'video_sender',None)
+        window_frames=getattr(track,'window_frames',None)
+        source=getattr(window_frames,'source',None)
+        if source is not getattr(self,'media_window_source',None):
+            self.media_window_source=source
+            self.media_progress=None
+            self.window_stall_recovery=None
+        if self.closed or not self.pc or self.pc.connectionState!='connected' or (source is None and not getattr(self,'video_enabled',True)) or getattr(getattr(self,'owner',None),'display_changing',False):
+            self.media_progress=None;return None
         if track is None or sender is None:return None
         task=getattr(sender,'_RTCRtpSender__rtp_task',None)
         if task is not None and task.done():return 'video-sender-ended'
@@ -866,11 +873,34 @@ class DesktopSession:
         progress=track.sent if packet_count is None else packet_count
         previous=getattr(self,'media_progress',None)
         if previous is None or progress!=previous[0]:self.media_progress=(progress,now)
+        elif source is not None:
+            # Static relay windows send periodic refreshes without the
+            # keepalive cadence used by direct viewers.
+            budget=window_frames.refresh_interval+2 if window_frames.relayed else 3
+            if now-previous[1]>=budget:return 'window-video-sender-stalled'
         elif now-previous[1]>=8:
             recovering=getattr(track,'capture_recovery_started',None)
             if recovering is None or now-recovering>=track.capture_recovery_limit:
                 return 'video-sender-stalled'
         return None
+
+    def recover_stalled_window(self, now=None):
+        scene=getattr(self,'window_scene',None)
+        stream=getattr(self.track,'window_frames',None)
+        source=getattr(stream,'source',None)
+        if source is None or not scene or not scene.active or scene.source is not source:
+            return
+        now=time.perf_counter() if now is None else now
+        retry=getattr(self,'window_stall_recovery',None)
+        if retry is None or retry[0] is not self.media_progress:
+            self.window_stall_recovery=(self.media_progress,now)
+            if stream.request_refresh(source):
+                print(json.dumps({'sessionId':self.session_id,'windowRecovery':'keyframe-requested'}),flush=True)
+                return
+        elif now-retry[1]<3 and not source.closed:
+            return
+        print(json.dumps({'sessionId':self.session_id,'windowRecovery':'return-to-desktop'}),flush=True)
+        scene.ended('窗口画面停止更新，已返回桌面')
     async def answer(self,offer):
         self.owner.audio_router.start()
         self.wifi_timing=getattr(self.owner,'wifi_input_timing',None) if offer.get('wifiFast') else None
@@ -1110,6 +1140,9 @@ class DesktopSession:
             while not self.closed:
                 await asyncio.sleep(1)
                 failure=self.media_failure()
+                if failure=='window-video-sender-stalled':
+                    self.recover_stalled_window()
+                    continue
                 if failure:
                     print(json.dumps({
                         'sessionId': self.session_id,

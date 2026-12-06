@@ -14,6 +14,7 @@ from window_controls import identity, user
 
 PORTRAIT_LAYOUT_WIDTH = 960
 WINDOW_RESIZE_TOLERANCE = 6
+WINDOW_RESIZE_TIMEOUT = .18
 MAX_CAPTURE_DIMENSION = 3840
 MAX_CAPTURE_PIXELS = 3840 * 2160
 WINDOW_QUALITY = {'hd': (1920, 1080), '4k': (3840, 2160)}
@@ -28,6 +29,7 @@ class MonitorInfo(c.Structure):
     _fields_ = [('size', w.DWORD), ('monitor', w.RECT), ('work', w.RECT), ('flags', w.DWORD)]
 
 
+user.GetWindowRect.argtypes = [w.HWND, c.POINTER(w.RECT)]
 user.GetWindowPlacement.argtypes = [w.HWND, c.POINTER(Placement)]
 user.SetWindowPlacement.argtypes = [w.HWND, c.POINTER(Placement)]
 user.SetWindowPos.argtypes = [w.HWND, w.HWND, c.c_int, c.c_int, c.c_int, c.c_int, w.UINT]
@@ -75,6 +77,41 @@ def rendition_size(width, height, quality):
     return max(2, int(width * scale) & ~1), max(2, int(height * scale) & ~1)
 
 
+def window_geometry(hwnd):
+    rect = w.RECT()
+    if not user.GetWindowRect(hwnd, c.byref(rect)):
+        return None
+    return rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top
+
+
+def near_geometry(first, second):
+    return first is not None and second is not None and all(
+        abs(a - b) <= WINDOW_RESIZE_TOLERANCE for a, b in zip(first, second)
+    )
+
+
+def centered_on(geometry, display):
+    if geometry is None:
+        return False
+    x, y, width, height = geometry
+    left, top, screen_width, screen_height = display
+    return (left <= x + width // 2 < left + screen_width and
+            top <= y + height // 2 < top + screen_height)
+
+
+def wait_for_geometry(hwnd, requested, settle=0):
+    started = time.monotonic()
+    actual = window_geometry(hwnd)
+    while True:
+        elapsed = time.monotonic() - started
+        if actual is None or elapsed >= WINDOW_RESIZE_TIMEOUT:
+            return actual
+        if elapsed >= settle and near_geometry(actual, requested):
+            return actual
+        time.sleep(.012)
+        actual = window_geometry(hwnd)
+
+
 class WindowPlacement:
     claimed = {}
     lock = threading.Lock()
@@ -116,6 +153,18 @@ class WindowPlacement:
             self._resize(width, height)
             self.lease['display'] = self.output, self.target_fps, self.monitor_size
 
+
+    @property
+    def fitted_window_size(self):
+        lease = self.lease
+        actual = lease.get('actual') if lease is not None else None
+        return actual[2:] if actual else None
+
+    @property
+    def fit_owner(self):
+        lease = self.lease
+        return lease is not None and lease['viewers'] == 1
+
     def _resize(self, width, height):
         with physical_pixels():
             outputs = [display for display in displays() if display['attached'] and min(display['bounds'][2:])>0]
@@ -146,13 +195,12 @@ class WindowPlacement:
             y += (usable_height - height) // 2
             geometry = (x, y, width, height)
             layout = (screen.get('name'), tuple(screen['bounds']), portrait)
-            previous_layout, previous_geometry = self.lease.get('geometry', (None, geometry))
+            previous_layout, previous_geometry = self.lease.get('geometry', (None, None))
+            before = window_geometry(self.hwnd)
             zoomed = user.IsZoomed(self.hwnd)
             if (layout == previous_layout and not zoomed and
-                    all(abs(old - new) <= WINDOW_RESIZE_TOLERANCE
-                        for old, new in zip(previous_geometry, geometry))):
-                # Browser chrome can change the requested viewport by a few pixels.
-                # Another physical resize would restart the WGC/H.264 raster.
+                    near_geometry(previous_geometry, geometry) and
+                    near_geometry(before, self.lease.get('actual'))):
                 return
             if zoomed:
                 user.ShowWindowAsync(self.hwnd, 4)  # SW_SHOWNOACTIVATE
@@ -162,7 +210,15 @@ class WindowPlacement:
             flags = 0x0004 | 0x0010 | 0x4000  # no z-order, no focus, asynchronous
             if not user.SetWindowPos(self.hwnd, None, *geometry, flags):
                 raise ValueError('此应用不允许调整窗口大小')
+            crossing_output = before is not None and not centered_on(before, screen['bounds'])
+            actual = wait_for_geometry(self.hwnd, geometry, .06 if crossing_output else 0)
+            if crossing_output and centered_on(actual, screen['bounds']) and not near_geometry(actual, geometry):
+                # A per-monitor DPI change can replace the first asynchronous
+                # resize. Reapply once after the window is on the chosen output.
+                if user.SetWindowPos(self.hwnd, None, *geometry, flags):
+                    actual = wait_for_geometry(self.hwnd, geometry)
             self.lease['geometry'] = layout, geometry
+            self.lease['actual'] = actual
 
     def close(self):
         with self.lock:

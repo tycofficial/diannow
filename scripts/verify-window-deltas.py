@@ -86,3 +86,39 @@ with patch.object(scene,'WindowSource',return_value=FirstFrame([False],None)),pa
         raise AssertionError('A cancelled selection must stop before raising the window')
     reveal.assert_not_called()
 print('Covered-window retry raises only the selected current window, reopens capture once and preserves placement.')
+
+async def verify_stale_terminal_scroll_and_ended_track():
+    import asyncio
+    import json
+
+    session=scene.WindowSession.__new__(scene.WindowSession)
+    replies=[]
+    first=SimpleNamespace(act=lambda *_:operations.append('applied'),close=lambda:None)
+    channel=SimpleNamespace(label='input',readyState='open',send=lambda message:replies.append(json.loads(message)))
+    attach=[]
+    session.__dict__.update(source=first,epoch=7,token='token',jobs=set(),
+                            channel=channel,disposed=False,stream=SimpleNamespace(attach=attach.append),
+                            desktop=SimpleNamespace(track=None,set_video_enabled=lambda on:replies.append(on)),
+                            task=None,motion_job=None,pool=SimpleNamespace(submit=lambda _:None))
+    async def queue(fun,*args):
+        event=args[-1]
+        assert isinstance(event['_arrived'],float) and event['_arrived']!=-500
+        event['_arrived']-=.4
+        fun(*args)
+    session.run=queue
+    operations.clear()
+    packet=dict(type='winAct',kind='scrollBy',seq=1,total=270,x=.5,y=.5,id='t',window='token',_arrived=-500)
+    assert session.dispatch(packet,channel)
+    await asyncio.gather(*session.jobs)
+    assert not operations and replies[0]['ok'] is True
+
+    session.ended('模拟恢复')
+    assert attach==[None] and session.source is None
+    assert replies[1]=={'type':'windowDelta','window':'token','ended':True,'reason':'模拟恢复'}
+    assert replies[2] is True
+
+
+if __name__=='__main__':
+    import asyncio
+    asyncio.run(verify_stale_terminal_scroll_and_ended_track())
+    print('Late reliable scroll tails are discarded and a stopped native track can safely return to desktop.')

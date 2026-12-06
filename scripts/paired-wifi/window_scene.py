@@ -239,7 +239,8 @@ class WindowSession:
     def workspace(placement):
         if placement is None:
             return {}
-        return {'monitor':placement.output,'monitorSize':getattr(placement,'monitor_size',None),
+        return {'monitor':placement.output,'monitorSize':placement.monitor_size,
+                'windowSize':placement.fitted_window_size,'fitOwner':placement.fit_owner,
                 'targetFps':placement.target_fps}
 
     def act_current(self,source,epoch,event):
@@ -256,7 +257,12 @@ class WindowSession:
     def detach(self):
         self.epoch+=1;self.active=False;self.token='';self.render_target=None
         if self.task:self.task.cancel();self.task=None
-        if self.stream:self.desktop.track.set_window_source(None)
+        if self.stream:
+            track = getattr(self.desktop, 'track', None)
+            if track is not None:
+                track.set_window_source(None)
+            else:
+                self.stream.attach(None)
         self.pending_motion=None
         self.pending_scroll=None
         self.scroll_received=0
@@ -269,9 +275,12 @@ class WindowSession:
         for job in list(self.jobs):job.cancel()
         self.disposed=True;self.pool.shutdown(wait=False)
 
-    def ended(self):
-        if self.channel.readyState=='open':
-            self.channel.send(json.dumps({'type':'windowDelta','window':self.token,'ended':True}))
+    def ended(self,reason=''):
+        if self.channel and self.channel.readyState=='open':
+            message={'type':'windowDelta','window':self.token,'ended':True}
+            if isinstance(reason,str) and reason:
+                message['reason']=reason[:160]
+            self.channel.send(json.dumps(message,ensure_ascii=False,separators=(',',':')))
         self.detach()
         self.desktop.set_video_enabled(True)
 
@@ -363,6 +372,8 @@ class WindowSession:
                     self.pool.submit(reveal_current)
                 reply(ok=True)
             return True
+        if verb=='winAct' and event.get('kind')=='scrollBy':
+            event={**event,'_arrived':time.monotonic()}
         release=verb=='winAct' and event.get('kind') in ('up','cancel')
         # Reserve space for an in-flight drag to release even when the
         # window worker is processing text and other window requests.
@@ -383,9 +394,12 @@ class WindowSession:
                         await self.run(self.act_current,self.source,self.epoch,event);reply(ok=True);return
                     source=self.source;epoch=self.epoch;placement=source.placement
                     if not placement:raise ValueError('此窗口使用原窗口尺寸')
-                    await self.run(placement.resize,event.get('width'),event.get('height'),event.get('quality','hd'))
-                    self.stream.wake()
+                    def fit_current():
+                        if epoch!=self.epoch or source is not self.source:raise ValueError('应用窗口已经变化')
+                        placement.resize(event.get('width'),event.get('height'),event.get('quality','hd'))
+                    await self.run(fit_current)
                     if epoch!=self.epoch or source is not self.source:raise ValueError('应用窗口已经变化')
+                    self.stream.wake()
                     reply(ok=True,**self.workspace(placement));return
                 if self.busy:raise ValueError('正在切换窗口')
                 self.busy=True
@@ -415,10 +429,14 @@ class WindowSession:
                     self.source=src;self.channel=channel;self.active=True;self.token=secrets.token_hex(8);self.seq=self.consumed=0
                     self.separate=event.get('renderProtocol')==2
                     if not native:self.desktop.set_video_enabled(False)
-                    with src.lock:
-                        height,width=src.latest.shape[:2]
+                    size = None
+                    if native:
+                        from window_viewport import rendition_size
+                        with src.lock:
+                            height, width = src.latest.shape[:2]
+                        size = rendition_size(width, height, src.placement.quality)
                     reply(window=self.token,name=name,video='shared' if native else False,
-                          size=[width&~1,height&~1] if native else None,refresh=native,
+                          size=size,refresh=native,
                           **self.workspace(src.placement))
                     if not self.separate and not native:self.task=asyncio.create_task(self.push(epoch))
                 finally:self.busy=False

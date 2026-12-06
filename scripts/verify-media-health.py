@@ -43,6 +43,41 @@ assert stalled.media_failure(now=10) is None
 assert stalled.media_failure(now=18)=='video-sender-stalled','A transient capture recovery gets bounded extra time'
 
 
+def verify_native_window():
+    active = session()
+    active.session_id = 'synthetic-window'
+    active.video_enabled = False
+    requests = []
+    endings = []
+    source = SimpleNamespace(closed=False)
+    stream = SimpleNamespace(source=source, relayed=False, refresh_interval=12,
+                             request_refresh=lambda target: requests.append(target) is None)
+    active.track.window_frames = stream
+    active.window_scene = SimpleNamespace(active=True, source=source, ended=endings.append)
+    assert active.media_failure(now=0) is None
+    assert active.media_failure(now=2.9) is None
+    assert active.media_failure(now=3)=='window-video-sender-stalled'
+    assert not active.expired(), 'A stalled window must not close when another viewer connects'
+    active.recover_stalled_window(now=3)
+    active.recover_stalled_window(now=5.9)
+    assert requests==[source] and not endings, 'Only one refresh on a stalled interval'
+    active.video_sender._RTCRtpSender__packet_count+=1
+    assert active.media_failure(now=6) is None, 'The existing stream recovered'
+    assert active.media_failure(now=9)=='window-video-sender-stalled'
+    active.recover_stalled_window(now=9)
+    active.recover_stalled_window(now=12)
+    assert requests==[source,source] and len(endings)==1
+    assert not active.closed and active.pc.connectionState=='connected'
+
+    stream.source=active.window_scene.source=SimpleNamespace(closed=False)
+    stream.relayed=True
+    assert active.media_failure(now=20) is None
+    assert active.media_failure(now=33.9) is None, 'Static relayed source may send at its refresh interval'
+    assert active.media_failure(now=34)=='window-video-sender-stalled'
+    stream.source=None
+    assert active.media_failure(now=38) is None and active.media_window_source is None
+
+
 async def verify_capture_shutdown():
     agent = DesktopAgent.__new__(DesktopAgent)
     agent.sessions = []
@@ -79,6 +114,7 @@ async def verify_capture_shutdown():
 
 
 async def main():
+    verify_native_window()
     await verify_capture_shutdown()
     closed_agent = DesktopAgent.__new__(DesktopAgent)
     closed_agent.closed = True

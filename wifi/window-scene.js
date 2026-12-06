@@ -38,12 +38,14 @@
   let token='',selected=null,connection=null,renderChannel=null,size=null,serial=0,mutation=0,processing=Promise.resolve(),recovering=false,lastSceneAt=-Infinity;
   window.diannowWindowAlive=(ch,age)=>ch===connection&&!!token&&performance.now()-lastSceneAt<age;
   let targetPoint=null,firstFrameTimer=0,firstFrameRetry=0,selecting=false;
-  let pendingScroll=null,scrollBusy=false,scrollFrame=0,scrollEndTimer=0;
-  let scrollCommit=null;
+  let pendingScroll=null,scrollBusy=false,scrollTimer=null,scrollEndTimer=0,lastScrollSent=-Infinity;
+  let scrollCommit=null,scrollTail=null;
   let scrollTotal=0,scrollSequence=0,suppressTapUntil=0;
   let native=false,resizeTimer=0,frameCallback=null,layoutSignature='';
+  let lastFullViewportPixels=null,fitFlight=null,fitOwner=false,correctionTimer=0,correctedFit=null;
   let workspace='';
   let autoQuality='4k',congestedSamples=0,healthySince=null,lastQualitySample=null,qualityNotice=null;
+  let qualitySamplesAfter=0;
   let refreshAvailable=false,refreshPending=null;
   let cursorPoint={x:.5,y:.5},padAnchor=null,drag=null,gestureSequence=0;
   let pendingDrag=null,dragFrame=0;
@@ -103,40 +105,77 @@
     paper.style.left=(r.width-width)/2+'px';paper.style.top=(r.height-height)/2+'px';
     paper.style.transform='scale('+scale+')';
     paintCursor();
+    checkWindowFit();
   }
   function targetPixels(){
     const r=main.getBoundingClientRect(),dpr=Math.min(window.devicePixelRatio||1,4);
-    return {width:Math.max(2,2*Math.round(r.width*dpr/2)),height:Math.max(2,2*Math.round(r.height*dpr/2)),
-      quality:quality.value==='hd'?'hd':quality.value==='4k'?'4k':autoQuality};
+    const dimensions={width:Math.max(2,2*Math.round(r.width*dpr/2)),height:Math.max(2,2*Math.round(r.height*dpr/2))};
+    if(r.width>0&&r.height>0&&!main.closest('.with-panel'))lastFullViewportPixels=dimensions;
+    return {...(lastFullViewportPixels??dimensions),quality:quality.value==='hd'?'hd':quality.value==='4k'?'4k':autoQuality};
   }
   function fitSignature({width,height,quality}){return quality+' '+width+'×'+height;}
-  function requestFit(){
+  function canFit(){
+    return native&&!selecting&&token&&!document.hidden&&!main.closest('.with-panel');
+  }
+  function needsCorrection(pixels){
+    if(!fitOwner||!size||layoutSignature!==fitSignature(pixels))return false;
+    const error=Math.abs(size[0]*pixels.height/(size[1]*pixels.width)-1);
+    if(correctedFit&&Math.abs(pixels.width-correctedFit.width)<=12&&Math.abs(pixels.height-correctedFit.height)<=12){
+      if(error<=.04)correctedFit.aligned=true;
+      if(!correctedFit.aligned)return false;
+    }
+    return error>.08;
+  }
+  function checkWindowFit(){
+    clearTimeout(correctionTimer);
+    if(!canFit()||fitFlight)return;
+    const pixels=targetPixels();
+    if(!needsCorrection(pixels))return;
+    const active=token,signature=fitSignature(pixels);
+    correctionTimer=setTimeout(()=>{
+      if(active===token&&canFit()&&fitSignature(targetPixels())===signature)requestFit(signature);
+    },Math.max(1000,(correctedFit?.at??-Infinity)+6000-performance.now()));
+  }
+  function requestFit(correction=''){
     clearTimeout(resizeTimer);
-    if(!native||selecting||!token||main.closest('.with-panel'))return;
+    if(!canFit())return;
     const active=token;
-    resizeTimer=setTimeout(()=>{
-      if(active!==token||!native||main.closest('.with-panel'))return;
+    resizeTimer=setTimeout(async()=>{
+      if(active!==token||!canFit()||fitFlight)return;
       const pixels=targetPixels(),signature=fitSignature(pixels);
-      if(signature===layoutSignature)return;
-      layoutSignature=signature;
-      ui.request('winFit',{window:active,...pixels}).then(reply=>{
-        if(active!==token||signature!==layoutSignature)return;
+      const repairing=signature===correction&&needsCorrection(pixels);
+      if(signature===layoutSignature&&!repairing)return;
+      if(repairing)correctedFit={...pixels,at:performance.now(),aligned:false};
+      const flight={};fitFlight=flight;layoutSignature=signature;
+      try{
+        const reply=await ui.request('winFit',{window:active,...pixels});
+        if(fitFlight!==flight)return;
+        fitOwner=reply.fitOwner===true;
+        if(fitSignature(targetPixels())!==signature)return;
         updateWorkspace(reply);
         if(qualityNotice===pixels.quality){
           qualityNotice=null;
           window.diannowNotice?.(pixels.quality==='hd'?'网络拥堵，应用窗口已自动切换至 1080P':'网络已稳定，应用窗口已自动恢复 4K');
         }
-      }).catch(()=>{if(active===token&&signature===layoutSignature)layoutSignature='';});
-    },200);
+      }catch{
+        if(fitFlight===flight)layoutSignature='';
+      }finally{
+        if(fitFlight===flight){
+          fitFlight=null;
+          if(canFit()&&fitSignature(targetPixels())!==signature)requestFit();
+          else checkWindowFit();
+        }
+      }
+    },correction?0:300);
   }
   function resetQualitySamples(){
     congestedSamples=0;healthySince=lastQualitySample=null;
   }
   window.diannowWindowQualitySample=report=>{
-    if(quality.value!=='auto'||!native||selecting||!token||document.hidden){
+    const now=performance.now();
+    if(quality.value!=='auto'||!native||selecting||!token||document.hidden||now<qualitySamplesAfter){
       resetQualitySamples();return;
     }
-    const now=performance.now();
     if(lastQualitySample!==null&&now-lastQualitySample>2500)resetQualitySamples();
     lastQualitySample=now;
     const buffered=report.videoReceivedDelta>0&&Number.isFinite(report.bufferMs);
@@ -160,17 +199,20 @@
       ui.closePanel();requestFit();
     }
   };
-  new ResizeObserver(()=>{fit();requestFit();}).observe(main);
+  new ResizeObserver(()=>{targetPixels();fit();requestFit();}).observe(main);
   function clear(){
     clearTimeout(firstFrameRetry);firstFrameRetry=0;
-    pendingScroll=null;cancelAnimationFrame(scrollFrame);scrollFrame=0;targetPoint=null;
+    targetPoint=null;
     clearTimeout(scrollEndTimer);scrollEndTimer=0;scrollTotal=0;scrollSequence=0;
-    scrollCommit=null;
+    scrollCommit=null;scrollTail=null;pendingScroll=null;
+    clearTimeout(scrollTimer);scrollTimer=null;lastScrollSent=-Infinity;
     pendingDrag=null;cancelAnimationFrame(dragFrame);dragFrame=0;
     clearTimeout(resizeTimer);
+    clearTimeout(correctionTimer);
+    fitFlight=null;fitOwner=false;correctedFit=null;
     if(frameCallback!==null)video.cancelVideoFrameCallback?.(frameCallback);
     frameCallback=null;native=false;layoutSignature='';drag=null;touches.clear();cursor.hidden=true;
-    qualityNotice=null;resetQualitySamples();
+    qualityNotice=null;qualitySamplesAfter=0;resetQualitySamples();
     clearRefresh();refreshAvailable=false;refresh.hidden=true;
     canvas.hidden=false;widgets.hidden=false;
     size=null;nodes.clear();buttons.clear();widgets.replaceChildren();ctx.clearRect(0,0,canvas.width,canvas.height);serial=0;processing=Promise.resolve();
@@ -282,12 +324,13 @@
       let p;try{p=JSON.parse(event.data);}catch{return;}
       if(p.type!=='windowDelta'||p.window!==token||(ch!==connection&&ch!==renderChannel))return;
       lastSceneAt=performance.now();
-      if(p.ended){desktop('窗口已关闭，已返回桌面');return;}
+      if(p.ended){desktop(typeof p.reason==='string'&&p.reason.length<=160?p.reason:'窗口已关闭，已返回桌面');return;}
       processing=processing.then(()=>apply(p,ch)).catch(()=>{if(p.window===token)desktop('窗口画面未能显示，已返回桌面');});
     });
   }
   function setNativeSize(width,height){
     if(!(width>0&&height>0)||(size?.[0]===width&&size?.[1]===height))return;
+    if(size)qualitySamplesAfter=performance.now()+1800;
     size=[width,height];fit();status(windowStatus());
   }
   function showNative(reply,id,previous){
@@ -335,6 +378,7 @@
       token=reply.window;lastSceneAt=performance.now();item.name=reply.name;remember(item.key);
       firstFrameTimer=setTimeout(()=>desktop('窗口首帧超时，已返回桌面'),10000);
       if(reply.video==='shared'){
+        fitOwner=reply.fitOwner===true;
         updateWorkspace(reply);
         refreshAvailable=reply.refresh===true;layoutSignature=fitSignature(pixels);showNative(reply,id,previous);
         if(refreshAvailable)firstFrameRetry=setTimeout(()=>{
@@ -402,27 +446,42 @@
     const streaming=window.diannowWindowScrollV2?.();
     if(streaming)scrollTotal+=delta;
     pendingScroll={p,delta:Math.max(-960,Math.min(960,(pendingScroll?.delta||0)+delta)),window:token,at:performance.now()};
-    if((streaming||!scrollBusy)&&!scrollFrame)scrollFrame=requestAnimationFrame(flushScroll);
     if(streaming){
+      // Send the first meaningful movement before the next paint. Later
+      // movements use a single cumulative checkpoint and a bounded cadence.
+      if(scrollTimer===null){
+        const delay=12-(performance.now()-lastScrollSent);
+        if(delay<=0)void flushScroll();else scrollTimer=setTimeout(flushScroll,delay);
+      }
       clearTimeout(scrollEndTimer);
-      const active=token;
-      scrollEndTimer=setTimeout(()=>{
-        if(active!==token||scrollCommit)return;
-        const flight={window:active};scrollCommit=flight;
-        void act({kind:'scrollBy',seq:++scrollSequence,total:Math.round(scrollTotal),...p},true)
-          .finally(()=>{if(scrollCommit===flight)scrollCommit=null;});
-      },110);
-    }
+      scrollTail={p,window:token,at:performance.now()};
+      scrollEndTimer=setTimeout(finishScroll,85);
+    }else if(!scrollBusy&&scrollTimer===null)scrollTimer=setTimeout(flushScroll,0);
+  }
+  function finishScroll(){
+    clearTimeout(scrollEndTimer);scrollEndTimer=0;
+    if(scrollCommit||!scrollTail)return;
+    const tail=scrollTail;scrollTail=null;
+    if(tail.window!==token||performance.now()-tail.at>250)return;
+    const flight={window:token};scrollCommit=flight;
+    void act({kind:'scrollBy',seq:++scrollSequence,total:Math.round(scrollTotal),...tail.p},true).finally(()=>{
+      if(scrollCommit!==flight)return;
+      scrollCommit=null;
+      if(!scrollEndTimer)finishScroll();
+    });
   }
   async function flushScroll(){
-    scrollFrame=0;const next=pendingScroll;pendingScroll=null;
+    scrollTimer=null;const next=pendingScroll;pendingScroll=null;
     if(!next||next.window!==token||performance.now()-next.at>250)return;
     if(window.diannowWindowScrollV2?.()){
-      window.diannowWindowMotion?.({type:'winMotion',kind:'scrollBy',window:token,seq:++scrollSequence,total:Math.round(scrollTotal),...next.p});
+      lastScrollSent=performance.now();
+      if(!window.diannowWindowMotion?.({type:'winMotion',kind:'scrollBy',window:token,seq:++scrollSequence,total:Math.round(scrollTotal),...next.p})){
+        pendingScroll=next;scrollTimer=setTimeout(flushScroll,12);
+      }
       return;
     }
     scrollBusy=true;try{await act({kind:'scroll',...next.p,delta:Math.round(next.delta)},true);}
-    finally{scrollBusy=false;if(pendingScroll&&!scrollFrame)scrollFrame=requestAnimationFrame(flushScroll);}
+    finally{scrollBusy=false;if(pendingScroll&&scrollTimer===null)scrollTimer=setTimeout(flushScroll,0);}
   }
   viewport.addEventListener('pointerdown',e=>{
     const p=point(e);if(!p||!token)return;
@@ -477,6 +536,7 @@
     const start=targetPoint;
     if(start?.id===e.pointerId)travel(e);
     touches.delete(e.pointerId);
+    if(e.pointerType==='touch'&&!touches.size&&scrollTail)finishScroll();
     if(!start||start.id!==e.pointerId)return;
     targetPoint=null;
     if(start.dragging)endDrag(point(e,true)||cursorPoint);
