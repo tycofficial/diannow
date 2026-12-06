@@ -149,48 +149,50 @@ class CameraPreview:
         self.finish.set()
 
     def run(self):
-        import tkinter as tk
-        root=None
-        try:
-            root=tk.Tk()
-            root.title('DIANNOW · 远程设备摄像头')
-            root.configure(bg='#151d27')
-            root.geometry('520x365')
-            root.attributes('-topmost',True)
-            photo=tk.Label(root,text='等待摄像头画面',bg='#151d27',fg='#ebf0f7')
-            photo.pack(expand=True,fill='both',padx=8,pady=8)
-            tk.Button(root,text='关闭预览',command=self.stop).pack(pady=(0,8))
-            root.protocol('WM_DELETE_WINDOW',self.stop)
-            first=True
+        import subprocess
+        import sys
+        from pathlib import Path
 
-            def paint():
-                nonlocal first
-                if self.finish.is_set():
-                    root.destroy()
-                    return
+        child=None
+        try:
+            # Tk interpreters remain on their own process's UI thread. A
+            # closed preview cannot interrupt another viewer or the desktop.
+            child=subprocess.Popen([sys.executable,'-B',str(Path(__file__).with_name('camera_preview.py'))],
+                                   stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,
+                                   creationflags=subprocess.CREATE_NO_WINDOW)
+
+            def status():
+                if child.stdout.readline()==b'visible\n' and not self.finish.is_set():
+                    self.shown()
+                child.stdout.read()
+                self.finish.set()
+
+            reader=threading.Thread(target=status,name='CameraPreviewStatus',daemon=True)
+            reader.start()
+            while not self.finish.wait(.04):
                 with self.lock:
                     frame,self.frame=self.frame,None
-                if frame is not None:
-                    scale=min(500/frame.width,305/frame.height,1)
-                    width,height=max(2,int(frame.width*scale)),max(2,int(frame.height*scale))
-                    pixels=frame.reformat(width=width,height=height,format='rgb24').to_ndarray()
-                    header=f'P6\n{width} {height}\n255\n'.encode('ascii')
-                    image=tk.PhotoImage(data=header+pixels.tobytes(),format='PPM')
-                    photo.configure(image=image,text='')
-                    photo.image=image
-                    if first:
-                        self.shown()
-                        first=False
-                root.after(50,paint)
-
-            root.after(0,paint)
-            root.mainloop()
-        except (OSError,RuntimeError,tk.TclError):
-            if root:
-                try:root.destroy()
-                except tk.TclError:pass
+                if frame is None:
+                    continue
+                scale=min(500/frame.width,305/frame.height,1)
+                width,height=max(2,int(frame.width*scale)),max(2,int(frame.height*scale))
+                pixels=frame.reformat(width=width,height=height,format='rgb24').to_ndarray()
+                image=f'P6\n{width} {height}\n255\n'.encode('ascii')+pixels.tobytes()
+                child.stdin.write(len(image).to_bytes(4,'little'))
+                child.stdin.write(image)
+                child.stdin.flush()
+        except (OSError,RuntimeError):
+            pass
         finally:
             self.finish.set()
+            if child:
+                try:child.stdin.close()
+                except OSError:pass
+                try:child.wait(timeout=1)
+                except subprocess.TimeoutExpired:
+                    child.terminate();child.wait()
+                reader.join(timeout=1)
+                child.stdout.close()
             self.closed()
 
 

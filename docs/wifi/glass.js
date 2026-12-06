@@ -217,10 +217,10 @@
     for(const el of [settings,osk,typing])el.classList.add('glass-panel');
     // The native soft keyboard must be requested inside the original tap.
     const done=make('button','typing-close','收起输入');done.type='button';done.onclick=()=>$('keyboard').click();$('typingControls').append(done);
-    const path=$('remoteCursor').querySelector('path');if(path){
-      path.remove();const svg=$('remoteCursor').querySelector('svg');svg.setAttribute('viewBox','0 0 24 24');
-      const ring=document.createElementNS(svg.namespaceURI,'circle');ring.setAttribute('cx','12');ring.setAttribute('cy','12');ring.setAttribute('r','8.3');svg.append(ring);
-    }
+    const cursor=$('remoteCursor'),path=cursor.querySelector('path');
+    cursor.querySelector('svg').setAttribute('viewBox','0 0 24 28');
+    path.setAttribute('d','M2 2 L21 15.5 L12.7 16.5 L16 23.9 Q16.5 25.3 15 26 L13 26.8 Q12 27.1 11.4 25.7 L8.2 18.5 L2 23 Z');
+    path.setAttribute('stroke-width','1.45');path.setAttribute('stroke-linejoin','round');
     window.diannowWindowTools={request,modal,openDialog,closePanel,decorate};
     installGlassOptics(body,[nav,right,pane,restore]);
   }else{

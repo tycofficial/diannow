@@ -11,13 +11,19 @@
   back.type='button';zoom.type='button';back.hidden=true;zoom.hidden=true;dialog.append(back,zoom,hint,list);
   zoom.onclick=()=>{fill=!fill;zoom.textContent=fill?'使用原窗口尺寸':'放大到可用空间';fit();ui.closePanel();};
   const viewport=make('div','window-viewport'),paper=make('div','window-paper'),canvas=make('canvas'),widgets=make('div','window-widgets');
+  const feed=make('video','window-feed');feed.muted=true;feed.playsInline=true;feed.autoplay=true;feed.hidden=true;
+  const cursor=make('div','window-cursor');cursor.hidden=true;cursor.setAttribute('aria-hidden','true');
+  cursor.append($('remoteCursor').querySelector('svg').cloneNode(true));
   viewport.id='windowSurface';viewport.hidden=true;viewport.tabIndex=0;viewport.setAttribute('aria-label','Windows 应用窗口');
-  paper.append(canvas,widgets);viewport.append(paper);main.append(viewport);
+  paper.append(canvas,widgets,feed);viewport.append(paper,cursor);main.append(viewport);
   const ctx=canvas.getContext('2d'),nodes=new Map(),buttons=new Map();
   const info=make('span','window-state');info.id='windowState';$('status').after(info);
   let token='',selected=null,connection=null,renderChannel=null,size=null,serial=0,mutation=0,processing=Promise.resolve(),recovering=false,lastSceneAt=-Infinity;
-  window.diannowWindowAlive=(ch,age)=>ch===connection&&!!token&&performance.now()-lastSceneAt<age;
-  let targetPoint=null,flashTimer=null,lastPointer=null,firstFrameTimer=0,selecting=false;
+  let nativeTrack=null,resizeTimer=0,requestedSize='',frameRequest;
+  window.diannowWindowAlive=(ch,age)=>ch===connection&&!!token&&
+    ((nativeTrack?.readyState==='live'&&feed.readyState>=2)||performance.now()-lastSceneAt<age);
+  let targetPoint=null,lastPointer={x:.5,y:.5},firstFrameTimer=0,selecting=false;
+  let relativeSeq=0,padDown=null;
   let pendingScroll=null,scrollBusy=false,scrollFrame=0,suppressTapUntil=0;
   function remember(key){try{if(key)sessionStorage.setItem('diannow.selected-window',key);else sessionStorage.removeItem('diannow.selected-window');}catch{}}
   const editor=ui.modal('编辑文本'),field=make('textarea'),commit=make('button','window-return','提交到 Windows');
@@ -25,22 +31,46 @@
   function status(text){if(info.textContent!==text)info.textContent=text;}
   function fit(){
     if(!size||viewport.hidden)return;
-    const r=viewport.getBoundingClientRect(),scale=Math.min(fill?Infinity:1,r.width/size[0],r.height/size[1]);if(!scale)return;
+    const r=viewport.getBoundingClientRect(),scale=Math.min(nativeTrack||fill?Infinity:1,r.width/size[0],r.height/size[1]);if(!scale)return;
     paper.style.width=size[0]+'px';paper.style.height=size[1]+'px';paper.style.left=(r.width-size[0]*scale)/2+'px';paper.style.top=(r.height-size[1]*scale)/2+'px';paper.style.transform='scale('+scale+')';
+    paintPointer();
   }
-  new ResizeObserver(fit).observe(viewport);
+  function pixelSize(){
+    const r=main.getBoundingClientRect(),scale=Math.min(4,window.devicePixelRatio||1);
+    return {width:Math.max(2,2*Math.round(r.width*scale/2)),height:Math.max(2,2*Math.round(r.height*scale/2))};
+  }
+  function resizeNative(){
+    if(!nativeTrack||selecting||!token)return;
+    clearTimeout(resizeTimer);
+    const active=token;
+    resizeTimer=setTimeout(()=>{
+      if(token!==active||!nativeTrack)return;
+      const pixels=pixelSize(),signature=pixels.width+'×'+pixels.height;
+      if(requestedSize===signature)return;
+      requestedSize=signature;
+      ui.request('winFit',{window:active,...pixels}).catch(error=>{
+        if(token===active){requestedSize='';status(error.message);}
+      });
+    },180);
+  }
+  new ResizeObserver(()=>{fit();resizeNative();}).observe(main);
   function clear(){
+    clearTimeout(resizeTimer);
+    if(frameRequest!==undefined)feed.cancelVideoFrameCallback?.(frameRequest);
+    frameRequest=undefined;nativeTrack=null;requestedSize='';feed.hidden=true;feed.onloadeddata=null;feed.onresize=null;
+    feed.pause();feed.srcObject=null;canvas.hidden=false;widgets.hidden=false;
     pendingScroll=null;cancelAnimationFrame(scrollFrame);scrollFrame=0;targetPoint=null;
+    relativeSeq=0;padDown=null;cursor.hidden=true;
     size=null;nodes.clear();buttons.clear();widgets.replaceChildren();ctx.clearRect(0,0,canvas.width,canvas.height);serial=0;processing=Promise.resolve();
   }
   function mode(on){
-    document.body.classList.toggle('window-view',on);viewport.hidden=!on;back.hidden=!on;zoom.hidden=!on;window.diannowSetWindowView(on);
+    document.body.classList.toggle('window-view',on);viewport.hidden=!on;back.hidden=!on;zoom.hidden=!on||!!nativeTrack;window.diannowSetWindowView(on);
   }
   function desktop(message=''){
     ++mutation;clearTimeout(firstFrameTimer);selecting=false;selected=null;token='';connection=null;renderChannel=null;
     $('desktopInput').inert=false;
     remember(null);mode(false);clear();status(message);
-    ui.request('winEnd').catch(()=>{});$('desktopInput').focus({preventScroll:true});
+    ui.request('winEnd',{anchor:window.diannowWindowPadAnchor?.()}).catch(()=>{});$('desktopInput').focus({preventScroll:true});
   }
   window.diannowReturnToDesktop=desktop;
   async function act(data){
@@ -128,17 +158,39 @@
       processing=processing.then(()=>apply(p,ch)).catch(()=>{if(p.window===token)desktop('窗口画面未能显示，已返回桌面');});
     });
   }
+  function presentNative(track,id){
+    nativeTrack=track;feed.hidden=false;canvas.hidden=true;widgets.hidden=true;
+    function sizeChanged(){
+      if(id!==mutation||!feed.videoWidth||!feed.videoHeight)return;
+      size=[feed.videoWidth,feed.videoHeight];fit();
+    }
+    function presented(){
+      frameRequest=undefined;
+      if(id!==mutation||!selecting||!feed.videoWidth||!feed.videoHeight)return;
+      clearTimeout(firstFrameTimer);
+      selecting=false;$('desktopInput').inert=false;sizeChanged();mode(true);fit();
+      status((selected?.name||'应用窗口')+' · '+size.join(' × '));viewport.focus({preventScroll:true});
+      resizeNative();
+    }
+    feed.onresize=sizeChanged;
+    if(feed.requestVideoFrameCallback)frameRequest=feed.requestVideoFrameCallback(presented);
+    else feed.onloadeddata=presented;
+    feed.srcObject=new MediaStream([track]);
+    feed.play().catch(()=>{if(id===mutation)desktop('浏览器未能播放窗口画面，已返回桌面');});
+  }
   async function select(item){
     const id=++mutation,ch=window.diannowAppChannel?.();if(!ch){status('等待电脑连接');return;}
-    observe(ch);connection=ch;renderChannel=window.diannowRenderChannel?.();if(renderChannel)observe(renderChannel);
+    const track=window.diannowNativeWindowTrack?.(),pixels=pixelSize();
+    observe(ch);connection=ch;renderChannel=track?null:window.diannowRenderChannel?.();if(renderChannel)observe(renderChannel);
     clearTimeout(firstFrameTimer);token='';selected=item;clear();selecting=true;
     document.body.classList.remove('window-view');viewport.hidden=true;back.hidden=false;zoom.hidden=true;$('desktopInput').inert=true;
     status('正在读取窗口…');
     try{
-      const reply=await ui.request('winSelect',{key:item.key,renderProtocol:2});
+      const reply=await ui.request('winSelect',{key:item.key,renderProtocol:track?3:2,...pixels});
       if(id!==mutation||ch!==connection)return;
       token=reply.window;window.diannowSetWindowView(true);lastSceneAt=performance.now();item.name=reply.name;remember(item.key);
       firstFrameTimer=setTimeout(()=>desktop('窗口首帧超时，已返回桌面'),10000);
+      if(reply.video&&track){requestedSize=pixels.width+'×'+pixels.height;presentNative(track,id);}
       if(ch.readyState==='open')ch.send(JSON.stringify({type:'winConsumed',window:token,seq:0}));
     }catch(e){if(id===mutation)desktop(e.message+'，已返回桌面');}
   }
@@ -159,10 +211,13 @@
     const r=paper.getBoundingClientRect();if(!r.width||!r.height)return null;
     const x=(e.clientX-r.x)/r.width,y=(e.clientY-r.y)/r.height;return x>=0&&x<=1&&y>=0&&y<=1?{x,y}:null;
   }
-  function flash(e){
-    const r=viewport.getBoundingClientRect();viewport.style.setProperty('--tap-x',(e.clientX-r.x)+'px');
-    viewport.style.setProperty('--tap-y',(e.clientY-r.y)+'px');viewport.classList.add('pressed');
-    clearTimeout(flashTimer);flashTimer=setTimeout(()=>viewport.classList.remove('pressed'),160);
+  function paintPointer(point=lastPointer){
+    lastPointer=point;
+    if(viewport.hidden||!size)return;
+    const r=paper.getBoundingClientRect(),area=viewport.getBoundingClientRect();
+    cursor.style.left=(r.left-area.left+point.x*r.width)+'px';
+    cursor.style.top=(r.top-area.top+point.y*r.height)+'px';
+    cursor.hidden=false;
   }
   function scheduleScroll(p,delta){
     if(!delta||!token)return;
@@ -177,7 +232,7 @@
   }
   viewport.addEventListener('pointerdown',e=>{
     const p=point(e);if(!p||!e.isPrimary)return;
-    lastPointer=p;suppressTapUntil=0;targetPoint={id:e.pointerId,x:e.clientX,y:e.clientY,lastY:e.clientY,p,moved:false};
+    paintPointer(p);suppressTapUntil=0;targetPoint={id:e.pointerId,x:e.clientX,y:e.clientY,lastY:e.clientY,p,moved:false};
   });
   function travel(e){
     const start=targetPoint;if(!start||start.id!==e.pointerId)return;
@@ -185,12 +240,12 @@
     start.moved=true;const delta=(e.clientY-start.lastY)*3;start.lastY=e.clientY;
     if(e.pointerType==='touch'||e.pointerType==='pen'){e.preventDefault();scheduleScroll(start.p,delta);}
   }
-  viewport.addEventListener('pointermove',travel);
+  viewport.addEventListener('pointermove',e=>{const p=point(e);if(p&&e.pointerType!=='touch')paintPointer(p);travel(e);});
   viewport.addEventListener('pointerup',e=>{
     const start=targetPoint;if(!start||start.id!==e.pointerId)return;
     travel(e);targetPoint=null;
     if(start.moved){suppressTapUntil=performance.now()+650;return;}
-    flash(e);if(!e.target.closest('button'))act({kind:e.button===2?'right':'click',...start.p});
+    paintPointer(start.p);if(!e.target.closest('button'))act({kind:e.button===2?'right':'click',...start.p});
   });
   viewport.addEventListener('click',e=>{
     if(e.detail&&performance.now()<suppressTapUntil){e.preventDefault();e.stopImmediatePropagation();}
@@ -198,10 +253,27 @@
   viewport.onpointercancel=()=>targetPoint=null;viewport.oncontextmenu=e=>e.preventDefault();
   viewport.addEventListener('wheel',e=>{const p=point(e);if(!p)return;e.preventDefault();scheduleScroll(p,-e.deltaY*(e.deltaMode===1?16:e.deltaMode===2?viewport.clientHeight:1));},{passive:false});
   window.diannowWindowInput=(event,ack)=>{
-    if(!token)return false;
-    let operation;const p=lastPointer||{x:.5,y:.5};
+    if(!token||selecting)return false;
+    let operation;const p=lastPointer;
+    if(event.type==='release'){padDown=null;return true;}
+    if(event.type==='relative'){
+      if(event.seq&&event.seq<=relativeSeq)return true;
+      if(event.seq)relativeSeq=event.seq;
+      const rect=paper.getBoundingClientRect(),clamp=x=>Math.max(0,Math.min(1,x));
+      if(event.dx||event.dy){
+        if(padDown){padDown.travel+=Math.hypot(event.dx||0,event.dy||0);padDown.moved=padDown.travel>4;}
+        paintPointer({x:clamp(p.x+(event.dx||0)/Math.max(1,rect.width)),y:clamp(p.y+(event.dy||0)/Math.max(1,rect.height))});
+      }
+      return true;
+    }
+    if(event.type==='move')return true;
     if(event.type==='text')operation={kind:'insert',text:event.text};
-    else if(event.type==='button'){if(!event.down)return true;operation={kind:event.button===2?'right':'click',...p};}
+    else if(event.type==='button'){
+      if(event.down){padDown={button:event.button,travel:0};return true;}
+      const pressed=padDown;padDown=null;
+      if(!pressed||pressed.moved||pressed.button!==event.button)return true;
+      operation={kind:event.button===2?'right':'click',...p};
+    }
     else if(event.type==='wheel')operation={kind:'scroll',...p,delta:event.delta};
     else if(event.type==='keyState')operation={kind:'key',code:event.code,down:event.down};
     else if(event.type==='key'&&!event.modifiers?.length){
@@ -218,7 +290,8 @@
   document.addEventListener('visibilitychange',()=>{
     if(document.hidden&&selected&&connection){
       ++mutation;clearTimeout(firstFrameTimer);selecting=false;connection=null;token='';status('窗口已暂停');
-      ui.request('winEnd',{resume:false}).catch(()=>{});
+      clear();
+      ui.request('winEnd',{resume:false,anchor:window.diannowWindowPadAnchor?.()}).catch(()=>{});
     }
   });
   if(window.diannowWindowActive){
