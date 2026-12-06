@@ -26,26 +26,39 @@ def displays():
 
 def mirror_targets(items):
     from display_clone import describe
-    try: state=describe()
-    except (OSError,RuntimeError):return items
-    if not state['mirrored']:
-        # The active GDI source for an indirect target can belong to the
-        # physical rendering adapter. Identify it by the current target path.
-        virtual_sources={t['source'] for t in state['targets'] if t['virtual']}
-        for item in items:
-            if item['attached'] and item['name'] in virtual_sources:item['virtual']=True
+    try:
+        paths = describe()['targets']
+    except (OSError, RuntimeError):
         return items
-    remote=next(t for t in state['targets'] if t['virtual'])
-    physical=next(t for t in state['targets'] if not t['virtual'])
-    shared=next((i for i in items if i['attached'] and i['name']==physical['source']),None)
-    if shared is None:return items
-    shared.update(mirrored=True,mirrorHz=remote['refresh'],sourceHz=physical['refresh'])
-    target=next((i for i in items if i['virtual']),None)
-    if target is None:
-        target={'name':remote['source'],'title':remote['title'],'primary':False,'virtual':True}
-        items.append(target)
-    target.update(attached=True,mirrored=True,captureName=shared['name'],bounds=list(shared['bounds']),
-                  refresh=round(remote['refresh']),mirrorHz=remote['refresh'],sourceHz=physical['refresh'])
+    groups = {}
+    for target in paths:
+        groups.setdefault(target['source'], []).append(target)
+    # A VDD adapter row can report itself attached even when the real desktop
+    # source belongs to the physical rendering adapter. It is only an alias.
+    aliases = [item for item in items if item['virtual'] and item['name'] not in groups]
+    for alias in aliases:
+        alias['attached'] = False
+    sources = {item['name']: item for item in items if item['attached']}
+    for name, targets in groups.items():
+        source = sources.get(name)
+        if source is None:
+            continue
+        physical = next((target for target in targets if not target['virtual']), None)
+        remote = next((target for target in targets if target['virtual']), None)
+        if physical is None:
+            source.update(virtual=True, independent=True)
+            continue
+        source['virtual'] = False
+        if remote is None:
+            continue
+        mirror = dict(mirrored=True, mirrorHz=remote['refresh'], sourceHz=physical['refresh'])
+        source.update(mirror)
+        alias = next((item for item in aliases if not item['attached'] and item['bounds'] == source['bounds']), None)
+        if alias is None:
+            alias = {'name':name, 'title':remote['title'], 'primary':False, 'virtual':True}
+            items.append(alias)
+        alias.update(mirror, attached=True, captureName=name, bounds=list(source['bounds']),
+                     refresh=round(remote['refresh']))
     return items
 
 def activate_virtual(width=1920,height=1080,refresh=120):
@@ -82,8 +95,9 @@ def get_preference():
 def select_capture_display(items,preference='original'):
     active=[item for item in items if item['attached'] and item['bounds'][2]>0 and item['bounds'][3]>0]
     if preference=='virtual':
-        target=next((item for item in active if item['virtual']),None)
-        if target:return target
+        virtual = [item for item in active if item['virtual']]
+        if virtual:
+            return next((item for item in virtual if item.get('mirrored')), virtual[0])
     # A virtual monitor can itself be marked primary by Windows. "Original"
     # means a physical desktop, so never fall back to an arbitrary primary.
     physical=[item for item in active if not item['virtual']]

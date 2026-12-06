@@ -43,6 +43,40 @@ with patch('display_clone.describe',return_value={'mirrored':True,'targets':[
     assert paired['captureName']==physical['name'] and paired['refresh']==120 and paired['sourceHz']==60
 
 
+main = monitor('display1', primary=True)
+workspace = {**monitor('display2'), 'bounds':[1920,0,1440,2560], 'refresh':120}
+workspace_alias = {**workspace, 'name':'display6', 'virtual':True}
+mirror_alias = monitor('display5', virtual=True)
+mixed_paths = {'mirrored':False, 'targets':[
+    {'source':'display1','virtual':False,'refresh':60},
+    {'source':'display1','title':'VDD by MTT','virtual':True,'refresh':120},
+    {'source':'display2','title':'VDD by MTT','virtual':True,'refresh':120},
+]}
+with patch('display_clone.describe', return_value=mixed_paths):
+    mixed = display.mirror_targets([workspace, main, workspace_alias, mirror_alias])
+    assert display.select_capture_display(mixed) is main
+    assert display.select_capture_display(mixed, 'virtual') is mirror_alias
+    assert mirror_alias['mirrored'] and mirror_alias['captureName'] == 'display1'
+    assert main['mirrored'] and main['sourceHz'] == 60 and main['mirrorHz'] == 120
+    assert [item for item in mixed if item.get('independent')] == [workspace]
+    assert workspace['virtual'] and workspace['attached'] and not workspace.get('mirrored')
+    assert workspace['bounds'] == [1920,0,1440,2560]
+    assert not workspace_alias['attached']
+
+    # A VDD source can already be labeled virtual in GDI. Keep it separate
+    # even when Windows has no distinct adapter row for the mirrored target.
+    virtual_workspace = monitor('display2', virtual=True)
+    physical_desktop = monitor('display1', primary=True)
+    mixed = display.mirror_targets([virtual_workspace, physical_desktop])
+    alias = display.select_capture_display(mixed, 'virtual')
+    assert alias is not virtual_workspace and alias['captureName'] == 'display1'
+    assert virtual_workspace['independent'] and virtual_workspace['attached']
+
+with patch('display_clone.describe', side_effect=OSError):
+    raw = monitor('display5', virtual=True)
+    assert display.mirror_targets([raw]) == [raw] and not raw.get('independent')
+
+
 class Description(ctypes.Structure):
     _fields_=[('DeviceName',ctypes.c_wchar*32),('AttachedToDesktop',ctypes.c_bool)]
 
@@ -76,4 +110,4 @@ with TemporaryDirectory(prefix='display-target-test-') as directory,patch.object
     except ValueError:pass
     else:raise AssertionError('Invalid preference must fail')
 
-print('Physical original-screen default, virtual-primary avoidance, explicit virtual opt-in, disconnected display filtering, malformed preference recovery, atomic concurrent preferences and actual DXGI mapping logic passed. All display enumeration mocked; no real display preference or OS mode changed.')
+print('Physical default, mirrored desktop with an independent virtual workspace, disconnected display filtering, atomic preferences and DXGI selection verified. All display enumeration was mocked.')

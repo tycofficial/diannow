@@ -4,6 +4,7 @@ import asyncio
 from pathlib import Path
 import sys
 import time
+from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).parent / 'paired-wifi'))
 from host import Service
@@ -30,6 +31,9 @@ class DeferredClose:
         self.entered = asyncio.Event()
         self.finish = asyncio.Event()
         self.calls = 0
+        self.capture_job = None
+        self.media_devices = SimpleNamespace(open_tasks=set(), cleanup_tasks=set())
+        self.display_switch = SimpleNamespace(pending=None)
 
     async def close(self):
         self.calls += 1
@@ -52,7 +56,49 @@ class Timer:
         self.released = True
 
 
+async def verify_teardown_does_not_block_offer():
+    class AnsweringDesktop(DeferredClose):
+        closed = False
+
+        async def answer(self, offer, session_id):
+            assert session_id == 'new-viewer'
+            return {'type':'answer', 'sdp':'v=0\r\n'}
+
+    service = Service.__new__(Service)
+    service.agent = desktop = AnsweringDesktop()
+    service.clock = None
+    service.gate = asyncio.Lock()
+    service.direct_warm = service.warm = None
+    service.relay_last_used = 0
+    service.prime_direct_soon = lambda: None
+    service.native = SimpleNamespace(desktop_ice_servers=lambda _: ())
+    service.status = lambda **_: None
+    desktop.finish.set()
+    unfinished = asyncio.get_running_loop().create_future()
+    operations = (
+        (desktop, 'sessions', [SimpleNamespace(closed=True)]),
+        (desktop, 'capture_job', unfinished),
+        (desktop.display_switch, 'pending', {'task':unfinished}),
+        (desktop.media_devices, 'open_tasks', {unfinished}),
+        (desktop.media_devices, 'cleanup_tasks', {unfinished}),
+    )
+    for owner, name, work in operations:
+        original = getattr(owner, name)
+        setattr(owner, name, work)
+        service.last_used = time.monotonic() - 100
+        await service.clean_idle_media()
+        assert desktop.calls == 0 and service.agent is desktop and not service.gate.locked(), name
+        reply = await service.create_answer('new-viewer', {'sdp':'v=0\r\n'})
+        assert reply['type'] == 'answer'
+        setattr(owner, name, original)
+    unfinished.cancel()
+    service.last_used = time.monotonic() - 100
+    await service.clean_idle_media()
+    assert desktop.calls == 1 and service.agent is None and not service.gate.locked()
+
+
 async def verify():
+    await verify_teardown_does_not_block_offer()
     service = Service.__new__(Service)
     service.rolling = False
     service.heartbeat_interval = .01
@@ -132,4 +178,4 @@ async def verify():
 
 if __name__ == '__main__':
     asyncio.run(verify())
-    print('Broker heartbeats and offer deadlines survived deferred media cleanup.')
+    print('Broker heartbeats, offer deadlines and new negotiation survived deferred media cleanup.')

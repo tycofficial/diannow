@@ -30,12 +30,14 @@ user.GetMonitorInfoW.argtypes = [w.HMONITOR, c.POINTER(MonitorInfo)]
 user.GetMonitorInfoW.restype = w.BOOL
 
 
-def fitted_size(width, height, usable_width=3840, usable_height=3840):
+def fitted_size(width, height, usable_width=3840, usable_height=3840, *, minimum_width=320):
     if any(type(n) is not int or not 1 <= n <= 16384 for n in (width, height)):
         raise ValueError('显示区尺寸无效')
-    scale = min(max(1, 320 / width, 240 / height), usable_width / width, usable_height / height,
+    scale = min(max(1, minimum_width / width, 240 / height), usable_width / width, usable_height / height,
                 3840 / max(width, height), math.sqrt((3840 * 2160) / (width * height)))
     fit = int(width * scale + 1e-6) & ~1, int(height * scale + 1e-6) & ~1
+    if minimum_width > 320:
+        fit = max(fit[0], min(usable_width, minimum_width) & ~1), fit[1]
     if min(fit) < 2:
         raise ValueError('显示区尺寸比例无效')
     return fit
@@ -53,36 +55,55 @@ def monitor_work_area(bounds):
 
 
 class WindowPlacement:
-    claimed = set()
+    claimed = {}
     lock = threading.Lock()
 
     def __init__(self, hwnd, ident):
         self.hwnd, self.ident = hwnd, ident
-        self.saved = None
+        self.lease = None
         self.output = None
         self.target_fps = 60
         with self.lock:
-            if hwnd in self.claimed:
+            key = hwnd, ident
+            existing = self.claimed.get(key)
+            if existing is not None:
+                existing['viewers'] += 1
+                self.lease = existing
                 return
             previous = Placement(length=c.sizeof(Placement))
             with physical_pixels():
                 if not user.GetWindowPlacement(hwnd, c.byref(previous)):
                     raise ValueError('Windows 无法读取窗口位置')
-            self.claimed.add(hwnd)
-            self.saved = previous
+            self.lease = self.claimed[key] = {'viewers': 1, 'saved': previous, 'display': None}
 
     def resize(self, width, height):
-        if not self.saved or identity(self.hwnd) != self.ident:
-            return
+        with self.lock:
+            if self.lease is None or identity(self.hwnd) != self.ident:
+                return
+            if self.lease['viewers'] > 1:
+                mode = self.lease['display']
+                if mode:
+                    self.output, self.target_fps = mode
+                return
+            self._resize(width, height)
+            self.lease['display'] = self.output, self.target_fps
+
+    def _resize(self, width, height):
         with physical_pixels():
             outputs = [display for display in displays() if display['attached'] and min(display['bounds'][2:])>0]
-            virtual = next((display for display in outputs if display['virtual'] and
-                            not display['primary'] and not display.get('mirrored')), None)
+            candidates = [display for display in outputs if display.get('independent') and not display['primary']]
+            def fit_rank(display):
+                width_available, height_available = display['bounds'][2:]
+                return min(width_available / max(1, width), height_available / max(1, height))
+            virtual = max(candidates, key=fit_rank, default=None)
             screen = virtual or next((display for display in outputs if display['primary']), None)
             if not screen:
                 raise ValueError('当前没有可用显示器')
             x, y, usable_width, usable_height = monitor_work_area(screen['bounds'])
-            width, height = fitted_size(width, height, usable_width, usable_height)
+            # Keep the app in a desktop-width layout even on narrow phone
+            # viewports. An independent tall workspace can retain the aspect.
+            minimum = 960 if virtual and height > width else 720 if height > width else 320
+            width, height = fitted_size(width, height, usable_width, usable_height, minimum_width=minimum)
             self.target_fps = max(15, min(120, screen.get('sourceHz', screen['refresh']) or 60))
             self.output = 'virtual' if virtual else 'desktop'
             x += (usable_width - width) // 2
@@ -97,27 +118,34 @@ class WindowPlacement:
                 raise ValueError('此应用不允许调整窗口大小')
 
     def close(self):
-        saved, self.saved = self.saved, None
-        if saved is None:
-            return
-        try:
+        with self.lock:
+            lease, self.lease = self.lease, None
+            if lease is None:
+                return
+            lease['viewers'] -= 1
+            if lease['viewers']:
+                return
+            self.claimed.pop((self.hwnd, self.ident), None)
             with physical_pixels():
                 if identity(self.hwnd) == self.ident:
+                    saved = lease['saved']
                     saved.flags |= 4  # WPF_ASYNCWINDOWPLACEMENT
                     user.SetWindowPlacement(self.hwnd, c.byref(saved))
-        finally:
-            with self.lock:
-                self.claimed.discard(self.hwnd)
 
 
 class NativeWindowFrames:
-    def __init__(self, relayed=False):
+    def __init__(self, relayed=False, session_id=None, *, settle_refresh=1.2, refresh_interval=12):
         self.source = None
         self.previous = None
         self.serial = -1
         self.loop = asyncio.get_running_loop()
         self.changed = asyncio.Event()
         self.relayed = relayed
+        self.session_id = session_id
+        self.settle_refresh, self.refresh_interval = settle_refresh, refresh_interval
+        self.refresh_requested = False
+        self.next_refresh = self.settle_at = math.inf
+        self.last_refresh = -math.inf
 
     def wake(self):
         if not self.loop.is_closed():
@@ -125,7 +153,19 @@ class NativeWindowFrames:
 
     def attach(self, source):
         self.source = source
+        self.refresh_requested = False
+        self.last_refresh = -math.inf
+        self.settle_at = math.inf
+        self.next_refresh = self.loop.time() + self.settle_refresh
         self.changed.set()
+
+    def request_refresh(self, source):
+        if source is not self.source or source.closed:
+            return False
+        if self.loop.time() - self.last_refresh >= .75:
+            self.refresh_requested = True
+            self.changed.set()
+        return True
 
     async def next_frame(self, source):
         while source is self.source:
@@ -133,7 +173,11 @@ class NativeWindowFrames:
             if not source.closed:
                 with source.lock:
                     pixels, serial, captured = source.latest, source.serial, source.captured
-                if pixels is not None and (source is not self.previous or serial != self.serial):
+                now = self.loop.time()
+                changed = source is not self.previous or serial != self.serial
+                deadline = min(self.next_refresh, self.settle_at)
+                refresh = self.refresh_requested or now >= deadline
+                if pixels is not None and (changed or refresh):
                     height, width = pixels.shape[:2]
                     if min(width, height) >= 2:
                         frame = await asyncio.to_thread(VideoFrame.from_ndarray,
@@ -141,8 +185,23 @@ class NativeWindowFrames:
                         if source is not self.source:
                             return None
                         self.previous, self.serial = source, serial
+                        if refresh:
+                            self.refresh_requested = False
+                            self.last_refresh = now
+                            self.next_refresh = now + self.refresh_interval
+                            self.settle_at = math.inf
+                        elif changed:
+                            self.settle_at = now + self.settle_refresh
                         frame.opaque = {'fps': source.placement.target_fps, 'capturedAt': captured,
-                                        'preparedAt': time.perf_counter(), 'wifiRelayVideo': self.relayed}
+                                        'preparedAt': time.perf_counter(), 'wifiRelayVideo': self.relayed,
+                                        'windowVideo': True, 'sessionId': self.session_id,
+                                        'windowRefresh': refresh}
                         return frame
+                if pixels is not None and deadline > now:
+                    try:
+                        await asyncio.wait_for(self.changed.wait(), deadline - now)
+                    except TimeoutError:
+                        pass
+                    continue
             await self.changed.wait()
         return None

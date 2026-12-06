@@ -29,7 +29,7 @@ from browser_access import BrowserAccess
 SCRIPTS = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(SCRIPTS))
 BROKER = 'wss://0.peerjs.com/peerjs'
-MEDIA_BUILD = 58
+MEDIA_BUILD = 59
 PAGE = 'https://tycofficial.github.io/diannow/'
 STUN = {'urls': 'stun:stun.cloudflare.com:3478'}
 ID = re.compile(r'dn-ipad-[0-9a-f]{32}\Z')
@@ -667,13 +667,20 @@ class Service:
             self.prime_soon()
         elif self.warm is not None and self.warm.peer is not None and not self.gate.locked():
             await self.warm.close()
-        if self.agent is not None and not self.gate.locked() and time.monotonic()-self.last_used > 60:
-            async with self.gate:
-                for session in list(self.agent.sessions):
-                    if not session.closed and session.pc and session.pc.connectionState!='connected' and session.expired():
-                        await session.close()
-                if not any(not s.closed for s in self.agent.sessions):
-                    await self.close_desktop()
+        if self.agent is None or self.gate.locked() or time.monotonic()-self.last_used<=60:
+            return
+        async with self.gate:
+            agent = self.agent
+            if agent is None or time.monotonic()-self.last_used<=60:
+                return
+            # A closed session remains in this list until its teardown has
+            # finished. Its own watchdog/transport callback owns the close.
+            # Leave the desktop available to answer another viewer meanwhile.
+            devices = agent.media_devices
+            if (agent.sessions or agent.capture_job is not None or agent.display_switch.pending is not None
+                    or devices.open_tasks or devices.cleanup_tasks):
+                return
+            await self.close_desktop()
 
     def media_cleanup_finished(self, task):
         if not task.cancelled() and (error := task.exception()) is not None:
@@ -769,7 +776,7 @@ if __name__ == '__main__':
     args.add_argument('--approve-browser',metavar='REQUEST_ID')
     args.add_argument('--password-upgrade',type=int,metavar='PREVIOUS_PID',help='Serve password enrollment while a previous running host drains')
     args.add_argument('--rolling',action='store_true',help='Accept new sessions while the previous host drains')
-    args.add_argument('--rolling-slot',type=int,choices=(41,51,52,54,55,56,57,MEDIA_BUILD),default=41)
+    args.add_argument('--rolling-slot',type=int,choices=(41,51,52,54,55,56,57,58,MEDIA_BUILD),default=41)
     opt = args.parse_args()
     if opt.password_upgrade:
         from password_upgrade import serve

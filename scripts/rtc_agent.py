@@ -216,7 +216,13 @@ class FastH264Encoder(H264Encoder):
         return payloads,self.shared_pts
     def encode(self,frame,force_keyframe=False):
         meta=frame.opaque if isinstance(frame.opaque,dict) else {}
-        force_keyframe=force_keyframe or meta.get('captureResumed') is True
+        window_refresh=meta.get('windowVideo') is True and meta.get('windowRefresh') is True
+        if window_refresh:
+            # Even with an IDR pending for an older frame, a fresh native
+            # window snapshot must be independently decodable.
+            self.single_refresh_from=None
+            self.require_keyframe()
+        force_keyframe=force_keyframe or window_refresh or meta.get('captureResumed') is True
         strict_refresh,self.strict_refresh=self.strict_refresh,False
         pool=meta.get('sharedVideo') if meta.get('fixedProfile') else None
         profile=(frame.width,frame.height,meta.get('fps'),bool(meta.get('wifiRelayVideo')),frame.format.name)
@@ -234,6 +240,7 @@ class FastH264Encoder(H264Encoder):
                 self.wait_shared_idr=True
             entry=self.shared_stream.read(self.shared_serial,frame,meta['capturedAt'],self.wait_shared_idr,FastH264Encoder.encode_native)
             self.fixed_profile=True
+            self.relay_window_video=False
             self.profile_bitrate=self.shared_stream.encoder.profile_bitrate
             self.applied_profile=(frame.width,frame.height,meta['fps'],True)
             self.delivery=meta.get('delivery')
@@ -277,10 +284,19 @@ class FastH264Encoder(H264Encoder):
 
     def _submit(self, frame, force_keyframe):
         metadata=frame.opaque if isinstance(frame.opaque,dict) else {'fps':frame.opaque or 60}
-        self.fixed_profile=metadata.get('fixedProfile') is True
+        window_video=metadata.get('windowVideo') is True
+        relayed=bool(metadata.get('wifiRelayVideo'))
+        relay_window=window_video and relayed
+        self.fixed_profile=metadata.get('fixedProfile') is True or window_video and not relayed
         self.profile_bitrate=stream_bitrate(frame.width,frame.height,metadata['fps'])
-        if metadata.get('wifiRelayVideo'):
+        if relayed:
             self.profile_bitrate=min(self.profile_bitrate,max(900000,round(self.profile_bitrate*.375)))
+        if relay_window and not getattr(self,'relay_window_video',False):
+            # A silent previous source can leave an obsolete low REMB/capacity
+            # estimate. Seed the relayed window within the existing route cap,
+            # then allow actual feedback to reduce it as with other streams.
+            self.requested_bitrate=self.capacity_bitrate=self.profile_bitrate
+        self.relay_window_video=relay_window
         self.delivery=metadata.get('delivery')
         if self.delivery:self.delivery.bandwidth=self.target_bitrate
         profile=(frame.width,frame.height,int(metadata['fps']),self.fixed_profile)
@@ -309,7 +325,10 @@ class FastH264Encoder(H264Encoder):
                     level='6.0' if frame.width*frame.height*target_fps>3840*2160*60 else ('5.2' if frame.width*frame.height>1920*1080 else '4.2')
                     codec.options=({'usage':'ultralowlatency','quality':'speed','rc':'cbr','profile':'constrained_baseline','forced_idr':'1','async_depth':'1','enforce_hrd':'1','filler_data':'0'} if encoder=='h264_amf' else {'preset':'ultrafast','tune':'zerolatency','level':level,'x264-params':'bframes=0:rc-lookahead=0:sync-lookahead=0:scenecut=0'})
                     codec.thread_count=4;codec.open();self.codec=codec;self.created=time.monotonic();self.applied_bitrate=self.target_bitrate;self.applied_profile=profile;self.parameter_sets={};self.codec_generations=getattr(self,'codec_generations',0)+1
-                    print(json.dumps({'encoder':encoder,'targetFps':target_fps,'fixedProfile':self.fixed_profile,'bitrate':self.applied_bitrate,'sessionId':metadata.get('sessionId')}),flush=True);break
+                    details={'encoder':encoder,'targetFps':target_fps,'fixedProfile':self.fixed_profile,'bitrate':self.applied_bitrate,'sessionId':metadata.get('sessionId')}
+                    if window_video:
+                        details.update(windowVideo=True,width=frame.width,height=frame.height,relayed=relayed)
+                    print(json.dumps(details),flush=True);break
                 except Exception as error:
                     if encoder=='h264_amf':self.hardware_failed=True
                     print(json.dumps({'encoderFallback':encoder,'reason':str(error)}),flush=True)
@@ -873,7 +892,7 @@ class DesktopSession:
         self.track=track=DesktopTrack(self.camera,width,height,fps,self.session_id,frame_source=self.owner.frame_source,fixed_profile=preferences.get('fixedProfile') is True)
         if offer.get('wifiSharedWindow') is True and getattr(self.owner,'wifi_apps',None) is not None:
             from window_viewport import NativeWindowFrames
-            track.window_frames=NativeWindowFrames()
+            track.window_frames=NativeWindowFrames(session_id=self.session_id)
         track.share_video=bool(offer.get('wifiFast'))
         track.set_streaming(False)
         cnames={'video':self.session_id+'-video','audio':self.session_id+'-audio'}
@@ -1009,7 +1028,7 @@ class DesktopSession:
                         self.primary_input=channel
                     self.last_activity=time.monotonic()
                     apps=getattr(self.owner,'wifi_apps',None)
-                    if apps and channel.label in ('input','pointer') and event.get('type') in ('winList','winSelect','winEnd','winAct','winConsumed','winFit','winMotion'):
+                    if apps and channel.label in ('input','pointer') and event.get('type') in ('winList','winSelect','winEnd','winAct','winConsumed','winFit','winMotion','winRefresh'):
                         if channel.label=='pointer' and event.get('type')!='winMotion':return
                         if not getattr(self,'window_scene',None):
                             from window_scene import WindowSession

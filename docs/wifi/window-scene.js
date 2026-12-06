@@ -8,11 +8,13 @@
   const dialog=ui.modal('应用窗口');dialog.id='windowPicker';
   const back=make('button','window-return','返回原桌面'),list=make('div','window-list'),hint=make('p','glass-hint');
   const zoom=make('button','window-return','放大到可用空间');let fill=false;
+  const refresh=make('button','window-return','刷新窗口画面');
   const rendering=make('select'),renderLabel=make('label','window-render-label','窗口画面');
   for(const [value,label] of [['video','连续画面'],['tiles','控件和图块']]){
     const option=make('option','',label);option.value=value;rendering.append(option);
   }
-  renderLabel.append(rendering);back.type='button';zoom.type='button';back.hidden=true;zoom.hidden=true;dialog.append(back,zoom,renderLabel,hint,list);
+  renderLabel.append(rendering);back.type=zoom.type=refresh.type='button';back.hidden=zoom.hidden=refresh.hidden=true;
+  dialog.append(back,refresh,zoom,renderLabel,hint,list);
   zoom.onclick=()=>{fill=!fill;zoom.textContent=fill?'使用原窗口尺寸':'放大到可用空间';fit();ui.closePanel();};
   const viewport=make('div','window-viewport'),paper=make('div','window-paper'),canvas=make('canvas'),widgets=make('div','window-widgets');
   viewport.id='windowSurface';viewport.hidden=true;viewport.tabIndex=0;viewport.setAttribute('aria-label','Windows 应用窗口');
@@ -28,6 +30,7 @@
   let scrollCommit=null;
   let scrollTotal=0,scrollSequence=0,suppressTapUntil=0;
   let native=false,resizeTimer=0,frameCallback=null,layoutSignature='';
+  let refreshAvailable=false,refreshPending=null;
   let cursorPoint={x:.5,y:.5},padAnchor=null,drag=null,gestureSequence=0;
   let pendingDrag=null,dragFrame=0;
   const touches=new Map();
@@ -41,6 +44,28 @@
   const editor=ui.modal('编辑文本'),field=make('textarea'),commit=make('button','window-return','提交到 Windows');
   field.setAttribute('aria-label','窗口控件文本');field.maxLength=2048;editor.append(field,commit);
   function status(text){if(info.textContent!==text)info.textContent=text;}
+  function clearRefresh(){
+    if(refreshPending)clearTimeout(refreshPending.timer);
+    refreshPending=null;refresh.disabled=false;
+  }
+  function finishRefresh(request,message){
+    if(refreshPending!==request)return;
+    clearRefresh();status(message);
+  }
+  refresh.onclick=async()=>{
+    if(refresh.hidden||refreshPending||!token||connection!==window.diannowAppChannel?.())return;
+    const request={started:performance.now(),presented:false,acknowledged:false,timer:0};
+    refreshPending=request;refresh.disabled=true;ui.closePanel();status('正在刷新窗口画面…');
+    try{
+      const reply=await ui.request('winRefresh',{window:token});
+      if(refreshPending!==request)return;
+      if(reply.ok!==true)throw Error('电脑未能刷新窗口画面');
+      request.acknowledged=true;
+      if(request.presented)finishRefresh(request,'已收到新的窗口画面');
+      else if(typeof video.requestVideoFrameCallback!=='function')finishRefresh(request,'电脑已提交窗口画面刷新');
+      else request.timer=setTimeout(()=>finishRefresh(request,'已请求刷新，暂未收到新的窗口画面'),4000);
+    }catch(error){finishRefresh(request,error.message);}
+  };
   function fit(){
     if(!size||viewport.hidden)return;
     const r=viewport.getBoundingClientRect();
@@ -77,6 +102,7 @@
     clearTimeout(resizeTimer);
     if(frameCallback!==null)video.cancelVideoFrameCallback?.(frameCallback);
     frameCallback=null;native=false;layoutSignature='';drag=null;touches.clear();cursor.hidden=true;
+    clearRefresh();refreshAvailable=false;refresh.hidden=true;
     canvas.hidden=false;widgets.hidden=false;
     size=null;nodes.clear();buttons.clear();widgets.replaceChildren();ctx.clearRect(0,0,canvas.width,canvas.height);serial=0;processing=Promise.resolve();
   }
@@ -84,6 +110,7 @@
     document.body.classList.toggle('window-view',on);
     document.body.classList.toggle('window-video',on&&native);
     viewport.hidden=!on;back.hidden=!on;zoom.hidden=!on||native;
+    refresh.hidden=!on||!native||!refreshAvailable;
     if(on)padAnchor=window.diannowWindowPadAnchor?.();
     video.setAttribute('aria-label',on&&native?'Windows 应用窗口画面':'远程电脑完整桌面，支持点击和拖动');
     window.diannowSetWindowView(on);
@@ -205,7 +232,14 @@
       }else if(!selecting&&newFrame&&(size?.[0]!==width||size?.[1]!==height)){
         size=[width,height];fit();
       }
-      if(!selecting&&newFrame)lastSceneAt=now;
+      if(!selecting&&newFrame){
+        lastSceneAt=now;
+        const request=refreshPending;
+        if(request&&now>=request.started){
+          request.presented=true;
+          if(request.acknowledged)finishRefresh(request,'已收到新的窗口画面');
+        }
+      }
       if(video.requestVideoFrameCallback)frameCallback=video.requestVideoFrameCallback(frame);
     }
     if(video.requestVideoFrameCallback)frameCallback=video.requestVideoFrameCallback(frame);
@@ -228,7 +262,9 @@
       if(id!==mutation||ch!==connection)return;
       token=reply.window;lastSceneAt=performance.now();item.name=reply.name;remember(item.key);
       firstFrameTimer=setTimeout(()=>desktop('窗口首帧超时，已返回桌面'),10000);
-      if(reply.video==='shared'){layoutSignature=pixels.width+'×'+pixels.height;showNative(reply,id,previous);}
+      if(reply.video==='shared'){
+        refreshAvailable=reply.refresh===true;layoutSignature=pixels.width+'×'+pixels.height;showNative(reply,id,previous);
+      }
       if(ch.readyState==='open')ch.send(JSON.stringify({type:'winConsumed',window:token,seq:0}));
     }catch(e){if(id===mutation)desktop(e.message+'，已返回桌面');}
   }

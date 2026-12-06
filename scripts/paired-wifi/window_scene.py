@@ -299,7 +299,7 @@ class WindowSession:
                 if self.motion_job is None or self.motion_job.done():
                     self.motion_job=asyncio.create_task(self.apply_motion(self.epoch))
             return True
-        if verb not in ('winList','winSelect','winEnd','winAct','winConsumed','winFit'):return False
+        if verb not in ('winList','winSelect','winEnd','winAct','winConsumed','winFit','winRefresh'):return False
         if channel.label!='input' or self.disposed:return True
         if verb=='winConsumed':
             n=event.get('seq')
@@ -318,6 +318,12 @@ class WindowSession:
         if not isinstance(req,str) or not 1<=len(req)<=64:return True
         def reply(**fields):
             if channel.readyState=='open':channel.send(json.dumps({'type':'appsReply','id':req,**fields},ensure_ascii=False,separators=(',',':')))
+        if verb=='winRefresh':
+            source=self.source
+            if channel is not self.channel or event.get('window')!=self.token or not source or not source.placement or not self.stream.request_refresh(source):
+                reply(error='窗口画面已切换，请重新选择应用')
+            else:reply(ok=True)
+            return True
         release=verb=='winAct' and event.get('kind') in ('up','cancel')
         # Reserve space for an in-flight drag to release even when the
         # window worker is processing text and other window requests.
@@ -370,7 +376,8 @@ class WindowSession:
                     if not native:self.desktop.set_video_enabled(False)
                     with src.lock:
                         height,width=src.latest.shape[:2]
-                    reply(window=self.token,name=name,video='shared' if native else False,size=[width&~1,height&~1] if native else None)
+                    reply(window=self.token,name=name,video='shared' if native else False,
+                          size=[width&~1,height&~1] if native else None,refresh=native)
                     if not self.separate and not native:self.task=asyncio.create_task(self.push(epoch))
                 finally:self.busy=False
             except ValueError as err:reply(error=str(err))

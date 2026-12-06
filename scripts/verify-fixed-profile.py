@@ -6,6 +6,7 @@ from unittest.mock import patch
 import av
 import rtc_agent as module
 from stream_profile import stream_bitrate
+from aiortc.codecs.h264 import h264_depayload
 
 policy=module.DeliveryPolicy(60,fixed=True)
 for second in range(1,180):
@@ -55,5 +56,48 @@ with patch.object(module.av,'CodecContext',SimpleNamespace(create=create)):
         list(relay._encode_frame(sample,index==0))
     assert relay.applied_bitrate==3_000_000 and relay.codec.width==1920 and relay.codec.height==1080
     assert len(created)==5 and relay.fixed_profile
+
+    window=module.FastH264Encoder()
+    def window_frame(index,relayed=False):
+        sample=frame(index,fixed=False)
+        sample.opaque={'fps':60,'windowVideo':True,'wifiRelayVideo':relayed}
+        return sample
+    window.target_bitrate=window.capacity_bitrate=350000
+    list(window._encode_frame(window_frame(0),True))
+    assert window.fixed_profile and window.applied_bitrate==8_000_000
+    list(window._encode_frame(window_frame(1),False))
+    assert window.codec_generations==1
+    list(window._encode_frame(window_frame(2,True),False))
+    assert not window.fixed_profile and window.applied_bitrate==3_000_000
+    window.target_bitrate=window.capacity_bitrate=750000
+    window.rate_stability=SimpleNamespace(should_change=lambda *args:True)
+    list(window._encode_frame(window_frame(3,True),False))
+    assert window.applied_bitrate==750000, 'Relay feedback must still handle real congestion'
+    list(window._encode_frame(frame(4,fixed=False),False))
+    assert not window.relay_window_video and not window.fixed_profile
+    assert window.applied_bitrate==750000
+
+def requested_native_snapshots_are_independent():
+    encoder=module.FastH264Encoder()
+    decoder=av.CodecContext.create('h264','r')
+    decoder.thread_count=1
+    refreshes=[]
+    for index in range(11):
+        frame=av.VideoFrame(640,360,'yuv420p')
+        for plane in frame.planes:
+            plane.update(bytes([96+index])*plane.buffer_size)
+        frame.pts=index*1500
+        frame.time_base=fractions.Fraction(1,90000)
+        frame.opaque={'fps':60,'windowVideo':True,'windowRefresh':index in (3,7)}
+        payloads,stamp=encoder.encode(frame)
+        assert payloads and stamp==frame.pts
+        decoded=decoder.decode(av.Packet(b''.join(h264_depayload(p) for p in payloads)))
+        assert len(decoded)==1 and not decoded[0].is_corrupt
+        if decoded[0].key_frame:
+            refreshes.append(index)
+    assert refreshes==[0,3,7], 'Only native refresh requests may bypass duplicate-PLI suppression'
+
+
+requested_native_snapshots_are_independent()
 
 print(json.dumps({'fixed1080Bitrate':8_000_000,'fixed60Fps':True,'relay1080Bitrate':3_000_000,'feedbackChanges':90,'feedbackEncoderRecreates':0,'explicitProfileChangesRecreateOnce':True,'hardwareCallsMocked':True,'desktopCaptured':False,'networkTraffic':False}))
