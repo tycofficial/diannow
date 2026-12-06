@@ -45,6 +45,27 @@ async def verify_grants(state, secret):
     assert not host.new_session().allows('speaker')
 
 
+async def verify_remembered_browser(state, secret):
+    key=secrets.token_bytes(32)
+    first='d-'+'a'*32
+    second='d-'+'b'*32
+    clock=Clock()
+    access1=access.AccessoryPassword(state,clock,browser_key=key)
+    reply=await access1.new_session(first).unlock('camera',secret)
+    assert reply['ok'] and len(reply['browserGrant'])==64 and reply['browserGrant']!=secret
+    saved=reply['browserGrant']
+    clock.now+=access.GRANT_SECONDS*2
+    restarted=access.AccessoryPassword(state,clock,browser_key=key)
+    with patch.object(access,'matches',side_effect=AssertionError('remembered authorization invoked the password KDF')):
+        assert (await restarted.new_session(first).unlock('camera',browser_grant=saved))['ok']
+        assert (await restarted.new_session(second).unlock('camera',browser_grant=saved))['discardGrant']
+        assert (await restarted.new_session(first).unlock('speaker',browser_grant=saved))['discardGrant']
+        assert (await restarted.new_session().unlock('camera',browser_grant=saved))['discardGrant']
+    access.install(state,secret)
+    rotated=access.AccessoryPassword(state,clock,browser_key=key)
+    assert (await rotated.new_session(first).unlock('camera',browser_grant=saved))['discardGrant']
+
+
 async def verify_throttle(state, secret):
     clock = Clock()
     host = access.AccessoryPassword(state, clock)
@@ -117,6 +138,7 @@ def main():
         asyncio.run(verify_grants(state, secret))
         asyncio.run(verify_throttle(state, secret))
         asyncio.run(verify_disconnect(state, secret))
+        asyncio.run(verify_remembered_browser(state, secret))
         access.install(state, secret)
         updated = json.loads(record_path.read_text('ascii'))
         assert updated['salt'] != original['salt'] and updated['hash'] != original['hash']

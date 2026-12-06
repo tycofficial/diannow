@@ -654,7 +654,7 @@ class MediaDevices:
         await asyncio.to_thread(self.pool.shutdown,wait=True)
 
 class DesktopSession:
-    def __init__(self,owner,session_id=None):
+    def __init__(self,owner,session_id=None,accessory_device=None):
         self.owner=owner;self.camera=owner.camera;self.input=owner.input
         self.source_width=owner.source_width;self.source_height=owner.source_height;self.refresh=owner.refresh
         self.pc=None;self.track=None;self.audio_track=None;self.mic_sink=None;self.mic_task=None;self.closed=False;self.audio_error=None;self.move_sequence=0
@@ -664,7 +664,7 @@ class DesktopSession:
         self.state_gate=SessionStateGate()
         self.display_tasks=set();self.legacy_display_request=0
         accessory_password=getattr(owner,'accessory_password',None)
-        self.accessory_access=accessory_password.new_session() if accessory_password is not None else None
+        self.accessory_access=accessory_password.new_session(accessory_device) if accessory_password is not None else None
         self.accessory_unlock_task=None
 
     def accessory_allowed(self,scope):
@@ -681,11 +681,15 @@ class DesktopSession:
         if self.accessory_unlock_task is not None and not self.accessory_unlock_task.done():
             reply(error='正在验证，请稍候。');return
         scope,password=event.get('scope'),event.pop('password',None)
+        browser_grant=event.pop('browserGrant',None)
         async def unlock():
             try:
-                result=await self.accessory_access.unlock(scope,password)
+                result=await self.accessory_access.unlock(scope,password,browser_grant)
                 if result.get('ok'):
-                    reply(ok=True,ttl=result.get('expiresIn',0))
+                    saved={'browserGrant':result['browserGrant']} if result.get('browserGrant') else {}
+                    reply(ok=True,ttl=result.get('expiresIn',0),**saved)
+                elif result.get('discardGrant'):
+                    reply(ok=False,discardGrant=True)
                 else:
                     reply(error=result.get('error') or '无法验证功能密码。')
             except (OSError,RuntimeError,ValueError):
@@ -723,10 +727,13 @@ class DesktopSession:
         callback_at=getattr(self.mic_sink,'last_callback',0)
         now=time.monotonic()
         features=['keyState','nativeTouch','relativePointer','cooperativeViewers','inputStreamRetirement','textStreaming','windowScrollV2']
-        if getattr(self.owner,'wifi_apps',None):features.append('windowHardwareKeys')
+        if getattr(self.owner,'wifi_apps',None):features.extend(('windowHardwareKeys','windowIme'))
         if getattr(self.owner,'wifi_files',None):features.append('fileTransfer')
         if getattr(self.owner,'wifi_files',None):features.extend(('speakerPlayback','speakerPlayer'))
-        if getattr(self,'accessory_access',None) is not None:features.append('accessoryLock')
+        if getattr(self,'accessory_access',None) is not None:
+            features.append('accessoryLock')
+            if self.accessory_access.device and self.accessory_access.access.browser_key:
+                features.append('accessoryRemember')
         if getattr(self,'camera_send',None):features.append('cameraShare')
         if getattr(self,'camera_send',None) and getattr(self,'wifi_audio',None):features.append('cameraAudio')
         if getattr(track,'window_frames',None):features.append('sharedWindowVideo')
@@ -1478,7 +1485,7 @@ class DesktopAgent:
     def update_input_state(self):
         if any(session.pc and session.pc.connectionState=='connected' for session in self.sessions):self.input.enabled=True
         else:self.input.disable()
-    async def answer(self,offer,session_id=None):
+    async def answer(self,offer,session_id=None,accessory_device=None):
         if self.closed:
             raise RuntimeError('Desktop capture service is closing.')
         viewer=offer.get('viewerId')
@@ -1494,7 +1501,7 @@ class DesktopAgent:
             for session in self.sessions:
                 if session.session_id==session_id and session.answer_result is not None:return session.answer_result
         if sum(not session.closed for session in self.sessions)>=4:raise RuntimeError('Too many active desktop viewers. Close an unused viewer and retry.')
-        session=DesktopSession(self,session_id);session.viewer_id=viewer;self.sessions.append(session)
+        session=DesktopSession(self,session_id,accessory_device);session.viewer_id=viewer;self.sessions.append(session)
         try:
             session.answer_result=await session.answer(offer)
             return session.answer_result

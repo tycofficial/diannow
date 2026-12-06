@@ -6,7 +6,7 @@ const source=fs.readFileSync(new URL('../wifi/window-scene.js',import.meta.url),
 const styles=fs.readFileSync(new URL('../wifi/glass.css',import.meta.url),'utf8');
 const section=(start,end)=>source.slice(source.indexOf(start),source.indexOf(end,source.indexOf(start)));
 const code=section('function windowStatus(', 'function clearRefresh(')+
-  section('function fit(', '  new ResizeObserver(')+section('function point(', 'function paintCursor(')+
+  section('function fit(', '  new ResizeObserver(')+section('function point(', 'function hideCandidate(')+
   section('function setNativeSize(', 'function showNative(');
 const near=(actual,expected)=>assert.ok(Math.abs(actual-expected)<1e-8,actual+' ≠ '+expected);
 const bounds={x:83,y:167,width:795,height:1090};
@@ -25,7 +25,7 @@ const paper={style:{},getBoundingClientRect(){
 const env={paper,size:[1508,1080],native:true,fill:false,viewport:{getBoundingClientRect:()=>bounds},
   main:{getBoundingClientRect:()=>bounds,closest:selector=>selector==='.with-panel'&&panel},
   window:{devicePixelRatio:2,diannowNotice:message=>notices.push(message)},document:{hidden:false},performance:{now:()=>now},
-  paintCursor(){},selecting:false,token:'window-a',layoutSignature:'',resizeTimer:0,
+  paintCursor(){},fitCandidate(){},selecting:false,token:'window-a',layoutSignature:'',resizeTimer:0,
   lastFullViewportPixels:null,fitFlight:null,fitOwner:false,correctionTimer:0,correctedFit:null,
   quality:{value:'hd'},qualityKey:'diannow.window-quality',
   autoQuality:'4k',congestedSamples:0,healthySince:null,lastQualitySample:null,qualityNotice:null,qualitySamplesAfter:0,

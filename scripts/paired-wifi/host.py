@@ -29,7 +29,7 @@ from browser_access import BrowserAccess
 SCRIPTS = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(SCRIPTS))
 BROKER = 'wss://0.peerjs.com/peerjs'
-MEDIA_BUILD = 67
+MEDIA_BUILD = 68
 PAGE = 'https://tycofficial.github.io/diannow/'
 STUN = {'urls': 'stun:stun.cloudflare.com:3478'}
 ID = re.compile(r'dn-ipad-[0-9a-f]{32}\Z')
@@ -232,7 +232,8 @@ class Service:
         self.grants = Grants(state, dpapi, enc, dec)
         self.browsers = BrowserAccess(state,master,self.host,self.grants,enc,dec)
         from accessory_access import AccessoryPassword
-        self.accessory_password=AccessoryPassword(state) if (state/'accessory-verifier.json').exists() else None
+        self.accessory_password=(AccessoryPassword(state,browser_key=derive(master,'accessory-browser-grant'))
+                                 if (state/'accessory-verifier.json').exists() else None)
         self.seen = {}
         self.tasks = set()
         self.media_tasks = set()
@@ -499,7 +500,7 @@ class Service:
             if self.agent is not previous:return
             await self.close_desktop()
 
-    async def create_answer(self, req, desc):
+    async def create_answer(self, req, desc, accessory_device=None):
         if desc.get('mode')=='pad':
             from pad_host import PadHost
             native=await self.warming
@@ -550,7 +551,7 @@ class Service:
             self.agent.selected_turn_transport=config.get('selectedTurnTransport','unchanged')
             self.agent.ice_config=config
             self.agent.ice_servers=self.native.desktop_ice_servers(config)
-            ans=await asyncio.wait_for(self.agent.answer(desc,session_id=req),21)
+            ans=await asyncio.wait_for(self.agent.answer(desc,session_id=req,accessory_device=accessory_device),21)
             def candidate_types(sdp):
                 return sorted(set(re.findall(r'^a=candidate:[^\r\n]+\btyp (host|srflx|prflx|relay)\b', sdp, re.M)))
             self.status(lastRouteAttempt='relay' if use_relay else 'direct',
@@ -656,7 +657,8 @@ class Service:
                 if desc['type']=='pad-config' and not desc.get('directOnly'):self.prepare_pad()
             else:
                 self.status(offers=self.stats['offers']+1)
-                outcome['value']=await self.create_answer(req,desc)
+                device=handle if isinstance(handle,str) and handle.startswith('d-') else None
+                outcome['value']=await self.create_answer(req,desc,accessory_device=device)
                 self.status(answers=self.stats['answers']+1,lastNativeError=None,lastAnswer=int(time.time()))
         except Exception as error:
             if not enrollment_only:
@@ -800,7 +802,7 @@ if __name__ == '__main__':
     args.add_argument('--approve-browser',metavar='REQUEST_ID')
     args.add_argument('--password-upgrade',type=int,metavar='PREVIOUS_PID',help='Serve password enrollment while a previous running host drains')
     args.add_argument('--rolling',action='store_true',help='Accept new sessions while the previous host drains')
-    args.add_argument('--rolling-slot',type=int,choices=(41,51,52,54,55,56,57,58,59,60,61,62,63,64,65,MEDIA_BUILD),default=41)
+    args.add_argument('--rolling-slot',type=int,choices=(41,51,52,54,55,56,57,58,59,60,61,62,63,64,65,67,MEDIA_BUILD),default=41)
     opt = args.parse_args()
     if opt.password_upgrade:
         from password_upgrade import serve

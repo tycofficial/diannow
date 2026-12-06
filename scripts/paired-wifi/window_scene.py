@@ -244,6 +244,11 @@ class WindowSession:
         self.keyboard_epoch=0
         self.keyboard_jobs=set()
         self.keyboard_reset=None
+        self.ime_enabled=False
+        self.ime_task=None
+        self.ime_until=0
+        self.ime_display=None
+        self.ime_revision=0
 
     async def run(self,func,*args):
         return await asyncio.get_running_loop().run_in_executor(self.pool,func,*args)
@@ -271,10 +276,75 @@ class WindowSession:
                 window_keyboard_target(source.hwnd)
             self.desktop.input.apply_window_key(event,self.keyboard_owner,check_focus)
             return
+        if event.get('kind')=='imeClick':
+            self.click_candidate(source,event,current)
+            return
         if '_arrived' in event and time.monotonic()-event['_arrived']>.25:return
         if event.get('kind')=='click':
             source.act(event,current,lambda x,y:self.desktop.input.click_visible_window(source.hwnd,x,y,current))
         else:source.act(event,current)
+
+    @staticmethod
+    def ime_box(source):
+        with source.lock:
+            pixels=source.latest
+        return bounds(source.hwnd,pixels.shape[1],pixels.shape[0]) if pixels is not None else None
+
+    def click_candidate(self,source,event,current):
+        from window_ime import candidate_window
+        display=self.ime_display
+        x,y=event.get('x'),event.get('y')
+        if (not display or event.get('revision')!=display[0] or
+                any(type(n) not in (int,float) or not 0<=n<=1 for n in (x,y))):
+            raise ValueError('输入法候选已更新')
+        candidate=candidate_window(source.hwnd,source.ident,self.ime_box(source))
+        if candidate!=display[1]:
+            raise ValueError('输入法候选已更新')
+        cx,cy,width,height=candidate[2]
+        def still_focused():
+            return current() and candidate_window(source.hwnd,source.ident,self.ime_box(source))==candidate
+        if not self.desktop.input.click_visible_window(candidate[0],cx+round(x*(width-1)),cy+round(y*(height-1)),still_focused):
+            raise ValueError('请用数字键或空格选字')
+
+    def schedule_ime(self):
+        if not self.ime_enabled:return
+        self.ime_until=time.monotonic()+2.5
+        if self.ime_task is None or self.ime_task.done():
+            self.ime_task=asyncio.create_task(self.watch_ime(self.epoch,self.source,self.channel,self.token))
+
+    async def watch_ime(self,epoch,source,channel,token):
+        from window_ime import CandidateCapture
+        popup=CandidateCapture()
+        pending=None
+        def message(**fields):
+            channel.send(json.dumps({'type':'windowIme','window':token,**fields},separators=(',',':')))
+        def read():
+            if source.closed or identity(source.hwnd)!=source.ident:return None,None
+            return popup.read(source.hwnd,source.ident,self.ime_box(source))
+        try:
+            while epoch==self.epoch and channel.readyState=='open':
+                if self.ime_display is None and time.monotonic()>self.ime_until:break
+                candidate,image=await asyncio.to_thread(read)
+                if epoch!=self.epoch or channel.readyState!='open':break
+                if candidate is None:
+                    pending=None
+                    if self.ime_display is not None:
+                        self.ime_display=None
+                        message(hidden=True)
+                elif identity(source.hwnd)==source.ident:
+                    if image:pending=(candidate,image)
+                    if pending and pending[0]==candidate and getattr(channel,'bufferedAmount',0)<2048:
+                        self.ime_revision+=1
+                        self.ime_display=(self.ime_revision,candidate)
+                        message(revision=self.ime_revision,**pending[1])
+                        pending=None
+                await asyncio.sleep(.085)
+        except (OSError,RuntimeError,ValueError):
+            if epoch==self.epoch and channel.readyState=='open' and self.ime_display is not None:
+                self.ime_display=None
+                message(hidden=True)
+        finally:
+            await asyncio.to_thread(popup.close)
 
     def reset_keyboard(self):
         self.keyboard_epoch+=1
@@ -287,6 +357,7 @@ class WindowSession:
 
     def detach(self):
         self.epoch+=1;self.active=False;self.token='';self.render_target=None
+        self.ime_enabled=False;self.ime_display=None;self.ime_task=None;self.ime_until=0
         if self.task:self.task.cancel();self.task=None
         if self.stream:
             track = getattr(self.desktop, 'track', None)
@@ -438,7 +509,12 @@ class WindowSession:
                 if verb in ('winAct','winFit'):
                     if event.get('window')!=self.token or self.source is None:raise ValueError('应用窗口已经变化')
                     if verb=='winAct':
-                        await self.run(self.act_current,self.source,self.epoch,event);reply(ok=True);return
+                        epoch=self.epoch
+                        await self.run(self.act_current,self.source,epoch,event)
+                        reply(ok=True)
+                        if epoch==self.epoch and (kind in ('click','down','imeClick') or kind=='keyState' and event.get('down') is True):
+                            self.schedule_ime()
+                        return
                     source=self.source;epoch=self.epoch;placement=source.placement
                     if not placement:raise ValueError('此窗口使用原窗口尺寸')
                     def fit_current():
@@ -480,6 +556,7 @@ class WindowSession:
                     if epoch!=self.epoch:self.pool.submit(src.close);return
                     self.source=src;self.channel=channel;self.active=True;self.token=secrets.token_hex(8);self.seq=self.consumed=0
                     self.separate=event.get('renderProtocol')==2
+                    self.ime_enabled=event.get('ime') is True
                     if not native:self.desktop.set_video_enabled(False)
                     size = None
                     if native:

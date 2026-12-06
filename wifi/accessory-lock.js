@@ -2,12 +2,47 @@
   'use strict';
   const labels={camera:'摄像头',speaker:'电脑扬声器'};
   let channel=null, prompt=null;
-  const grants=new Map();
+  const grants=new Map(),restoring=new Map();
+  const storedKey=scope=>'diannow.accessory-grant.'+scope;
+  const validGrant=value=>typeof value==='string'&&/^[0-9a-f]{64}$/.test(value);
+
+  function remember(scope,reply,started){
+    if(Number.isFinite(reply.ttl)&&reply.ttl>0)grants.set(scope,started+reply.ttl*1000);
+    if(validGrant(reply.browserGrant)){
+      try{localStorage.setItem(storedKey(scope),reply.browserGrant);}catch{}
+    }
+  }
+  function remembered(scope){
+    if(!window.diannowCanRememberAccessory?.())return null;
+    try{
+      const value=localStorage.getItem(storedKey(scope));
+      return validGrant(value)?value:null;
+    }catch{return null;}
+  }
+  function restore(scope,current,token){
+    const existing=restoring.get(scope);
+    if(existing)return existing;
+    const started=performance.now();
+    const request=window.diannowWindowTools.request('accessoryUnlock',{scope,browserGrant:token}).then(reply=>{
+      if(window.diannowAppChannel?.()!==current||current.readyState!=='open')return false;
+      if(reply?.ok===true){remember(scope,reply,started);return true;}
+      if(reply?.discardGrant===true){
+        try{if(localStorage.getItem(storedKey(scope))===token)localStorage.removeItem(storedKey(scope));}catch{}
+        return prompt?(prompt.scope===scope?prompt.result:false):ask(scope,current);
+      }
+      return false;
+    }).catch(()=>{
+      if(window.diannowAppChannel?.()===current)window.diannowNotice?.('授权暂未确认，请重试。');
+      return false;
+    }).finally(()=>{if(restoring.get(scope)===request)restoring.delete(scope);});
+    restoring.set(scope,request);
+    return request;
+  }
 
   function reset(){
     if(channel)channel.removeEventListener('close',reset);
     channel=null;
-    grants.clear();
+    grants.clear();restoring.clear();
     prompt?.finish(false);
   }
   window.addEventListener('pagehide',reset);
@@ -59,7 +94,7 @@
         if(prompt!==attempt)return;
         if(window.diannowAppChannel?.()!==current||current.readyState!=='open'){finish(false);return;}
         if(reply?.ok!==true||reply.scope&&reply.scope!==scope)throw Error('验证未通过，请重试。');
-        if(Number.isFinite(reply.ttl)&&reply.ttl>0)grants.set(scope,started+reply.ttl*1000);
+        remember(scope,reply,started);
         finish(true);
       }catch(error){
         if(prompt!==attempt)return;
@@ -87,6 +122,7 @@
     if(!window.diannowWindowTools?.request)return false;
     if(grants.get(scope)>performance.now())return true;
     if(prompt)return prompt.scope===scope?prompt.result:false;
-    return ask(scope,current);
+    const saved=remembered(scope);
+    return saved?restore(scope,current,saved):ask(scope,current);
   };
 })();

@@ -96,7 +96,8 @@ async def verify_lost_offer(s, owner, other, keys, src, other_src):
     # Re-delivery races a delayed original and another missing probe. Admit
     # exactly one before create_answer can yield or expose a live media peer.
     in_media=asyncio.Event();finish=asyncio.Event();allocations=[]
-    async def create(req,desc):
+    async def create(req,desc,accessory_device=None):
+        assert accessory_device==owner
         assert desc['type']=='offer' and req==original
         allocations.append(req);in_media.set();await finish.wait()
         s.agent.sessions.append(SimpleNamespace(session_id=req,closed=False,pc=Peer()))
@@ -147,7 +148,8 @@ async def main():
     now_processing=asyncio.Event()
     complete=asyncio.Event()
     peer=Peer()
-    async def create(req,desc):
+    async def create(req,desc,accessory_device=None):
+        assert accessory_device==owner
         assert req==original and 'sdp' in desc
         now_processing.set()
         await complete.wait()
@@ -235,7 +237,8 @@ async def main():
     gated=asyncio.Event()
     processing=asyncio.Event()
     late_id='mc_'+'1'*32
-    async def late_answer(req,desc):
+    async def late_answer(req,desc,accessory_device=None):
+        assert accessory_device==owner
         assert req==late_id
         processing.set()
         await gated.wait()

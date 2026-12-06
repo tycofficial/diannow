@@ -41,7 +41,7 @@ once('  const offer=active.localDescription;', r'''  const offer=active.localDes
 once("let reply;\n try{reply=await api('/api/ice',{cache:'no-store'})}catch{return}","const reply=await api('/api/ice',{cache:'no-store'});")
 once("viewerRelayTransport:tcpFallback?'tcp':undefined", 'wifiRelay:fullGather')
 once('12.02 · 23</small>','v45 · 远程桌面</small>')
-once('const VIEWER_BUILD=24;','const VIEWER_BUILD=67;')
+once('const VIEWER_BUILD=24;','const VIEWER_BUILD=68;')
 once("const mode=document.getElementById('deviceMode').value;pad.hidden=mode!=='trackpad';",
      """const mode=document.getElementById('deviceMode').value;
  if(mode==='trackpad'){window.diannowRecovery.discard();window.diannowMode.select('pad');return;}
@@ -473,6 +473,7 @@ window.diannowSharedWindow=()=>connected&&backendFeatures.includes('sharedWindow
 window.diannowWindowPadAnchor=()=>motionQueue&&({seq:motionQueue.relativeSeq,totalX:motionQueue.relativeX,totalY:motionQueue.relativeY});
 window.diannowWindowScrollV2=()=>backendFeatures.includes('windowScrollV2');
 window.diannowWindowHardwareKeys=()=>backendFeatures.includes('windowHardwareKeys');
+window.diannowSupportsWindowIme=()=>backendFeatures.includes('windowIme');
 window.diannowWindowMotion=event=>{
  const ch=motion?.readyState==='open'?motion:control;
  return ch?.readyState==='open'&&ch.bufferedAmount<2048&&writeInput(ch,event);
@@ -480,6 +481,7 @@ window.diannowWindowMotion=event=>{
 let cameraSlot=null;
 window.diannowAccessoryPeer=feature=>connected&&pc?.connectionState==='connected'&&backendFeatures.includes(feature)?pc:null;
 window.diannowAccessoryProtectionActive=()=>backendFeatures.includes('accessoryLock');
+window.diannowCanRememberAccessory=()=>backendFeatures.includes('accessoryRemember');
 window.diannowCameraConnection=()=>{
  const peer=window.diannowAccessoryPeer('cameraShare'),channel=window.diannowAppChannel();
  if(!peer||!channel||cameraSlot?.peer!==peer||!cameraSlot.camera?.receiver.track)return null;
@@ -558,8 +560,10 @@ once('<button id="keyboard">','<button type="button" id="pointerMode">直接指�
 once('<option value="native">自动手势</option><option value="drag">直接拖动</option><option value="scroll">滑动滚动</option>',
      '<option value="native" selected>Windows 原生触控</option><option value="drag">鼠标拖动窗口与选字</option><option value="scroll">单指滚动 · 轻点点击</option>')
 once('<small>轻点点击 · 双指右键／滚动</small>', '<small>轻点点击 · 长按后拖动 · 双指滚动</small>')
-once('if(!requireInput())return;e.preventDefault();typing.blur();capturePointer(pad,e);', 'if(!requireInput()||!usePadSurface(pad))return;e.preventDefault();typing.blur();capturePointer(pad,e);')
-once('if(connected)padGestures.move(e)', 'if(connected){padGestures.move(e);scheduleMotion()}')
+once('if(!requireInput())return;e.preventDefault();typing.blur();capturePointer(pad,e);', 'if((!window.diannowWindowActive&&!requireInput())||!usePadSurface(pad))return;e.preventDefault();typing.blur();capturePointer(pad,e);')
+once('if(connected)padGestures.move(e)', 'if(window.diannowWindowActive||connected){padGestures.move(e);scheduleMotion()}')
+once("if(e.pointerType!=='touch')focusHardware();padGestures.down(e)",
+     "if(window.diannowWindowActive)window.diannowFocusWindowInput?.();else if(e.pointerType!=='touch')focusHardware();padGestures.down(e)")
 once('motionQueue.checkpointRelative()};pad.onpointercancel', 'motionQueue.checkpointRelative();scheduleMotion()};pad.onpointercancel')
 once('},haptic,speed:','},haptic,showHold:active=>{pad.dataset.dragging=String(active);inputSurface.classList.toggle("holding-drag",active)},speed:')
 once('<label>触控板速度 <select id="padSpeed"><option value="1">1×</option><option value="1.5" selected>1.5×</option><option value="2">2×</option><option value="3">3×</option></select></label>',
@@ -918,6 +922,11 @@ once("if(critical&&control?.readyState==='open'){", "if(event.type==='relative'&
 once("channel?.bufferedAmount<(fast?(channel===motion?1536:512):critical?8192:65536)", "channel?.bufferedAmount<(fast?384:event.type==='wheel'||event.checkpoint?512:critical?8192:65536)")
 for name in ('event','e'):
     once(f"pendingWheel={{...{name},delta:Math.max(-1200,Math.min(1200,(pendingWheel?.delta||0)+{name}.delta))}}",f"queueWheel({name})")
+once("padGestures=new TrackpadGestures({emit:e=>{if(e.type==='wheel')queueWheel(e);else motionQueue.emit(e)}",
+     """padGestures=new TrackpadGestures({emit:e=>{
+ if(relativeSurface===pad&&window.diannowWindowActive&&window.diannowWindowInput?.(e))return;
+ if(e.type==='wheel')queueWheel(e);else motionQueue.emit(e);
+}""")
 gesture_source=gestures[gestures.index('export class TrackpadGestures '):].replace('export class TrackpadGestures','window.DiannowPadGestures=class TrackpadGestures',1)
 (root/'wifi'/'pad-gestures.js').write_text(gesture_source,encoding='utf8',newline='\n')
 once("function renderDisplay(){const select=document.getElementById('displayMode');select.value=displayPending?.value||desiredDisplay;",
@@ -953,12 +962,12 @@ once("const current=actualDisplay?'当前画面：'+displayName(actualDisplay):'
 once("document.getElementById('displayMode').onchange=()=>requestDisplay(document.getElementById('displayMode').value);",
      "document.getElementById('displayMode').onchange=chooseDisplayMode;")
 once("displayPong(value);if(value.inputError)", "displayPong(value);updateMirrorFit();if(value.inputError)")
-once('</head>','<meta name="apple-mobile-web-app-capable" content="yes"><meta name="mobile-web-app-capable" content="yes"><link rel="stylesheet" href="./glass.css?v=67"><script defer src="./glass.js?v=67"></script><script defer src="./window-scene.js?v=67"></script><script src="./accessory-lock.js" defer></script><script src="./files.js" defer></script><script src="./camera.js" defer></script><script src="./speaker.js" defer></script></head>')
-page=re.sub(r'(<script src="\./[a-z-]+\.js)"',r'\1?v=67"',page)
+once('</head>','<meta name="apple-mobile-web-app-capable" content="yes"><meta name="mobile-web-app-capable" content="yes"><link rel="stylesheet" href="./glass.css?v=68"><script defer src="./glass.js?v=68"></script><script defer src="./window-scene.js?v=68"></script><script src="./accessory-lock.js" defer></script><script src="./files.js" defer></script><script src="./camera.js" defer></script><script src="./speaker.js" defer></script></head>')
+page=re.sub(r'(<script src="\./[a-z-]+\.js)"',r'\1?v=68"',page)
 for folder in (root/'wifi',root/'docs'/'wifi'):
     folder.mkdir(parents=True,exist_ok=True)
     (folder/'index.html').write_text(page,encoding='utf8',newline='\n')
-    (folder/'version.json').write_text('{"build":67}\n',encoding='utf8',newline='\n')
+    (folder/'version.json').write_text('{"build":68}\n',encoding='utf8',newline='\n')
     if folder != root/'wifi':
         for asset in ('signal.js','access.js','input-health.js','recovery.js','mode.js','pad.js','pad-gestures.js','host-directory.json','glass.js','glass.css','window-scene.js'):
             (folder/asset).write_bytes((root/'wifi'/asset).read_bytes())

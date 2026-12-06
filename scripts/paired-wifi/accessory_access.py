@@ -10,6 +10,7 @@ from math import ceil
 import os
 from pathlib import Path
 import secrets
+import re
 import sys
 import tempfile
 from time import monotonic
@@ -92,8 +93,9 @@ def attempt_delay(attempts, limit, now):
 
 
 class AccessoryPassword:
-    def __init__(self, state, clock=monotonic):
+    def __init__(self, state, clock=monotonic, *, browser_key=None):
         self.verifier = load_verifier(Path(state) / VERIFIER_NAME)
+        self.browser_key = hmac.digest(browser_key, b''.join(self.verifier), 'sha256') if browser_key and self.verifier else None
         self.clock = clock
         self.attempts = deque()
         self.worker = None
@@ -102,8 +104,13 @@ class AccessoryPassword:
     def configured(self):
         return self.verifier is not None
 
-    def new_session(self):
-        return AccessorySession(self)
+    def new_session(self, device=None):
+        return AccessorySession(self, device)
+
+    def browser_grant(self, device, purpose):
+        if self.browser_key is None or not isinstance(device,str) or not re.fullmatch(r'd-[0-9a-f]{32}',device):
+            return None
+        return hmac.digest(self.browser_key, f'{device}:{purpose}'.encode('ascii'), 'sha256').hex()
 
     async def verify(self, candidate, peer_attempts):
         if self.verifier is None:
@@ -127,8 +134,9 @@ class AccessoryPassword:
 
 
 class AccessorySession:
-    def __init__(self, access):
+    def __init__(self, access, device=None):
         self.access = access
+        self.device = device
         self.grants = {}
         self.attempts = deque()
         self.closed = False
@@ -142,22 +150,32 @@ class AccessorySession:
     def allows(self, purpose):
         return self.remaining(purpose) > 0
 
-    async def unlock(self, purpose, password):
+    async def unlock(self, purpose, password=None, browser_grant=None):
         if self.closed or purpose not in PURPOSES:
             return {'ok': False, 'error': '无效的设备功能请求。'}
+        saved = self.access.browser_grant(self.device, purpose)
         remaining = self.remaining(purpose)
         if remaining:
-            return {'ok': True, 'expiresIn': remaining}
-        try:
-            encoded = password_bytes(password)
-        except ValueError as error:
-            return {'ok': False, 'error': str(error)}
-        result = await self.access.verify(encoded, self.attempts)
+            result = {'ok': True, 'expiresIn': remaining}
+        elif browser_grant is not None:
+            if (saved is None or not isinstance(browser_grant,str) or
+                    not re.fullmatch(r'[0-9a-f]{64}',browser_grant) or not hmac.compare_digest(saved,browser_grant)):
+                return {'ok': False, 'discardGrant': True}
+            result = {'ok': True}
+        else:
+            try:
+                encoded = password_bytes(password)
+            except ValueError as error:
+                return {'ok': False, 'error': str(error)}
+            result = await self.access.verify(encoded, self.attempts)
         if self.closed:
             return {'ok': False, 'error': '此设备已离开当前连接。'}
         if result['ok']:
-            self.grants[purpose] = self.access.clock() + GRANT_SECONDS
-            result['expiresIn'] = GRANT_SECONDS
+            if not remaining:
+                self.grants[purpose] = self.access.clock() + GRANT_SECONDS
+                result['expiresIn'] = GRANT_SECONDS
+            if saved:
+                result['browserGrant'] = saved
         return result
 
     def close(self):
