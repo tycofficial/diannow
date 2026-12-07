@@ -257,6 +257,7 @@ class Service:
         from desktop_apps import DesktopApps
         self.apps = DesktopApps()
         self.pad_prep_job = None
+        self.workspace_task = None
         self.last_used = time.monotonic()
         self.stats = {'registered': False, 'offers': 0, 'answers': 0, 'nativeErrors': 0, 'pid': os.getpid(), 'passwordLogin':bool(self.browsers.password.config), 'mediaBuild':MEDIA_BUILD, 'sharedMicrophone':1,
                       'accessoryProtection':bool(self.accessory_password and self.accessory_password.configured)}
@@ -715,8 +716,11 @@ class Service:
     async def maintain(self, ws):
         last_announcement=time.monotonic()
         while not ws.closed:
+            before_sleep=time.monotonic()
             await asyncio.sleep(self.heartbeat_interval)
             if ws.closed:return
+            if time.monotonic()-before_sleep>self.heartbeat_interval+8:
+                self.schedule_workspace_check()
             if self.rolling_can_retire():
                 self.drained=True;await ws.close();return
             await ws.send_json({'type':'HEARTBEAT'})
@@ -728,6 +732,12 @@ class Service:
                 # slow TURN or Windows teardown cannot stall socket heartbeats.
                 self.media_cleanup_task=asyncio.create_task(self.clean_idle_media())
                 self.media_cleanup_task.add_done_callback(self.media_cleanup_finished)
+
+    def schedule_workspace_check(self):
+        if self.rolling or not getattr(self,'state',None):return
+        task=getattr(self,'workspace_task',None)
+        if task is not None and not task.done():return
+        self.workspace_task=asyncio.create_task(self.prepare_workspace())
 
     async def prepare_workspace(self):
         from display_workspace import restore_configured_workspace
@@ -760,9 +770,12 @@ class Service:
                         delay = .35
                         registration_seconds = 4.5
                         self.status(registered=True, lastRegistration=int(time.time()))
-                        if not primed and not self.rolling:
-                            self.prime_direct_soon()
-                            primed=True
+                        if not self.rolling:
+                            if not primed:
+                                self.prime_direct_soon()
+                                primed=True
+                            else:
+                                self.schedule_workspace_check()
                         ping = asyncio.create_task(self.maintain(ws))
                         copies.attach(ws)
                         try:
@@ -851,6 +864,8 @@ if __name__ == '__main__':
                 msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
             except OSError:
                 raise SystemExit(0)
+            if not opt.rolling:
+                os.environ['DIANNOW_STATE_DIR']=str(opt.state)
             service=Service(opt.state);service.rolling=opt.rolling;service.rolling_slot=opt.rolling_slot
             from realtime_clock import run_realtime
             from shared_microphone import primary_capability

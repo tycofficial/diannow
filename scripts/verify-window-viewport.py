@@ -117,7 +117,38 @@ def verify_tablet_uses_real_4k_workspace():
             window.close()
 
 
+def verify_workspace_restore_on_missing_independent():
+    primary_only = [{'primary': True, 'attached': True, 'bounds': (0, 0, 1920, 1080), 'refresh': 60}]
+    with_workspace = primary_only + [
+        {'primary': False, 'attached': True, 'independent': True, 'name': 'workspace',
+         'bounds': (1920, 0, 3840, 2160), 'refresh': 60},
+    ]
+    calls = {'displays': 0, 'restored': 0}
+
+    def dynamic_displays():
+        calls['displays'] += 1
+        return primary_only if calls['restored'] == 0 else with_workspace
+
+    def fake_restore():
+        calls['restored'] += 1
+        return True
+
+    win = Windows(work_area=(1920, 0, 5760, 2160))
+    with patch.object(viewport, 'user', win), patch.object(viewport, 'identity', return_value='resume'), \
+         patch.object(viewport, 'physical_pixels', nullcontext), \
+         patch.object(viewport, 'displays', side_effect=dynamic_displays), \
+         patch.object(viewport, '_try_restore_workspace', side_effect=fake_restore):
+        window = viewport.WindowPlacement(29, 'resume')
+        try:
+            window.resize(1080, 768, '4k', match_aspect=True)
+            assert calls['restored'] == 1
+            assert window.output == 'virtual' and window.monitor_size == (3840, 2160)
+        finally:
+            window.close()
+
+
 verify_tablet_uses_real_4k_workspace()
+verify_workspace_restore_on_missing_independent()
 
 win=Windows()
 with patch.object(viewport,'user',win),patch.object(viewport,'identity',return_value='window'), \

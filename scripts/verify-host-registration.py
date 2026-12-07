@@ -137,10 +137,79 @@ async def verify_startup_primes_once(rolling):
                 await service.warming
 
 
+async def verify_reconnect_rechecks_workspace():
+    # After a sleep/wake broker drop, the primary host rechecks its configured
+    # independent 4K workspace automatically so windows do not fall back to primary.
+    native_ready = asyncio.Event()
+    registrations = []
+    workspace_checks = []
+    rechecked = asyncio.Event()
+    service = host.Service.__new__(host.Service)
+    service.host = 'test-host'
+    service.token = 'test-token'
+    service.state = Path('state')
+    service.rolling = False
+    service.rolling_slot = 70
+    service.drained = False
+    service.workspace_task = None
+    service.stats = {}
+    service.status = lambda **kw: None
+
+    async def fake_native_load(fn, module):
+        await native_ready.wait()
+
+    async def fake_workspace():
+        workspace_checks.append(len(registrations))
+        if len(workspace_checks) >= 2:
+            rechecked.set()
+
+    class Socket:
+        closed = False
+        close_code = None
+
+        def exception(self):
+            return None
+
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            if len(registrations) == 1:
+                raise StopAsyncIteration
+            await asyncio.Future()
+
+    @asynccontextmanager
+    async def fake_registered_socket(_http, _endpoint, params, _timeout):
+        registrations.append(params['id'])
+        yield Socket()
+
+    async def fake_maintain(_socket):
+        await asyncio.Future()
+
+    service.prepare_workspace = fake_workspace
+    service.prime_direct_soon = lambda: None
+    service.maintain = fake_maintain
+    with patch.object(host, 'registered_socket', fake_registered_socket), \
+         patch.object(host.asyncio, 'to_thread', fake_native_load):
+        running = asyncio.create_task(service.run())
+        try:
+            await asyncio.wait_for(rechecked.wait(), 2)
+            assert workspace_checks == [0, 2]
+        finally:
+            native_ready.set()
+            running.cancel()
+            await asyncio.gather(running, return_exceptions=True)
+            if service.workspace_task:
+                await asyncio.gather(service.workspace_task, return_exceptions=True)
+            if service.warming:
+                await service.warming
+
+
 async def main():
     await verify()
     await verify_startup_primes_once(rolling=False)
     await verify_startup_primes_once(rolling=True)
+    await verify_reconnect_rechecks_workspace()
     print('Primary starts one direct warm peer after registration without waiting for native import. Rolling host and reconnect skip startup warming.')
 
 

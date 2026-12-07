@@ -6,6 +6,7 @@ from ctypes import wintypes as w
 from dataclasses import dataclass
 import json
 from pathlib import Path
+import threading
 import time
 
 from display_clone import APPLY, INVALID, SAVE, SUPPLIED, VALIDATE, Mode, PathInfo, Rate, api, name, paths
@@ -22,6 +23,7 @@ TARGET_MODE = 2
 PIXEL_FORMAT_32BPP = 4
 LANDSCAPE = (3840, 2160, 1)
 PORTRAIT = (2160, 3840, 2)
+WORKSPACE_LOCK = threading.Lock()
 
 
 class SourceMode(c.Structure):
@@ -313,7 +315,12 @@ def plan_restore_workspace(workspace_monitor, portrait=False):
 
 
 def restore_configured_workspace(state):
-    """Recover the configured workspace once after Windows sign-in."""
+    """Recover the configured workspace after Windows sign-in or sleep resume."""
+    with WORKSPACE_LOCK:
+        return _restore_configured_workspace(state)
+
+
+def _restore_configured_workspace(state):
     marker = Path(state) / 'workspace-monitor-id.txt'
     try:
         with marker.open('rb') as file:

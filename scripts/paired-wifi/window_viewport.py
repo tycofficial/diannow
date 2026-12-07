@@ -3,6 +3,7 @@ import asyncio
 import ctypes as c
 from ctypes import wintypes as w
 import math
+import os
 import threading
 import time
 
@@ -18,6 +19,26 @@ WINDOW_RESIZE_TIMEOUT = .18
 MAX_CAPTURE_DIMENSION = 3840
 MAX_CAPTURE_PIXELS = 3840 * 2160
 WINDOW_QUALITY = {'hd': (1920, 1080), '4k': (3840, 2160)}
+_WORKSPACE_RESTORE_LOCK = threading.Lock()
+_LAST_WORKSPACE_RESTORE = -math.inf
+
+
+def _try_restore_workspace():
+    global _LAST_WORKSPACE_RESTORE
+    state_dir = os.environ.get('DIANNOW_STATE_DIR')
+    if not state_dir:
+        return False
+    now = time.monotonic()
+    with _WORKSPACE_RESTORE_LOCK:
+        if now - _LAST_WORKSPACE_RESTORE < 5.0:
+            return False
+        _LAST_WORKSPACE_RESTORE = now
+    try:
+        from display_workspace import restore_configured_workspace
+        result = restore_configured_workspace(state_dir)
+    except (OSError, RuntimeError, ValueError):
+        return False
+    return isinstance(result, dict) and result.get('state') in ('restored', 'ready')
 
 
 class Placement(c.Structure):
@@ -169,6 +190,13 @@ class WindowPlacement:
         with physical_pixels():
             outputs = [display for display in displays() if display['attached'] and min(display['bounds'][2:])>0]
             candidates = [display for display in outputs if display.get('independent') and not display['primary']]
+            if not candidates and _try_restore_workspace():
+                for attempt in range(4):
+                    outputs = [display for display in displays() if display['attached'] and min(display['bounds'][2:])>0]
+                    candidates = [display for display in outputs if display.get('independent') and not display['primary']]
+                    if candidates or attempt == 3:
+                        break
+                    time.sleep(.1)
             def fit_rank(display):
                 width_available, height_available = display['bounds'][2:]
                 return min(width_available / max(1, width), height_available / max(1, height))
