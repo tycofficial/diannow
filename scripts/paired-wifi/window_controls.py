@@ -19,6 +19,7 @@ user.SetWindowPos.argtypes=[w.HWND,w.HWND,c.c_int,c.c_int,c.c_int,c.c_int,w.UINT
 user.BringWindowToTop.argtypes=[w.HWND];user.BringWindowToTop.restype=w.BOOL
 user.AttachThreadInput.argtypes=[w.DWORD,w.DWORD,w.BOOL];user.AttachThreadInput.restype=w.BOOL
 user.SendMessageTimeoutW.argtypes=[w.HWND,w.UINT,w.WPARAM,w.LPARAM,w.UINT,w.UINT,c.POINTER(c.c_size_t)]
+user.PostMessageW.argtypes=[w.HWND,w.UINT,w.WPARAM,w.LPARAM];user.PostMessageW.restype=w.BOOL
 enumproc=c.WINFUNCTYPE(w.BOOL,w.HWND,w.LPARAM)
 roles={50000:'button',50002:'check',50003:'combo',50004:'edit',50007:'listitem',50011:'menuitem',
        50013:'radio',50019:'tab',50020:'text',50024:'treeitem',50031:'splitbutton',50035:'headeritem'}
@@ -31,7 +32,9 @@ def title(hwnd):
     text=c.create_unicode_buffer(256);user.GetWindowTextW(hwnd,text,256);return text.value
 
 def classname(hwnd):
-    buf=c.create_unicode_buffer(128);user.GetClassNameW(hwnd,buf,128);return buf.value
+    get_class=getattr(user,'GetClassNameW',None)
+    if not get_class or not hwnd:return ''
+    buf=c.create_unicode_buffer(128);get_class(hwnd,buf,128);return buf.value
 
 def windows():
     found={}
@@ -177,9 +180,23 @@ def pixel_action(hwnd,box,event,held=None,click_visible=None):
             if child==target:break
             if user.GetAncestor(child,2)!=hwnd:raise ValueError('窗口已经变化')
             target=child
+    # Chromium/Electron child surfaces (Chrome_RenderWidgetHostHWND and
+    # Intermediate D3D Window) ignore synchronous SendMessageTimeoutW wheel and
+    # mouse messages. Posting directly to the top-level Chrome_WidgetWin_*
+    # delivers scroll/click/drag without moving the physical mouse cursor.
+    top_class=classname(hwnd)
+    target_class=classname(target)
+    use_post=False
+    if top_class.startswith('Chrome_WidgetWin_') and (
+            target==hwnd or target_class in ('Chrome_RenderWidgetHostHWND','Intermediate D3D Window')):
+        target=hwnd
+        use_post=hasattr(user,'PostMessageW')
     user.ScreenToClient(target,c.byref(pt))
     lp=(pt.x&65535)|((pt.y&65535)<<16)
     def send(msg,wp,coord,timeout=180):
+        if use_post:
+            if not user.PostMessageW(target,msg,wp,coord):raise ValueError('软件尚未响应')
+            return
         result=c.c_size_t()
         if not user.SendMessageTimeoutW(target,msg,wp,coord,2,timeout,c.byref(result)):raise ValueError('软件尚未响应')
     if kind=='hover':

@@ -29,7 +29,7 @@ from browser_access import BrowserAccess
 SCRIPTS = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(SCRIPTS))
 BROKER = 'wss://0.peerjs.com/peerjs'
-MEDIA_BUILD = 70
+MEDIA_BUILD = 71
 PAGE = 'https://tycofficial.github.io/diannow/'
 STUN = {'urls': 'stun:stun.cloudflare.com:3478'}
 ID = re.compile(r'dn-ipad-[0-9a-f]{32}\Z')
@@ -258,6 +258,7 @@ class Service:
         self.apps = DesktopApps()
         self.pad_prep_job = None
         self.workspace_task = None
+        self.relay_warm_task = None
         self.last_used = time.monotonic()
         self.stats = {'registered': False, 'offers': 0, 'answers': 0, 'nativeErrors': 0, 'pid': os.getpid(), 'passwordLogin':bool(self.browsers.password.config), 'mediaBuild':MEDIA_BUILD, 'sharedMicrophone':1,
                       'accessoryProtection':bool(self.accessory_password and self.accessory_password.configured)}
@@ -417,7 +418,7 @@ class Service:
                         if len(servers)<2:raise ValueError('no configured TURN')
                         self.ice={'iceServers':servers,'relayAvailable':True}
                         self.selected_ice=asyncio.create_task(self.prepare_route(self.ice))
-                        self.ice_until=time.monotonic()+60
+                        self.ice_until=time.monotonic()+300
                         self.status(lastRelayConfigRoute='desktop-proxy' if route else 'direct')
                         return self.ice
                     except (aiohttp.ClientError,asyncio.TimeoutError,ValueError):
@@ -430,6 +431,26 @@ class Service:
             return await native.select_udp_turn_route(config)
         except Exception:
             return config
+
+    async def resolved_relay_configuration(self, wait_selected=1.5):
+        config=await self.relay_configuration()
+        selected=getattr(self,'selected_ice',None)
+        if selected is not None:
+            if not selected.done() and wait_selected>0:
+                with contextlib.suppress(Exception):
+                    await asyncio.wait_for(asyncio.shield(selected),wait_selected)
+            if selected.done() and not selected.cancelled() and selected.exception() is None:
+                return selected.result()
+        return config if isinstance(config,dict) else getattr(self,'ice',{'iceServers':[STUN]})
+
+    def warm_relay_soon(self):
+        if self.rolling or not getattr(self,'state',None) or getattr(self,'ice_lock',None) is None:return
+        task=getattr(self,'relay_warm_task',None)
+        if task is not None and not task.done():return
+        async def warm():
+            with contextlib.suppress(Exception):
+                await self.resolved_relay_configuration(wait_selected=5.0)
+        self.relay_warm_task=asyncio.create_task(warm())
 
     async def prime(self):
         from warm_transport import WarmTransport
@@ -507,8 +528,7 @@ class Service:
             native=await self.warming
             config={'iceServers':[STUN]}
             if desc.get('preferences',{}).get('wifiRelay') and not desc.get('preferences',{}).get('directOnly'):
-                config=await self.relay_configuration()
-                if self.selected_ice.done():config=self.selected_ice.result()
+                config=await self.resolved_relay_configuration()
             if self.pad is None:self.pad=PadHost(self.input_timing,self.apps)
             answer=await self.pad.answer(req,desc,native.desktop_ice_servers(config))
             if desc.get('padProtocol')==2 and desc.get('preferences',{}).get('wifiRelay'):
@@ -519,8 +539,7 @@ class Service:
         config={'iceServers':[STUN]}
         if use_relay:
             self.relay_last_used=time.monotonic()
-            await self.relay_configuration()
-            config=self.selected_ice.result() if self.selected_ice.done() else self.ice
+            config=await self.resolved_relay_configuration()
         else:
             self.prime_direct_soon()
         # A stalled idle teardown must not keep all the negotiation slots
@@ -650,7 +669,7 @@ class Service:
                 if desc.get('directOnly') is True:
                     config={'iceServers':[STUN],'relayAvailable':False}
                 else:
-                    config=await self.relay_configuration()
+                    config=await self.resolved_relay_configuration(wait_selected=1.2)
                 if desc['type']=='ice-config' and not desc.get('directOnly'):
                     self.relay_last_used=self.last_used
                     self.prime_soon()
@@ -773,9 +792,11 @@ class Service:
                         if not self.rolling:
                             if not primed:
                                 self.prime_direct_soon()
+                                self.warm_relay_soon()
                                 primed=True
                             else:
                                 self.schedule_workspace_check()
+                                self.warm_relay_soon()
                         ping = asyncio.create_task(self.maintain(ws))
                         copies.attach(ws)
                         try:
@@ -835,7 +856,7 @@ if __name__ == '__main__':
     args.add_argument('--approve-browser',metavar='REQUEST_ID')
     args.add_argument('--password-upgrade',type=int,metavar='PREVIOUS_PID',help='Serve password enrollment while a previous running host drains')
     args.add_argument('--rolling',action='store_true',help='Accept new sessions while the previous host drains')
-    args.add_argument('--rolling-slot',type=int,choices=(41,51,52,54,55,56,57,58,59,60,61,62,63,64,65,67,68,69,MEDIA_BUILD),default=41)
+    args.add_argument('--rolling-slot',type=int,choices=(41,51,52,54,55,56,57,58,59,60,61,62,63,64,65,67,68,69,70,MEDIA_BUILD),default=41)
     opt = args.parse_args()
     if opt.password_upgrade:
         from password_upgrade import serve

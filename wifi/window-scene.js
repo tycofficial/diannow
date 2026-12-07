@@ -660,6 +660,9 @@
       try{viewport.setPointerCapture(e.pointerId);}catch{}
     }
     if(e.pointerType==='touch'){
+      // A primary touchstart only occurs when no other finger is physically
+      // down. Clearing stale entries prevents ghost-touch lockups on Safari.
+      if(e.isPrimary)touches.clear();
       touches.set(e.pointerId,e.clientY);
       if(touches.size>1){endDrag(cursorPoint,true);targetPoint=null;suppressTapUntil=performance.now()+650;return;}
     }
@@ -684,9 +687,10 @@
           break;
         }
       }
-      if(Math.hypot(e.clientX-start.x,e.clientY-start.y)<=6)return;
-      // Never drop a quick click when pointerup lands slightly past 6px without
-      // an intervening pointermove that initiated dragging.
+      const moveLimit=e.pointerType==='touch'?12:6;
+      if(Math.hypot(e.clientX-start.x,e.clientY-start.y)<=moveLimit)return;
+      // Never drop a quick click when pointerup lands slightly past the threshold
+      // without an intervening pointermove that initiated dragging.
       if(e.type!=='pointermove')return;
     }
     if(!p)return;
@@ -706,7 +710,7 @@
     if(!targetPoint&&e.pointerType!=='touch'&&p){paintCursor(p);queueHover(p);}
     travel(e);
   });
-  viewport.addEventListener('pointerup',e=>{
+  function finishPointer(e){
     if(padGesture('up',e)){
       e.preventDefault();suppressTapUntil=performance.now()+650;
       if(scrollTail)finishScroll();
@@ -720,8 +724,9 @@
     targetPoint=null;
     if(start.dragging)endDrag(point(e,true)||cursorPoint);
     if(start.moved){suppressTapUntil=performance.now()+650;return;}
-    paintCursor(start.p);if(!e.target.closest('button'))act({kind:start.button===2?'right':'click',...start.p});
-  });
+    paintCursor(start.p);if(!e.target?.closest?.('button'))act({kind:start.button===2?'right':'click',...start.p});
+  }
+  viewport.addEventListener('pointerup',finishPointer);
   viewport.addEventListener('click',e=>{
     if(e.detail&&performance.now()<suppressTapUntil){e.preventDefault();e.stopImmediatePropagation();}
   },true);
@@ -733,15 +738,15 @@
   };
   viewport.onlostpointercapture=e=>{
     // Keep an active drag alive through window-level listeners when capture is
-    // transiently lost; only cancel if the viewport itself is hidden.
-    if(viewport.hidden)viewport.onpointercancel(e);
+    // transiently lost; cancel ordinary touches immediately so touches never leak.
+    if(viewport.hidden||!targetPoint?.dragging)viewport.onpointercancel(e);
   };
   for(const type of ['pointermove','pointerup','pointercancel']){
     window.addEventListener(type,e=>{
       if(viewport.contains(e.target)||viewport.hidden)return;
       if(targetPoint?.id===e.pointerId||touches.has(e.pointerId)){
         if(type==='pointermove')travel(e);
-        else if(type==='pointerup')viewport.dispatchEvent(new PointerEvent('pointerup',e));
+        else if(type==='pointerup')finishPointer(e);
         else viewport.onpointercancel(e);
       }
     });

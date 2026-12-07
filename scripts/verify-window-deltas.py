@@ -68,7 +68,7 @@ def verify_foreground_click():
             return 0
 
         def WindowFromPoint(self, point):
-            assert (point.x, point.y) == (98, 155)
+            assert (point.x, point.y) in ((98, 155), (2200, 500), (146, 124))
             return self.hit
 
         def GetAncestor(self, target, relation):
@@ -127,12 +127,29 @@ def verify_foreground_click():
         src.act(click,lambda:True,click_visible=pointer)
         assert [entry.mi.dwFlags for entry in proof]==[0xc001,2,4]
         proof.clear()
-        router.stuck_buttons=set();router.window_drag=None
-        assert router.start_visible_drag(src.hwnd,98,155,lambda:True)
-        assert router.move_visible_drag(src.hwnd,98,155,lambda:True)
-        assert router.end_visible_drag(src.hwnd,98,155)
-        assert [entry.mi.dwFlags for entry in proof]==[0xc001,2,0xc001,0xc001,4]
-        assert not router.buttons and router.window_drag is None
+        router.stuck_buttons=set();router.window_drag=None;router.window_drag_restore=None
+        restored_pos=[]
+        windows.GetCursorPos=lambda pt:(setattr(pt._obj,'x',300),setattr(pt._obj,'y',400),1)[-1]
+        windows.MonitorFromPoint=lambda pt,flags:1 if pt.x<1920 else 2
+        windows.SetCursorPos=lambda x,y:(restored_pos.append((x,y)),1)[-1]
+        # Clicking on a different monitor (virtual 4K screen) restores the user's
+        # physical mouse cursor back to their primary monitor afterward.
+        windows.hit=81
+        router.click_visible_window(src.hwnd,2200,500,lambda:True,settle=0)
+        assert restored_pos==[(300,400)]
+        restored_pos.clear()
+        assert router.start_visible_drag(src.hwnd,2200,500,lambda:True)
+        assert router.move_visible_drag(src.hwnd,2250,500,lambda:True)
+        assert router.end_visible_drag(src.hwnd,2250,500)
+        assert not router.buttons and router.window_drag is None and restored_pos==[(300,400)]
+        # Chromium child surfaces redirect scroll and click fallback to PostMessageW
+        # on the top-level Chrome_WidgetWin_1 without moving the physical mouse.
+        posted=[]
+        windows.GetClassNameW=lambda h,buf,n:(setattr(buf,'value','Chrome_WidgetWin_1' if h==src.hwnd else 'Chrome_RenderWidgetHostHWND'),len(buf.value))[-1]
+        windows.PostMessageW=lambda h,msg,wp,lp:(posted.append((h,msg)),1)[-1]
+        window_controls.pixel_action(src.hwnd,src.box,{'kind':'scroll','x':.5,'y':.5,'delta':-120})
+        window_controls.pixel_action(src.hwnd,src.box,{'kind':'click','x':.5,'y':.5})
+        assert posted==[(src.hwnd,0x20a),(src.hwnd,0x201),(src.hwnd,0x202)]
     print('Foreground app click uses a guarded native pointer sequence. A covered window uses only its own message target.')
 
 

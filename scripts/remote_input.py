@@ -27,6 +27,8 @@ user32.GetWindow.argtypes=[wintypes.HWND,wintypes.UINT];user32.GetWindow.restype
 user32.GetWindowLongW.argtypes=[wintypes.HWND,ctypes.c_int];user32.GetWindowLongW.restype=wintypes.LONG
 user32.GetClassNameW.argtypes=[wintypes.HWND,wintypes.LPWSTR,ctypes.c_int];user32.GetClassNameW.restype=ctypes.c_int
 user32.GetAsyncKeyState.argtypes=[ctypes.c_int];user32.GetAsyncKeyState.restype=ctypes.c_short
+user32.GetCursorPos.argtypes=[ctypes.POINTER(POINT)];user32.GetCursorPos.restype=wintypes.BOOL
+user32.MonitorFromPoint.argtypes=[POINT,wintypes.DWORD];user32.MonitorFromPoint.restype=wintypes.HMONITOR
 user32.SetCursorPos.argtypes=[ctypes.c_int,ctypes.c_int]
 user32.SetCursorPos.restype=wintypes.BOOL
 KEYS={'Backspace':8,'Tab':9,'Enter':13,'Shift':16,'Control':17,'Alt':18,'Pause':19,'CapsLock':20,'Escape':27,'Space':32,'PageUp':33,'PageDown':34,'End':35,'Home':36,'ArrowLeft':37,'ArrowUp':38,'ArrowRight':39,'ArrowDown':40,'Insert':45,'Delete':46,'Meta':91}
@@ -183,7 +185,7 @@ class RemoteInput:
         self.owners={};self.touch_owner=None;self.state_lock=threading.RLock()
         self.submission_lock=threading.Lock()
         self.bounds=None
-        self.events=MotionInputQueue(maxsize=512);self.buttons=set();self.stuck_buttons=set();self.window_drag=None;self.pressed=set();self.running=True;self.error=None;self.enabled=False;self.on_result=None;self.input_epoch=0;self.owner_epochs={}
+        self.events=MotionInputQueue(maxsize=512);self.buttons=set();self.stuck_buttons=set();self.window_drag=None;self.window_drag_restore=None;self.pressed=set();self.running=True;self.error=None;self.enabled=False;self.on_result=None;self.input_epoch=0;self.owner_epochs={}
         self.thread=threading.Thread(target=self.run,name='RemoteInput',daemon=True);self.thread.start()
     def submit(self,event,on_result=None):
         if not self.enabled or not isinstance(event,dict):return
@@ -214,11 +216,14 @@ class RemoteInput:
         with self.state_lock:self._release_all()
     def _release_all(self):
         self._release_touch()
-        self.touch_owner=None;self.owners.clear();self.window_drag=None
+        self.touch_owner=None;self.owners.clear()
+        prior=getattr(self,'window_drag_restore',None)
+        self.window_drag=None;self.window_drag_restore=None
         for button in list(self.buttons|getattr(self,'stuck_buttons',set())):
             try:self._release_button(button)
             except OSError:pass
         self.buttons.clear()
+        self._restore_cursor(prior)
         if self.pressed:emit([key(vk,True) for vk in list(self.pressed)])
         self.pressed.clear()
     def discard_owner_input(self,owner):
@@ -233,6 +238,8 @@ class RemoteInput:
         if forget:self.discard_owner_input(owner)
         with self.state_lock:
             if self.touch_owner==owner:self._release_touch();self.touch_owner=None
+            if getattr(self,'window_drag',None) is not None and not any(0 in value['buttons'] for value in self.owners.values()):
+                self.end_visible_drag(self.window_drag)
             state=self.owners.pop(owner,None)
             if not state:return
             for vk in state['keys']:
@@ -301,6 +308,25 @@ class RemoteInput:
         if not left<=x<left+width or not top<=y<top+height:return None
         return mouse(0xc001,x=round((x-left)*65535/max(1,width-1)),y=round((y-top)*65535/max(1,height-1)))
 
+    def _capture_foreign_cursor(self,x,y):
+        get_pos=getattr(user32,'GetCursorPos',None)
+        mon_fn=getattr(user32,'MonitorFromPoint',None)
+        if not get_pos or not mon_fn:return None
+        old=POINT()
+        if not get_pos(ctypes.byref(old)):return None
+        # Only restore when the physical mouse was parked on another monitor
+        # (for example, the laptop's primary screen while iPad drives the 4K
+        # virtual workspace) so multitasking never strands the user's cursor.
+        if mon_fn(old,2)==mon_fn(POINT(x,y),2):return None
+        return old.x,old.y
+
+    def _restore_cursor(self,prior):
+        if not prior:return
+        set_pos=getattr(user32,'SetCursorPos',None)
+        if set_pos:
+            try:set_pos(prior[0],prior[1])
+            except Exception:pass
+
     def click_visible_window(self,hwnd,x,y,current,button=0,settle=0.01):
         with self.state_lock:
             self._clear_stuck_buttons()
@@ -311,26 +337,30 @@ class RemoteInput:
                 return False
             position=self._virtual_position(x,y)
             if position is None:return False
+            prior=self._capture_foreign_cursor(x,y)
             down_flag,up_flag=(8,16) if button==2 else (2,4)
-            # Move first so Chromium/Electron registers cursor hover and monitor
-            # DPI before receiving the button down/up sequence.
-            emit([position])
-            if settle>0:time.sleep(settle)
-            if not current():return True
-            target=user32.WindowFromPoint(POINT(x,y))
-            if not window_belongs_to(target,hwnd) or elevated_window(target):
-                return False
-            emit([mouse(down_flag)])
-            pressed=True
+            pressed=False
             try:
+                # Move first so Chromium/Electron registers cursor hover and monitor
+                # DPI before receiving the button down/up sequence.
+                emit([position])
+                if settle>0:time.sleep(settle)
+                if not current():return True
+                target=user32.WindowFromPoint(POINT(x,y))
+                if not window_belongs_to(target,hwnd) or elevated_window(target):
+                    return False
+                emit([mouse(down_flag)])
+                pressed=True
                 if settle>0:time.sleep(settle)
                 emit([mouse(up_flag)])
                 pressed=False
+                if prior and settle>0:time.sleep(min(settle,0.006))
+                return True
             finally:
                 if pressed:
                     try:emit([mouse(up_flag)])
                     except OSError:getattr(self,'stuck_buttons',set()).add(button)
-            return True
+                self._restore_cursor(prior)
 
     def start_visible_drag(self,hwnd,x,y,current):
         with self.state_lock:
@@ -342,9 +372,11 @@ class RemoteInput:
                 return False
             position=self._virtual_position(x,y)
             if position is None:return False
+            prior=self._capture_foreign_cursor(x,y)
             emit([position,mouse(2)])
             self.buttons.add(0)
             self.window_drag=hwnd
+            self.window_drag_restore=prior
             return True
 
     def move_visible_drag(self,hwnd,x,y,current):
@@ -361,6 +393,7 @@ class RemoteInput:
             if getattr(self,'window_drag',None)!=hwnd:
                 return False
             self.window_drag=None
+            prior,self.window_drag_restore=getattr(self,'window_drag_restore',None),None
             try:
                 if x is not None and y is not None:
                     position=self._virtual_position(x,y)
@@ -370,6 +403,8 @@ class RemoteInput:
                 self._release_button(0)
             except OSError:
                 pass
+            finally:
+                self._restore_cursor(prior)
             return True
 
     def apply_window_key(self,event,owner,check_focus):

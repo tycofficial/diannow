@@ -111,16 +111,14 @@
     await slot.local;
     if(pc.iceGatheringState==='complete')return;
     await new Promise(resolve=>{
-      let timer,settle,hostSettle;
-      const finish=()=>{clearTimeout(timer);clearTimeout(settle);clearTimeout(hostSettle);pc.removeEventListener('icecandidate',check);pc.removeEventListener('icegatheringstatechange',check);pc.removeEventListener('signalingstatechange',check);resolve();};
+      let timer,settle;
+      const finish=()=>{clearTimeout(timer);clearTimeout(settle);pc.removeEventListener('icecandidate',check);pc.removeEventListener('icegatheringstatechange',check);pc.removeEventListener('signalingstatechange',check);resolve();};
       const pattern=relay?/^a=candidate:[^\r\n]+ typ relay\b/im:/^a=candidate:[^\r\n]+ typ (?:srflx|relay)\b/im;
-      const hostPattern=/^a=candidate:[^\r\n]+ typ host\b/im;
       const check=()=>{
         if(pc.iceGatheringState==='complete'||pc.signalingState==='closed'){finish();return;}
         const media=(pc.localDescription?.sdp||'').split(/^m=/m).slice(1);
         const used=slot.separate?media.filter((m,i)=>i===0||m.startsWith('application ')):media.slice(0,1);
         if(used.length&&used.every(section=>pattern.test(section))&&!settle)settle=setTimeout(finish,relay?110:40);
-        else if(!relay&&!retry&&used.length&&used.every(section=>hostPattern.test(section))&&!hostSettle)hostSettle=setTimeout(finish,380);
       };
       timer=setTimeout(finish,relay||retry?3400:1350);
       pc.addEventListener('icecandidate',check);pc.addEventListener('icegatheringstatechange',check);pc.addEventListener('signalingstatechange',check);check();
