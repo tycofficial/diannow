@@ -136,7 +136,7 @@ class WindowPlacement:
                     raise ValueError('Windows 无法读取窗口位置')
             self.lease = self.claimed[key] = {'viewers': 1, 'saved': previous, 'display': None}
 
-    def resize(self, width, height, quality='hd'):
+    def resize(self, width, height, quality='hd', *, match_aspect=False):
         if any(type(n) is not int or not 1 <= n <= 16384 for n in (width, height)):
             raise ValueError('显示区尺寸无效')
         if not isinstance(quality,str) or quality not in WINDOW_QUALITY:
@@ -150,7 +150,7 @@ class WindowPlacement:
                 if mode:
                     self.output, self.target_fps, self.monitor_size = mode
                 return
-            self._resize(width, height)
+            self._resize(width, height, match_aspect=match_aspect)
             self.lease['display'] = self.output, self.target_fps, self.monitor_size
 
 
@@ -165,7 +165,7 @@ class WindowPlacement:
         lease = self.lease
         return lease is not None and lease['viewers'] == 1
 
-    def _resize(self, width, height):
+    def _resize(self, width, height, *, match_aspect=False):
         with physical_pixels():
             outputs = [display for display in displays() if display['attached'] and min(display['bounds'][2:])>0]
             candidates = [display for display in outputs if display.get('independent') and not display['primary']]
@@ -178,9 +178,10 @@ class WindowPlacement:
                 raise ValueError('当前没有可用显示器')
             portrait = height > width
             x, y, usable_width, usable_height = monitor_work_area(screen['bounds'])
-            dpi = (get_window_dpi(self.hwnd) or 96) if portrait and get_window_dpi else 96
-            minimum = math.ceil(PORTRAIT_LAYOUT_WIDTH * dpi / 96) if portrait else 320
-            if virtual and portrait:
+            preserve_portrait_layout = portrait and not match_aspect
+            dpi = (get_window_dpi(self.hwnd) or 96) if preserve_portrait_layout and get_window_dpi else 96
+            minimum = math.ceil(PORTRAIT_LAYOUT_WIDTH * dpi / 96) if preserve_portrait_layout else 320
+            if virtual and preserve_portrait_layout:
                 # If another app is using the same landscape workspace, a
                 # portrait app can still fill its viewer at an exact ratio.
                 # Preserve the full layout floor when there is enough height.

@@ -38,7 +38,8 @@ class FakeAudio:
     def __init__(self):self.terminated=False;self.thread=threading.get_ident();self.instances.append(self)
     def get_device_info_generator(self):
         return iter([{'name':'Hi-Fi CABLE Output','maxInputChannels':2,'maxOutputChannels':0,'hostApi':1,'index':0,'defaultSampleRate':48000},
-                     {'name':'CABLE Input','maxInputChannels':0,'maxOutputChannels':2,'hostApi':1,'index':1,'defaultSampleRate':48000}])
+                     {'name':'CABLE Input','maxInputChannels':0,'maxOutputChannels':2,'hostApi':1,'index':1,'defaultSampleRate':48000},
+            {'name':'Webcam microphone','maxInputChannels':1,'maxOutputChannels':0,'hostApi':1,'index':2,'defaultSampleRate':48000}])
     def get_host_api_info_by_type(self,kind):return {'index':1}
     def is_format_supported(self,*args,**kwargs):return True
     def open(self,**kwargs):
@@ -81,6 +82,17 @@ async def devices():
         capture.stream.callback(np.ones(480,dtype=np.int16).tobytes(),240,{},0)
         resumed=await capture.recv();assert resumed.pts>first.pts
         await asyncio.to_thread(capture.stop);assert capture.readyState=='ended'
+
+        capture=audio.DesktopAudioTrack(camera_source=True)
+        assert capture.samples==480
+        for number in range(5):
+            capture.stream.callback(np.full(480*capture.channels,number,dtype=np.int16).tobytes(),480,{},0)
+        assert capture.capture_dropped==1 and capture.frames.qsize()==4
+        buffered=[await capture.recv() for _ in range(4)]
+        assert [item.to_ndarray()[0,0] for item in buffered]==[1,2,3,4]
+        assert all(item.samples==480 and item.opaque=='camera-voice' for item in buffered)
+        assert all(after.pts-before.pts==480 for before,after in zip(buffered,buffered[1:]))
+        await asyncio.to_thread(capture.stop)
 
         # A temporary failure during construction must not omit the audio
         # sender for this entire WebRTC session. recv() retries in its worker.

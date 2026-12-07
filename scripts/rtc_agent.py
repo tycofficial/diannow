@@ -270,7 +270,9 @@ class FastH264Encoder(H264Encoder):
     @property
     def target_bitrate(self):
         if getattr(self,'fixed_profile',False):return self.profile_bitrate
-        return min(getattr(self,'profile_bitrate',100000000),getattr(self,'capacity_bitrate',getattr(self,'requested_bitrate',2000000)))
+        capacity=getattr(self,'capacity_bitrate',getattr(self,'requested_bitrate',2000000))
+        if getattr(self,'camera_video',False):capacity=min(capacity,getattr(self,'requested_bitrate',2000000))
+        return min(getattr(self,'profile_bitrate',100000000),capacity)
     @target_bitrate.setter
     def target_bitrate(self,value):
         self.requested_bitrate=max(350000,min(int(value),100000000))
@@ -285,12 +287,15 @@ class FastH264Encoder(H264Encoder):
     def _submit(self, frame, force_keyframe):
         metadata=frame.opaque if isinstance(frame.opaque,dict) else {'fps':frame.opaque or 60}
         window_video=metadata.get('windowVideo') is True
+        self.camera_video=metadata.get('cameraVideo') is True
         relayed=bool(metadata.get('wifiRelayVideo'))
         relay_window=window_video and relayed
         self.fixed_profile=metadata.get('fixedProfile') is True or window_video and not relayed
         self.profile_bitrate=stream_bitrate(frame.width,frame.height,metadata['fps'])
         if relayed:
             self.profile_bitrate=min(self.profile_bitrate,max(900000,round(self.profile_bitrate*.375)))
+        if self.camera_video:
+            self.profile_bitrate=min(self.profile_bitrate,2400000 if relayed else 5000000)
         if relay_window and not getattr(self,'relay_window_video',False):
             # A silent previous source can leave an obsolete low REMB/capacity
             # estimate. Seed the relayed window within the existing route cap,
@@ -727,7 +732,7 @@ class DesktopSession:
         callback_at=getattr(self.mic_sink,'last_callback',0)
         now=time.monotonic()
         features=['keyState','nativeTouch','relativePointer','cooperativeViewers','inputStreamRetirement','textStreaming','windowScrollV2']
-        if getattr(self.owner,'wifi_apps',None):features.extend(('windowHardwareKeys','windowIme'))
+        if getattr(self.owner,'wifi_apps',None):features.extend(('windowHardwareKeys','windowIme','windowHover'))
         if getattr(self.owner,'wifi_files',None):features.append('fileTransfer')
         if getattr(self.owner,'wifi_files',None):features.extend(('speakerPlayback','speakerPlayer'))
         if getattr(self,'accessory_access',None) is not None:
@@ -763,6 +768,7 @@ class DesktopSession:
         if event.get('diagnostics') is True:
             value.update(videoDiagnostics=self.video_diagnostics(),display={**self.owner.display,**value['display']},displays=displays(),
                          audioCaptureRecoveries=getattr(self.audio_track,'recoveries',0),
+                         audioCaptureDropped=getattr(self.audio_track,'capture_dropped',0),
                          microphoneRecoveries=getattr(self.mic_sink,'recoveries',0))
             receiver_buffers=getattr(self,'microphone_buffers',None)
             if receiver_buffers is not None:value['microphoneBuffers']=receiver_buffers.stats
@@ -791,7 +797,9 @@ class DesktopSession:
     def video_diagnostics(self):
         sender=getattr(self,'video_sender',None)
         encoder=getattr(sender,'_RTCRtpSender__encoder',None)
-        result={'videoEnabled':getattr(self,'video_enabled',True),'selectedTurnTransport':getattr(getattr(self,'owner',None),'selected_turn_transport','unchanged')}
+        result={'videoEnabled':getattr(self,'video_enabled',True),'selectedTurnTransport':getattr(getattr(self,'owner',None),'selected_turn_transport','unchanged'),
+                'cameraActive':getattr(getattr(self,'camera_send',None),'enabled',False),
+                'audioCaptureDropped':getattr(getattr(self,'audio_track',None),'capture_dropped',0)}
         route=getattr(getattr(self,'owner',None),'ice_config',{})
         result.update({key:route[key] for key in ('turnRouteCandidates','turnRouteSucceeded','turnRouteAllocationMs','turnRouteCached') if key in route})
         capture=getattr(getattr(getattr(self,'owner',None),'camera',None),'diagnostics',None)
@@ -876,7 +884,11 @@ class DesktopSession:
             enabled=bool(event.get('enabled'))
             if getattr(self,'wifi_audio',None):self.wifi_audio.set_output(enabled)
             else:self.audio_sender._enabled=enabled
-            if getattr(self,'turn_flow',None):self.turn_flow['audioEnabled']=self.audio_sender._enabled
+            self.update_audio_priority()
+    def update_audio_priority(self):
+        enabled=getattr(getattr(self,'audio_sender',None),'_enabled',False)
+        for flow in (getattr(self,'turn_flow',None),getattr(self,'camera_flow',None)):
+            if flow is not None:flow['audioEnabled']=enabled
     async def change_display(self,event,channel):
         manager=self.owner.display_switch
         reply=await manager.request(self.session_id,event,self.owner.display)
@@ -1096,6 +1108,7 @@ class DesktopSession:
                                 if channel.readyState=='open':
                                     channel.send(json.dumps({'type':'cameraStatus','direction':'hostAudio','state':state,'detail':detail},separators=(',',':')))
                             self.wifi_audio.set_camera_output(enabled,sound_status)
+                            self.update_audio_priority()
                         return
                     if event.get('type')=='retireInputStream':
                         if channel.label!='input' or not channel.ordered:return
@@ -1171,6 +1184,7 @@ class DesktopSession:
                             self.camera_send.configure(False,lambda *_:None)
                             self.camera_receive.stop()
                             if getattr(self,'wifi_audio',None):self.wifi_audio.set_camera_output(False,None)
+                            self.update_audio_priority()
         @pc.on('connectionstatechange')
         async def on_state():
             pairs=[]
@@ -1218,7 +1232,12 @@ class DesktopSession:
         for transceiver in pc.getTransceivers():
             install_cooperative_rtp_send(transceiver.sender.transport,packet_limit=8 if offer.get('wifiFast') else 16,burst_seconds=.001 if offer.get('wifiFast') else .002)
         for transceiver in pc.getTransceivers():
-            if transceiver.kind=='video':self.turn_flow=install_turn_flow_control(transceiver.sender.transport,[codec.payloadType for codec in transceiver._codecs],video_sender=transceiver.sender)
+            if transceiver.kind!='video':continue
+            camera=transceiver is camera_transceiver
+            flow=install_turn_flow_control(transceiver.sender.transport,[codec.payloadType for codec in transceiver._codecs],
+                                           video_sender=transceiver.sender,camera=camera)
+            if camera:self.camera_flow=flow
+            else:self.turn_flow=flow
         playout=configure_video_playout_delay(pc,offer['sdp'],maximum_ms=150)
         print(json.dumps({'sessionId':self.session_id,'videoPlayoutDelay':playout}),flush=True)
         answer=independent_media_description(await pc.createAnswer(),cnames,wifi_microphone=bool(fast_audio))

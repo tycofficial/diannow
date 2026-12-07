@@ -144,6 +144,9 @@ class WindowSource:
         if self.closed or identity(self.hwnd)!=self.ident or not self.box:raise ValueError('窗口已经变化')
         self.box=bounds(self.hwnd,*self.box[2:])
         kind=event.get('kind');key=event.get('node')
+        if kind=='hover':
+            if not self.drag:pixel_action(self.hwnd,self.box,event)
+            return
         if kind in ('down','move','up','cancel'):
             if kind=='down':
                 self.release_drag()
@@ -239,6 +242,7 @@ class WindowSession:
         self.pending_motion=None
         self.pending_scroll=None
         self.scroll_received=0
+        self.hover_received=0
         self.motion_job=None
         self.keyboard_owner=desktop.session_id+'/window'
         self.keyboard_epoch=0
@@ -368,6 +372,7 @@ class WindowSession:
         self.pending_motion=None
         self.pending_scroll=None
         self.scroll_received=0
+        self.hover_received=0
         if self.motion_job:self.motion_job.cancel();self.motion_job=None
         source,self.source=self.source,None
         if source and not self.disposed:
@@ -437,6 +442,12 @@ class WindowSession:
                     if type(seq) is not int or not self.scroll_received<seq<=2**53-1:return True
                     self.scroll_received=seq
                     self.pending_scroll={**event,'_arrived':time.monotonic()}
+                elif event.get('kind')=='hover':
+                    seq=event.get('seq')
+                    if type(seq) is not int or not self.hover_received<seq<=2**53-1:return True
+                    self.hover_received=seq
+                    if not self.pending_motion or self.pending_motion.get('kind')=='hover':
+                        self.pending_motion={**event,'_arrived':time.monotonic()}
                 else:
                     seq=event.get('seq')
                     queued=self.pending_motion
@@ -519,7 +530,8 @@ class WindowSession:
                     if not placement:raise ValueError('此窗口使用原窗口尺寸')
                     def fit_current():
                         if epoch!=self.epoch or source is not self.source:raise ValueError('应用窗口已经变化')
-                        placement.resize(event.get('width'),event.get('height'),event.get('quality','hd'))
+                        placement.resize(event.get('width'),event.get('height'),event.get('quality','hd'),
+                                         match_aspect=event.get('phone') is True)
                     await self.run(fit_current)
                     if epoch!=self.epoch or source is not self.source:raise ValueError('应用窗口已经变化')
                     self.stream.wake()
@@ -539,7 +551,9 @@ class WindowSession:
                             placement=WindowPlacement(hwnd,ident)
                         try:
                             restore_if_minimized(hwnd)
-                            if placement:placement.resize(event.get('width'),event.get('height'),event.get('quality','hd'))
+                            if placement:
+                                placement.resize(event.get('width'),event.get('height'),event.get('quality','hd'),
+                                                 match_aspect=event.get('phone') is True)
                             src=open_selected_window(hwnd,ident,placement,self.stream.wake if placement else None,
                                                      lambda:epoch==self.epoch)
                         except BaseException:

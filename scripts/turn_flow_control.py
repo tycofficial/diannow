@@ -8,6 +8,8 @@ from repair_headroom import RepairHeadroom
 # At the 8 Mbps default a full 16 KiB FIFO represents about 16 ms of data.
 UDP_VIDEO_HIGH = 16 * 1024
 UDP_VIDEO_LOW = 4 * 1024
+CAMERA_AUDIO_HIGH = 6 * 1024
+CAMERA_AUDIO_LOW = 2 * 1024
 
 
 def nominated_datagram_writer(connection):
@@ -22,11 +24,12 @@ def nominated_datagram_writer(connection):
         return writer
     return None
 
-def install_turn_flow_control(dtls,video_payload_types,high_water=8192,video_sender=None):
+def install_turn_flow_control(dtls,video_payload_types,high_water=8192,video_sender=None,*,camera=False):
     existing=getattr(dtls,'_turn_video_flow',None)
     if existing is not None:
         existing['videoPayloadTypes'].update(video_payload_types)
         if video_sender is not None:existing['videoSenders'].append(video_sender)
+        if camera:existing['cameraSender']=video_sender
         return existing
     state={'videoPayloadTypes':set(video_payload_types),'videoSenders':[video_sender] if video_sender is not None else [],'waits':0,'skippedStaleRetransmits':0,'maxQueuedBytes':0,'configuredWriters':set(),'lastLog':0.0,'nextPacketAt':0.0,'audioEnabled':False,'pacingBitsPerSecond':0,'relayed':False,'minimumRtt':None,'congestedUntil':0.0}
     # This wrapper already keeps congestion active for ten seconds. Do not
@@ -34,11 +37,15 @@ def install_turn_flow_control(dtls,video_payload_types,high_water=8192,video_sen
     dtls._turn_video_flow=state;original=dtls._send_rtp;pacer=PacketPacer();headroom=RepairHeadroom(clock=time.monotonic,hold_seconds=0)
     state.update(primaryWireBytes=0,repairWireBytes=0,repairBlockReason='no-feedback',
                  udpWaits=0,udpWaitMs=0.0,maxUdpQueuedBytes=0)
-    async def await_datagram_room(size):
+    state['cameraSender']=video_sender if camera else None
+    camera_path={'minimumRtt':None,'congestedUntil':0.0}
+
+    async def await_datagram_room(size,audio_priority):
         connection = dtls.transport._connection
         writer = nominated_datagram_writer(connection)
         waiting_on = None
         began = None
+        high,low=(CAMERA_AUDIO_HIGH,CAMERA_AUDIO_LOW) if audio_priority else (UDP_VIDEO_HIGH,UDP_VIDEO_LOW)
         try:
             while writer is not None:
                 if dtls.state in ('closed', 'failed') or connection._closed or writer.is_closing():
@@ -48,9 +55,9 @@ def install_turn_flow_control(dtls,video_payload_types,high_water=8192,video_sen
                 # Preserve every fragment, including the rest of an IDR. Admit
                 # new video only after a backed-up writer drains to low water.
                 if writer is waiting_on:
-                    if queued <= UDP_VIDEO_LOW:
+                    if queued <= low:
                         return
-                elif not queued or queued + size <= UDP_VIDEO_HIGH:
+                elif not queued or queued + size <= high:
                     return
                 waiting_on = writer
                 if began is None:
@@ -90,25 +97,33 @@ def install_turn_flow_control(dtls,video_payload_types,high_water=8192,video_sen
             # there blocks incoming keyboard, pointer and SCTP ACK packets.
             # Original video and the owned repair worker may wait. Unexpected
             # callers (including a legacy RTCP handler) must remain nonblocking.
-            primary=not state['videoSenders'] or any(asyncio.current_task() is getattr(sender,'_RTCRtpSender__rtp_task',None) for sender in state['videoSenders'])
-            repair=any(asyncio.current_task() is getattr(sender,'_video_retransmit_task',None) for sender in state['videoSenders'])
-            if not primary and not repair and queue_size()>high_water:
+            task=asyncio.current_task()
+            primary_sender=next((sender for sender in state['videoSenders'] if task is getattr(sender,'_RTCRtpSender__rtp_task',None)),None)
+            repair_sender=next((sender for sender in state['videoSenders'] if task is getattr(sender,'_video_retransmit_task',None)),None)
+            primary=not state['videoSenders'] or primary_sender is not None
+            repair=repair_sender is not None
+            sender=primary_sender or repair_sender
+            camera_video=sender is not None and sender is state['cameraSender']
+            audio_priority=camera_video and state['audioEnabled']
+            video_limit=min(high_water,CAMERA_AUDIO_HIGH) if audio_priority else high_water
+            if not primary and not repair and queue_size()>video_limit:
                 state['skippedStaleRetransmits']+=1;return
-            while queue_size()>high_water:
+            while queue_size()>video_limit:
                 if dtls.state in ['closed','failed'] or dtls.transport._connection._closed:raise ConnectionError('TURN transport closed')
                 state['waits']+=1;now=time.perf_counter()
                 if now-state['lastLog']>5:
                     state['lastLog']=now;print(json.dumps({'turnVideoBackpressure':True,'queuedBytes':queue_size(),'maxQueuedBytes':state['maxQueuedBytes']}),flush=True)
                 await asyncio.sleep(.005)
-            if (primary or repair) and state['relayed']:
+            if (primary or repair) and (state['relayed'] or audio_priority):
                 # The relay's outgoing queue is beyond our local TCP socket.
                 # Respect receiver bandwidth feedback as well as local drain.
-                encoder=getattr(video_sender,'_RTCRtpSender__encoder',None) if video_sender else None
+                encoder=getattr(sender,'_RTCRtpSender__encoder',None)
                 fixed=getattr(encoder,'fixed_profile',False)
                 estimate=getattr(encoder,'profile_bitrate',8000000) if fixed else getattr(encoder,'requested_bitrate',2500000)
                 estimate=min(estimate,getattr(encoder,'profile_bitrate',100000000))
-                rtt=getattr(video_sender,'_RTCRtpSender__rtt',None) if video_sender else None
-                if isinstance(rtt,(int,float)) and 0<rtt<60:state['minimumRtt']=min(state['minimumRtt'] or rtt,rtt)
+                rtt=getattr(sender,'_RTCRtpSender__rtt',None)
+                path=camera_path if camera_video else state
+                if isinstance(rtt,(int,float)) and 0<rtt<60:path['minimumRtt']=min(path['minimumRtt'] or rtt,rtt)
                 delivery=getattr(encoder,'delivery',None)
                 buffered=getattr(delivery,'last_buffer',None)
                 feedback_at=getattr(delivery,'last_feedback',None)
@@ -118,11 +133,11 @@ def install_turn_flow_control(dtls,video_payload_types,high_water=8192,video_sen
                 # a fixed profile; a constant 600ms playout delay is not a
                 # measurement of the link's bandwidth.
                 buffer_queue=feedback_fresh and isinstance(buffered,(int,float)) and buffered>=150 and (not fixed or getattr(delivery,'buffer_growth_streak',0)>=2)
-                rtt_queue=isinstance(rtt,(int,float)) and (rtt>1.5 or state['minimumRtt'] is not None and rtt-state['minimumRtt']>max(.075,state['minimumRtt']*.25 if fixed else 0))
+                rtt_queue=isinstance(rtt,(int,float)) and (rtt>1.5 or path['minimumRtt'] is not None and rtt-path['minimumRtt']>max(.075,path['minimumRtt']*.25 if fixed else 0))
                 queued=rtt_queue or buffer_queue
                 now=time.perf_counter()
-                if queued:state['congestedUntil']=now+10
-                queued=queued or now<state['congestedUntil']
+                if queued:path['congestedUntil']=now+10
+                queued=queued or now<path['congestedUntil']
                 # Offered traffic on a static screen is not link capacity.
                 # Use a usable budget until RTT growth / receiver buffering
                 # confirms an actual queue. Audio is already reflected by
@@ -132,6 +147,10 @@ def install_turn_flow_control(dtls,video_payload_types,high_water=8192,video_sen
                     budget=min(40000000,headroom.budget(estimate,budget,congested=queued,feedback_fresh=feedback_fresh))
                     state.update(headroom.state)
                     state['repairBlockReason']='rtt-growth' if rtt_queue else 'buffer-growth' if buffer_queue else 'congestion-hold' if queued else 'no-feedback' if not feedback_fresh else 'none'
+                if audio_priority:
+                    # A low receiver estimate is a real cap for the camera.
+                    # Keep the video queue small and leave room for audio.
+                    budget=max(385000,min(budget,estimate*1.1))
                 if encoder is not None:encoder.capacity_bitrate=max(350000,round(budget/1.1))
                 state['pacingBitsPerSecond']=round(budget)
                 await pacer.wait(len(data)+64,budget)
@@ -139,7 +158,7 @@ def install_turn_flow_control(dtls,video_payload_types,high_water=8192,video_sen
             # Only the sender and independent RTX worker may wait here. Socket
             # selection and free space must be checked *after* any pacer sleep.
             if primary or repair:
-                await await_datagram_room(len(data)+64)
+                await await_datagram_room(len(data)+64,audio_priority)
         await original(data)
         if is_video:
             wire_bytes=len(data)+64

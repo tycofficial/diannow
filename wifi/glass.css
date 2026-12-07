@@ -39,6 +39,7 @@ body.glass-desktop,body.glass-pad{position:relative;isolation:isolate;margin:0;c
 #glassWorkspace #glassScreen{grid-area:screen;position:relative!important;inset:auto!important;isolation:isolate;align-self:stretch;display:block;min-width:0;min-height:0;width:100%!important;height:100%!important;overflow:hidden;background:#080e16;margin:0!important;border-radius:13px;outline:1px solid #d7f3ff21}
 #glassScreen #screen,#glassScreen #desktopInput{position:absolute;inset:0;width:100%;height:100%;padding:0;margin:0;border:0;border-radius:inherit}
 #glassScreen #screen{z-index:0;object-fit:contain;display:block;pointer-events:none!important;background:transparent}
+#glassScreen[data-media-fit=cover]>#screen{object-fit:cover;object-position:var(--media-fit-x,50%) var(--media-fit-y,50%)}
 #glassScreen #desktopInput{display:block;z-index:2;touch-action:none;user-select:none;-webkit-user-select:none;-webkit-touch-callout:none;outline:none;background:transparent;cursor:default}
 #glassScreen :is(#remoteCursor,.window-cursor){position:absolute;z-index:5;pointer-events:none!important;width:18px!important;height:25.875px!important;transform:translate(-1.125px,-1.125px)!important;filter:drop-shadow(0 1px 2px #000a)!important}
 :is(#remoteCursor,.window-cursor) path{fill:#737981;stroke:#f1f4f9}
@@ -143,6 +144,9 @@ body.glass-pad{display:flex!important;flex-direction:column;gap:8px;height:100dv
  #glassWorkspace .glass-rail button{font-size:11px!important;min-height:48px;padding-inline:0!important;gap:2px}
  #glassWorkspace .glass-rail .glass-label{overflow-wrap:anywhere}
 }
+.glass-phone #glassWorkspace{--rail-width:50px;column-gap:3px;padding-inline:max(3px,env(safe-area-inset-left)) max(3px,env(safe-area-inset-right))}
+.glass-phone #glassWorkspace .glass-rail,.glass-phone #glassWorkspace #tools{padding:2px!important;border-radius:15px}
+.glass-phone #glassWorkspace .glass-rail button{font-size:11px!important;min-height:42px;gap:2px}
 @media(max-height:530px){#glassWorkspace .glass-rail button{min-height:43px;gap:1px;padding-block:3px!important}#glassWorkspace .glass-rail .glass-icon{width:15px;height:15px}#glassWorkspace .glass-top{min-height:24px}.glass-logo{width:22px;height:22px}#glassWorkspace.with-panel{--panel-h:44%}}
 @media(prefers-reduced-transparency:reduce),(prefers-contrast:more){.glass-rail,.glass-pane,.glass-pad nav,.glass-pad #surface,#glassWorkspace #restoreTools{background:#233242!important;border-color:#a9bfd0!important}}
 @media(prefers-reduced-motion:reduce){:is(.glass-desktop,.glass-pad) *{scroll-behavior:auto!important;transition:none!important}}

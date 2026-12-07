@@ -158,10 +158,12 @@ def pixel_action(hwnd,box,event,held=None,click_visible=None):
             target=child
     user.ScreenToClient(target,c.byref(pt))
     lp=(pt.x&65535)|((pt.y&65535)<<16)
-    def send(msg,wp,coord):
+    def send(msg,wp,coord,timeout=180):
         result=c.c_size_t()
-        if not user.SendMessageTimeoutW(target,msg,wp,coord,2,180,c.byref(result)):raise ValueError('软件尚未响应')
-    if kind in ('click','right'):
+        if not user.SendMessageTimeoutW(target,msg,wp,coord,2,timeout,c.byref(result)):raise ValueError('软件尚未响应')
+    if kind=='hover':
+        send(0x200,0,lp,12)
+    elif kind in ('click','right'):
         down,up,state=(0x204,0x205,2) if kind=='right' else (0x201,0x202,1)
         send(down,state,lp);send(up,0,lp)
     elif kind=='down':

@@ -11,7 +11,7 @@ function fixture({capable=true,native=true,hasFrameCallback=true}={}){
   const calls=[],timers=new Map(),ch={},noop=()=>{};let now=100,callback,nextTimer=0;
   const e={token:'current',connection:ch,native,refreshAvailable:capable,refreshPending:null,mutation:1,selecting:false,
     clearTimeout:id=>timers.delete(id),setTimeout:(fn,delay)=>{const id=++nextTimer;timers.set(id,{fn,delay});return id;},
-    performance:{now:()=>now},window:{diannowAppChannel:()=>ch,diannowSetWindowView:noop},
+    performance:{now:()=>now},window:{diannowAppChannel:()=>ch,diannowSetWindowView:noop,diannowUpdateWindowPointerMode:noop},$:()=>null,cursor:{},
     document:{body:{classList:{toggle:noop}}},refresh:{},info:{},back:{},zoom:{},viewport:{},canvas:{},widgets:{},workspace:'',workspaceHint:{},
     size:[1508,1080],video:{setAttribute:noop},fit:noop,
     ui:{closePanel:noop,request:(type,data)=>new Promise(resolve=>{calls.push({type,data,resolve});})}};

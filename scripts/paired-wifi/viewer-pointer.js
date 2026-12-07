@@ -8,6 +8,18 @@ function usePadSurface(surface){
  relativeSurface=surface;
  return true;
 }
+window.diannowWindowPadGesture=(surface,phase,event)=>{
+ if(phase==='down'){
+  if(!relativeMode||!usePadSurface(surface))return false;
+ }else if(relativeSurface!==surface||!padGestures.pointers.has(event.pointerId))return false;
+ if(phase==='cancel')padGestures.cancel();
+ else padGestures[phase](event);
+ if(!padGestures.pointers.size)relativeSurface=null;
+ return true;
+};
+window.diannowReleaseWindowPad=surface=>{
+ if(relativeSurface===surface){padGestures.cancel();relativeSurface=null;}
+};
 window.diannowReleaseScreenPad=()=>{
  if(relativeSurface===pad){padGestures.cancel();relativeSurface=null;}
 };
@@ -20,7 +32,10 @@ function showPointerMode(){
 document.getElementById('touchMode').addEventListener('change',showPointerMode);
 pointerModeButton.onclick=()=>{
  release();relativeMode=!relativeMode;showPointerMode();
- inputSurface.focus({preventScroll:true});
+ if(window.diannowWindowActive){
+  window.diannowFocusWindowInput?.();
+  window.diannowUpdateWindowPointerMode?.(relativeMode);
+ }else inputSurface.focus({preventScroll:true});
 };
 showPointerMode();
 function previewPointer(p){cursorMovedAt=performance.now();paintCursor(p);}
@@ -83,7 +98,10 @@ inputSurface.onpointerup=e=>{
  pendingMove=null;send({type:'button',button:pointers.get(e.pointerId),down:false,...lastPoint});
  pointers.delete(e.pointerId);mouseDown=!!pointers.size;
 };
-function captured(id){return pointers.has(id)||touchGestures.pointers.has(id)||padGestures.pointers.has(id);}
+function captured(id){
+ return pointers.has(id)||touchGestures.pointers.has(id)||
+  (relativeSurface===inputSurface&&padGestures.pointers.has(id));
+}
 inputSurface.onpointercancel=e=>{if(captured(e.pointerId))release();};
 inputSurface.onlostpointercapture=inputSurface.onpointercancel;
 inputSurface.oncontextmenu=e=>e.preventDefault();
@@ -93,7 +111,7 @@ inputSurface.onwheel=e=>{
 };
 for(const type of ['pointerup','pointermove','pointercancel']){
  window.addEventListener(type,e=>{
-  if(e.target!==inputSurface&&captured(e.pointerId)&&!pad.contains(e.target))inputSurface['on'+type](e);
+  if(e.target!==inputSurface&&captured(e.pointerId))inputSurface['on'+type](e);
  });
 }
 new ResizeObserver(()=>{if(connected)paintCursor(remoteCursorPoint);}).observe(inputSurface);

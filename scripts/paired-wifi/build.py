@@ -41,7 +41,7 @@ once('  const offer=active.localDescription;', r'''  const offer=active.localDes
 once("let reply;\n try{reply=await api('/api/ice',{cache:'no-store'})}catch{return}","const reply=await api('/api/ice',{cache:'no-store'});")
 once("viewerRelayTransport:tcpFallback?'tcp':undefined", 'wifiRelay:fullGather')
 once('12.02 · 23</small>','v45 · 远程桌面</small>')
-once('const VIEWER_BUILD=24;','const VIEWER_BUILD=68;')
+once('const VIEWER_BUILD=24;','const VIEWER_BUILD=69;')
 once("const mode=document.getElementById('deviceMode').value;pad.hidden=mode!=='trackpad';",
      """const mode=document.getElementById('deviceMode').value;
  if(mode==='trackpad'){window.diannowRecovery.discard();window.diannowMode.select('pad');return;}
@@ -86,7 +86,10 @@ end=page.index('active=pc;connectionDeadline',begin)
 page=page[:begin]+"""const forceRelay=attemptRoute==='tcp';
   const fallbackServers=forceRelay&&fullGather?window.diannowRoute.compatibleRelays(iceServers):[];
   if(forceRelay&&!fallbackServers.length)throw Error('电脑未提供 TCP/TLS 中继，正在重新尝试');
-  const slot=window.diannowRecovery.take(forceRelay?fallbackServers:attemptServers,routeLost,fullGather||separateOnRetry,retryDirect?previousPeer:null,forceRelay);pc=slot.peer;"""+page[end:]
+  const slot=window.diannowRecovery.take(forceRelay?fallbackServers:attemptServers,routeLost,
+    !window.diannowRoute.mobileLink()&&(fullGather||separateOnRetry),retryDirect?previousPeer:null,
+    forceRelay?(window.diannowRoute.relayOnly?'only':'preferred'):null);
+  pc=slot.peer;"""+page[end:]
 begin=page.index("  control=pc.createDataChannel('input'")
 end=page.index('remoteStream=new MediaStream();',begin)
 page=page[:begin]+"""  control=slot.input;motion=slot.pointer;stateChannel=slot.state;
@@ -472,6 +475,7 @@ window.diannowDesktopFrameReady=()=>connected&&primed&&wantsDesktopVideo()&&vide
 window.diannowSharedWindow=()=>connected&&backendFeatures.includes('sharedWindowVideo');
 window.diannowWindowPadAnchor=()=>motionQueue&&({seq:motionQueue.relativeSeq,totalX:motionQueue.relativeX,totalY:motionQueue.relativeY});
 window.diannowWindowScrollV2=()=>backendFeatures.includes('windowScrollV2');
+window.diannowWindowHover=()=>backendFeatures.includes('windowHover');
 window.diannowWindowHardwareKeys=()=>backendFeatures.includes('windowHardwareKeys');
 window.diannowSupportsWindowIme=()=>backendFeatures.includes('windowIme');
 window.diannowWindowMotion=event=>{
@@ -489,6 +493,7 @@ window.diannowCameraConnection=()=>{
 };
 let previousCameraSound=null;
 window.diannowCameraSound=active=>{
+ window.diannowRecovery.tuneAudioReceiver?.(pc,remoteAudioStream?.getAudioTracks?.()[0],null,active,observedRoute);
  if(active){
   previousCameraSound=audioEnabled;
   if(!audioEnabled){audioEnabled=true;if(audioTracksReady())void enableAudio(true);}
@@ -536,8 +541,11 @@ end=page.index('typing.addEventListener(\'compositionstart\'',begin)
 page=page[:begin]+(root/'scripts/paired-wifi/viewer-typing.js').read_text(encoding='utf8')+'\n'+page[end:]
 begin=page.index('function point(event){')
 end=page.index('\n',begin)
-page=page[:begin]+"""function visibleVideoRect(){
+page=page[:begin]+"""window.addEventListener('diannow-media-fit',()=>paintCursor(remoteCursorPoint));
+function visibleVideoRect(){
  const box=video.getBoundingClientRect(),vw=video.videoWidth||1280,vh=video.videoHeight||720;
+ const layout=window.diannowMediaLayout;
+ if(layout)return layout.rect(box,vw,vh);
  const scale=Math.min(box.width/vw,box.height/vh),width=vw*scale,height=vh*scale;
  return {left:box.left+(box.width-width)/2,top:box.top+(box.height-height)/2,width,height};
 }
@@ -547,7 +555,9 @@ function point(event){
 }"""+page[end:]
 begin=page.index('const box=video.getBoundingClientRect()',page.index('function paintCursor(value){'))
 end=page.index('\n',begin)
-page=page[:begin]+"""const box=visibleVideoRect(),parent=cursor.parentElement.getBoundingClientRect();
+page=page[:begin]+"""const element=video.getBoundingClientRect();
+ if(!window.diannowWindowActive&&video.videoWidth&&video.videoHeight)window.diannowMediaLayout?.follow(element,video.videoWidth,video.videoHeight,remoteCursorPoint);
+ const box=visibleVideoRect(),parent=cursor.parentElement.getBoundingClientRect();
  cursor.hidden=false;cursor.style.left=(box.left-parent.left+remoteCursorPoint.x*box.width)+'px';
  cursor.style.top=(box.top-parent.top+remoteCursorPoint.y*box.height)+'px';
 }"""+page[end:]
@@ -734,7 +744,10 @@ once("let inbound,audioInbound,audioPlayout,pair,pairCount=0;report.forEach(valu
  let audioInbound,audioPlayout,pair,pairCount=0;report.forEach(value=>{const kind=value.kind||value.mediaType;""")
 once("if(!inbound){recoverVideo();return}const videoTransport=inbound.transportId?",
      "const videoTransport=inbound?.transportId?")
-once("  if(previousStats){", """  const presentation=presentationMetrics(playbackQuality);
+once("for(const hint of ['jitterBufferTarget','playoutDelayHint'])",
+     "if(event.track.kind==='video')for(const hint of ['jitterBufferTarget','playoutDelayHint'])")
+once("  if(previousStats){", """  window.diannowRecovery.tuneAudioReceiver?.(statsPeer,remoteAudioStream?.getAudioTracks?.()[0],audioInbound,window.diannowCameraActive,observedRoute);
+  const presentation=presentationMetrics(playbackQuality);
   if(!inbound){previousStats=null;recoverVideo();return;}
   if(previousStats){""")
 once("const videoReceived=validInterval?delta(inbound,previousStats,'framesReceived'):null,presentation=presentationMetrics(playbackQuality);",
@@ -761,7 +774,8 @@ page=page[:begin]+'active=pc;'+page[end:]
 once("if(usedRelayRecently())fullGatherNext=true;observedRoute=null;", """if(!pairingKey)pairingKey=await window.diannowAccess.get();
   if(!current())return;
   const separateOnRetry=attemptedMedia&&!retryDirect;
-  const budget=attemptedMedia?7500:9000;attemptedMedia=true;
+  const mobile=window.diannowRoute.mobileLink();
+  const budget=mobile?6800:attemptedMedia?7500:9000;attemptedMedia=true;
   function armDeadline(ms,resetSignal=false){
    if(!current()||attemptConnected)return;
    clearTimeout(connectionDeadline);
@@ -771,11 +785,11 @@ once("if(usedRelayRecently())fullGatherNext=true;observedRoute=null;", """if(!pa
   function startHandshake(answer){
    if(!current()||attemptConnected)return;
    window.diannowRecovery.watchHandshake(active,answer,fullGather,ms=>armDeadline(ms,false),
-     ()=>current()&&!attemptConnected&&connecting,()=>restartPending(false));
+     ()=>current()&&!attemptConnected&&connecting,()=>restartPending(false),mobile&&!window.diannowRoute.directOnly);
   }
   const {directOnly,relayOnly}=window.diannowRoute;
   attemptRoute=directOnly?'direct':relayOnly?'tcp':nextAutomaticRoute??
-   (fullGatherNext||!retryDirect&&usedRelayRecently()?'mixed':'direct');
+   (fullGatherNext||!retryDirect&&(usedRelayRecently()||window.diannowRoute.mobileLink())?'mixed':'direct');
   routeSelected=true;
   fullGatherNext=attemptRoute!=='direct';
   if(fullGatherNext)statusEl.textContent=attemptRoute==='tcp'?'正在尝试 TCP/TLS 中继…':'正在尝试直连或中继…';
@@ -924,7 +938,7 @@ for name in ('event','e'):
     once(f"pendingWheel={{...{name},delta:Math.max(-1200,Math.min(1200,(pendingWheel?.delta||0)+{name}.delta))}}",f"queueWheel({name})")
 once("padGestures=new TrackpadGestures({emit:e=>{if(e.type==='wheel')queueWheel(e);else motionQueue.emit(e)}",
      """padGestures=new TrackpadGestures({emit:e=>{
- if(relativeSurface===pad&&window.diannowWindowActive&&window.diannowWindowInput?.(e))return;
+ if(window.diannowWindowActive&&window.diannowWindowInput?.(e))return;
  if(e.type==='wheel')queueWheel(e);else motionQueue.emit(e);
 }""")
 gesture_source=gestures[gestures.index('export class TrackpadGestures '):].replace('export class TrackpadGestures','window.DiannowPadGestures=class TrackpadGestures',1)
@@ -962,12 +976,12 @@ once("const current=actualDisplay?'当前画面：'+displayName(actualDisplay):'
 once("document.getElementById('displayMode').onchange=()=>requestDisplay(document.getElementById('displayMode').value);",
      "document.getElementById('displayMode').onchange=chooseDisplayMode;")
 once("displayPong(value);if(value.inputError)", "displayPong(value);updateMirrorFit();if(value.inputError)")
-once('</head>','<meta name="apple-mobile-web-app-capable" content="yes"><meta name="mobile-web-app-capable" content="yes"><link rel="stylesheet" href="./glass.css?v=68"><script defer src="./glass.js?v=68"></script><script defer src="./window-scene.js?v=68"></script><script src="./accessory-lock.js" defer></script><script src="./files.js" defer></script><script src="./camera.js" defer></script><script src="./speaker.js" defer></script></head>')
-page=re.sub(r'(<script src="\./[a-z-]+\.js)"',r'\1?v=68"',page)
+once('</head>','<meta name="apple-mobile-web-app-capable" content="yes"><meta name="mobile-web-app-capable" content="yes"><link rel="stylesheet" href="./glass.css?v=69"><script defer src="./glass.js?v=69"></script><script defer src="./window-scene.js?v=69"></script><script src="./accessory-lock.js" defer></script><script src="./files.js" defer></script><script src="./camera.js" defer></script><script src="./speaker.js" defer></script></head>')
+page=re.sub(r'(<script src="\./[a-z-]+\.js)"',r'\1?v=69"',page)
 for folder in (root/'wifi',root/'docs'/'wifi'):
     folder.mkdir(parents=True,exist_ok=True)
     (folder/'index.html').write_text(page,encoding='utf8',newline='\n')
-    (folder/'version.json').write_text('{"build":68}\n',encoding='utf8',newline='\n')
+    (folder/'version.json').write_text('{"build":69}\n',encoding='utf8',newline='\n')
     if folder != root/'wifi':
         for asset in ('signal.js','access.js','input-health.js','recovery.js','mode.js','pad.js','pad-gestures.js','host-directory.json','glass.js','glass.css','window-scene.js'):
             (folder/asset).write_bytes((root/'wifi'/asset).read_bytes())

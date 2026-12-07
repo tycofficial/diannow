@@ -33,23 +33,30 @@ class AudioComApartment:
 
 
 class TimelineOpusEncoder(OpusEncoder):
-    """Keep a capture gap from generating an extra stale RTP timestamp."""
+    """Keep a capture gap or a source change on the same RTP timeline."""
     def __init__(self):
-        super().__init__();self.configure();self.expected_time=None;self.rtp_origin=None;self.lookahead=None
-    def configure(self):
-        self.codec.options={'application':'lowdelay','frame_duration':'5'}
-        self.resampler=av.AudioResampler(format='s16',layout='stereo',rate=48000,frame_size=240)
+        super().__init__();self.configure(False);self.expected_time=None;self.rtp_origin=None;self.lookahead=None
+    def configure(self,camera_voice):
+        self.camera_voice=camera_voice
+        if camera_voice:
+            self.codec.options={'application':'voip','frame_duration':'10','packet_loss':'10','fec':'1'}
+        else:
+            self.codec.options={'application':'lowdelay','frame_duration':'5'}
+        self.resampler=av.AudioResampler(format='s16',layout='stereo',rate=48000,frame_size=480 if camera_voice else 240)
     def encode(self,frame,force_keyframe=False):
+        camera_voice=frame.opaque=='camera-voice'
         frame_time=frame.pts*frame.time_base if frame.pts is not None and frame.time_base is not None else None
         if self.rtp_origin is None and frame_time is not None:self.rtp_origin=round(frame_time*48000)
-        if frame_time is not None and self.expected_time is not None and abs(frame_time-self.expected_time)>fractions.Fraction(1,frame.sample_rate):
+        discontinuous=(frame_time is not None and self.expected_time is not None
+                       and abs(frame_time-self.expected_time)>fractions.Fraction(1,frame.sample_rate))
+        if camera_voice!=self.camera_voice or discontinuous:
             # libopus retains its lookahead across an input-PTS jump. Without
             # a reset it stamps the first fresh packet with the old expected
             # PTS and only jumps on the next packet, adding two large jitter
             # spikes. Preserve the RTP origin while dropping stale lookahead.
             origin=self.first_packet_pts
             OpusEncoder.__init__(self)
-            self.configure()
+            self.configure(camera_voice)
             self.lookahead=None
             self.first_packet_pts=origin
         self.expected_time=frame_time+fractions.Fraction(frame.samples,frame.sample_rate) if frame_time is not None else None
@@ -68,7 +75,10 @@ class DesktopAudioTrack(MediaStreamTrack):
         super().__init__();self.audio=None;self.stream=None;self.closed=False;self.error=None;self.recoveries=0;self.independent=False
         self.camera_requested=self.camera_source=camera_source
         self.camera_feedback=None
-        self.frames=queue.Queue(maxsize=2);self.timestamp=0;self.started=time.monotonic();self.capture_position=0;self.generation=0
+        # WASAPI callbacks can arrive in bursts when the camera is active.
+        # Retain up to 40 ms of sampled audio while the sender catches up.
+        self.frames=queue.Queue(maxsize=4);self.capture_dropped=0
+        self.timestamp=0;self.started=time.monotonic();self.capture_position=0;self.generation=0
         self.lifecycle_lock=threading.Lock();self.last_capture=self.started;self.next_recovery=0
         self.device_thread=None;self.apartment=None
         self.reader=ThreadPoolExecutor(max_workers=1,thread_name_prefix='DesktopAudioRead')
@@ -112,10 +122,11 @@ class DesktopAudioTrack(MediaStreamTrack):
             if self.device is None:raise OSError('Windows 没有可用的物理麦克风')
         else:
             self.device=virtual[0] if virtual else self.audio.get_default_wasapi_loopback()
-        self.rate=int(self.device['defaultSampleRate']);self.channels=min(2,int(self.device['maxInputChannels']));self.samples=self.rate//200
+        self.rate=int(self.device['defaultSampleRate']);self.channels=min(2,int(self.device['maxInputChannels']))
         try:
-            if self.audio.is_format_supported(48000,input_device=int(self.device['index']),input_channels=self.channels,input_format=pyaudio.paInt16):self.rate=48000;self.samples=240
+            if self.audio.is_format_supported(48000,input_device=int(self.device['index']),input_channels=self.channels,input_format=pyaudio.paInt16):self.rate=48000
         except ValueError:pass
+        self.samples=self.rate//(100 if self.camera_source else 200)
         self.generation+=1;generation=self.generation
         # A reopened endpoint may have a different sample rate. Keep its PTS
         # on the original monotonic timeline instead of replaying old audio.
@@ -126,10 +137,12 @@ class DesktopAudioTrack(MediaStreamTrack):
             if self.closed or generation!=self.generation:return (None,pyaudio.paComplete)
             self.last_capture=time.monotonic()
             while self.frames.full():
-                try:self.frames.get_nowait()
+                try:
+                    self.frames.get_nowait()
+                    self.capture_dropped+=1
                 except queue.Empty:break
             try:self.frames.put_nowait((data,self.capture_position,rate,channels))
-            except queue.Full:pass
+            except queue.Full:self.capture_dropped+=1
             self.capture_position+=frame_count
             return (None,pyaudio.paContinue)
         self.stream=self.audio.open(format=pyaudio.paInt16,channels=self.channels,rate=self.rate,input=True,input_device_index=int(self.device['index']),frames_per_buffer=self.samples,stream_callback=callback)
@@ -168,6 +181,7 @@ class DesktopAudioTrack(MediaStreamTrack):
         samples=np.frombuffer(data,dtype=np.int16).reshape(1,-1)
         frame=av.AudioFrame.from_ndarray(samples,format='s16',layout='stereo' if channels==2 else 'mono')
         frame.sample_rate=rate;frame.pts=timestamp;frame.time_base=fractions.Fraction(1,rate);self.timestamp=timestamp+frame.samples;self.timestamp_rate=rate
+        if getattr(self,'camera_source',False):frame.opaque='camera-voice'
         return frame
     def use_camera_input(self,active,feedback=None):
         self.camera_requested=active
@@ -181,9 +195,6 @@ class DesktopAudioTrack(MediaStreamTrack):
             try:
                 item=self.frames.get(timeout=.1)
                 if getattr(self,'camera_requested',False)!=getattr(self,'camera_source',False):continue
-                # At most two capture blocks are retained. Never drain a
-                # historical device backlog after the sender was delayed.
-                if self.frames.full():item=self.frames.get_nowait()
                 if getattr(self,'camera_source',False) and self.camera_feedback:
                     feedback,self.camera_feedback=self.camera_feedback,None
                     feedback('on')

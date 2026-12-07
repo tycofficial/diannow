@@ -5,13 +5,13 @@ import vm from 'node:vm';
 const html=fs.readFileSync(process.argv[2]||'wifi/index.html','utf8');
 const section=(a,b)=>html.slice(html.indexOf(a),html.indexOf(b,html.indexOf(a)));
 const main=section('async function connect(){','function point(event)'),restart=section('function advanceConnectionRoute(',"window.addEventListener('pagehide'"),queue=section('function queueReconnect(){','let attemptUntil=');
-async function scenario({answer=0,ice=0,dtls=0,strict=false,relay=false,gather=0,retry=false,silent=false,empty=false,pair='in-progress',loss,measured=false,secondFails=false,noCandidates=false,handoff,progress=[],relayOnly=false,tcpAvailable=true,rememberRelay=false,confirmOnAttempt=0},duration=26000){
+async function scenario({answer=0,ice=0,dtls=0,strict=false,relay=false,gather=0,retry=false,silent=false,empty=false,pair='in-progress',loss,measured=false,secondFails=false,noCandidates=false,handoff,progress=[],relayOnly=false,tcpAvailable=true,rememberRelay=false,confirmOnAttempt=0,mobile=false},duration=26000){
  let now=0,seq=0,peers=0;const timers=new Map(),trace=[];
  const defer=(callback,delay)=>{const id=++seq;timers.set(id,{at:now+delay,callback});return id;};
  const delay=ms=>new Promise(resolve=>defer(resolve,ms));
  const noop=()=>{};
  const env={setTimeout:defer,clearTimeout:id=>timers.delete(id),Date:{now:()=>100000+now},performance:{now:()=>now},console,
-   window:{addEventListener(){},desktopBoot:{stage:(s,detail)=>{if(s==='connection-error'&&detail?.includes('defined'))throw Error(detail);trace.push([s,now]);}},diannowRoute:{directOnly:strict,relayOnly,stun:[{urls:'stun:test'}],compatibleRelays:()=>tcpAvailable?[{urls:'turns:test'}]:[]},diannowMode:{clientKind:'iPad'},
+   window:{addEventListener(){},desktopBoot:{stage:(s,detail)=>{if(s==='connection-error'&&detail?.includes('defined'))throw Error(detail);trace.push([s,now]);}},diannowRoute:{directOnly:strict,relayOnly,mobileLink:()=>mobile,stun:[{urls:'stun:test'}],compatibleRelays:()=>tcpAvailable?[{urls:'turns:test'}]:[]},diannowMode:{clientKind:'iPad'},
     diannowWifi:{waitForRelay:async()=>true,resetTransport:()=>trace.push(['socket-reset',now])}},document:{hidden:false,getElementById:()=>({})},navigator:{onLine:true},
    overlay:{},statusEl:{},MediaStream:class{},video:{},desktopAudio:{},VIEWER_BUILD:40,RTCPeerConnection:class{},
    connecting:false,intentional:false,connected:false,outageAt:null,frameTimingStart:0,firstFrameMs:null,pc:null,connectionGeneration:0,attemptedMedia:retry,pairingKey:{},attemptRoute:'direct',nextAutomaticRoute:null,
@@ -24,6 +24,7 @@ async function scenario({answer=0,ice=0,dtls=0,strict=false,relay=false,gather=0
  Object.assign(env.window.diannowRecovery,{prepareReconnect:()=>trace.push(['prepare-direct',now]),canTake:()=>false,take:(_servers,_routeLost,_separate,_previous,forced)=>{
    const n=++peers;
    trace.push(['route',now,forced?'tcp':env.fullGatherNext?'mixed':'direct']);
+   trace.push(['policy',forced,_separate]);
    const candidate=forced?'a=candidate:1 1 UDP 2122260223 192.0.2.1 30001 typ relay':'a=candidate:1';
    const p={connectionState:'new',iceConnectionState:'new',iceGatheringState:'complete',localDescription:{sdp:noCandidates&&n===2?'v=0':candidate,type:'offer'},_listeners:{},addEventListener(name,cb){this._listeners[name]=cb;},
     async getStats(){return new Map(pair?[['pair',{type:'candidate-pair',state:pair}]]:[]);},
@@ -124,6 +125,13 @@ if(!process.argv.includes('--baseline')){
    'Missing TCP configuration should skip that attempt before making a peer.');
  assert.deepEqual(routeAttempts(await scenario({answer:Infinity,strict:true},22000)),['direct','direct','direct']);
  assert.deepEqual(routeAttempts(await scenario({answer:Infinity,relayOnly:true},22000)),['tcp','tcp','tcp']);
+ const phoneTrial=await scenario({mobile:true,answer:Infinity},24000);
+ assert.deepEqual(routeAttempts(phoneTrial),['mixed','tcp','direct','mixed']);
+ assert.deepEqual(phoneTrial.filter(e=>e[0]==='policy').map(e=>e.slice(1)),[
+   [null,false],['preferred',false],[null,false],[null,false]
+ ],'Automatic mobile fallback must use one bundled peer while still allowing direct candidates.');
+ const manualPhone=await scenario({mobile:true,relayOnly:true,answer:Infinity},8000);
+ assert.equal(manualPhone.find(e=>e[0]==='policy')[1],'only');
  const slowRelay=await scenario({relay:true,retry:true,answer:9200,progress:[6700]},11000);
  assert.deepEqual(slowRelay.filter(e=>e[0]==='connected').map(e=>e[1]),[9200],
    'Authenticated preparation progress gives a relay response time to finish.');

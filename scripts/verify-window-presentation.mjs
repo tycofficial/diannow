@@ -6,10 +6,10 @@ const source=fs.readFileSync(new URL('../wifi/window-scene.js',import.meta.url),
 const styles=fs.readFileSync(new URL('../wifi/glass.css',import.meta.url),'utf8');
 const section=(start,end)=>source.slice(source.indexOf(start),source.indexOf(end,source.indexOf(start)));
 const code=section('function windowStatus(', 'function clearRefresh(')+
-  section('function fit(', '  new ResizeObserver(')+section('function point(', 'function hideCandidate(')+
+  section('function placeWindowPicture(', '  new ResizeObserver(')+section('function point(', 'function hideCandidate(')+
   section('function setNativeSize(', 'function showNative(');
 const near=(actual,expected)=>assert.ok(Math.abs(actual-expected)<1e-8,actual+' ≠ '+expected);
-const bounds={x:83,y:167,width:795,height:1090};
+const bounds={x:83,y:167,left:83,top:167,width:795,height:1090};
 const timers=new Map(),sent=[],labels=[],notices=[];
 const saved=new Map();
 let panel=false,sequence=0,closed=0,now=0;
@@ -54,6 +54,26 @@ near(painted.width/painted.height,786/1080);
 assert.ok(painted.height>bounds.height*.99,'The native portrait aspect fills the iPad area');
 env.setNativeSize(786,1080);
 assert.deepEqual(labels,['Codex · 786 × 1080']);
+env.window.diannowMode={clientKind:'phone'};
+env.window.diannowMediaLayout={rect(box,w,h){
+  const scale=Math.max(box.width/w,box.height/h);
+  return {left:box.x+(box.width-w*scale)/2,top:box.y+(box.height-h*scale)/2,width:w*scale,height:h*scale};
+}};
+assert.equal(env.targetPixels().phone,true);
+for(const [width,height] of [[293,720],[704,300]]){
+  bounds.width=width;bounds.height=height;env.fit();
+  const r=paper.getBoundingClientRect();
+  assert.ok(r.width>=width-1e-8&&r.height>=height-1e-8,'Phone app fills both screen dimensions');
+  near(r.width/r.height,786/1080);
+  const displayed={x:bounds.x+width*.8,y:bounds.y+height*.8};
+  const remote=env.point({clientX:displayed.x,clientY:displayed.y});
+  near(r.x+remote.x*r.width,displayed.x);
+  near(r.y+remote.y*r.height,displayed.y);
+}
+delete env.window.diannowMediaLayout;
+delete env.window.diannowMode;
+bounds.width=795;bounds.height=1090;
+env.targetPixels();
 
 env.requestFit();
 assert.equal(timers.size,1);

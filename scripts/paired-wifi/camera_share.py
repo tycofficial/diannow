@@ -273,7 +273,7 @@ class WindowsCameraTrack(MediaStreamTrack):
                 self.last_pts=max(self.last_pts+1,round((captured-self.origin)*90000))
                 frame.pts=self.last_pts
                 frame.time_base=Fraction(1,90000)
-                frame.opaque={'fps':fps,'capturedAt':captured,'wifiRelayVideo':self.relayed,'sessionId':self.session_id}
+                frame.opaque={'fps':fps,'capturedAt':captured,'wifiRelayVideo':self.relayed,'cameraVideo':True,'sessionId':self.session_id}
                 return frame
         raise MediaStreamError
 

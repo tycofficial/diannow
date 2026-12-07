@@ -31,6 +31,21 @@ wide, tall = viewport.fitted_size(960, 2800, 5000, 5000, minimum_width=3900)
 assert wide == 3840 and tall % 2 == 0 and wide * tall <= 3840 * 2160
 
 
+def verify_phone_aspect():
+    win = Windows(work_area=(0, 0, 3840, 2160))
+    attached = [{'primary': True, 'attached': True, 'bounds': (0, 0, 3840, 2160), 'refresh': 60}]
+    with patch.object(viewport, 'user', win), patch.object(viewport, 'identity', return_value='phone'), \
+         patch.object(viewport, 'physical_pixels', nullcontext), patch.object(viewport, 'displays', return_value=attached):
+        window = viewport.WindowPlacement(21, 'phone')
+        try:
+            for width, height in [(820, 2160), (2200, 840)]:
+                window.resize(width, height, match_aspect=True)
+                actual_width, actual_height = window.fitted_window_size
+                assert abs(actual_width - actual_height * width / height) <= 2
+        finally:
+            window.close()
+
+
 class Windows:
     def __init__(self, work_area=(0, 0, 1920, 1032), actual=(100, 100, 620, 780)):
         self.placed=[]
@@ -73,6 +88,8 @@ class Windows:
         self.resize_override=None
         return True
 
+
+verify_phone_aspect()
 
 win=Windows()
 with patch.object(viewport,'user',win),patch.object(viewport,'identity',return_value='window'), \

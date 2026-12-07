@@ -53,6 +53,7 @@
     channelRoutes,
     directOnly,
     relayOnly:policy==='tcp',
+    mobileLink:()=>phone||navigator.connection?.type==='cellular',
     compatibleRelays(servers){
       return servers.flatMap(server=>{
         const urls=(Array.isArray(server.urls)?server.urls:[server.urls])

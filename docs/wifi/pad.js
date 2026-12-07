@@ -6,7 +6,7 @@
   let peer,channel,credential,generation=0,retry,watch,lastReply=0,lastApplied=0,opened=0,usedRelay=false,stopped=false;
   let x=0,y=0,sentX=0,sentY=0,wheel=0,sentWheel=0,sequence=0;
   let heart=null,applied=null,route='测量中',confirmedRelay=null,pings=new Map(),acks=new Map();
-  let negotiated=false,legacyOnly=false,actionId=0,manualProbe=null,iceGrace,attemptTimer,attemptUntil=0,attemptedMedia=false;
+  let negotiated=false,legacyOnly=false,actionId=0,manualProbe=null,iceGrace,attemptTimer,attemptUntil=0,attemptedMedia=false,offerAbort=null;
   let outageAt=0,readyMs=null,lastTiming=-Infinity;
   const actions=[],motionInFlight=new Set();
   let nextMotionAt=0,motionTimer=null,lastActionSeq=0;
@@ -14,6 +14,7 @@
   function remember(relay){confirmedRelay=usedRelay=relay;try{if(relay)localStorage.setItem('diannow.pad.relay',String(Date.now()+600000));else localStorage.removeItem('diannow.pad.relay');}catch{}}
   function cleanup(){
     clearTimeout(retry);clearInterval(watch);clearTimeout(iceGrace);clearTimeout(attemptTimer);attemptUntil=0;
+    offerAbort?.abort();offerAbort=null;
     clearTimeout(motionTimer);motionTimer=null;nextMotionAt=0;lastActionSeq=0;motionInFlight.clear();
     clearTimeout(manualProbe?.timer);manualProbe=null;releaseInput();
     if(peer){const old=peer;peer=channel=null;old.close();}
@@ -132,11 +133,16 @@
   function reconnect(immediate=false){
     if(stopped||navigator.onLine===false)return;
     if(outageAt===null)outageAt=performance.now();
-    clearTimeout(retry);retry=setTimeout(()=>start(usedRelay),immediate?50:350);
+    clearTimeout(retry);retry=setTimeout(start,immediate?50:350);
   }
-  async function start(needsRelay=false){
+  async function start(routePreference){
     if(document.hidden||navigator.onLine===false)return;
     if(outageAt===null)outageAt=performance.now();
+    const {directOnly:strict,relayOnly:manualRelay}=window.diannowRoute;
+    const mobile=window.diannowRoute.mobileLink?.()===true;
+    const attempt=strict?'direct':manualRelay?'tcp':routePreference??
+      (usedRelay||mobile&&!attemptedMedia?'mixed':'direct');
+    const needsRelay=attempt!=='direct';
     const retryDirect=!needsRelay&&confirmedRelay===false&&lastApplied>0;confirmedRelay=null;
     const gen=++generation;cleanup();stopped=false;
     const current=()=>gen===generation&&!stopped;
@@ -145,17 +151,13 @@
       credential=credential||await window.diannowAccess.get();
       if(!current())return;
       if(!credential){el('status').textContent='等待此浏览器获得设备授权';return;}
-      const strict=window.diannowRoute.directOnly,compatibility=window.diannowRoute.relayOnly;
-      if(strict)needsRelay=false;
-      else if(compatibility)needsRelay=true;
-      const budget=attemptedMedia?7500:9000;attemptedMedia=true;
-      function retryStage(resetSignal){
+      const budget=mobile?6800:attemptedMedia?7500:9000;attemptedMedia=true;
+      function retryStage(){
         if(!current()||opened||document.hidden||navigator.onLine===false)return;
-        if(resetSignal)window.diannowWifi.resetTransport(credential);
-        start(!needsRelay);
+        start({direct:'mixed',mixed:'tcp',tcp:'direct'}[attempt]);
       }
-      function armDeadline(ms,resetSignal=true){
-        clearTimeout(attemptTimer);attemptUntil=performance.now()+ms;attemptTimer=setTimeout(()=>retryStage(resetSignal),ms);
+      function armDeadline(ms){
+        clearTimeout(attemptTimer);attemptUntil=performance.now()+ms;attemptTimer=setTimeout(retryStage,ms);
       }
       armDeadline(budget);
       let servers=STUN;
@@ -164,12 +166,23 @@
         if(needsRelay)servers=await relayServers;
         else{
           const recent=await Promise.race([relayServers.catch(()=>null),new Promise(resolve=>setTimeout(()=>resolve(null),120))]);
-          if(!strict&&recent?.length)servers=recent;
+          if(!strict&&!mobile&&routePreference!=='direct'&&recent?.length)servers=recent;
         }
       }
       if(!current())return;
-      const fallback=compatibility?window.diannowRoute.compatibleRelays(servers):[];
-      const pc=new RTCPeerConnection({iceServers:fallback.length?fallback:servers,iceTransportPolicy:fallback.length?'relay':'all',bundlePolicy:'max-bundle'});peer=pc;
+      if(attempt==='tcp'){
+        const fallback=window.diannowRoute.compatibleRelays?.(servers)??[];
+        if(!fallback.length){
+          if(manualRelay){
+            el('status').textContent='电脑尚未提供 TCP/TLS 中继，正在重试';
+            return; // The attempt timer retries after acquiring a fresh configuration.
+          }
+          return start('direct');
+        }
+        servers=fallback;
+      }
+      // ICE can still nominate a direct pair during the automatic TCP try.
+      const pc=new RTCPeerConnection({iceServers:servers,iceTransportPolicy:manualRelay?'relay':'all',bundlePolicy:'max-bundle'});peer=pc;
       negotiated=!legacyOnly&&window.diannowWifi.padVersion(credential)===2;
       let ch;
       if(negotiated){
@@ -240,7 +253,12 @@
           frame(3);
         },1000);
       };
-      function retryClosed(){if(opened)window.diannowWifi.warmForReconnect?.(credential);if(retryDirect&&!lastApplied&&!strict)usedRelay=true;reconnect(true);}
+      function retryClosed(){
+        if(!opened){retryStage();return;}
+        window.diannowWifi.warmForReconnect?.(credential);
+        if(retryDirect&&!lastApplied&&!strict)usedRelay=true;
+        reconnect(true);
+      }
       ch.onclose=()=>{if(current()&&peer===pc)retryClosed();};
       pc.oniceconnectionstatechange=()=>{
         if(!current()||peer!==pc)return;
@@ -255,19 +273,30 @@
         }
       };
       await pc.setLocalDescription(await pc.createOffer());await gather(pc,needsRelay);if(!current())return;
-      if(!/^a=candidate:/m.test(pc.localDescription.sdp)&&!needsRelay){if(strict)throw Error('当前网络尚未找到直连路径');return start(true);}
       const offer=pc.localDescription;
       const offerHasRelay=/^a=candidate:[^\r\n]+ typ relay\b/im.test(offer.sdp);
+      if(!/^a=candidate:/m.test(offer.sdp)||manualRelay&&!offerHasRelay){
+        if(strict||manualRelay)throw Error(strict?'当前网络尚未找到直连路径':'TCP/TLS 中继未提供可用地址');
+        retryStage();return;
+      }
       armDeadline(budget);
-      const desc=await window.diannowWifi.padAnswer(credential,{type:'offer',mode:'pad',clientKind:window.diannowMode.clientKind,padProtocol:negotiated?2:1,sdp:offer.sdp,preferences:{directOnly:strict,wifiRelay:!strict&&(needsRelay||offerHasRelay)}});
+      offerAbort=typeof AbortController==='function'?new AbortController():null;
+      const desc=await window.diannowWifi.padAnswer(credential,{type:'offer',mode:'pad',clientKind:window.diannowMode.clientKind,padProtocol:negotiated?2:1,sdp:offer.sdp,preferences:{directOnly:strict,wifiRelay:!strict&&(needsRelay||offerHasRelay)}},offerAbort?.signal);
       if(!current())return;
+      offerAbort=null;
       window.diannowWifi.padVersion(credential,desc.padProtocol||1);
-      if(negotiated&&desc.padProtocol!==2){legacyOnly=true;return start(needsRelay);}
+      if(negotiated&&desc.padProtocol!==2){legacyOnly=true;return start(attempt);}
       if(!current())return;
-      window.diannowRecovery.watchHandshake(pc,desc,needsRelay||offerHasRelay,ms=>armDeadline(ms,false),
-        ()=>current()&&!opened&&ch.readyState!=='open',()=>retryStage(false));
+      window.diannowRecovery.watchHandshake(pc,desc,needsRelay||offerHasRelay,armDeadline,
+        ()=>current()&&!opened&&ch.readyState!=='open',retryStage,mobile&&!strict);
       await pc.setRemoteDescription(desc);
-    }catch(error){if(current()){el('status').textContent=error.message||'正在重连';usedRelay=!needsRelay;reconnect();}}
+    }catch(error){
+      if(current()){
+        el('status').textContent=error.message||'正在重连';
+        clearTimeout(attemptTimer);attemptUntil=0;
+        retry=setTimeout(()=>start({direct:'mixed',mixed:'tcp',tcp:'direct'}[attempt]),350);
+      }
+    }
   }
   function resumeLink(){
     if(stopped||document.hidden||navigator.onLine===false)return;
@@ -284,14 +313,14 @@
   }
   document.addEventListener('visibilitychange',()=>{if(document.hidden){gestures.cancel();actions.length=0;releaseInput();}else resumeLink();});
   window.addEventListener('pagehide',()=>{stopped=true;generation++;cleanup();});
-  window.addEventListener('pageshow',e=>{if(e.persisted&&stopped){stopped=false;start(usedRelay);}});
+  window.addEventListener('pageshow',e=>{if(e.persisted&&stopped){stopped=false;start();}});
   function verifyCurrent(handoff=false){
     if(manualProbe)return;
-    if(channel?.readyState!=='open'){start(usedRelay);return;}
+    if(channel?.readyState!=='open'){start();return;}
     const requested=performance.now(),seq=checkWindowsInput();
     el('status').textContent='正在确认当前操作线路';
     const delay=Math.min(3200,Math.max(handoff?1200:450,2*Math.max(heart??200,applied??200)+250));
-    manualProbe={seq,at:requested,timer:setTimeout(()=>{manualProbe=null;if(document.hidden||navigator.onLine===false)return;if(outageAt===null)outageAt=requested;start(usedRelay);},delay)};
+    manualProbe={seq,at:requested,timer:setTimeout(()=>{manualProbe=null;if(document.hidden||navigator.onLine===false)return;if(outageAt===null)outageAt=requested;start();},delay)};
   }
   el('retry').onclick=()=>verifyCurrent();
   el('desktop').onclick=()=>window.diannowMode.select('desktop');
@@ -299,5 +328,5 @@
     if(event.detail?.authenticatedAfterOffline!==true){confirmedRelay=null;usedRelay=false;}
     resumeLink();
   });
-  start(usedRelay);
+  start();
 })();

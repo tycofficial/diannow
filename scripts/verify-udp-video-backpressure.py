@@ -2,7 +2,7 @@
 import asyncio
 from types import SimpleNamespace
 
-from turn_flow_control import install_turn_flow_control, UDP_VIDEO_HIGH, UDP_VIDEO_LOW
+from turn_flow_control import install_turn_flow_control, UDP_VIDEO_HIGH, UDP_VIDEO_LOW, CAMERA_AUDIO_HIGH, CAMERA_AUDIO_LOW
 
 
 class DatagramWriter(asyncio.DatagramTransport):
@@ -36,7 +36,34 @@ def channel(writer):
     return dtls, connection, written, install_turn_flow_control(dtls, [102])
 
 
+async def camera_voice_priority():
+    writer=DatagramWriter()
+    dtls,_,written,state=channel(writer)
+    desktop_encoder=SimpleNamespace(profile_bitrate=8_000_000,capacity_bitrate=8_000_000,fixed_profile=True)
+    camera_encoder=SimpleNamespace(profile_bitrate=2_400_000,requested_bitrate=1_200_000)
+    desktop=SimpleNamespace(_RTCRtpSender__rtp_task=asyncio.current_task(),_RTCRtpSender__encoder=desktop_encoder)
+    camera=SimpleNamespace(_RTCRtpSender__encoder=camera_encoder)
+    install_turn_flow_control(dtls,[102],video_sender=desktop)
+    install_turn_flow_control(dtls,[102],video_sender=camera,camera=True)
+    state['audioEnabled']=True
+    video=bytes([128,102])+bytes(900)
+    voice=bytes([128,111])+bytes(100)
+    writer.queued=CAMERA_AUDIO_HIGH-10
+    sending=asyncio.create_task(dtls._send_rtp(video))
+    camera._RTCRtpSender__rtp_task=sending
+    await asyncio.sleep(.008)
+    assert not sending.done() and not written
+    await dtls._send_rtp(voice)
+    assert written==[voice]
+    writer.queued=CAMERA_AUDIO_LOW
+    await asyncio.wait_for(sending,.1)
+    assert written==[voice,video]
+    assert state['pacingBitsPerSecond']==1_320_000
+    assert camera_encoder.capacity_bitrate==1_200_000 and desktop_encoder.capacity_bitrate==8_000_000
+
+
 async def main():
+    await camera_voice_priority()
     writer = DatagramWriter()
     dtls, connection, written, state = channel(writer)
     # Three ordered FU-A fragments of an IDR, then a P frame.

@@ -24,4 +24,19 @@ for rate in [44100,48000]:
             previous=stamp
         assert count>=196 and min(levels)>500
         print(rate,channels,count,round(min(levels)),gap_stamp)
-print('5ms Opus timing, non-silent waveform and discontinuity recovery passed.')
+encoder=TimelineOpusEncoder();decoder=OpusDecoder();pts=0
+for camera_voice in [False,True,False]:
+    samples=480 if camera_voice else 240
+    for _ in range(12):
+        mono=(np.sin(2*np.pi*440*(np.arange(samples)+pts)/48000)*12000).astype(np.int16)
+        source=av.AudioFrame.from_ndarray(mono.reshape(1,-1),format='s16',layout='mono')
+        source.sample_rate=48000;source.pts=pts;source.time_base=fractions.Fraction(1,48000)
+        if camera_voice:source.opaque='camera-voice'
+        packets,stamp=encoder.encode(source)
+        assert len(packets)==1 and stamp==pts
+        frames=decoder.decode(JitterFrame(data=packets[0],timestamp=stamp))
+        assert len(frames)==1 and frames[0].samples==samples
+        # Source changes are bounded to the packet boundary and retain the
+        # RTP timeline even though the Opus application and frame size change.
+        pts+=samples
+print('5ms loopback, 10ms camera voice, source switches and capture timeline passed.')

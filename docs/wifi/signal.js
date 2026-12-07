@@ -5,7 +5,7 @@
   const decoder = new TextDecoder();
   const endpoint = 'wss://0.peerjs.com/peerjs';
   const rotatedHostBuild = 65;
-  const currentHostBuild = 68;
+  const currentHostBuild = 69;
   const ice = {iceServers:window.diannowRoute.stun,relayAvailable:true};
 
   function binary(bytes) {
@@ -544,9 +544,9 @@
         .finally(()=>idleClose(state));
       return entry.promise;
     },
-    async padAnswer(secret,desc){
+    async padAnswer(secret,desc,signal){
       const state=open(secret);
-      try{return window.diannowRoute.description(await exchange(state,desc));}
+      try{return window.diannowRoute.description(await exchange(state,desc,'answer',undefined,undefined,{signal}));}
       finally{idleClose(state);}
     },
     async enroll(ticket,device){
@@ -560,7 +560,7 @@
       return entry.config||entry.ready;
     },
     async api(path,options,secret){
-      if(path==='/api/version')return response({build:66});
+      if(path==='/api/version')return response({build:currentHostBuild});
       if(!secret)return response({},401);
       if(path==='/api/ice'&&window.diannowRoute.directOnly){
         const state=open(secret);
@@ -571,7 +571,7 @@
         const state=open(secret);
         const entry=prepareRelay(state);
         if(options.relayAttempt){
-          const config=entry.config||await Promise.race([entry.ready,new Promise(resolve=>setTimeout(()=>resolve(null),5000))]);
+          const config=entry.config||await Promise.race([entry.ready,new Promise(resolve=>setTimeout(resolve,3500,null))]);
           return response(config||{...ice,relayAvailable:false});
         }
         // Gather direct candidates immediately while the relay credentials load

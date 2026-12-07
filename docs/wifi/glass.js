@@ -140,6 +140,50 @@
     const restore=$('restoreTools');decorate(restore,'close','退出无干扰');
     workspace.append(top,left,main,foot,pane,restore);
     const settings=$('settingsPanel');settings.insertBefore($('qualitybar'),settings.querySelector('label'));settings.append($('stats'));
+    if(window.diannowMode.clientKind==='phone'){
+      body.classList.add('glass-phone');
+      const label=make('label','glass-media-fit','画面适配'),choice=make('select');
+      const key='diannow.phone-media-fit';
+      for(const [value,text] of [['cover','铺满屏幕'],['contain','显示完整画面']]){
+        const option=make('option','',text);option.value=value;choice.append(option);
+      }
+      try{choice.value=localStorage.getItem(key)==='contain'?'contain':'cover';}catch{choice.value='cover';}
+      label.append(choice);settings.insertBefore(label,$('stats'));
+      let x=.5,y=.5;
+      function rect(box,width,height){
+        const scale=(choice.value==='cover'?Math.max:Math.min)(box.width/width,box.height/height);
+        const w=width*scale,h=height*scale;
+        const fill=choice.value==='cover';
+        return {left:box.left+(box.width-w)*(fill?x:.5),top:box.top+(box.height-h)*(fill?y:.5),width:w,height:h};
+      }
+      function position(nextX,nextY){
+        x=nextX;y=nextY;
+        main.style.setProperty('--media-fit-x',(x*100)+'%');
+        main.style.setProperty('--media-fit-y',(y*100)+'%');
+      }
+      function follow(box,width,height,pointer){
+        if(choice.value!=='cover'||!width||!height||!pointer)return false;
+        const frame=rect(box,width,height);
+        const clamp=(n,low,high)=>Math.min(high,Math.max(low,n));
+        function axis(visible,full,anchor,point){
+          const extra=full-visible;
+          if(extra<1)return anchor;
+          const margin=Math.min(24,visible*.12),here=point*full-anchor*extra;
+          const offset=here-clamp(here,margin,visible-margin);
+          return Math.abs(offset)<1?anchor:clamp(anchor+offset/extra,0,1);
+        }
+        const nx=axis(box.width,frame.width,x,pointer.x),ny=axis(box.height,frame.height,y,pointer.y);
+        if(nx===x&&ny===y)return false;
+        position(nx,ny);return true;
+      }
+      function apply(){
+        main.dataset.mediaFit=choice.value;position(.5,.5);
+        window.dispatchEvent(new Event('diannow-media-fit'));
+      }
+      window.diannowMediaLayout={cover:()=>choice.value==='cover',rect,follow,center:()=>position(.5,.5)};
+      choice.onchange=()=>{try{localStorage.setItem(key,choice.value);}catch{}apply();};
+      apply();
+    }
     const osk=$('oskPanel'),typing=$('keyboardbox'),trackpad=$('trackpad'),accessories=make('section','glass-accessories');
     accessories.id='accessoryPanel';accessories.hidden=true;accessories.setAttribute('aria-label','屏幕键盘和触控板');
     trackpad.setAttribute('role','application');trackpad.setAttribute('aria-label','屏幕触控板，轻点点击，长按后拖动，双指滚动');

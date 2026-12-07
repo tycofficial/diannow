@@ -74,8 +74,8 @@
       (Date.now()-spare.at<14000||window.diannowInputHealth.recent(spare.input,10000))&&
       !['failed','closed','disconnected'].includes(spare.peer.connectionState));
   }
-  function take(servers,routeLost=false,separate=false,previous=null,relayOnly=false){
-    if(relayOnly){discard();return create(servers,false,newPeer(servers,false,true));}
+  function take(servers,routeLost=false,separate=false,previous=null,relayMode=null){
+    if(relayMode){discard();return create(servers,false,newPeer(servers,false,relayMode==='only'));}
     if(directPreparation){
       const urls=servers.flatMap(s=>s.urls);
       const entry=directPreparation;
@@ -138,6 +138,26 @@
     const receiver=peer?.getReceivers?.().find(r=>r.track===track);
     if(receiver)setReceiverDelay(receiver,0);
   }
+  const audioSamples=new WeakMap();
+  function tuneAudioReceiver(peer,track,inbound,camera,relay){
+    const receiver=track&&peer?.getReceivers?.().find(item=>item.track===track);
+    if(!receiver)return;
+    const previous=audioSamples.get(receiver);
+    const concealed=inbound?.concealedSamples;
+    const received=inbound?.totalSamplesReceived;
+    const sameStream=previous?.id===inbound?.id;
+    const lost=sameStream&&Number.isFinite(concealed)&&Number.isFinite(previous?.concealed)?concealed-previous.concealed:0;
+    const total=sameStream&&Number.isFinite(received)&&Number.isFinite(previous?.received)?received-previous.received:0;
+    const jitter=Number.isFinite(inbound?.jitter)?Math.max(0,inbound.jitter*1000):0;
+    const late=lost>=480&&total>=4800&&lost/total>.01;
+    const floor=camera?(relay===false?24:40):relay?28:12;
+    const ceiling=camera?120:80;
+    const desired=Math.round(Math.min(ceiling,Math.max(floor,floor/2+jitter*2)+(late?24:0)));
+    const current=jitterTargets.get(receiver);
+    const target=current===undefined||desired>=current?desired:Math.max(desired,current-4);
+    if(target!==current)setReceiverDelay(receiver,target);
+    if(inbound)audioSamples.set(receiver,{id:inbound.id,concealed,received});
+  }
   function desktopInbound(peer,track,report){
     if(!track)return null;
     const mid=peer.getTransceivers?.().find(t=>t.receiver?.track===track)?.mid;
@@ -182,8 +202,8 @@
   }
   // Offer/answer exchange here is non-trickle. Do not abandon a candidate
   // merely because a mobile browser is still checking it.
-  function watchHandshake(peer,answer,relay,arm,alive,retry){
-    const start=performance.now(),budget=relay?8500:6500;
+  function watchHandshake(peer,answer,relay,arm,alive,retry,mobile=false){
+    const start=performance.now(),budget=mobile?(relay?6500:4200):relay?8500:6500;
     arm(budget);
     let selected=false;
     function onIce(){
@@ -208,7 +228,7 @@
       }catch{/* A browser without pair statistics uses the normal ICE deadline. */}
     },empty?1200:2200);
   }
-  window.diannowRecovery={take,canTake,prime,gather,desktopInbound,tuneReceiver,resetReceiverDelay,discard,healthy,holdStill,clearStill,watchHandshake,afterProof,prepareReconnect,preparedFor,cancelReconnect};
+  window.diannowRecovery={take,canTake,prime,gather,desktopInbound,tuneReceiver,tuneAudioReceiver,resetReceiverDelay,discard,healthy,holdStill,clearStill,watchHandshake,afterProof,prepareReconnect,preparedFor,cancelReconnect};
   window.addEventListener('pagehide',()=>{discard();clearStill();});
   window.addEventListener('offline',discard);
 })();
