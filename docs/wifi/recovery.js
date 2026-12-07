@@ -17,7 +17,7 @@
     const slot={peer,input,pointer,state,audio,camera,local,separate,at:Date.now(),tracks:[]};
     peer.addEventListener('track',event=>{
       slot.tracks.push(event.track);
-      try{if('jitterBufferTarget' in event.receiver)event.receiver.jitterBufferTarget=0;}catch{}
+      if(event.track.kind==='video')setReceiverDelay(event.receiver,0);
     });
     return slot;
   }

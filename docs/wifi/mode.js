@@ -2,7 +2,7 @@
   'use strict';
   let saved;
   try{saved=localStorage.getItem('diannow.start-mode');}catch{}
-  const phone=navigator.maxTouchPoints>0&&Math.min(screen.width,screen.height)<600;
+  const phone=/iPhone|iPod/i.test(navigator.userAgent)||navigator.maxTouchPoints>0&&Math.min(screen.width,screen.height)<600;
   let isPad=saved==='pad'||(saved!=='desktop'&&phone);
   const alias=/\/wifi\/(?:index\.html)?$/.test(location.pathname);
   if(alias){
@@ -87,7 +87,7 @@
   });
   window.addEventListener('online',forgetPreviousNetwork);
   document.addEventListener('DOMContentLoaded',()=>window.diannowRoute.bind());
-  const clientKind=/iPad/.test(navigator.userAgent)||navigator.platform==='MacIntel'&&navigator.maxTouchPoints>1?'iPad':phone?'phone':'desktop';
+  const clientKind=phone?'phone':/iPad/.test(navigator.userAgent)||navigator.platform==='MacIntel'&&navigator.maxTouchPoints>1?'iPad':'desktop';
   window.diannowWindowActive=false;
   window.diannowMode={isPad,alias,clientKind,select(mode){
     if(!['pad','desktop'].includes(mode))return;
