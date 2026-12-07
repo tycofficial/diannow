@@ -5,7 +5,7 @@
   const decoder = new TextDecoder();
   const endpoint = 'wss://0.peerjs.com/peerjs';
   const rotatedHostBuild = 65;
-  const currentHostBuild = 69;
+  const currentHostBuild = 70;
   const ice = {iceServers:window.diannowRoute.stun,relayAvailable:true};
 
   function binary(bytes) {
@@ -313,6 +313,9 @@
       try{
         state.socket.send(frame);
         hooks.onSent?.();
+        if(['runtime','ice-config','access','registration'].includes(expect)){
+          entry.retryReply=()=>{if(sameRegistration())state.socket.send(frame);};
+        }
         if(canCopy){
           const ask=(viaInbox=false)=>{
             const original=state.pending.get(id);if(!original)return;
@@ -354,7 +357,12 @@
           },ms));
           const openInbox=()=>{
             const entry=state.pending.get(id);
-            if(receiver||state.closed||!entry||performance.now()-(entry.preparingAt??-Infinity)<2500)return;
+            if(receiver||state.closed||!entry)return;
+            const remaining=2500-(performance.now()-(entry.preparingAt??-Infinity));
+            if(remaining>0){
+              checks.push(setTimeout(openInbox,Math.min(2600,Math.ceil(remaining)+40)));
+              return;
+            }
             try{receiver=new WebSocket(wsUrl(inbox));}catch{return;}
             receiver.onclose=()=>{registeredInbox=false;};
             receiver.onmessage=event=>{

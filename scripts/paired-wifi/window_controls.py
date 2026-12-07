@@ -16,6 +16,8 @@ user.GetAncestor.argtypes=[w.HWND,w.UINT];user.GetAncestor.restype=w.HWND
 user.WindowFromPoint.argtypes=[w.POINT];user.WindowFromPoint.restype=w.HWND
 user.GetWindow.argtypes=[w.HWND,w.UINT];user.GetWindow.restype=w.HWND
 user.SetWindowPos.argtypes=[w.HWND,w.HWND,c.c_int,c.c_int,c.c_int,c.c_int,w.UINT]
+user.BringWindowToTop.argtypes=[w.HWND];user.BringWindowToTop.restype=w.BOOL
+user.AttachThreadInput.argtypes=[w.DWORD,w.DWORD,w.BOOL];user.AttachThreadInput.restype=w.BOOL
 user.SendMessageTimeoutW.argtypes=[w.HWND,w.UINT,w.WPARAM,w.LPARAM,w.UINT,w.UINT,c.POINTER(c.c_size_t)]
 enumproc=c.WINFUNCTYPE(w.BOOL,w.HWND,w.LPARAM)
 roles={50000:'button',50002:'check',50003:'combo',50004:'edit',50007:'listitem',50011:'menuitem',
@@ -60,18 +62,37 @@ def restore_if_minimized(hwnd):
 def focus_window(hwnd, expected_identity):
     if identity(hwnd)!=expected_identity:
         raise ValueError('应用窗口已经关闭')
-    if user.GetAncestor(user.GetForegroundWindow(),2)==hwnd:
+    fg=user.GetForegroundWindow()
+    if fg and user.GetAncestor(fg,2)==hwnd:
         return True
     restore_if_minimized(hwnd)
+    # Raise the selected window synchronously above sibling non-topmost apps on
+    # the shared 4K workspace before activating so native clicks hit it cleanly.
+    user.SetWindowPos(hwnd,None,0,0,0,0,0x0001|0x0002|0x0040)
     user.SetForegroundWindow(hwnd)
-    return user.GetAncestor(user.GetForegroundWindow(),2)==hwnd
+    fg=user.GetForegroundWindow()
+    if fg and user.GetAncestor(fg,2)==hwnd:
+        return True
+    # Background hosts can hit Windows' foreground lock. Briefly pair thread
+    # input queues only when the target thread is different and non-elevated.
+    fg_tid=user.GetWindowThreadProcessId(fg,None) if fg else 0
+    target_tid=expected_identity[1]
+    if fg_tid and target_tid and fg_tid!=target_tid:
+        attached=bool(user.AttachThreadInput(fg_tid,target_tid,True))
+        try:
+            user.BringWindowToTop(hwnd)
+            user.SetForegroundWindow(hwnd)
+        finally:
+            if attached:user.AttachThreadInput(fg_tid,target_tid,False)
+    fg=user.GetForegroundWindow()
+    return bool(fg and user.GetAncestor(fg,2)==hwnd)
 
 def reveal_window(hwnd, expected_identity):
     if identity(hwnd)!=expected_identity:
         raise ValueError('应用窗口已经关闭')
-    # Bring the chosen window forward without making it permanently topmost
-    # or transferring the current keyboard focus.
-    flags=0x0001|0x0002|0x0010|0x0200|0x4000
+    # Bring the chosen window forward synchronously without making it
+    # permanently topmost or transferring the current keyboard focus.
+    flags=0x0001|0x0002|0x0010|0x0200
     return bool(user.SetWindowPos(hwnd,None,0,0,0,0,flags))
 
 class ControlTree:

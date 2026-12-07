@@ -29,7 +29,7 @@ from browser_access import BrowserAccess
 SCRIPTS = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(SCRIPTS))
 BROKER = 'wss://0.peerjs.com/peerjs'
-MEDIA_BUILD = 69
+MEDIA_BUILD = 70
 PAGE = 'https://tycofficial.github.io/diannow/'
 STUN = {'urls': 'stun:stun.cloudflare.com:3478'}
 ID = re.compile(r'dn-ipad-[0-9a-f]{32}\Z')
@@ -532,7 +532,7 @@ class Service:
             if self.agent is not None and self.agent.closed:
                 await self.close_desktop()
             if self.agent is None:
-                self.agent=self.native.DesktopAgent()
+                self.agent=await asyncio.to_thread(self.native.DesktopAgent)
                 from shared_microphone import SharedMicrophone
                 self.agent.audio_router.shared_microphone=SharedMicrophone(self.state,self.rolling)
                 self.agent.wifi_peer_factory=self.take_peer
@@ -729,11 +729,28 @@ class Service:
                 self.media_cleanup_task=asyncio.create_task(self.clean_idle_media())
                 self.media_cleanup_task.add_done_callback(self.media_cleanup_finished)
 
+    async def prepare_workspace(self):
+        from display_workspace import restore_configured_workspace
+        for attempt in range(3):
+            try:
+                result=await asyncio.to_thread(restore_configured_workspace,self.state)
+            except (OSError,RuntimeError,ValueError) as error:
+                if attempt==2:
+                    self.status(workspaceStartup={'state':'unavailable','error':type(error).__name__})
+                else:
+                    await asyncio.sleep((.6,1.5)[attempt])
+            else:
+                self.status(workspaceStartup=result)
+                return
+
     async def run(self):
         delay = .35
         registration_seconds = 4.5
         self.warming=asyncio.create_task(asyncio.to_thread(importlib.import_module,'rtc_agent'))
         self.status(registered=False)
+        if not self.rolling:
+            await self.prepare_workspace()
+        primed=False
         copies=AnswerCopies(None)
         async with aiohttp.ClientSession(trust_env=False) as client:
             while True:
@@ -743,6 +760,9 @@ class Service:
                         delay = .35
                         registration_seconds = 4.5
                         self.status(registered=True, lastRegistration=int(time.time()))
+                        if not primed and not self.rolling:
+                            self.prime_direct_soon()
+                            primed=True
                         ping = asyncio.create_task(self.maintain(ws))
                         copies.attach(ws)
                         try:
@@ -802,7 +822,7 @@ if __name__ == '__main__':
     args.add_argument('--approve-browser',metavar='REQUEST_ID')
     args.add_argument('--password-upgrade',type=int,metavar='PREVIOUS_PID',help='Serve password enrollment while a previous running host drains')
     args.add_argument('--rolling',action='store_true',help='Accept new sessions while the previous host drains')
-    args.add_argument('--rolling-slot',type=int,choices=(41,51,52,54,55,56,57,58,59,60,61,62,63,64,65,67,68,MEDIA_BUILD),default=41)
+    args.add_argument('--rolling-slot',type=int,choices=(41,51,52,54,55,56,57,58,59,60,61,62,63,64,65,67,68,69,MEDIA_BUILD),default=41)
     opt = args.parse_args()
     if opt.password_upgrade:
         from password_upgrade import serve

@@ -52,6 +52,17 @@ assert.equal(await result, false);
 result = health.confirm(channel, 100);
 channel.dispatchEvent(new Event('close'));
 assert.equal(await result, false);
+// A healthy channel temporarily buffered with long draft text must not fail
+// confirm() in 0 ms; draining or receiving an in-flight inputAck confirms it.
+const busy = new Channel();
+busy.bufferedAmount = 24576;
+result = health.confirm(busy, 200);
+await wait(25);
+busy.bufferedAmount = 0;
+await wait(65);
+assert(busy.last, 'Probe must send once the long-text buffer drains');
+busy.ack(busy.last);
+assert.equal(await result, true);
 console.log('Fresh Windows input acknowledgements, delayed packets, other channels, errors and closure verified.');
 const states=[],checks=[];
 const feedback=health.actionFeedback((state,detail)=>states.push([state,detail]),ch=>checks.push(ch));

@@ -23,6 +23,10 @@ user32.GetAncestor.argtypes=[wintypes.HWND,wintypes.UINT];user32.GetAncestor.res
 user32.SetForegroundWindow.argtypes=[wintypes.HWND];user32.SetForegroundWindow.restype=wintypes.BOOL
 user32.GetForegroundWindow.restype=wintypes.HWND
 user32.GetWindowThreadProcessId.argtypes=[wintypes.HWND,ctypes.POINTER(wintypes.DWORD)]
+user32.GetWindow.argtypes=[wintypes.HWND,wintypes.UINT];user32.GetWindow.restype=wintypes.HWND
+user32.GetWindowLongW.argtypes=[wintypes.HWND,ctypes.c_int];user32.GetWindowLongW.restype=wintypes.LONG
+user32.GetClassNameW.argtypes=[wintypes.HWND,wintypes.LPWSTR,ctypes.c_int];user32.GetClassNameW.restype=ctypes.c_int
+user32.GetAsyncKeyState.argtypes=[ctypes.c_int];user32.GetAsyncKeyState.restype=ctypes.c_short
 user32.SetCursorPos.argtypes=[ctypes.c_int,ctypes.c_int]
 user32.SetCursorPos.restype=wintypes.BOOL
 KEYS={'Backspace':8,'Tab':9,'Enter':13,'Shift':16,'Control':17,'Alt':18,'Pause':19,'CapsLock':20,'Escape':27,'Space':32,'PageUp':33,'PageDown':34,'End':35,'Home':36,'ArrowLeft':37,'ArrowUp':38,'ArrowRight':39,'ArrowDown':40,'Insert':45,'Delete':46,'Meta':91}
@@ -44,10 +48,15 @@ def process_integrity(pid):
     advapi32.GetTokenInformation.argtypes=[wintypes.HANDLE,ctypes.c_int,ctypes.c_void_p,wintypes.DWORD,ctypes.POINTER(wintypes.DWORD)]
     advapi32.GetSidSubAuthorityCount.argtypes=[ctypes.c_void_p];advapi32.GetSidSubAuthorityCount.restype=ctypes.POINTER(ctypes.c_ubyte)
     advapi32.GetSidSubAuthority.argtypes=[ctypes.c_void_p,wintypes.DWORD];advapi32.GetSidSubAuthority.restype=ctypes.POINTER(wintypes.DWORD)
+    ctypes.set_last_error(0)
     process=kernel32.OpenProcess(0x1000,False,pid);token=wintypes.HANDLE()
-    if not process:return None
+    if not process:
+        # Elevated/SYSTEM/PPL processes deny query from a medium-integrity host.
+        return 0x4000 if pid and pid!=os.getpid() and ctypes.get_last_error()==5 else None
     try:
-        if not advapi32.OpenProcessToken(process,8,ctypes.byref(token)):return None
+        ctypes.set_last_error(0)
+        if not advapi32.OpenProcessToken(process,8,ctypes.byref(token)):
+            return 0x4000 if pid!=os.getpid() and ctypes.get_last_error()==5 else None
         length=wintypes.DWORD();advapi32.GetTokenInformation(token,25,None,0,ctypes.byref(length))
         if not length.value:return None
         buffer=ctypes.create_string_buffer(length.value)
@@ -62,8 +71,40 @@ def process_integrity(pid):
 def elevated_window(hwnd):
     if not hwnd:return False
     pid=wintypes.DWORD();user32.GetWindowThreadProcessId(hwnd,ctypes.byref(pid))
+    if not pid.value:return False
     own_level=process_integrity(os.getpid());target_level=process_integrity(pid.value)
     return own_level is not None and target_level is not None and target_level>own_level
+
+
+POPUP_CLASSES=frozenset({'#32768','ComboLBox','DropDown','PopupHost'})
+
+
+def window_belongs_to(target,hwnd):
+    if not target or not hwnd:return False
+    root=user32.GetAncestor(target,2) or target
+    if root==hwnd:return True
+    get_window=getattr(user32,'GetWindow',None)
+    if get_window:
+        owner=root
+        for _ in range(6):
+            owner=get_window(owner,4)
+            if not owner:break
+            if owner==hwnd or user32.GetAncestor(owner,2)==hwnd:return True
+    get_pid=getattr(user32,'GetWindowThreadProcessId',None)
+    if not get_pid:return False
+    root_pid=wintypes.DWORD();hwnd_pid=wintypes.DWORD()
+    get_pid(root,ctypes.byref(root_pid));get_pid(hwnd,ctypes.byref(hwnd_pid))
+    if not root_pid.value or root_pid.value!=hwnd_pid.value:return False
+    get_long=getattr(user32,'GetWindowLongW',None)
+    if get_long:
+        style=get_long(root,-16)&0xffffffff
+        ex_style=get_long(root,-20)&0xffffffff
+        if (style&0x80000000) or (ex_style&0x88):return True
+    get_class=getattr(user32,'GetClassNameW',None)
+    if get_class:
+        buf=ctypes.create_unicode_buffer(128)
+        if get_class(root,buf,128) and buf.value in POPUP_CLASSES:return True
+    return False
 
 
 def input_failure(accepted,total,error):
@@ -142,7 +183,7 @@ class RemoteInput:
         self.owners={};self.touch_owner=None;self.state_lock=threading.RLock()
         self.submission_lock=threading.Lock()
         self.bounds=None
-        self.events=MotionInputQueue(maxsize=512);self.buttons=set();self.pressed=set();self.running=True;self.error=None;self.enabled=False;self.on_result=None;self.input_epoch=0;self.owner_epochs={}
+        self.events=MotionInputQueue(maxsize=512);self.buttons=set();self.stuck_buttons=set();self.window_drag=None;self.pressed=set();self.running=True;self.error=None;self.enabled=False;self.on_result=None;self.input_epoch=0;self.owner_epochs={}
         self.thread=threading.Thread(target=self.run,name='RemoteInput',daemon=True);self.thread.start()
     def submit(self,event,on_result=None):
         if not self.enabled or not isinstance(event,dict):return
@@ -173,8 +214,10 @@ class RemoteInput:
         with self.state_lock:self._release_all()
     def _release_all(self):
         self._release_touch()
-        self.touch_owner=None;self.owners.clear()
-        for button in list(self.buttons):self._release_button(button)
+        self.touch_owner=None;self.owners.clear();self.window_drag=None
+        for button in list(self.buttons|getattr(self,'stuck_buttons',set())):
+            try:self._release_button(button)
+            except OSError:pass
         self.buttons.clear()
         if self.pressed:emit([key(vk,True) for vk in list(self.pressed)])
         self.pressed.clear()
@@ -241,17 +284,92 @@ class RemoteInput:
             self.pressed.difference_update(down)
     def apply(self,event):
         with self.state_lock:return self._apply(event)
-    def click_visible_window(self,hwnd,x,y,current):
+    def _clear_stuck_buttons(self):
+        stuck=getattr(self,'stuck_buttons',None)
+        if not stuck:return
+        fg_fn=getattr(user32,'GetForegroundWindow',None)
+        if fg_fn and elevated_window(fg_fn()):return
+        for button in list(stuck):
+            try:
+                emit([mouse({0:4,1:64,2:16}[button])])
+            except OSError:
+                continue
+            stuck.discard(button)
+
+    def _virtual_position(self,x,y):
+        left,top,width,height=(user32.GetSystemMetrics(metric) for metric in (76,77,78,79))
+        if not left<=x<left+width or not top<=y<top+height:return None
+        return mouse(0xc001,x=round((x-left)*65535/max(1,width-1)),y=round((y-top)*65535/max(1,height-1)))
+
+    def click_visible_window(self,hwnd,x,y,current,button=0,settle=0.01):
         with self.state_lock:
+            self._clear_stuck_buttons()
             if not current() or not self.enabled or self.buttons or self.touch_owner is not None or user32.GetAsyncKeyState(1)&0x8000:
                 return False
             target=user32.WindowFromPoint(POINT(x,y))
-            if not target or user32.GetAncestor(target,2)!=hwnd or elevated_window(hwnd):
+            if not window_belongs_to(target,hwnd) or elevated_window(hwnd) or elevated_window(target):
                 return False
-            left,top,width,height=(user32.GetSystemMetrics(metric) for metric in (76,77,78,79))
-            if not left<=x<left+width or not top<=y<top+height:return False
-            position=mouse(0xc001,x=round((x-left)*65535/max(1,width-1)),y=round((y-top)*65535/max(1,height-1)))
-            emit([position,mouse(2),mouse(4)])
+            position=self._virtual_position(x,y)
+            if position is None:return False
+            down_flag,up_flag=(8,16) if button==2 else (2,4)
+            # Move first so Chromium/Electron registers cursor hover and monitor
+            # DPI before receiving the button down/up sequence.
+            emit([position])
+            if settle>0:time.sleep(settle)
+            if not current():return True
+            target=user32.WindowFromPoint(POINT(x,y))
+            if not window_belongs_to(target,hwnd) or elevated_window(target):
+                return False
+            emit([mouse(down_flag)])
+            pressed=True
+            try:
+                if settle>0:time.sleep(settle)
+                emit([mouse(up_flag)])
+                pressed=False
+            finally:
+                if pressed:
+                    try:emit([mouse(up_flag)])
+                    except OSError:getattr(self,'stuck_buttons',set()).add(button)
+            return True
+
+    def start_visible_drag(self,hwnd,x,y,current):
+        with self.state_lock:
+            self._clear_stuck_buttons()
+            if not current() or not self.enabled or self.buttons or self.touch_owner is not None or user32.GetAsyncKeyState(1)&0x8000:
+                return False
+            target=user32.WindowFromPoint(POINT(x,y))
+            if not window_belongs_to(target,hwnd) or elevated_window(hwnd) or elevated_window(target):
+                return False
+            position=self._virtual_position(x,y)
+            if position is None:return False
+            emit([position,mouse(2)])
+            self.buttons.add(0)
+            self.window_drag=hwnd
+            return True
+
+    def move_visible_drag(self,hwnd,x,y,current):
+        with self.state_lock:
+            if getattr(self,'window_drag',None)!=hwnd or not current() or not self.enabled:
+                return False
+            position=self._virtual_position(x,y)
+            if position is None:return False
+            emit([position])
+            return True
+
+    def end_visible_drag(self,hwnd,x=None,y=None):
+        with self.state_lock:
+            if getattr(self,'window_drag',None)!=hwnd:
+                return False
+            self.window_drag=None
+            try:
+                if x is not None and y is not None:
+                    position=self._virtual_position(x,y)
+                    if position is not None:
+                        try:emit([position])
+                        except OSError:pass
+                self._release_button(0)
+            except OSError:
+                pass
             return True
 
     def apply_window_key(self,event,owner,check_focus):
@@ -302,6 +420,11 @@ class RemoteInput:
 
     def _release_button(self,button):
         try:emit([mouse({0:4,1:64,2:16}[button])])
+        except OSError:
+            getattr(self,'stuck_buttons',set()).add(button)
+            raise
+        else:
+            getattr(self,'stuck_buttons',set()).discard(button)
         finally:self.buttons.discard(button)
     def _touch_drag_target(self,x,y):
         if not self.bounds:return False
@@ -458,9 +581,11 @@ class RemoteInput:
             button=int(event.get('button',0));down=bool(event.get('down'))
             if button not in [0,1,2]:return
             if down:
+                self._clear_stuck_buttons()
                 self._allow_pointer_action(event)
                 if button not in self.buttons:
-                    if elevated_window(user32.GetForegroundWindow()):self.focus_pointer_window()
+                    fg_fn=getattr(user32,'GetForegroundWindow',None)
+                    if fg_fn and elevated_window(fg_fn()):self.focus_pointer_window()
                     if emit([mouse({0:2,1:32,2:8}[button])]):self.focus_pointer_window()
                 state['buttons'].add(button);self.buttons.add(button)
             else:

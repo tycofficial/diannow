@@ -64,10 +64,18 @@ class Grants:
             yield self._transaction.epoch
             return
         with (self.state / 'access-rotation.lock').open('a+b') as guard:
-            guard.seek(0)
             # All normal transactions are short synchronous file operations.
-            # Return a retryable error instead of blocking the signaling loop.
-            msvcrt.locking(guard.fileno(), msvcrt.LK_NBLCK, 1)
+            # Retry briefly across concurrent primary/rolling queries before
+            # surfacing a retryable error instead of blocking indefinitely.
+            for attempt in range(8):
+                guard.seek(0)
+                try:
+                    msvcrt.locking(guard.fileno(), msvcrt.LK_NBLCK, 1)
+                    break
+                except OSError:
+                    if attempt == 7:
+                        raise
+                    time.sleep(.015)
             try:
                 self._transaction.epoch = self.generation()
                 yield self._transaction.epoch
@@ -91,7 +99,14 @@ class Grants:
             temp = path.with_suffix('.' + secrets.token_hex(8) + '.tmp')
             try:
                 temp.write_bytes(self.protect(json.dumps(record).encode(), True))
-                os.replace(temp, path)
+                for attempt in range(5):
+                    try:
+                        os.replace(temp, path)
+                        break
+                    except PermissionError:
+                        if attempt == 4:
+                            raise
+                        time.sleep(.01)
             finally:
                 temp.unlink(missing_ok=True)
 

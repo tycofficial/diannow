@@ -271,6 +271,95 @@ def plan_virtual_workspace(portrait, baseline=None, target=None):
     if len(active) != 3 or not all(path.flags & VIRTUAL_MODE for path in active.values()):
         raise RuntimeError('Windows did not expose three distinct virtual-aware paths')
     mirror, original_vdd, saved_vdd = virtual_mirror(current, baseline)
+    return _plan_virtual_workspace(current, portrait, mirror, original_vdd, target,
+                                   saved_vdd=saved_vdd, baseline=baseline)
+
+
+def monitor_instance(path):
+    # Convert the DisplayConfig monitor interface path to its PnP instance ID.
+    device = monitor_identity(path).removeprefix('\\\\?\\').split('#')
+    if len(device) < 3 or device[0] != 'display' or not all(device[:3]):
+        raise RuntimeError('Windows did not expose the monitor instance ID')
+    return '\\'.join(device[:3])
+
+
+def plan_restore_workspace(workspace_monitor, portrait=False):
+    """Restore the identified workspace after Windows reclones all three monitors."""
+    if not isinstance(workspace_monitor, str) or not workspace_monitor.casefold().startswith('display\\'):
+        raise ValueError('Specify the workspace monitor PnP instance ID')
+    legacy = paths()
+    cloned = active_paths(legacy)
+    if len(cloned) != 3 or len({record_key(path.source) for path in cloned.values()}) != 1:
+        raise RuntimeError('Expected exactly three targets on the live cloned desktop')
+    clone_modes = {source_bounds(legacy, path) for path in cloned.values()}
+    if len(clone_modes) != 1 or next(iter(clone_modes))[:2] != (0, 0):
+        raise RuntimeError('The original cloned desktop is not the primary output')
+
+    current = paths(2 | VIRTUAL_QUERY)
+    active = active_paths(current)
+    if len(active) != 3 or not all(path.flags & VIRTUAL_MODE for path in active.values()):
+        raise RuntimeError('Windows did not expose three distinct virtual-aware paths')
+    by_instance = {monitor_instance(path): key for key, path in active.items()}
+    if len(by_instance) != 3 or by_instance.keys() != {monitor_instance(path) for path in cloned.values()}:
+        raise RuntimeError('The connected monitors changed during workspace validation')
+    target = by_instance.get(workspace_monitor.casefold())
+    if target is None or not target_model(active[target].target)[0]:
+        raise RuntimeError('The selected workspace is not a live virtual monitor')
+    mirror = [path for key, path in active.items() if key != target]
+    virtual = [path for path in mirror if target_model(path.target)[0]]
+    if len(virtual) != 1 or any(source_bounds(current, path) not in clone_modes for path in active.values()):
+        raise RuntimeError('The remaining physical and virtual monitors do not match the live clone')
+    return _plan_virtual_workspace(current, portrait, mirror, virtual[0], target)
+
+
+def restore_configured_workspace(state):
+    """Recover the configured workspace once after Windows sign-in."""
+    marker = Path(state) / 'workspace-monitor-id.txt'
+    try:
+        with marker.open('rb') as file:
+            value = file.read(513)
+    except FileNotFoundError:
+        return {'state': 'not-configured'}
+    if len(value) > 512:
+        raise ValueError('Workspace monitor ID is too long')
+    instance = value.decode('ascii').strip().casefold()
+    parts = instance.split('\\')
+    if len(parts) != 3 or parts[0] != 'display' or not all(parts):
+        raise ValueError('Workspace monitor ID is invalid')
+    snapshot = paths()
+    active = active_paths(snapshot)
+    selected = [path for path in active.values() if monitor_instance(path) == instance]
+    if len(selected) == 0 and len(active) == 2:
+        available = paths(ALL_PATHS)
+        target = next((record_key(path.target) for path in available[1][:available[0]]
+                       if path.target.available and monitor_instance(path) == instance), None)
+        if target is None:
+            raise RuntimeError('The configured workspace monitor is not ready')
+        plan = plan_workspace(False, target=target)
+        apply_workspace(plan)
+        return {'state': 'restored', 'bounds': plan.bounds, 'refresh': plan.refresh}
+    if len(selected) != 1:
+        raise RuntimeError('The configured workspace monitor is not ready')
+    workspace = selected[0]
+    source = record_key(workspace.source)
+    if sum(record_key(path.source) == source for path in active.values()) == 1:
+        mirror, _ = mirror_paths(snapshot)
+        mirror_sources = {record_key(path.source) for path in mirror}
+        if len(active) != 3 or source in mirror_sources or not target_model(workspace.target)[0]:
+            raise RuntimeError('The configured workspace is not alongside the original mirror')
+        bounds = source_bounds(snapshot, workspace)
+        timing = target_mode(snapshot, workspace).signal
+        if sorted(bounds[2:]) != [2160, 3840] or not any(matches_timing(timing, rate) for rate in (60, 120)):
+            raise RuntimeError('The configured workspace does not have a verified native 4K mode')
+        return {'state': 'ready', 'bounds': bounds, 'refresh': timing.vertical.hz()}
+
+    plan = plan_restore_workspace(instance)
+    apply_workspace(plan)
+    return {'state': 'restored', 'bounds': plan.bounds, 'refresh': plan.refresh}
+
+
+def _plan_virtual_workspace(current, portrait, mirror, original_vdd, target, *, saved_vdd=None, baseline=None):
+    active = active_paths(current)
     mirror_keys = {record_key(path.target) for path in mirror}
     workspace_key, = active.keys() - mirror_keys
     workspace = active[workspace_key]
@@ -527,16 +616,21 @@ def main():
     parser.add_argument('--target', type=target_argument)
     parser.add_argument('--orientation', choices=('landscape', 'portrait'), default='landscape')
     parser.add_argument('--rotate-active', action='store_true', help='Use the exact per-output mode on the existing independent VDD')
+    parser.add_argument('--restore-workspace-monitor', help='Recover the specified monitor PnP instance from a live three-way clone')
     parser.add_argument('--apply', action='store_true')
     parser.add_argument('--persist', action='store_true')
     args = parser.parse_args()
     if args.persist and not args.apply:
         parser.error('--persist requires --apply')
-    baseline = load_snapshot(args.baseline) if args.baseline else None
     portrait = args.orientation == 'portrait'
-    if args.rotate_active:
+    if args.restore_workspace_monitor:
+        if args.baseline or args.target or args.rotate_active:
+            parser.error('--restore-workspace-monitor uses the live clone and its selected monitor only')
+        plan = plan_restore_workspace(args.restore_workspace_monitor, portrait)
+    elif args.rotate_active:
         plan = plan_workspace_mode(portrait, target=args.target)
     else:
+        baseline = load_snapshot(args.baseline) if args.baseline else None
         plan = plan_workspace(portrait, baseline=baseline, target=args.target)
     if args.apply:
         apply_workspace(plan, persist=args.persist)

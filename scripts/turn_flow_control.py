@@ -34,7 +34,7 @@ def install_turn_flow_control(dtls,video_payload_types,high_water=8192,video_sen
     state={'videoPayloadTypes':set(video_payload_types),'videoSenders':[video_sender] if video_sender is not None else [],'waits':0,'skippedStaleRetransmits':0,'maxQueuedBytes':0,'configuredWriters':set(),'lastLog':0.0,'nextPacketAt':0.0,'audioEnabled':False,'pacingBitsPerSecond':0,'relayed':False,'minimumRtt':None,'congestedUntil':0.0}
     # This wrapper already keeps congestion active for ten seconds. Do not
     # append a second ten-second hold after that window in the repair policy.
-    dtls._turn_video_flow=state;original=dtls._send_rtp;pacer=PacketPacer();headroom=RepairHeadroom(clock=time.monotonic,hold_seconds=0)
+    dtls._turn_video_flow=state;original=dtls._send_rtp;pacer=PacketPacer();direct_pacer=PacketPacer(burst_seconds=.004);headroom=RepairHeadroom(clock=time.monotonic,hold_seconds=0)
     state.update(primaryWireBytes=0,repairWireBytes=0,repairBlockReason='no-feedback',
                  udpWaits=0,udpWaitMs=0.0,maxUdpQueuedBytes=0)
     state['cameraSender']=video_sender if camera else None
@@ -155,6 +155,16 @@ def install_turn_flow_control(dtls,video_payload_types,high_water=8192,video_sen
                 state['pacingBitsPerSecond']=round(budget)
                 await pacer.wait(len(data)+64,budget)
                 state['nextPacketAt']=pacer.next_at
+            elif primary or repair:
+                # Allow normal P-frames (up to ~24 KiB burst in 4 ms) through
+                # with zero delay; gently pace large bursts (such as 4K IDRs)
+                # so they do not overflow Wi-Fi or Windows IOCP buffers.
+                encoder=getattr(sender,'_RTCRtpSender__encoder',None)
+                estimate=getattr(encoder,'profile_bitrate',24000000)
+                direct_budget=max(48000000,min(80000000,round(estimate*2.5)))
+                if direct_pacer.next_at is None:
+                    direct_pacer.next_at=direct_pacer.clock()-direct_pacer.burst_seconds
+                await direct_pacer.wait(len(data)+64,direct_budget)
             # Only the sender and independent RTX worker may wait here. Socket
             # selection and free space must be checked *after* any pacer sleep.
             if primary or repair:

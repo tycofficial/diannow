@@ -40,7 +40,17 @@ from stream_profile import stream_dimensions, stream_bitrate
 from session_state import SessionStateGate
 
 ROOT=Path(__file__).resolve().parent.parent
-ctypes.windll.user32.SetProcessDPIAware()
+try:
+    _set_dpi=ctypes.windll.user32.SetProcessDpiAwarenessContext
+    _set_dpi.argtypes=[ctypes.c_void_p];_set_dpi.restype=ctypes.c_bool
+    if not _set_dpi(ctypes.c_void_p(-4)):ctypes.windll.user32.SetProcessDPIAware()
+except Exception:
+    ctypes.windll.user32.SetProcessDPIAware()
+
+def _effective_refresh(display):
+    refresh=int(display.get('refresh') or 0)
+    source=round(display.get('sourceHz') or 0)
+    return max(30,min(240,max(refresh,source) or 60))
 
 def signaling_proxy():
     # Scheduled tasks do not inherit the current terminal's proxy variables.
@@ -270,9 +280,11 @@ class FastH264Encoder(H264Encoder):
     @property
     def target_bitrate(self):
         if getattr(self,'fixed_profile',False):return self.profile_bitrate
-        capacity=getattr(self,'capacity_bitrate',getattr(self,'requested_bitrate',2000000))
+        profile=getattr(self,'profile_bitrate',100000000)
+        default_rate=profile if profile<100000000 else 8000000
+        capacity=getattr(self,'capacity_bitrate',getattr(self,'requested_bitrate',default_rate))
         if getattr(self,'camera_video',False):capacity=min(capacity,getattr(self,'requested_bitrate',2000000))
-        return min(getattr(self,'profile_bitrate',100000000),capacity)
+        return min(profile,capacity)
     @target_bitrate.setter
     def target_bitrate(self,value):
         self.requested_bitrate=max(350000,min(int(value),100000000))
@@ -328,7 +340,7 @@ class FastH264Encoder(H264Encoder):
                     codec.framerate=fractions.Fraction(int(target_fps));codec.time_base=fractions.Fraction(1,90000);codec.gop_size=max(60,int(target_fps*30));codec.max_b_frames=0
                     if encoder=='libx264':codec.profile='Baseline'
                     level='6.0' if frame.width*frame.height*target_fps>3840*2160*60 else ('5.2' if frame.width*frame.height>1920*1080 else '4.2')
-                    codec.options=({'usage':'ultralowlatency','quality':'speed','rc':'cbr','profile':'constrained_baseline','forced_idr':'1','async_depth':'1','enforce_hrd':'1','filler_data':'0'} if encoder=='h264_amf' else {'preset':'ultrafast','tune':'zerolatency','level':level,'x264-params':'bframes=0:rc-lookahead=0:sync-lookahead=0:scenecut=0'})
+                    codec.options=({'usage':'ultralowlatency','quality':'speed','rc':'cbr','profile':'constrained_baseline','forced_idr':'1','async_depth':'1','enforce_hrd':'0','filler_data':'0'} if encoder=='h264_amf' else {'preset':'ultrafast','tune':'zerolatency','level':level,'x264-params':'bframes=0:rc-lookahead=0:sync-lookahead=0:scenecut=0'})
                     codec.thread_count=4;codec.open();self.codec=codec;self.created=time.monotonic();self.applied_bitrate=self.target_bitrate;self.applied_profile=profile;self.parameter_sets={};self.codec_generations=getattr(self,'codec_generations',0)+1
                     details={'encoder':encoder,'targetFps':target_fps,'fixedProfile':self.fixed_profile,'bitrate':self.applied_bitrate,'sessionId':metadata.get('sessionId')}
                     if window_video:
@@ -375,14 +387,21 @@ def encoder_factory(codec):
 aiortc.codecs.get_encoder=encoder_factory
 aiortc.rtcrtpsender.get_encoder=encoder_factory
 
+_HARDWARE_BGRA_CACHE=None
+
 def hardware_bgra_available():
+    global _HARDWARE_BGRA_CACHE
+    if _HARDWARE_BGRA_CACHE is not None:return _HARDWARE_BGRA_CACHE
     try:
         codec=av.CodecContext.create('h264_amf','w');codec.width=1920;codec.height=1080;codec.pix_fmt='bgra';codec.time_base=fractions.Fraction(1,90000);codec.framerate=60
         codec.options={'usage':'ultralowlatency','quality':'speed','rc':'cqp','qp_i':'16','qp_p':'16','profile':'constrained_baseline'}
         codec.open();frame=av.VideoFrame(1920,1080,'bgra');frame.pts=0
         for plane in frame.planes:plane.update(bytes(plane.buffer_size))
-        return bool(codec.encode(frame)+codec.encode(None))
-    except Exception:return False
+        _HARDWARE_BGRA_CACHE=bool(codec.encode(frame)+codec.encode(None))
+        return _HARDWARE_BGRA_CACHE
+    except Exception:
+        _HARDWARE_BGRA_CACHE=False
+        return False
 
 class DesktopCaptureUnavailable(RuntimeError):
     """Recoverable lack of a fresh desktop frame."""
@@ -1258,8 +1277,8 @@ class DesktopSession:
     async def _close(self):
         if self.closed:return
         self.closed=True
-        if self.accessory_access is not None:self.accessory_access.close()
-        if self.accessory_unlock_task is not None:self.accessory_unlock_task.cancel()
+        if getattr(self,'accessory_access',None) is not None:self.accessory_access.close()
+        if getattr(self,'accessory_unlock_task',None) is not None:self.accessory_unlock_task.cancel()
         if hasattr(self.owner, 'update_capture_demand'):
             # Native audio/ICE shutdown can wait on another thread. The last
             # desktop consumer has already left, even if teardown is pending.
@@ -1337,7 +1356,7 @@ class DesktopAgent:
                     target,adapter,output=capture_target(mode)
                     if mode=='virtual' and not target.get('virtual'):
                         raise RuntimeError('虚拟屏幕未就绪')
-                    rate=min(wanted_rate,target.get('refresh') or 60)
+                    rate=min(wanted_rate,_effective_refresh(target))
                     if rebind:
                         self.camera.prepare_output(lambda:open_capture(target))
                         if rate:self.camera.start(target_fps=rate,video_mode=True)
@@ -1374,7 +1393,7 @@ class DesktopAgent:
         ctypes.windll.user32.GetDC.restype=ctypes.c_void_p
         screen_dc=ctypes.windll.user32.GetDC(None)
         ctypes.windll.gdi32.GetDeviceCaps.argtypes=[ctypes.c_void_p,ctypes.c_int]
-        self.refresh=max(30,min(240,self.display['refresh'] or 60))
+        self.refresh=_effective_refresh(self.display)
         ctypes.windll.user32.ReleaseDC.argtypes=[ctypes.c_void_p,ctypes.c_void_p]
         ctypes.windll.user32.ReleaseDC(None,screen_dc)
         self.frame_source=SharedFrameSource(self.camera,min(120,self.refresh),hardware=hardware_bgra_available())
@@ -1389,7 +1408,7 @@ class DesktopAgent:
     def adopt_capture_display(self,target,output,rebind):
         self.display=target
         self.capture_output=output
-        self.refresh=max(30,min(240,target.get('refresh') or 60))
+        self.refresh=_effective_refresh(target)
         bounds=tuple(target['bounds'])
         self.input.bounds=self.input.touch.bounds=bounds
         self.source_width,self.source_height=bounds[2:4]
@@ -1512,9 +1531,13 @@ class DesktopAgent:
         retiring=[s for s in self.sessions if not s.closed and (s.expired() or
                   (has_viewer and s.session_id!=session_id and getattr(s,'viewer_id',None)==viewer))]
         if retiring:
-            # close() shields each owned teardown. Wait for the group once so
-            # multiple dead connections do not each cost another two seconds.
-            try:await asyncio.wait_for(asyncio.gather(*(s.close() for s in retiring)),2)
+            for s in retiring:
+                try:self.input.release_owner(s.session_id)
+                except Exception:pass
+            # close() shields each owned teardown. Keep reconnects snappy by
+            # waiting briefly while slow media teardown finishes asynchronously.
+            closing=asyncio.gather(*(s.close() for s in retiring),return_exceptions=True)
+            try:await asyncio.wait_for(asyncio.shield(closing),.5)
             except asyncio.TimeoutError:pass
         if session_id:
             for session in self.sessions:

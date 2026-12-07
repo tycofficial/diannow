@@ -84,6 +84,7 @@
     status.textContent=message||'电脑摄像头已关闭。';
     if(message&&!document.hidden)document.getElementById('notice').textContent=message;
   }
+  window.diannowStopHostCamera=()=>stopHost();
   function watchFrames(stream,receiver){
     let presentedCount=0,lastFrameAt=0,sampled=performance.now(),sampledFrames=0;
     let delay=40,readingStats=false;

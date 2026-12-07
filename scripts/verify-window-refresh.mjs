@@ -13,7 +13,7 @@ function fixture({capable=true,native=true,hasFrameCallback=true}={}){
     clearTimeout:id=>timers.delete(id),setTimeout:(fn,delay)=>{const id=++nextTimer;timers.set(id,{fn,delay});return id;},
     performance:{now:()=>now},window:{diannowAppChannel:()=>ch,diannowSetWindowView:noop,diannowUpdateWindowPointerMode:noop},$:()=>null,cursor:{},
     document:{body:{classList:{toggle:noop}}},refresh:{},info:{},back:{},zoom:{},viewport:{},canvas:{},widgets:{},workspace:'',workspaceHint:{},
-    size:[1508,1080],video:{setAttribute:noop},fit:noop,
+    size:[1508,1080],selected:{name:'Codex'},video:{setAttribute:noop},fit:noop,confirmWindowQuality:noop,
     ui:{closePanel:noop,request:(type,data)=>new Promise(resolve=>{calls.push({type,data,resolve});})}};
   if(hasFrameCallback)e.video.requestVideoFrameCallback=fn=>{callback=fn;return 1;};
   vm.createContext(e);vm.runInContext(code,e);e.mode(true);
@@ -43,7 +43,10 @@ for(const options of [{capable:false},{native:false}]){
   frame(102);
   assert.equal(e.info.textContent,'已收到新的窗口画面');
   assert.equal(e.refresh.disabled,false);
-  assert.equal(timers.size,0);
+  assert.equal(timers.size,1);
+  const [restore]=timers.values();
+  assert.equal(restore.delay,2600);restore.fn();
+  assert.match(e.info.textContent,/1508 × 1080/);
 }
 {
   const {e,calls,frame}=fixture();

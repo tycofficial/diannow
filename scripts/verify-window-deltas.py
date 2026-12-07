@@ -55,6 +55,90 @@ with patch.object(scene,'bounds',return_value=src.box),patch.object(scene,'ident
 print('Window drag final position, discarded stale motion, and cumulative scroll checkpoints verified.')
 
 
+def verify_foreground_click():
+    import remote_input
+    import window_controls
+
+    class Windows:
+        hit = 81
+        def __init__(self):
+            self.messages=[]
+
+        def GetAsyncKeyState(self, _):
+            return 0
+
+        def WindowFromPoint(self, point):
+            assert (point.x, point.y) == (98, 155)
+            return self.hit
+
+        def GetAncestor(self, target, relation):
+            assert relation == 2
+            return src.hwnd if target == 81 else target
+
+        def GetSystemMetrics(self, metric):
+            return {76:-500,77:-230,78:4000,79:2200}[metric]
+
+        def ScreenToClient(self, target, point):
+            assert target in (src.hwnd,81)
+
+        def ChildWindowFromPointEx(self, target, point, flags):
+            assert target in (src.hwnd,81)
+            return 81 if target==src.hwnd else 0
+
+        def SendMessageTimeoutW(self, target, message, *_):
+            self.messages.append((target,message))
+            return 1
+
+    windows=Windows()
+    router=remote_input.RemoteInput.__new__(remote_input.RemoteInput)
+    router.state_lock=threading.RLock()
+    router.enabled=True
+    router.buttons=set()
+    router.touch_owner=None
+    proof=[]
+    def pointer(x,y):
+        return router.click_visible_window(src.hwnd,x,y,lambda:True)
+
+    with patch.object(scene,'bounds',return_value=src.box),patch.object(scene,'identity',return_value=src.ident), \
+         patch.object(scene,'focus_window',return_value=True),patch.object(window_controls,'user',windows), \
+         patch.object(remote_input,'user32',windows),patch.object(remote_input,'elevated_window',return_value=False), \
+         patch.object(remote_input,'emit',side_effect=proof.extend):
+        click={'kind':'click','x':.25,'y':.75}
+        src.act(click,lambda:True,click_visible=pointer)
+        assert [entry.mi.dwFlags for entry in proof]==[0xc001,2,4]
+        assert not windows.messages,'An already focused and visible app must receive the native click'
+        proof.clear()
+        windows.hit=105
+        src.act(click,lambda:True,click_visible=pointer)
+        assert not proof,'An unrelated window must never receive a native click'
+        assert windows.messages==[(81,0x201),(81,0x202)]
+        windows.messages.clear()
+        try:
+            src.act(click,lambda:False,click_visible=pointer)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError('A stale click must be rejected')
+        assert not proof and not windows.messages
+        # Owned popup menus belonging to the selected window also receive native
+        # clicks, and guarded native drags release cleanly even after stuck UP.
+        windows.hit=200
+        windows.GetWindow=lambda h,cmd:src.hwnd if (cmd==4 and h==200) else 0
+        src.act(click,lambda:True,click_visible=pointer)
+        assert [entry.mi.dwFlags for entry in proof]==[0xc001,2,4]
+        proof.clear()
+        router.stuck_buttons=set();router.window_drag=None
+        assert router.start_visible_drag(src.hwnd,98,155,lambda:True)
+        assert router.move_visible_drag(src.hwnd,98,155,lambda:True)
+        assert router.end_visible_drag(src.hwnd,98,155)
+        assert [entry.mi.dwFlags for entry in proof]==[0xc001,2,0xc001,0xc001,4]
+        assert not router.buttons and router.window_drag is None
+    print('Foreground app click uses a guarded native pointer sequence. A covered window uses only its own message target.')
+
+
+verify_foreground_click()
+
+
 class FirstFrame:
     def __init__(self, results, placement):
         self.closed=False
@@ -121,7 +205,73 @@ async def verify_stale_terminal_scroll_and_ended_track():
     assert replies[2] is True
 
 
+async def verify_transactional_app_switch():
+    import asyncio
+    import json
+    import threading
+    from desktop_apps import launched_window
+    import desktop_apps
+    import window_controls
+
+    # A foreground window from another application must never be selected.
+    candidates = {'unrelated': (10, (110, 1), 'Other'),
+                  'selected': (20, (220, 2), 'Unknown title')}
+    shell = SimpleNamespace(GetForegroundWindow=lambda: 10, GetAncestor=lambda hwnd, _: hwnd)
+    with patch.object(window_controls, 'windows', return_value=candidates), \
+         patch.object(window_controls, 'user', shell), patch.object(window_controls, 'classname', return_value='Plain'), \
+         patch.object(desktop_apps, 'process_identity', side_effect=lambda pid: ('app.id', '') if pid==220 else ('other.id','')):
+        assert launched_window(('app.id',''),{'unrelated'},10)=='selected'
+
+    replies,closed=[],[]
+    class Channel:
+        label='input'
+        readyState='open'
+        def send(self,message):
+            replies.append(json.loads(message))
+
+    channel=Channel()
+    desktop=SimpleNamespace(track=None,session_id='fixture',input=SimpleNamespace(release_owner=lambda *_:None),
+                            set_video_enabled=lambda enabled:None)
+    session=scene.WindowSession(desktop)
+    previous=SimpleNamespace(close=lambda:closed.append('old'))
+    candidate=SimpleNamespace(close=lambda:closed.append('new'),placement=None)
+    capture_ready=threading.Event()
+    session.source=previous;session.channel=channel;session.token='original';session.active=True
+    epoch=session.epoch
+
+    def select(request_id, key, replace='original'):
+        event={'type':'winSelect','id':request_id,'key':key,'replaceWindow':replace,'renderProtocol':2}
+        assert session.dispatch(event,channel)
+
+    def open_candidate(*_):
+        assert session.source is previous and session.token=='original'
+        assert capture_ready.wait(1)
+        return candidate
+
+    try:
+        with patch.object(scene,'windows',return_value={'target':(5,(6,7),'Next App')}), \
+             patch.object(scene,'restore_if_minimized'),patch.object(scene,'open_selected_window',side_effect=open_candidate):
+            select('stale','target',replace='wrong')
+            await asyncio.gather(*session.jobs)
+            assert replies[-1].get('error') and session.source is previous and session.epoch==epoch
+            select('missing','does-not-exist')
+            await asyncio.gather(*session.jobs)
+            assert replies[-1].get('error') and session.source is previous and session.epoch==epoch
+            select('good','target')
+            await asyncio.sleep(.02)
+            assert session.source is previous and session.epoch==epoch
+            capture_ready.set()
+            await asyncio.gather(*session.jobs)
+            assert replies[-1]['name']=='Next App'
+            assert session.source is candidate and session.epoch==epoch+1 and session.token!='original'
+        await session.run(lambda:None)
+        assert closed==['old']
+    finally:
+        capture_ready.set()
+        session.close()
+
 if __name__=='__main__':
     import asyncio
     asyncio.run(verify_stale_terminal_scroll_and_ended_track())
+    asyncio.run(verify_transactional_app_switch())
     print('Late reliable scroll tails are discarded and a stopped native track can safely return to desktop.')

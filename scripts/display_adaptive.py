@@ -28,13 +28,14 @@ def ensure_adaptive(width, height):
     saved = paths()
     before = displays()
     physical = physical_signature(before)
-    virtual = [item for item in before if item['virtual'] and item['attached']] or [item for item in before if item['virtual']]
+    independent = [item for item in before if item['virtual'] and item['attached'] and not item.get('mirrored')]
+    virtual = independent or [item for item in before if item['virtual'] and item['attached']] or [item for item in before if item['virtual']]
     if len(virtual) != 1 or len(physical) != 1:
         raise RuntimeError('需要一个原屏和一个虚拟显示器')
     orientation = 1 if height > width else 0
     changed = False
     try:
-        if describe()['mirrored'] or not virtual[0]['attached']:
+        if not independent and (describe()['mirrored'] or not virtual[0]['attached']):
             for action in (VALIDATE, APPLY):
                 code = api.SetDisplayConfig(0,None,0,None,4 | action)
                 if code:

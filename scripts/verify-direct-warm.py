@@ -64,11 +64,11 @@ async def check_credential_contention():
     s.gate = asyncio.Lock()
     s.native = SimpleNamespace(desktop_ice_servers=servers)
     paths=[]
-    async def answer(desc,session_id):
+    async def answer(desc,session_id,accessory_device=None):
         paths.append((session_id,[url for item in s.agent.ice_servers for url in
                                   ([item.urls] if isinstance(item.urls,str) else item.urls)]))
         return {'sdp':'v=0','type':'answer'}
-    s.agent = SimpleNamespace(answer=answer)
+    s.agent = SimpleNamespace(answer=answer, closed=False)
     s.status = lambda **kw:None
     s.prime_direct_soon = lambda:None
     s.ice = {'iceServers':[STUN, {'urls':'turn:127.0.0.1:3478','username':'qa','credential':'qa'}]}
@@ -108,7 +108,7 @@ async def main():
             await asyncio.wait_for(all_started.wait(),.2)
         return SimpleNamespace(session_id=name, viewer_id=viewer, closed=False,
             expired=lambda:expired, close=close, answer_result=name)
-    active=SimpleNamespace(sessions=[record('one','old',True),record('two','old',True),
+    active=SimpleNamespace(closed=False,sessions=[record('one','old',True),record('two','old',True),
                                      record('replace','same',False),record('keep','other',False),
                                      record('answer','same',False)])
     assert await DesktopAgent.answer(active,{'viewerId':'same'},'answer')=='answer'

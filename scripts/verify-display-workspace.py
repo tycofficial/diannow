@@ -2,6 +2,8 @@
 
 import ctypes as c
 from ctypes import wintypes as w
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -196,7 +198,7 @@ def verify_virtual_aware_paths():
         planned = desktop.snapshot_from(records[:count], modes[:mode_count])
         mirror = desktop.active_paths(planned)[original_vdd_key]
         workspace = desktop.active_paths(planned)[new_key]
-        assert desktop.target_mode(planned, mirror).signal.vertical.hz() == 120
+        assert desktop.target_mode(planned, mirror).signal.vertical.hz() == expected_mirror_hz
         assert desktop.source_bounds(planned, mirror) == (0, 0, 1920, 1080)
         assert desktop.source_bounds(planned, workspace) == (1920, 0, 3840, 2160)
         if flags & APPLY:
@@ -205,8 +207,46 @@ def verify_virtual_aware_paths():
             active = planned
         return 0
 
+    expected_mirror_hz = 60
     with patch.object(desktop, 'name', side_effect=names), patch.object(desktop, 'paths', side_effect=snapshot), \
          patch.object(desktop, 'api', SimpleNamespace(SetDisplayConfig=submit)):
+        # After boot, legacy and virtual-aware enumeration report different
+        # adapter keys for the same three monitors. Match the selected device
+        # by its stable PnP ID and preserve the current physical/clone timing.
+        before_restore = desktop.state_signature(active)
+        restored = desktop.plan_restore_workspace(r'DISPLAY\MTT1337\NEW')
+        assert restored.target_key == new_key and restored.bounds == (1920, 0, 3840, 2160)
+        assert set(restored.mirror) == {physical_key, original_vdd_key}
+        assert desktop.state_signature(active) == before_restore
+        assert all(restored.mirror[key] == before_restore[key] for key in restored.mirror)
+        for unrelated in (r'DISPLAY\LCD032\PANEL', r'DISPLAY\MTT1337\ABSENT'):
+            try:
+                desktop.plan_restore_workspace(unrelated)
+            except RuntimeError:
+                pass
+            else:
+                raise AssertionError('A physical or unrelated monitor was accepted as the workspace')
+        with TemporaryDirectory() as state, patch.object(desktop, 'apply_workspace') as apply:
+            assert desktop.restore_configured_workspace(state) == {'state': 'not-configured'}
+            Path(state, 'workspace-monitor-id.txt').write_text(r'DISPLAY\MTT1337\NEW', encoding='ascii')
+            result = desktop.restore_configured_workspace(state)
+            assert result == {'state': 'restored', 'bounds': (1920, 0, 3840, 2160), 'refresh': 60}
+            assert apply.call_count == 1 and not apply.call_args.kwargs
+            assert apply.call_args.args[0].target_key == new_key
+
+            independent = record(0, 1, virtual_adapter, 3, 4)
+            ready = desktop.snapshot_from([physical, legacy_clone, independent], [
+                source, physical_mode, target_mode(2, adapter, 1920, 1080, 60),
+                source_mode(0, virtual_adapter, (1920, 0, 3840, 2160)),
+                target_mode(1, virtual_adapter, 3840, 2160, 60),
+            ])
+            apply.reset_mock()
+            with patch.object(desktop, 'paths', return_value=ready):
+                result = desktop.restore_configured_workspace(state)
+            assert result == {'state': 'ready', 'bounds': (1920, 0, 3840, 2160), 'refresh': 60}
+            apply.assert_not_called()
+
+        expected_mirror_hz = 120
         planned = desktop.plan_workspace(baseline=mirror_state, target=new_key)
         assert planned.source_key == (0, 111, 0) and planned.target_key == new_key
         assert planned.rotation == 1 and planned.refresh == 60

@@ -87,6 +87,35 @@
   });
   window.addEventListener('online',forgetPreviousNetwork);
   document.addEventListener('DOMContentLoaded',()=>window.diannowRoute.bind());
+  // Safari can still apply smart zoom to two taps on a remote input surface.
+  // Pointer events keep delivering both taps to Windows.
+  const inputSurface=target=>target.closest?.('#trackpad,#desktopInput,#windowSurface,#surface');
+  let touchStart=null,lastTap=null;
+  document.addEventListener('touchstart',event=>{
+    const surface=inputSurface(event.target);
+    const touch=event.touches.length===1?event.touches[0]:null;
+    touchStart=surface&&touch?{surface,id:touch.identifier,x:touch.clientX,y:touch.clientY,at:event.timeStamp}:null;
+    if(!touchStart)lastTap=null;
+  },{passive:true,capture:true});
+  document.addEventListener('touchcancel',()=>{touchStart=lastTap=null;},{passive:true,capture:true});
+  document.addEventListener('touchend',event=>{
+    const start=touchStart;
+    touchStart=null;
+    const touch=Array.from(event.changedTouches).find(item=>item.identifier===start?.id);
+    if(!touch||event.touches.length||event.timeStamp-start.at>320||
+       Math.hypot(touch.clientX-start.x,touch.clientY-start.y)>12){
+      lastTap=null;
+      return;
+    }
+    if(lastTap?.surface===start.surface&&event.timeStamp-lastTap.at<=400&&
+       Math.hypot(start.x-lastTap.x,start.y-lastTap.y)<=45){
+      if(event.cancelable)event.preventDefault();
+    }
+    lastTap={...start,at:event.timeStamp};
+  },{passive:false,capture:true});
+  document.addEventListener('dblclick',event=>{
+    if(inputSurface(event.target))event.preventDefault();
+  },{capture:true});
   const clientKind=phone?'phone':/iPad/.test(navigator.userAgent)||navigator.platform==='MacIntel'&&navigator.maxTouchPoints>1?'iPad':'desktop';
   window.diannowWindowActive=false;
   window.diannowMode={isPad,alias,clientKind,select(mode){

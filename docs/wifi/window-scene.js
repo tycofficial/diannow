@@ -84,6 +84,8 @@
   function finishRefresh(request,message){
     if(refreshPending!==request)return;
     clearRefresh();status(message);
+    const active=token;
+    setTimeout(()=>{if(active===token&&size&&!refreshPending&&info.textContent===message)status(windowStatus());},2600);
   }
   refresh.onclick=async()=>{
     if(refresh.hidden||refreshPending||!token||connection!==window.diannowAppChannel?.())return;
@@ -127,7 +129,8 @@
     const r=main.getBoundingClientRect(),dpr=Math.min(window.devicePixelRatio||1,4);
     const dimensions={width:Math.max(2,2*Math.round(r.width*dpr/2)),height:Math.max(2,2*Math.round(r.height*dpr/2))};
     if(r.width>0&&r.height>0&&!main.closest('.with-panel'))lastFullViewportPixels=dimensions;
-    return {...(lastFullViewportPixels??dimensions),phone:window.diannowMode?.clientKind==='phone',
+    const client=window.diannowMode?.clientKind;
+    return {...(lastFullViewportPixels??dimensions),phone:client==='phone',matchAspect:client==='phone'||client==='iPad',
       quality:quality.value==='hd'?'hd':quality.value==='4k'?'4k':autoQuality};
   }
   function fitSignature({width,height,quality}){return quality+' '+width+'×'+height;}
@@ -170,9 +173,9 @@
         fitOwner=reply.fitOwner===true;
         if(fitSignature(targetPixels())!==signature)return;
         updateWorkspace(reply);
-        if(qualityNotice===pixels.quality){
-          qualityNotice=null;
-          window.diannowNotice?.(pixels.quality==='hd'?'网络拥堵，应用窗口已自动切换至 1080P':'网络已稳定，应用窗口已自动恢复 4K');
+        if(qualityNotice?.quality===pixels.quality&&qualityNotice.token===active){
+          qualityNotice.acknowledged=true;
+          confirmWindowQuality();
         }
       }catch{
         if(fitFlight===flight)layoutSignature='';
@@ -184,6 +187,17 @@
         }
       }
     },correction?0:300);
+  }
+  function isHdSize(dimensions){
+    return Math.max(...dimensions)<=1920&&Math.min(...dimensions)<=1080;
+  }
+  function confirmWindowQuality(){
+    if(!qualityNotice?.acknowledged||qualityNotice.token!==token||!size)return;
+    const hd=qualityNotice.quality==='hd';
+    if(isHdSize(size)!==hd)return;
+    qualityNotice=null;
+    const pixels=' · '+size.join(' × ');
+    window.diannowNotice?.((hd?'网络拥堵，已自动切到 1080P 档':'网络已稳定，已恢复 4K 优先')+pixels);
   }
   function resetQualitySamples(){
     congestedSamples=0;healthySince=lastQualitySample=null;
@@ -199,7 +213,7 @@
     const lost=report.lossDelta>0,frozen=report.videoFreezeDelta>0;
     if(autoQuality==='4k'){
       congestedSamples=buffered&&report.bufferMs>220||lost&&frozen?congestedSamples+1:0;
-      if(congestedSamples<3)return;
+      if(congestedSamples<3||!size||isHdSize(size))return;
       autoQuality='hd';
     }else{
       const healthy=buffered&&report.bufferMs<=100&&!lost&&!frozen;
@@ -207,7 +221,8 @@
       if(healthySince===null||now-healthySince<12000)return;
       autoQuality='4k';
     }
-    qualityNotice=autoQuality;resetQualitySamples();requestFit();
+    qualityNotice={quality:autoQuality,token,acknowledged:false};
+    resetQualitySamples();requestFit();
   };
   quality.onchange=()=>{
     try{sessionStorage.setItem(qualityKey,quality.value);}catch{}
@@ -216,7 +231,24 @@
       ui.closePanel();requestFit();
     }
   };
-  new ResizeObserver(()=>{targetPixels();fit();requestFit();}).observe(main);
+  function updateViewportLayout(){
+    targetPixels();
+    fit();
+    requestFit();
+  }
+  let viewportFrame=0;
+  function viewportChanged(){
+    if(viewportFrame)return;
+    viewportFrame=requestAnimationFrame(()=>{
+      viewportFrame=0;
+      updateViewportLayout();
+    });
+  }
+  new ResizeObserver(updateViewportLayout).observe(main);
+  window.addEventListener('resize',viewportChanged,{passive:true});
+  window.visualViewport?.addEventListener('resize',viewportChanged,{passive:true});
+  screen.orientation?.addEventListener?.('change',viewportChanged);
+  window.addEventListener('orientationchange',viewportChanged,{passive:true});
   window.addEventListener('diannow-media-fit',fit);
   function clear(){
     clearTimeout(firstFrameRetry);firstFrameRetry=0;
@@ -243,7 +275,7 @@
     document.body.classList.toggle('window-view',on);
     document.body.classList.toggle('window-video',on&&native);
     viewport.hidden=!on;back.hidden=!on;zoom.hidden=!on||native||!!window.diannowMediaLayout;
-    window.diannowMediaLayout?.center();
+    window.diannowMediaLayout?.setWindowView?.(on);
     refresh.hidden=!on||!native||!refreshAvailable;
     if(on){
       padAnchor=window.diannowWindowPadAnchor?.();
@@ -260,7 +292,10 @@
     ui.request('winEnd',{resume:!document.hidden&&!window.diannowCameraActive,anchor:window.diannowWindowPadAnchor?.()}).catch(()=>{});
     if(!window.diannowCameraActive)$('desktopInput').focus({preventScroll:true});
   }
-  window.diannowReturnToDesktop=desktop;
+  window.diannowReturnToDesktop=(keepCamera=false)=>{
+    if(!keepCamera)window.diannowStopHostCamera?.();
+    desktop();
+  };
   function pauseWindow(){
     if(!selected)return;
     savedWindow=selected.key;
@@ -371,7 +406,7 @@
   function setNativeSize(width,height){
     if(!(width>0&&height>0)||(size?.[0]===width&&size?.[1]===height))return;
     if(size)qualitySamplesAfter=performance.now()+1800;
-    size=[width,height];fit();status(windowStatus());
+    size=[width,height];fit();status(windowStatus());confirmWindowQuality();
   }
   function showNative(reply,id,previous){
     native=true;canvas.hidden=true;widgets.hidden=true;
@@ -403,17 +438,31 @@
   video.addEventListener('resize',()=>{
     if(native&&!selecting&&typeof video.requestVideoFrameCallback!=='function')setNativeSize(video.videoWidth,video.videoHeight);
   });
-  async function select(item,focus=false){
+  let preparingSwitch=false;
+  async function select(item,focus=false,replacement){
+    if(preparingSwitch)return;
     savedWindow=null;
-    const id=++mutation,ch=window.diannowAppChannel?.();if(!ch){status('等待电脑连接');return;}
+    const ch=window.diannowAppChannel?.();if(!ch){status('等待电脑连接');return;}
     const wantNative=rendering.value==='video'&&window.diannowSharedWindow?.();
     const pixels=targetPixels(),previous=[video.videoWidth,video.videoHeight];
+    const options={key:item.key,renderProtocol:wantNative?3:2,focus,ime:window.diannowSupportsWindowIme?.()===true,...pixels};
+    let prepared;
+    if(replacement){
+      preparingSwitch=true;
+      status('正在切换到 '+item.name+'…');
+      try{prepared=await ui.request('winSelect',{...options,replaceWindow:token});}
+      catch(e){if(replacement())status(e.message+'，已保留当前窗口');return;}
+      finally{preparingSwitch=false;}
+      if(!replacement())return;
+    }
+    window.diannowStopHostCamera?.();
+    const id=++mutation;
     observe(ch);connection=ch;renderChannel=wantNative?null:window.diannowRenderChannel?.();if(renderChannel)observe(renderChannel);
     clearTimeout(firstFrameTimer);token='';selected=item;clear();selecting=true;
     mode(false);back.hidden=false;zoom.hidden=true;
     keyboardError=false;status('正在读取窗口…');
     try{
-      const reply=await ui.request('winSelect',{key:item.key,renderProtocol:wantNative?3:2,focus,ime:window.diannowSupportsWindowIme?.()===true,...pixels});
+      const reply=prepared??await ui.request('winSelect',options);
       if(id!==mutation||ch!==connection)return;
       token=reply.window;lastSceneAt=performance.now();item.name=reply.name;remember(item.key);
       firstFrameTimer=setTimeout(()=>desktop('窗口首帧超时，已返回桌面'),10000);
@@ -428,9 +477,25 @@
       if(ch.readyState==='open')ch.send(JSON.stringify({type:'winConsumed',window:token,seq:0}));
     }catch(e){if(id===mutation)desktop(e.message+'，已返回桌面');}
   }
-  back.onclick=()=>{ui.closePanel();desktop();};
+  window.diannowQuickAppSwitch=()=>{
+    if(!selected||!token||selecting||preparingSwitch||!window.diannowWindowActive)return;
+    const generation=mutation,current=token,ch=connection;
+    const stillCurrent=()=>mutation===generation&&token===current&&connection===ch&&
+      ch===window.diannowAppChannel?.()&&ch.readyState==='open'&&!selecting&&!document.hidden;
+    return async(key,name)=>{
+      if(!stillCurrent())return;
+      if(typeof key!=='string'||!/^[a-f0-9]{20}$/.test(key)){
+        status('应用已打开，尚未找到窗口，已保留当前画面。');
+        return;
+      }
+      if(key===selected.key){viewport.focus({preventScroll:true});return;}
+      await select({key,name},true,stillCurrent);
+    };
+  };
+  back.onclick=()=>{ui.closePanel();window.diannowReturnToDesktop();};
   button.onclick=async()=>{
-    if(!ui.openDialog(dialog))return;
+    if(preparingSwitch||!ui.openDialog(dialog))return;
+    window.diannowStopHostCamera?.();
     savedWindow=null;
     rendering.options[0].disabled=!window.diannowSharedWindow?.();
     if(rendering.options[0].disabled)rendering.value='tiles';
@@ -447,7 +512,7 @@
   };
   function point(e,clipped=false){
     const r=paper.getBoundingClientRect();if(!r.width||!r.height)return null;
-    const x=(e.clientX-r.x)/r.width,y=(e.clientY-r.y)/r.height;
+    const x=(e.clientX-r.left)/r.width,y=(e.clientY-r.top)/r.height;
     if(clipped)return {x:Math.min(1,Math.max(0,x)),y:Math.min(1,Math.max(0,y))};
     return x>=0&&x<=1&&y>=0&&y<=1?{x,y}:null;
   }
@@ -620,6 +685,9 @@
         }
       }
       if(Math.hypot(e.clientX-start.x,e.clientY-start.y)<=6)return;
+      // Never drop a quick click when pointerup lands slightly past 6px without
+      // an intervening pointermove that initiated dragging.
+      if(e.type!=='pointermove')return;
     }
     if(!p)return;
     if(!start.moved&&native&&start.button===0&&e.type==='pointermove'&&
@@ -663,7 +731,22 @@
     touches.delete(e.pointerId);
     if(targetPoint?.id===e.pointerId){targetPoint=null;endDrag(cursorPoint,true);}
   };
-  viewport.onlostpointercapture=viewport.onpointercancel;viewport.oncontextmenu=e=>e.preventDefault();
+  viewport.onlostpointercapture=e=>{
+    // Keep an active drag alive through window-level listeners when capture is
+    // transiently lost; only cancel if the viewport itself is hidden.
+    if(viewport.hidden)viewport.onpointercancel(e);
+  };
+  for(const type of ['pointermove','pointerup','pointercancel']){
+    window.addEventListener(type,e=>{
+      if(viewport.contains(e.target)||viewport.hidden)return;
+      if(targetPoint?.id===e.pointerId||touches.has(e.pointerId)){
+        if(type==='pointermove')travel(e);
+        else if(type==='pointerup')viewport.dispatchEvent(new PointerEvent('pointerup',e));
+        else viewport.onpointercancel(e);
+      }
+    });
+  }
+  viewport.oncontextmenu=e=>e.preventDefault();
   viewport.addEventListener('wheel',e=>{const p=point(e);if(!p)return;e.preventDefault();scheduleScroll(p,-e.deltaY*(e.deltaMode===1?16:e.deltaMode===2?viewport.clientHeight:1));},{passive:false});
   function applyRelative(event){
     let dx=event.dx,dy=event.dy;

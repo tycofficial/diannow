@@ -60,7 +60,7 @@ async def verify_teardown_does_not_block_offer():
     class AnsweringDesktop(DeferredClose):
         closed = False
 
-        async def answer(self, offer, session_id):
+        async def answer(self, offer, session_id, accessory_device=None):
             assert session_id == 'new-viewer'
             return {'type':'answer', 'sdp':'v=0\r\n'}
 

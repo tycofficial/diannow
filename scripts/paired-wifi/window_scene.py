@@ -45,19 +45,27 @@ class WindowSource:
         self.scanned=0;self.serial=0;self.processed=-1;self.pending=[];self.box=None;self.model={}
         self.drag=None
         self.tree=None if placement else ControlTree()
-        self.capture=WindowsCapture(window_hwnd=hwnd,cursor_capture=False,minimum_update_interval=8 if placement else 32)
-        @self.capture.event
-        def on_frame_arrived(frame,control):
-            if self.closed:return
-            captured=time.perf_counter();pixels=frame.frame_buffer.copy()
-            pixels.setflags(write=False)
-            with self.lock:self.latest=pixels;self.serial+=1;self.captured=captured
-            self.first.set()
-            if wake:wake()
-        @self.capture.event
-        def on_closed():
-            self.closed=True;self.first.set()
-        self.control=self.capture.start_free_threaded()
+        def start_capture(include_secondary):
+            kwargs={'window_hwnd':hwnd,'cursor_capture':False,'minimum_update_interval':8 if placement else 32}
+            if include_secondary:
+                kwargs['secondary_window']=True
+            capture=WindowsCapture(**kwargs)
+            @capture.event
+            def on_frame_arrived(frame,control):
+                if self.closed:return
+                captured=time.perf_counter();pixels=frame.frame_buffer.copy()
+                pixels.setflags(write=False)
+                with self.lock:self.latest=pixels;self.serial+=1;self.captured=captured
+                self.first.set()
+                if wake:wake()
+            @capture.event
+            def on_closed():
+                self.closed=True;self.first.set()
+            return capture,capture.start_free_threaded()
+        try:
+            self.capture,self.control=start_capture(True)
+        except Exception:
+            self.capture,self.control=start_capture(False)
 
     def close(self):
         self.release_drag()
@@ -137,7 +145,7 @@ class WindowSource:
         if encoded:patch['tiles']=encoded
         return patch or None
 
-    def act(self,event,current=None,click_visible=None):
+    def act(self,event,current=None,click_visible=None,drag_visible=None):
         if self.placement:
             with self.lock:raw=self.latest
             if raw is not None:self.box=bounds(self.hwnd,raw.shape[1],raw.shape[0])
@@ -148,13 +156,42 @@ class WindowSource:
             if not self.drag:pixel_action(self.hwnd,self.box,event)
             return
         if kind in ('down','move','up','cancel'):
+            def screen_xy(ev):
+                px=ev.get('x');py=ev.get('y')
+                if type(px) not in (int,float) or type(py) not in (int,float) or not (math.isfinite(px) and math.isfinite(py) and 0<=px<=1 and 0<=py<=1):
+                    raise ValueError('窗口坐标无效')
+                return self.box[0]+round(px*(self.box[2]-1)),self.box[1]+round(py*(self.box[3]-1))
             if kind=='down':
                 self.release_drag()
                 focus_window(self.hwnd,self.ident)
+                if drag_visible is not None:
+                    sx,sy=screen_xy(event)
+                    if drag_visible('down',sx,sy):
+                        self.drag=('native',event['gesture'],event['x'],event['y'],drag_visible)
+                        self.drag_seq=0
+                        return
                 target=pixel_action(self.hwnd,self.box,event)
                 self.drag=(target,event['gesture'],event['x'],event['y'])
                 self.drag_seq=0
             elif self.drag and self.drag[1]==event.get('gesture'):
+                if self.drag[0]=='native':
+                    _,gesture,x,y,handler=self.drag
+                    if kind=='move':
+                        seq=event.get('seq')
+                        if seq is not None:
+                            if type(seq) is not int or not self.drag_seq<seq<=2**53-1:return
+                            self.drag_seq=seq
+                        sx,sy=screen_xy(event)
+                        handler('move',sx,sy)
+                        self.drag=('native',gesture,event['x'],event['y'],handler)
+                    else:
+                        self.drag=None
+                        if kind=='cancel':
+                            handler('up',None,None)
+                        else:
+                            sx,sy=screen_xy(event)
+                            handler('up',sx,sy)
+                    return
                 target,gesture,x,y=self.drag
                 if kind=='move':
                     seq=event.get('seq')
@@ -192,18 +229,25 @@ class WindowSource:
             if kind=='text':raise ValueError('软件不支持直接编辑该控件')
             x,y,w,h=self.nodes[key]['r'];event={'kind':'click','x':(x+w/2)/self.box[2],'y':(y+h/2)/self.box[3]}
         if event.get('kind') in ('click','right'):
-            focused=focus_window(self.hwnd,self.ident)
-            if not focused and click_visible:
-                # A real click can focus the selected window. Only use it
-                # if the exact point is still visible in that window.
-                pixel_action(self.hwnd,self.box,event,click_visible=click_visible)
-                self.scanned=0
-                return
-        pixel_action(self.hwnd,self.box,event);self.scanned=0
+            focus_window(self.hwnd,self.ident)
+        if event.get('kind') in ('click','right') and click_visible is not None:
+            if current is not None and not current():
+                raise ValueError('应用窗口已经变化')
+            # Chromium menus depend on the real Windows pointer sequence.
+            # Prefer native input only while the click still hits this app.
+            pixel_action(self.hwnd,self.box,event,click_visible=click_visible)
+        else:
+            pixel_action(self.hwnd,self.box,event)
+        self.scanned=0
 
     def release_drag(self):
         drag,self.drag=self.drag,None
-        if drag and self.box and identity(self.hwnd)==self.ident:
+        if not drag:return
+        if drag[0]=='native':
+            with contextlib.suppress(OSError,ValueError):
+                drag[4]('up',None,None)
+            return
+        if self.box and identity(self.hwnd)==self.ident:
             target,_,x,y=drag
             with contextlib.suppress(OSError,ValueError):
                 pixel_action(self.hwnd,self.box,{'kind':'up','x':x,'y':y},target)
@@ -234,8 +278,14 @@ def open_selected_window(hwnd, ident, placement, wake, current):
 
 class WindowSession:
     def __init__(self,desktop):
-        import comtypes
-        self.desktop=desktop;self.pool=concurrent.futures.ThreadPoolExecutor(max_workers=1,thread_name_prefix='WindowUI',initializer=comtypes.CoInitialize)
+        import comtypes, ctypes
+        def init_worker():
+            comtypes.CoInitialize()
+            with contextlib.suppress(Exception):
+                setter=ctypes.windll.user32.SetThreadDpiAwarenessContext
+                setter.argtypes=[ctypes.c_void_p];setter.restype=ctypes.c_void_p
+                setter(ctypes.c_void_p(-4))
+        self.desktop=desktop;self.pool=concurrent.futures.ThreadPoolExecutor(max_workers=1,thread_name_prefix='WindowUI',initializer=init_worker)
         self.source=None;self.active=False;self.channel=None;self.epoch=0;self.token='';self.seq=0;self.consumed=0
         self.task=None;self.jobs=set();self.busy=False;self.disposed=False;self.separate=False;self.render_target=None
         self.stream=getattr(desktop.track,'window_frames',None)
@@ -283,9 +333,17 @@ class WindowSession:
         if event.get('kind')=='imeClick':
             self.click_candidate(source,event,current)
             return
-        if '_arrived' in event and time.monotonic()-event['_arrived']>.25:return
-        if event.get('kind')=='click':
-            source.act(event,current,lambda x,y:self.desktop.input.click_visible_window(source.hwnd,x,y,current))
+        if '_arrived' in event and time.monotonic()-event['_arrived']>(.45 if event.get('kind')=='move' else .25):return
+        kind=event.get('kind')
+        if kind in ('click','right'):
+            btn=2 if kind=='right' else 0
+            source.act(event,current,lambda x,y:self.desktop.input.click_visible_window(source.hwnd,x,y,current,button=btn))
+        elif kind in ('down','move','up','cancel') and hasattr(self.desktop.input,'start_visible_drag'):
+            def drag_visible(phase,x,y):
+                if phase=='down':return self.desktop.input.start_visible_drag(source.hwnd,x,y,current)
+                if phase=='move':return self.desktop.input.move_visible_drag(source.hwnd,x,y,current)
+                return self.desktop.input.end_visible_drag(source.hwnd,x,y)
+            source.act(event,current,drag_visible=drag_visible)
         else:source.act(event,current)
 
     @staticmethod
@@ -531,15 +589,19 @@ class WindowSession:
                     def fit_current():
                         if epoch!=self.epoch or source is not self.source:raise ValueError('应用窗口已经变化')
                         placement.resize(event.get('width'),event.get('height'),event.get('quality','hd'),
-                                         match_aspect=event.get('phone') is True)
+                                         match_aspect=event.get('matchAspect') is True or event.get('phone') is True)
                     await self.run(fit_current)
                     if epoch!=self.epoch or source is not self.source:raise ValueError('应用窗口已经变化')
                     self.stream.wake()
                     reply(ok=True,**self.workspace(placement));return
                 if self.busy:raise ValueError('正在切换窗口')
+                replacement=event.get('replaceWindow')
+                if replacement is not None and (replacement!=self.token or channel is not self.channel or not self.source):
+                    raise ValueError('应用窗口已经变化')
                 self.busy=True
                 try:
-                    self.detach();epoch=self.epoch
+                    if replacement is None:self.detach()
+                    epoch=self.epoch
                     native=self.stream is not None and event.get('renderProtocol')==3
                     def select():
                         found=windows().get(event.get('key'))
@@ -553,7 +615,7 @@ class WindowSession:
                             restore_if_minimized(hwnd)
                             if placement:
                                 placement.resize(event.get('width'),event.get('height'),event.get('quality','hd'),
-                                                 match_aspect=event.get('phone') is True)
+                                                 match_aspect=event.get('matchAspect') is True or event.get('phone') is True)
                             src=open_selected_window(hwnd,ident,placement,self.stream.wake if placement else None,
                                                      lambda:epoch==self.epoch)
                         except BaseException:
@@ -567,7 +629,12 @@ class WindowSession:
                                 raise
                         return src,name
                     src,name=await self.run(select)
-                    if epoch!=self.epoch:self.pool.submit(src.close);return
+                    if epoch!=self.epoch:
+                        self.pool.submit(src.close)
+                        return
+                    if replacement is not None:
+                        self.detach()
+                        epoch=self.epoch
                     self.source=src;self.channel=channel;self.active=True;self.token=secrets.token_hex(8);self.seq=self.consumed=0
                     self.separate=event.get('renderProtocol')==2
                     self.ime_enabled=event.get('ime') is True

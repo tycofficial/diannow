@@ -96,6 +96,81 @@ def with_folder(work):
         return work(folder)
 
 
+def launch_identity(item, key):
+    def property_value(name):
+        try:return str(item.ExtendedProperty(name) or '')
+        except Exception:return ''
+
+    app_id = property_value('System.AppUserModel.ID')
+    path = property_value('System.Link.TargetParsingPath') or (key if os.path.isabs(key) else '')
+    arguments = property_value('System.Link.Arguments')
+    # A browser PWA or a particular profile may share an executable with
+    # ordinary tabs. In that case a matching app ID is required.
+    if re.search(r'(?:^|\s)--(?:app(?:-id)?|profile-directory)(?:=|\s|$)', arguments, re.I):
+        path = ''
+    return app_id.casefold(), os.path.normcase(os.path.normpath(path)) if os.path.isabs(path) else ''
+
+
+def process_identity(pid):
+    kernel = c.windll.kernel32
+    kernel.OpenProcess.argtypes = [w.DWORD, w.BOOL, w.DWORD]
+    kernel.OpenProcess.restype = w.HANDLE
+    kernel.CloseHandle.argtypes = [w.HANDLE]
+    kernel.QueryFullProcessImageNameW.argtypes = [w.HANDLE, w.DWORD, w.LPWSTR, c.POINTER(w.DWORD)]
+    kernel.GetApplicationUserModelId.argtypes = [w.HANDLE, c.POINTER(w.UINT), w.LPWSTR]
+    handle = kernel.OpenProcess(0x1000, False, pid)
+    if not handle:return '', ''
+    try:
+        app_id, path = c.create_unicode_buffer(256), c.create_unicode_buffer(32768)
+        app_len, path_len = w.UINT(len(app_id)), w.DWORD(len(path))
+        named = kernel.GetApplicationUserModelId(handle, c.byref(app_len), app_id) == 0
+        located = kernel.QueryFullProcessImageNameW(handle, 0, path, c.byref(path_len))
+        return app_id.value.casefold() if named else '', os.path.normcase(os.path.normpath(path.value)) if located else ''
+    finally:
+        kernel.CloseHandle(handle)
+
+
+def launched_window(target, existing, previous_foreground):
+    from window_controls import classname, enumproc, identity, user, windows
+
+    app_id, path = target
+    if not (app_id or path):return None
+    deadline = time.monotonic()+6
+    start = time.monotonic()
+    while time.monotonic() < deadline:
+        foreground = user.GetAncestor(user.GetForegroundWindow(), 2)
+        matches, processes = {}, {}
+        def matches_process(pid):
+            if pid not in processes:
+                processes[pid] = process_identity(pid)
+            actual_app, actual_path = processes[pid]
+            return bool((app_id and actual_app == app_id) or
+                        (path and actual_path == path and (not app_id or not actual_app)))
+
+        for key, (hwnd, ident, _) in windows().items():
+            matching = matches_process(ident[0])
+            if not matching and app_id and classname(hwnd) == 'ApplicationFrameWindow':
+                @enumproc
+                def child(candidate, _):
+                    nonlocal matching
+                    matching = matches_process(identity(candidate)[0])
+                    return not matching
+                user.EnumChildWindows(hwnd, child, 0)
+            if matching:
+                matches[key] = hwnd
+        active = next((key for key, hwnd in matches.items() if hwnd == foreground), None)
+        fresh = [key for key in matches if key not in existing]
+        elapsed = time.monotonic()-start
+        if active is not None and (foreground != previous_foreground or elapsed >= .8):
+            return active
+        if len(fresh) == 1:
+            return fresh[0]
+        if len(matches) == 1 and elapsed >= 2:
+            return next(iter(matches))
+        time.sleep(.12)
+    return None
+
+
 class DesktopApps:
     verbs={'appsList','appIcon','appIcons','appOpen'}
     def __init__(self):
@@ -154,6 +229,11 @@ class DesktopApps:
                     try:self.icons[cache]=icon_png(key,size)
                     except (OSError,ValueError):self.icons[cache]=None
             return {'icon':self.icons[cache]}
+        track_window = event.get('trackWindow') is True
+        if track_window:
+            from window_controls import user, windows
+            existing = windows().keys()
+            foreground = user.GetAncestor(user.GetForegroundWindow(), 2)
         def launch(folder):
             try:item=folder.ParseName(key)
             except OSError:item=None
@@ -161,9 +241,15 @@ class DesktopApps:
                 items=folder.Items()
                 item=next((entry for i in range(items.Count) if str((entry:=items.Item(i)).Path)==key),None)
             if item is None or item.IsFolder:raise ValueError()
+            target = launch_identity(item, key) if track_window else None
             item.InvokeVerb()
-        with_folder(launch)
-        return {'opened':title}
+            return target
+        target = with_folder(launch)
+        result = {'opened':title}
+        if target:
+            window = launched_window(target, existing, foreground)
+            if window:result['windowKey'] = window
+        return result
 
     def dispatch(self,event,owner,reply):
         verb,request=event.get('type'),event.get('id')

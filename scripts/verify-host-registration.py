@@ -2,12 +2,15 @@
 import asyncio
 import sys
 import time
+from contextlib import asynccontextmanager
 from pathlib import Path
+from unittest.mock import patch
 
 import aiohttp
 from aiohttp import web
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / 'paired-wifi'))
+import host
 from host import registered_socket
 
 
@@ -56,5 +59,90 @@ async def verify():
         await runner.cleanup()
 
 
+async def verify_startup_primes_once(rolling):
+    # Pending native import and ICE gathering must not delay registration.
+    # Reconnecting to the broker must not allocate another startup warm peer.
+    native_ready = asyncio.Event()
+    imports = []
+    registrations = []
+    startup_primes = []
+    restored = []
+    second_registration = asyncio.Event()
+    service = host.Service.__new__(host.Service)
+    service.host = 'test-host'
+    service.token = 'test-token'
+    service.rolling = rolling
+    service.rolling_slot = 70
+    service.drained = False
+    service.stats = {}
+    service.status = lambda **kw: None
+
+    async def fake_native_load(fn, module):
+        assert fn is host.importlib.import_module and module == 'rtc_agent'
+        imports.append(module)
+        await native_ready.wait()
+
+    async def fake_workspace():
+        assert registrations == []
+        restored.append(True)
+
+    def prime_direct():
+        assert service.warming is not None
+        assert not service.warming.done(), 'Startup must schedule warming rather than wait for native work'
+        startup_primes.append(len(registrations))
+
+    class Socket:
+        closed = False
+        close_code = None
+
+        def exception(self):
+            return None
+
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            if len(registrations) == 1:
+                raise StopAsyncIteration
+            await asyncio.Future()
+
+    @asynccontextmanager
+    async def fake_registered_socket(_http, _endpoint, params, _timeout):
+        registrations.append(params['id'])
+        if len(registrations) == 2:
+            second_registration.set()
+        yield Socket()
+
+    async def fake_maintain(_socket):
+        await asyncio.Future()
+
+    service.prepare_workspace = fake_workspace
+    service.prime_direct_soon = prime_direct
+    service.maintain = fake_maintain
+    with patch.object(host, 'registered_socket', fake_registered_socket), \
+         patch.object(host.asyncio, 'to_thread', fake_native_load):
+        running = asyncio.create_task(service.run())
+        try:
+            await asyncio.wait_for(second_registration.wait(), 2)
+            address = 'test-host-media70' if rolling else 'test-host'
+            assert registrations == [address, address]
+            assert imports == ['rtc_agent']
+            assert restored == ([] if rolling else [True])
+            assert startup_primes == ([] if rolling else [1])
+        finally:
+            native_ready.set()
+            running.cancel()
+            await asyncio.gather(running, return_exceptions=True)
+            if service.warming:
+                await service.warming
+
+
+async def main():
+    await verify()
+    await verify_startup_primes_once(rolling=False)
+    await verify_startup_primes_once(rolling=True)
+    print('Primary starts one direct warm peer after registration without waiting for native import. Rolling host and reconnect skip startup warming.')
+
+
 if __name__=='__main__':
-    asyncio.run(verify())
+    asyncio.run(main())

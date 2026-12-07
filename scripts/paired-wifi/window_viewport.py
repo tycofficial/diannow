@@ -43,12 +43,12 @@ if get_window_dpi:
     get_window_dpi.restype = w.UINT
 
 
-def fitted_size(width, height, usable_width=3840, usable_height=3840, *, minimum_width=320):
+def fitted_size(width, height, usable_width=3840, usable_height=3840, *, minimum_width=320, maximize=False):
     if any(type(n) is not int or not 1 <= n <= 16384 for n in (width, height)):
         raise ValueError('显示区尺寸无效')
-    scale = min(max(1, minimum_width / width, 240 / height), usable_width / width, usable_height / height,
-                MAX_CAPTURE_DIMENSION / max(width, height),
+    limit = min(usable_width / width, usable_height / height, MAX_CAPTURE_DIMENSION / max(width, height),
                 math.sqrt(MAX_CAPTURE_PIXELS / (width * height)))
+    scale = limit if maximize else min(limit, max(1, minimum_width / width, 240 / height))
     fit_width = int(width * scale + 1e-6) & ~1
     fit_height = int(height * scale + 1e-6) & ~1
     if minimum_width > 320:
@@ -188,7 +188,11 @@ class WindowPlacement:
                 ratio_width = usable_height * width // height
                 if ratio_width >= PORTRAIT_LAYOUT_WIDTH:
                     minimum = min(minimum, ratio_width)
-            width, height = fitted_size(width, height, usable_width, usable_height, minimum_width=minimum)
+            # Render at the largest real size the 4K workspace supports.
+            # Keep Windows layout fixed when the encoded profile changes.
+            use_full_workspace = virtual is not None and sorted(screen['bounds'][2:]) == [2160, 3840]
+            width, height = fitted_size(width, height, usable_width, usable_height,
+                                        minimum_width=minimum, maximize=use_full_workspace)
             self.target_fps = max(15, min(120, screen.get('sourceHz', screen['refresh']) or 60))
             self.output = 'virtual' if virtual else 'desktop'
             self.monitor_size = tuple(screen['bounds'][2:])
@@ -238,7 +242,7 @@ class WindowPlacement:
 
 
 class NativeWindowFrames:
-    def __init__(self, relayed=False, session_id=None, *, settle_refresh=1.2, refresh_interval=12,
+    def __init__(self, relayed=False, session_id=None, *, settle_refresh=math.inf, refresh_interval=60,
                  idle_interval=1/12):
         self.source = None
         self.previous = None
@@ -253,6 +257,7 @@ class NativeWindowFrames:
         self.next_refresh = self.settle_at = math.inf
         self.last_refresh = -math.inf
         self.last_sent = -math.inf
+        self.flush_remaining = 0
         self.fresh_frames = self.repeated_frames = 0
         self.scaled = None
         self.quality = None
@@ -267,8 +272,9 @@ class NativeWindowFrames:
         self.scaled = self.quality = None
         self.refresh_requested = False
         self.last_refresh = self.last_sent = -math.inf
+        self.flush_remaining = 0
         self.settle_at = math.inf
-        self.next_refresh = self.loop.time() + self.settle_refresh
+        self.next_refresh = self.loop.time() + (self.settle_refresh if math.isfinite(self.settle_refresh) else self.refresh_interval)
         self.changed.set()
 
     def request_refresh(self, source):
@@ -292,8 +298,13 @@ class NativeWindowFrames:
                 refresh_at = min(self.next_refresh, self.settle_at, manual_at)
                 # Window Capture may emit very few frames while an app is
                 # idle. Keep the direct receiver clock fed with cheap P-frames
-                # from the last buffer. A fresh capture always wins.
-                idle_at = math.inf if self.relayed else self.last_sent + self.idle_interval
+                # from the last buffer, and emit a brief post-motion tail to
+                # flush AMF's 1-frame pipeline and sharpen text quickly.
+                if self.flush_remaining > 0:
+                    flush_step = .16 if self.relayed else min(.035, self.idle_interval)
+                    idle_at = self.last_sent + flush_step
+                else:
+                    idle_at = math.inf if self.relayed else self.last_sent + self.idle_interval
                 refresh = now >= refresh_at or quality_changed
                 if pixels is not None and (changed or refresh or now >= idle_at):
                     height, width = pixels.shape[:2]
@@ -317,15 +328,23 @@ class NativeWindowFrames:
                         self.last_sent = now
                         if changed:
                             self.fresh_frames += 1
+                            # Flush AMF's 1-frame pipeline after real motion so
+                            # scrolled text never stays trapped or blurry.
+                            if not self.relayed:
+                                self.flush_remaining = 5 if self.fresh_frames >= 2 else 0
+                            elif self.fresh_frames >= 2:
+                                self.flush_remaining = 2
                         else:
                             self.repeated_frames += 1
+                            if self.flush_remaining > 0:
+                                self.flush_remaining -= 1
                         if refresh:
                             self.refresh_requested = False
                             self.last_refresh = now
                             self.next_refresh = now + self.refresh_interval
                             self.settle_at = math.inf
                         elif changed:
-                            self.settle_at = now + self.settle_refresh
+                            self.settle_at = now + self.settle_refresh if math.isfinite(self.settle_refresh) else math.inf
                         frame.opaque = {'fps': source.placement.target_fps, 'capturedAt': captured,
                                         'preparedAt': time.perf_counter(), 'wifiRelayVideo': self.relayed,
                                         'windowVideo': True, 'sessionId': self.session_id,

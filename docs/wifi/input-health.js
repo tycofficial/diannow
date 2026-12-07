@@ -72,7 +72,7 @@
   }
   function ready(channel) { return recent(channel, 5200); }
   function probe(channel, force=false) {
-    if (channel?.readyState !== 'open' || channel.bufferedAmount > 4096) return;
+    if (channel?.readyState !== 'open' || channel.bufferedAmount > (force ? 16384 : 4096)) return;
     observe(channel);
     const record = streams.get(channel), now = performance.now();
     if (!force && now - record.lastSent < (ready(channel) ? 1800 : 700)) return;
@@ -87,9 +87,9 @@
     observe(channel);
     const since=performance.now();
     return new Promise(resolve=>{
-      let id,timer;
+      let id,timer,retryTimer;
       const finish=success=>{
-        clearTimeout(timer);
+        clearTimeout(timer);clearTimeout(retryTimer);
         channel.removeEventListener('message',receive);
         channel.removeEventListener('close',closed);
         resolve(success);
@@ -99,14 +99,23 @@
         let data;
         try{data=JSON.parse(event.data);}catch{return;}
         if(data.type!=='inputAck')return;
-        if(data.id===id)finish(!data.error);
+        if(id&&data.id===id)finish(!data.error);
         else if(!data.error&&streams.get(channel).confirmedSent>=since)finish(true);
+      }
+      function sendProbe(){
+        if(channel.readyState!=='open'){finish(false);return;}
+        id=probe(channel,true);
+        if(!id){
+          // A healthy channel streaming long text can temporarily exceed the
+          // probe buffer watermark; wait for drain or an in-flight ACK instead
+          // of failing in 0 ms and triggering a reconnect loop.
+          retryTimer=setTimeout(sendProbe,50);
+        }
       }
       channel.addEventListener('message',receive);
       channel.addEventListener('close',closed);
       timer=setTimeout(closed,timeout);
-      id=probe(channel,true);
-      if(!id)finish(false);
+      sendProbe();
     });
   }
   function track(channel,id) {
@@ -138,7 +147,8 @@
       if(!outstanding){clearInterval(timer);timer=null;return;}
       const age=now-outstanding.at;
       if(age>650)paint('waiting');
-      if(age>1600&&now-lastCheck>3500){
+      const checkThreshold=outstanding.type==='text'?4500:1600;
+      if(age>checkThreshold&&now-lastCheck>3500){
         lastCheck=now;checkPath(outstanding.channel);
       }
     }
@@ -149,7 +159,7 @@
         const reliable=channel.ordered!==false&&(['key','keyState','text','button','wheel'].includes(event.type)||event.type==='touch'&&event.phase!=='move');
         const at=performance.now();
         if(reliable)lastCritical=at;
-        pending.set(event.id,{channel,reliable,at});
+        pending.set(event.id,{channel,reliable,type:event.type,at});
         if(pending.size>192)pending.delete(pending.keys().next().value);
         if(reliable&&timer===null)timer=setInterval(inspect,250);
       },

@@ -20,6 +20,7 @@ const drain=async()=>{for(let i=0;i<8;i++)await Promise.resolve();};
 const paper={style:{},getBoundingClientRect(){
   const scale=Number(this.style.transform.match(/^scale\(([^,()]+)\)$/)?.[1]);
   return {x:bounds.x+parseFloat(this.style.left),y:bounds.y+parseFloat(this.style.top),
+    left:bounds.x+parseFloat(this.style.left),top:bounds.y+parseFloat(this.style.top),
     width:parseFloat(this.style.width)*scale,height:parseFloat(this.style.height)*scale};
 }};
 const env={paper,size:[1508,1080],native:true,fill:false,viewport:{getBoundingClientRect:()=>bounds},
@@ -70,9 +71,24 @@ for(const [width,height] of [[293,720],[704,300]]){
   near(r.x+remote.x*r.width,displayed.x);
   near(r.y+remote.y*r.height,displayed.y);
 }
+env.window.diannowMode={clientKind:'iPad'};
+bounds.width=817;bounds.height=837;
+env.setNativeSize(2300,1000);
+const mismatched=paper.getBoundingClientRect();
+assert.ok(mismatched.width>bounds.width&&mismatched.height>=bounds.height,
+  'An iPad with an old landscape source immediately fills the screen and can pan to its edges');
+assert.equal(env.targetPixels().phone,false);
+assert.equal(env.targetPixels().matchAspect,true,'The iPad requests aspect-matched native layout');
+env.setNativeSize(1634,1674);
+const fitted=paper.getBoundingClientRect();
+near(fitted.left,bounds.left);near(fitted.top,bounds.top);
+near(fitted.width,bounds.width);near(fitted.height,bounds.height);
+const pointAfterFit=env.point({clientX:bounds.left+bounds.width*.82,clientY:bounds.top+bounds.height*.15});
+near(pointAfterFit.x,.82);near(pointAfterFit.y,.15);
 delete env.window.diannowMediaLayout;
 delete env.window.diannowMode;
 bounds.width=795;bounds.height=1090;
+env.setNativeSize(786,1080);
 env.targetPixels();
 
 env.requestFit();
@@ -118,8 +134,10 @@ for(const [savedValue,expected] of [[null,'auto'],['unexpected','auto'],['hd','h
   vm.createContext(initial);vm.runInContext(optionSetup,initial);
   assert.equal(vm.runInContext('quality.value',initial),expected);
 }
-assert.match(section('async function select(', '  back.onclick='),
-  /const pixels=targetPixels\(\)[\s\S]*ui\.request\('winSelect',\{[^}]*\.\.\.pixels\}/);
+const selection=section('async function select(', '  back.onclick=');
+assert.match(selection,/const pixels=targetPixels\(\)/);
+assert.match(selection,/const options=\{[^}]*\.\.\.pixels\}/);
+assert.match(selection,/ui\.request\('winSelect',options\)/);
 const settle=async()=>{
   runTimers();await drain();
 };
@@ -130,6 +148,7 @@ const buffered={videoReceivedDelta:24,bufferMs:300};
 const smooth={videoReceivedDelta:24,bufferMs:30};
 samples(buffered,8);await settle();
 assert.equal(sent.length,3,'Manual HD ignores adaptive samples');
+env.size=[3040,2160];
 env.quality.value='auto';env.quality.onchange();await settle();
 assert.equal(sent.at(-1).event.quality,'4k','Automatic starts at 4K');
 samples(buffered,2);samples({fps:0,bufferMs:300,videoReceivedDelta:0},1);
@@ -140,11 +159,15 @@ samples(buffered,2);await settle();
 assert.equal(sent.length,4);
 samples({lossDelta:6,videoFreezeDelta:1},1);await settle();
 assert.equal(sent.at(-1).event.quality,'hd');
+assert.equal(notices.length,0,'A host acknowledgement alone cannot confirm the decoded quality');
+env.setNativeSize(1520,1080);now+=1800;await settle();
 assert.match(notices.at(-1),/1080P/);
 samples(smooth,9);samples(buffered,1);samples(smooth,12);await settle();
 assert.equal(sent.length,5,'A brief healthy spell cannot immediately restore 4K');
 samples(smooth,1);await settle();
 assert.equal(sent.at(-1).event.quality,'4k');
+assert.match(notices.at(-1),/1080P/,'Keep the previous notice until the new frame');
+env.setNativeSize(3040,2160);await settle();
 assert.match(notices.at(-1),/4K/);
 {
   Object.assign(bounds,{x:71,y:166,width:818,height:1092});

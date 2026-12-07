@@ -91,6 +91,34 @@ class Windows:
 
 verify_phone_aspect()
 
+
+def verify_tablet_uses_real_4k_workspace():
+    attached = [
+        {'primary': True, 'attached': True, 'bounds': (0, 0, 1920, 1080), 'refresh': 60},
+        {'primary': False, 'attached': True, 'independent': True, 'name': 'workspace',
+         'bounds': (1920, 0, 3840, 2160), 'refresh': 60},
+    ]
+    win = Windows(work_area=(1920, 0, 5760, 2160))
+    with patch.object(viewport, 'user', win), patch.object(viewport, 'identity', return_value='tablet'), \
+         patch.object(viewport, 'physical_pixels', nullcontext), patch.object(viewport, 'displays', return_value=attached):
+        window = viewport.WindowPlacement(26, 'tablet')
+        try:
+            for width, height in [(1080, 768), (817, 836)]:
+                window.resize(width, height, '4k', match_aspect=True)
+                actual = window.fitted_window_size
+                assert window.output == 'virtual' and window.monitor_size == (3840, 2160)
+                assert actual[1] == 2160 and abs(actual[0] - actual[1] * width / height) <= 2
+                assert viewport.rendition_size(*actual, '4k') == actual
+                placed = len(win.placed)
+                window.resize(width, height, 'hd', match_aspect=True)
+                assert window.fitted_window_size == actual and len(win.placed) == placed
+                assert min(viewport.rendition_size(*actual, 'hd')) <= 1080
+        finally:
+            window.close()
+
+
+verify_tablet_uses_real_4k_workspace()
+
 win=Windows()
 with patch.object(viewport,'user',win),patch.object(viewport,'identity',return_value='window'), \
      patch.object(viewport,'physical_pixels',nullcontext), \

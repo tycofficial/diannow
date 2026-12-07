@@ -140,20 +140,21 @@
     const restore=$('restoreTools');decorate(restore,'close','退出无干扰');
     workspace.append(top,left,main,foot,pane,restore);
     const settings=$('settingsPanel');settings.insertBefore($('qualitybar'),settings.querySelector('label'));settings.append($('stats'));
-    if(window.diannowMode.clientKind==='phone'){
-      body.classList.add('glass-phone');
-      const label=make('label','glass-media-fit','画面适配'),choice=make('select');
-      const key='diannow.phone-media-fit';
+    const phone=window.diannowMode.clientKind==='phone';
+    if(phone||window.diannowMode.clientKind==='iPad'){
+      body.classList.toggle('glass-phone',phone);
+      const label=make('label','glass-media-fit',phone?'画面适配':'应用窗口画面适配'),choice=make('select');
+      const key=phone?'diannow.phone-media-fit':'diannow.ipad-window-fit';
       for(const [value,text] of [['cover','铺满屏幕'],['contain','显示完整画面']]){
         const option=make('option','',text);option.value=value;choice.append(option);
       }
       try{choice.value=localStorage.getItem(key)==='contain'?'contain':'cover';}catch{choice.value='cover';}
       label.append(choice);settings.insertBefore(label,$('stats'));
-      let x=.5,y=.5;
+      let x=.5,y=.5,windowView=false;
+      const cover=()=>choice.value==='cover'&&(phone||windowView);
       function rect(box,width,height){
-        const scale=(choice.value==='cover'?Math.max:Math.min)(box.width/width,box.height/height);
+        const fill=cover(),scale=(fill?Math.max:Math.min)(box.width/width,box.height/height);
         const w=width*scale,h=height*scale;
-        const fill=choice.value==='cover';
         return {left:box.left+(box.width-w)*(fill?x:.5),top:box.top+(box.height-h)*(fill?y:.5),width:w,height:h};
       }
       function position(nextX,nextY){
@@ -162,7 +163,7 @@
         main.style.setProperty('--media-fit-y',(y*100)+'%');
       }
       function follow(box,width,height,pointer){
-        if(choice.value!=='cover'||!width||!height||!pointer)return false;
+        if(!cover()||!width||!height||!pointer)return false;
         const frame=rect(box,width,height);
         const clamp=(n,low,high)=>Math.min(high,Math.max(low,n));
         function axis(visible,full,anchor,point){
@@ -177,11 +178,18 @@
         position(nx,ny);return true;
       }
       function apply(){
-        main.dataset.mediaFit=choice.value;position(.5,.5);
-        window.dispatchEvent(new Event('diannow-media-fit'));
+        main.dataset.mediaFit=cover()?'cover':'contain';
+        position(.5,.5);
       }
-      window.diannowMediaLayout={cover:()=>choice.value==='cover',rect,follow,center:()=>position(.5,.5)};
-      choice.onchange=()=>{try{localStorage.setItem(key,choice.value);}catch{}apply();};
+      window.diannowMediaLayout={cover,rect,follow,setWindowView(active){
+        windowView=active;
+        apply();
+      }};
+      choice.onchange=()=>{
+        try{localStorage.setItem(key,choice.value);}catch{}
+        apply();
+        window.dispatchEvent(new Event('diannow-media-fit'));
+      };
       apply();
     }
     const osk=$('oskPanel'),typing=$('keyboardbox'),trackpad=$('trackpad'),accessories=make('section','glass-accessories');
@@ -195,7 +203,11 @@
     updateSpeed();
     left.replaceChildren(nav);foot.replaceChildren(right);side.remove();
     const display=make('button');display.type='button';decorate(display,'screen','显示器',true);
-    display.onclick=()=>{if(settings.hidden)$('settings').click();$('displayMode').focus();};
+    display.onclick=()=>{
+      window.diannowStopHostCamera?.();
+      if(settings.hidden)$('settings').click();
+      $('displayMode').focus();
+    };
     nav.prepend(appsButton,display);
     for(const [id,label] of [['audio','声音关闭'],['fullscreen','网页全屏'],['connect','重新连接'],['settings','设置'],['compact','无干扰']])decorate($(id),id,label,true);
     $('audio').dataset.state='off';$('audio').setAttribute('aria-pressed','false');
@@ -283,7 +295,7 @@
   const searchLabel=make('label','glass-search'),search=make('input');search.type='search';search.placeholder='搜索电脑上的应用';search.setAttribute('aria-label','搜索电脑上的应用');search.autocomplete='off';
   searchLabel.append(icon('search'),search);const hint=make('p','glass-hint'),grid=make('div','glass-grid');
   hint.setAttribute('role','status');grid.setAttribute('aria-label','电脑应用');dialog.append(searchLabel,hint,grid);
-  let apps=[],loadedAt=0,loading=null,launching=false,iconsInFlight=0,retryTimer,attempts=0;
+  let apps=[],loadedAt=0,loading=null,launching=false,iconsInFlight=0,retryTimer,attempts=0,pickerGeneration=0;
   const icons=new Map(),queued=new Map();
   function showIcon(el,name,img){const node=make('img');node.alt='';node.src=(img.startsWith('UklGR')?'data:image/webp;base64,':'data:image/png;base64,')+img;el.replaceChildren(node);}
   async function drain(){
@@ -322,10 +334,18 @@
       button.title=item.name;button.type='button';button.setAttribute('aria-label',item.name);button.append(image,make('span','',item.name));grid.append(button);
       if(icons.get(item.key))showIcon(image,item.name,icons.get(item.key));else if(!icons.has(item.key))visible.observe(image);
       button.onclick=async()=>{
-        if(launching)return;launching=true;hint.textContent='正在打开 '+item.name;
-        try{await request('appOpen',{key:item.key});try{localStorage.setItem('diannow.recent-apps',JSON.stringify([item.key,...(Array.isArray(recent)?recent:[]).filter(k=>k!==item.key)].slice(0,8)));}catch{}dialog.close();}
-        catch(e){hint.textContent=e.message;}
-        finally{launching=false;}
+        if(launching)return;
+        launching=true;hint.textContent='正在打开 '+item.name;
+        const generation=pickerGeneration,changeWindow=window.diannowQuickAppSwitch?.();
+        try{
+          const reply=await request('appOpen',{key:item.key,...(changeWindow?{trackWindow:true}:{})});
+          try{localStorage.setItem('diannow.recent-apps',JSON.stringify([item.key,...(Array.isArray(recent)?recent:[]).filter(k=>k!==item.key)].slice(0,8)));}catch{}
+          if(!dialog.open||generation!==pickerGeneration)return;
+          dialog.close();
+          await changeWindow?.(reply.windowKey,item.name);
+        }catch(e){
+          if(dialog.open&&generation===pickerGeneration)hint.textContent=e.message;
+        }finally{launching=false;}
       };
     }
   }
@@ -356,9 +376,9 @@
       if(++attempts<=2)retryTimer=setTimeout(()=>{if(dialog.open)load();},700*attempts);
     }
   }
-  dialog.addEventListener('close',()=>{clearTimeout(retryTimer);attempts=0;visible.disconnect();queued.clear();appsButton.focus({preventScroll:true});});
+  dialog.addEventListener('close',()=>{clearTimeout(retryTimer);attempts=0;visible.disconnect();queued.clear();if(window.diannowWindowActive)window.diannowFocusWindowInput?.();else appsButton.focus({preventScroll:true});});
   search.oninput=render;
-  appsButton.onclick=()=>{if(!openDialog(dialog))return;search.value='';if(!matchMedia('(pointer:coarse)').matches)search.focus({preventScroll:true});
+  appsButton.onclick=()=>{if(!openDialog(dialog))return;pickerGeneration++;search.value='';if(!matchMedia('(pointer:coarse)').matches)search.focus({preventScroll:true});
     if(apps.length)render();if(Date.now()-loadedAt>90000||!apps.length)load();};
   function installGlassOptics(host,surfaces){
     const canvas=document.createElement('canvas'),source=document.createElement('canvas');
