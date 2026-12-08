@@ -117,15 +117,22 @@
   el('speed').onchange=()=>{try{localStorage.setItem('diannow.pad.speed',el('speed').value);}catch{}};
   function gather(pc,needsRelay){
     return new Promise(resolve=>{
-      let timer,settle;
+      let timer,settle,bothReady=false;
       const end=()=>{clearTimeout(timer);clearTimeout(settle);pc.removeEventListener('icecandidate',check);pc.removeEventListener('icegatheringstatechange',check);resolve();};
       function check(){
         if(pc.iceGatheringState==='complete'){end();return;}
         const sdp=pc.localDescription?.sdp||'';
-        if(!needsRelay){if(/^a=candidate:[^\r\n]+ typ (?:srflx|relay)\b/im.test(sdp))end();return;}
+        const hasSrflx=/^a=candidate:[^\r\n]+ typ srflx\b/im.test(sdp);
+        if(!needsRelay){
+          if((hasSrflx||/^a=candidate:[^\r\n]+ typ relay\b/im.test(sdp))&&!settle)settle=setTimeout(end,80);
+          return;
+        }
         const routes=sdp.match(/^a=candidate:[^\r\n]+ typ relay\b/gim)||[];
-        if(routes.length>=2){end();return;}
-        if(routes.length&&!settle)settle=setTimeout(end,100);
+        if(routes.length&&hasSrflx){
+          if(!bothReady){bothReady=true;clearTimeout(settle);settle=setTimeout(end,70);}
+          return;
+        }
+        if(routes.length&&!settle)settle=setTimeout(end,280);
       }
       timer=setTimeout(end,needsRelay?2600:1250);pc.addEventListener('icecandidate',check);pc.addEventListener('icegatheringstatechange',check);check();
     });

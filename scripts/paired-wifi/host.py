@@ -29,9 +29,14 @@ from browser_access import BrowserAccess
 SCRIPTS = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(SCRIPTS))
 BROKER = 'wss://0.peerjs.com/peerjs'
-MEDIA_BUILD = 73
+MEDIA_BUILD = 74
 PAGE = 'https://tycofficial.github.io/diannow/'
-STUN = {'urls': 'stun:stun.cloudflare.com:3478'}
+STUN = {'urls': 'stun:stun.hitv.com:3478'}
+EXTRA_STUNS = {'urls': [
+    'stun:stun.chat.bilibili.com:3478',
+    'stun:stun.miwifi.com:3478',
+    'stun:stun.cloudflare.com:3478',
+]}
 ID = re.compile(r'dn-ipad-[0-9a-f]{32}\Z')
 CONNECTION = re.compile(r'mc_[0-9a-f]{32}\Z')
 ANSWER_INBOX = re.compile(r'dn-answer-[0-9a-f]{32}\Z')
@@ -408,14 +413,16 @@ class Service:
                                               timeout=aiohttp.ClientTimeout(total=timeout)) as reply:
                             reply.raise_for_status()
                             conf=await reply.json()
-                        servers=[STUN]
+                        servers=[STUN, EXTRA_STUNS]
+                        turn_added=False
                         for item in conf.get('iceServers',[]):
                             urls=item.get('urls',[])
                             if isinstance(urls,str):urls=[urls]
                             urls=[u for u in urls if isinstance(u,str) and u.startswith(('turn:','turns:'))]
                             if urls and isinstance(item.get('username'),str) and isinstance(item.get('credential'),str):
                                 servers.append({'urls':urls,'username':item['username'],'credential':item['credential']})
-                        if len(servers)<2:raise ValueError('no configured TURN')
+                                turn_added=True
+                        if not turn_added:raise ValueError('no configured TURN')
                         self.ice={'iceServers':servers,'relayAvailable':True}
                         self.selected_ice=asyncio.create_task(self.prepare_route(self.ice))
                         self.ice_until=time.monotonic()+300
@@ -428,6 +435,7 @@ class Service:
     async def prepare_route(self, config):
         try:
             native=await self.warming
+            native.install_turn_proxy(native.signaling_proxy())
             return await native.select_udp_turn_route(config)
         except Exception:
             return config
@@ -856,7 +864,7 @@ if __name__ == '__main__':
     args.add_argument('--approve-browser',metavar='REQUEST_ID')
     args.add_argument('--password-upgrade',type=int,metavar='PREVIOUS_PID',help='Serve password enrollment while a previous running host drains')
     args.add_argument('--rolling',action='store_true',help='Accept new sessions while the previous host drains')
-    args.add_argument('--rolling-slot',type=int,choices=(41,51,52,54,55,56,57,58,59,60,61,62,63,64,65,67,68,69,70,71,72,MEDIA_BUILD),default=41)
+    args.add_argument('--rolling-slot',type=int,choices=(41,51,52,54,55,56,57,58,59,60,61,62,63,64,65,67,68,69,70,71,72,73,MEDIA_BUILD),default=41)
     opt = args.parse_args()
     if opt.password_upgrade:
         from password_upgrade import serve

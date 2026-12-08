@@ -5,7 +5,7 @@ import struct
 import time
 from types import SimpleNamespace
 from aioice.turn import TurnTransport
-from turn_fast_path import install_bound_channel_send
+from turn_fast_path import install_bound_channel_send, install_fast_sctp_rto
 
 PEER=('192.0.2.1',5000)
 
@@ -39,6 +39,21 @@ async def main():
     transport._TurnTransport__close_task=object();before=dict(state);transport.sendto(packet,PEER)
     assert state==before,'Never write to a closing TURN allocation'
     assert install_bound_channel_send(SimpleNamespace()) is None
+
+    class FakeSctp:
+        def __init__(self):
+            self._rto=3.0;self._srtt=None;self._rttvar=None
+        def _update_rto(self,R):
+            if self._srtt is None:self._rttvar=R/2;self._srtt=R
+            else:self._rttvar=.75*self._rttvar+.25*abs(self._srtt-R);self._srtt=.875*self._srtt+.125*R
+            self._rto=max(1.0,min(self._srtt+4*self._rttvar,60.0))
+    sctp=FakeSctp()
+    install_fast_sctp_rto(sctp)
+    assert sctp._rto==0.4,'Initial SCTP RTO should drop from 3.0s to 0.4s before first RTT sample'
+    sctp._update_rto(0.025)
+    assert abs(sctp._rto-0.12)<1e-6,'Low-RTT direct path should use 120ms dcSCTP retransmit floor instead of 1000ms'
+    sctp._update_rto(0.52)
+    assert sctp._rto>0.5,'High-RTT relay path must still scale RTO dynamically above RTT+4*RTTVAR'
 
     results=[]
     for fast in (False,True):

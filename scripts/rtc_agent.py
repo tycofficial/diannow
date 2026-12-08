@@ -39,6 +39,26 @@ from bitrate_stability import BitrateStability
 from stream_profile import stream_dimensions, stream_bitrate
 from session_state import SessionStateGate
 
+import ipaddress
+from aioice import ice as _aioice_ice
+
+def _install_clean_host_addresses():
+    if getattr(_aioice_ice.get_host_addresses,'_diannow_filtered',False):return
+    original=_aioice_ice.get_host_addresses
+    def filtered(use_ipv4=True,use_ipv6=True):
+        addrs=original(use_ipv4=use_ipv4,use_ipv6=use_ipv6)
+        clean=[]
+        for addr in addrs:
+            try:
+                if ipaddress.ip_address(addr).is_link_local:continue
+            except ValueError:pass
+            clean.append(addr)
+        return clean or addrs
+    filtered._diannow_filtered=True
+    _aioice_ice.get_host_addresses=filtered
+
+_install_clean_host_addresses()
+
 ROOT=Path(__file__).resolve().parent.parent
 try:
     _set_dpi=ctypes.windll.user32.SetProcessDpiAwarenessContext
@@ -75,7 +95,7 @@ def session_ice_servers(owner, preferences):
     # TURN's client transports are independent on the two legs. A phone
     # needing TCP must not force a working desktop UDP leg onto a slow TCP
     # path. The explicit desktop override exists only for route diagnostics.
-    servers=getattr(owner,'ice_servers',[RTCIceServer(urls='stun:stun.cloudflare.com:3478')])
+    servers=getattr(owner,'ice_servers',[RTCIceServer(urls='stun:stun.hitv.com:3478')])
     if preferences.get('desktopRelayTransport')=='tcp':
         return desktop_ice_servers(getattr(owner,'ice_config',{}),turn_transport='tcp') or servers
     return servers

@@ -131,6 +131,8 @@
   const side=make('nav','glass-side');side.setAttribute('aria-label','快捷操作');
   const appsButton=make('button');appsButton.type='button';appsButton.id='quickApps';decorate(appsButton,'apps','打开应用',true);
   side.append(appsButton);body.append(side);
+  const liquidDroplets=new Map();
+  let notifyLiquidMotion=()=>{};
   if(!isPad){
     const main=$('screen').closest('main'),header=$('leftRail').querySelector('header'),nav=header.querySelector('nav');
     const workspace=make('div');workspace.id='glassWorkspace';main.id='glassScreen';
@@ -394,21 +396,101 @@
     if(!rail)return;
     const lens=make('span','glass-lens');lens.setAttribute('aria-hidden','true');
     rail.prepend(lens);
-    let current=null,hideTimer=0;
+    const reduced=()=>matchMedia('(prefers-reduced-motion:reduce)').matches;
+    const st={
+      visible:false,moving:false,
+      xOff:4,w:64,
+      y:0,vy:0,targetY:0,
+      h:46,vh:0,targetH:46,
+      press:0,vpress:0,targetPress:0,
+      alpha:0,targetAlpha:0,
+      sx:1,sy:1
+    };
+    liquidDroplets.set(rail,st);
+    let current=null,hideTimer=0,raf=0,lastT=0;
+    function applyStyle(){
+      lens.style.height=Math.max(18,st.h).toFixed(2)+'px';
+      lens.style.opacity=Math.max(0,Math.min(1,st.alpha)).toFixed(3);
+      lens.style.transform='translate3d(0,'+st.y.toFixed(2)+'px,0) scale('+st.sx.toFixed(3)+','+st.sy.toFixed(3)+')';
+    }
+    function step(now){
+      raf=0;
+      const dt=lastT?Math.min(.032,Math.max(.004,(now-lastT)*.001)):.016;
+      lastT=now;
+      if(reduced()){
+        st.y=st.targetY;st.vy=0;st.h=st.targetH;st.vh=0;
+        st.press=st.targetPress;st.vpress=0;st.alpha=st.targetAlpha;
+        st.sx=1;st.sy=1;st.moving=false;
+        if(st.targetAlpha===0){st.visible=false;lens.dataset.active='false';}
+        applyStyle();notifyLiquidMotion(rail);return;
+      }
+      // Underdamped viscous liquid droplet spring-damper physics.
+      st.vy+=((st.targetY-st.y)*430-st.vy*27)*dt;
+      st.y+=st.vy*dt;
+      st.vh+=((st.targetH-st.h)*390-st.vh*29)*dt;
+      st.h+=st.vh*dt;
+      st.vpress+=((st.targetPress-st.press)*540-st.vpress*23)*dt;
+      st.press+=st.vpress*dt;
+      st.alpha+=(st.targetAlpha-st.alpha)*Math.min(1,dt*15);
+      // Volume-conserving fluid stretch along velocity + lateral squish under finger pressure.
+      const velStretch=Math.min(.23,Math.abs(st.vy)*.00025);
+      const pressSquish=st.press*.092;
+      st.sy=Math.max(.84,(1+velStretch)*(1-pressSquish*.78));
+      st.sx=Math.max(.82,(1/Math.sqrt(1+velStretch*.88))*(1+pressSquish));
+      applyStyle();
+      const settled=Math.abs(st.targetY-st.y)<.14&&Math.abs(st.vy)<.75&&
+        Math.abs(st.targetH-st.h)<.14&&Math.abs(st.vh)<.75&&
+        Math.abs(st.targetPress-st.press)<.008&&Math.abs(st.vpress)<.08&&
+        Math.abs(st.targetAlpha-st.alpha)<.012;
+      if(settled){
+        st.y=st.targetY;st.vy=0;st.h=st.targetH;st.vh=0;
+        st.press=st.targetPress;st.vpress=0;st.alpha=st.targetAlpha;
+        st.sx=1+st.press*.092;st.sy=1-st.press*.072;
+        st.moving=false;lastT=0;
+        if(st.targetAlpha===0){st.visible=false;lens.dataset.active='false';}
+        applyStyle();notifyLiquidMotion(rail);
+      }else{
+        st.moving=true;
+        notifyLiquidMotion(rail);
+        raf=requestAnimationFrame(step);
+      }
+    }
+    function wake(){
+      st.moving=true;
+      if(!raf){lastT=0;raf=requestAnimationFrame(step);}
+    }
     function move(btn,pressed=false){
       if(!btn||btn.hidden)return;
       clearTimeout(hideTimer);current=btn;
-      lens.style.setProperty('--lens-y',btn.offsetTop+'px');
-      lens.style.setProperty('--lens-h',btn.offsetHeight+'px');
+      const ty=btn.offsetTop,th=btn.offsetHeight;
+      st.xOff=Math.max(2,btn.offsetLeft);
+      st.w=Math.max(24,btn.offsetWidth);
+      if(!st.visible||st.alpha<.04){
+        st.y=ty;st.vy=0;st.h=th;st.vh=0;
+        st.press=pressed?.35:.08;st.vpress=pressed?5.4:2.8;
+      }else if(pressed&&st.targetPress===0){
+        st.vpress+=4.2;
+      }
+      st.visible=true;st.targetY=ty;st.targetH=th;
+      st.targetPress=pressed?1:0;st.targetAlpha=1;
       lens.dataset.active='true';
       lens.dataset.pressed=pressed?'true':'false';
+      wake();
     }
-    function settle(){
-      lens.dataset.pressed='false';
+    function fadeOut(){
+      st.targetPress=0;st.targetAlpha=0;
+      lens.dataset.pressed='false';current=null;
+      wake();
+    }
+    function settle(e){
+      st.targetPress=0;lens.dataset.pressed='false';
+      if(st.visible)st.vpress-=2.1;
+      wake();
       clearTimeout(hideTimer);
+      const isTouch=e?.pointerType==='touch';
       hideTimer=setTimeout(()=>{
-        if(!rail.matches(':hover')){lens.dataset.active='false';current=null;}
-      },180);
+        if(isTouch||!rail.matches(':hover'))fadeOut();
+      },isTouch?240:180);
     }
     rail.addEventListener('pointerover',e=>{
       if(e.pointerType==='touch')return;
@@ -421,15 +503,13 @@
     },{passive:true});
     rail.addEventListener('pointerup',settle,{passive:true});
     rail.addEventListener('pointercancel',settle,{passive:true});
-    rail.addEventListener('pointerleave',()=>{
-      lens.dataset.pressed='false';lens.dataset.active='false';current=null;
-    },{passive:true});
+    rail.addEventListener('pointerleave',fadeOut,{passive:true});
     rail.addEventListener('focusin',e=>{
       const btn=e.target.closest?.('button.glass-button');
       if(btn&&rail.contains(btn))move(btn,false);
     });
     rail.addEventListener('focusout',e=>{
-      if(!rail.contains(e.relatedTarget)){lens.dataset.active='false';current=null;}
+      if(!rail.contains(e.relatedTarget))fadeOut();
     });
   }
   function installGlassOptics(host,surfaces){
@@ -439,7 +519,67 @@
     canvas.id='glassOptics';canvas.setAttribute('aria-hidden','true');host.prepend(canvas);
     // Apple's Celosia system wallpapers, sourced from 9to5Mac's iOS 27 gallery.
     const assets=new URL('.',document.currentScript?.src||document.baseURI),images=new Map();
-    let width=0,height=0,scale=0,frame=0,previous='',lastLayout='',lastImage,srcPixels=null,srcW=0,srcH=0;
+    const fluid=new WeakMap(),dirtyEls=new Set();
+    const reducedMotion=()=>matchMedia('(prefers-reduced-motion:reduce)').matches;
+    let width=0,height=0,scale=0,frame=0,animFrame=0,previous='',lastLayout='',lastImage,srcPixels=null,srcW=0,srcH=0,cachedRects=[];
+    function getFluid(el){
+      let st=fluid.get(el);
+      if(!st){
+        st={waves:[],lx:0,ly:0,tlx:0,tly:0,wakeAt:0,wakeX:0,wakeY:0};
+        fluid.set(el,st);
+      }
+      return st;
+    }
+    function matchGlassSurface(target){
+      const el=target?.closest?.('.glass-rail,.glass-pane,.glass-brand,#restoreTools,.glass-pad nav,.glass-pad #surface');
+      return el&&host.contains(el)?el:null;
+    }
+    function spawnWave(el,clientX,clientY,amp){
+      if(!el||reducedMotion())return;
+      const outer=canvas.getBoundingClientRect(),r=el.getBoundingClientRect();
+      if(!r.width||!r.height)return;
+      const st=getFluid(el),now=performance.now()*.001;
+      st.waves.push({x:clientX-outer.x,y:clientY-outer.y,t0:now,amp});
+      if(st.waves.length>4)st.waves.shift();
+      st.tlx=Math.max(-1,Math.min(1,((clientX-r.left)/r.width)*2-1));
+      st.tly=Math.max(-1,Math.min(1,((clientY-r.top)/r.height)*2-1));
+      dirtyEls.add(el);scheduleAnim();
+    }
+    host.addEventListener('pointerdown',e=>{
+      const el=matchGlassSurface(e.target);
+      if(el)spawnWave(el,e.clientX,e.clientY,el.id==='surface'?.72:1.0);
+    },{passive:true});
+    host.addEventListener('pointermove',e=>{
+      if(reducedMotion())return;
+      const el=matchGlassSurface(e.target);
+      if(!el)return;
+      const r=el.getBoundingClientRect();
+      if(!r.width||!r.height)return;
+      const st=getFluid(el),now=performance.now()*.001;
+      st.tlx=Math.max(-1,Math.min(1,((e.clientX-r.left)/r.width)*2-1));
+      st.tly=Math.max(-1,Math.min(1,((e.clientY-r.top)/r.height)*2-1));
+      const outer=canvas.getBoundingClientRect();
+      const wx=e.clientX-outer.x,wy=e.clientY-outer.y;
+      if(now-st.wakeAt>=.055&&Math.hypot(wx-st.wakeX,wy-st.wakeY)>=16){
+        st.wakeAt=now;st.wakeX=wx;st.wakeY=wy;
+        st.waves.push({x:wx,y:wy,t0:now,amp:el.id==='surface'?.20:.36});
+        if(st.waves.length>4)st.waves.shift();
+      }
+      dirtyEls.add(el);scheduleAnim();
+    },{passive:true});
+    const relaxLight=e=>{
+      const el=matchGlassSurface(e.target);
+      if(!el)return;
+      const st=fluid.get(el);
+      if(st&&(st.tlx!==0||st.tly!==0)){st.tlx=0;st.tly=0;dirtyEls.add(el);scheduleAnim();}
+    };
+    host.addEventListener('pointerup',relaxLight,{passive:true});
+    host.addEventListener('pointercancel',relaxLight,{passive:true});
+    host.addEventListener('pointerout',e=>{
+      const el=matchGlassSurface(e.target);
+      if(el&&!el.contains(e.relatedTarget))relaxLight(e);
+    },{passive:true});
+    notifyLiquidMotion=rail=>{if(rail){dirtyEls.add(rail);scheduleAnim();}};
     function wallpaper(w,h){
       const device=Math.min(w,h)>=560?'tablet':'phone';
       const direction=w>h?'landscape':'portrait';
@@ -479,20 +619,27 @@
       const bot=data[i01]+(data[i11]-data[i01])*tx;
       return top+(bot-top)*ty;
     }
-    // Per-pixel 3D capsule SDF Snell's-law refraction + RGB chromatic dispersion
-    // + asymmetric Fresnel specular meniscus (Apple iOS 26/27 Liquid Glass).
-    function renderLiquidRect(x,y,rw,rh,radius,dpr,isModal){
+    // Per-pixel 3D molten liquid droplet SDF refraction + RGB prismatic dispersion
+    // + triple-band liquid meniscus (wet Fresnel rim -> TIR depth trough -> focused caustic)
+    // + live surface-tension capillary waves + secondary sliding water-bead lens.
+    function renderLiquidRect(rec,dpr,nowSec,clipBox){
+      const {el,x,y,rw,rh,radius,isModal}=rec;
       if(!srcPixels||rw<8||rh<8)return;
-      // Soft ambient floating shadow beneath the liquid capsule.
       ctx.save();
       ctx.beginPath();ctx.roundRect(x,y,rw,rh,radius);
-      ctx.shadowColor='rgba(2,6,18,.52)';ctx.shadowBlur=isModal?34:22;ctx.shadowOffsetY=isModal?14:8;
-      ctx.fillStyle='rgba(6,12,24,.18)';ctx.fill();
+      ctx.shadowColor='rgba(2,6,18,.56)';ctx.shadowBlur=isModal?38:24;ctx.shadowOffsetY=isModal?15:9;
+      ctx.fillStyle='rgba(6,12,24,.16)';ctx.fill();
       ctx.restore();
-      const px0=Math.max(0,Math.floor(x*dpr));
-      const py0=Math.max(0,Math.floor(y*dpr));
-      const px1=Math.min(srcW,Math.ceil((x+rw)*dpr));
-      const py1=Math.min(srcH,Math.ceil((y+rh)*dpr));
+      let px0=Math.max(0,Math.floor(x*dpr));
+      let py0=Math.max(0,Math.floor(y*dpr));
+      let px1=Math.min(srcW,Math.ceil((x+rw)*dpr));
+      let py1=Math.min(srcH,Math.ceil((y+rh)*dpr));
+      if(clipBox){
+        px0=Math.max(px0,Math.floor(clipBox[0]*dpr));
+        py0=Math.max(py0,Math.floor(clipBox[1]*dpr));
+        px1=Math.min(px1,Math.ceil(clipBox[2]*dpr));
+        py1=Math.min(py1,Math.ceil(clipBox[3]*dpr));
+      }
       const bw=px1-px0,bh=py1-py0;
       if(bw<2||bh<2)return;
       const img=ctx.getImageData(px0,py0,bw,bh),out=img.data;
@@ -500,18 +647,50 @@
       const hx=rw*.5*dpr,hy=rh*.5*dpr;
       const R=Math.min(radius*dpr,hx,hy);
       const ihx=hx-R,ihy=hy-R;
-      // Thick curved glass meniscus (14-24 CSS px depending on radius).
-      const bezel=Math.max(10*dpr,Math.min(24*dpr,R*.96,Math.min(hx,hy)*.52));
+      // Plump S-curve liquid dome bezel with C1-smooth spine projection (zero corner miter crease).
+      const bezel=Math.max(11*dpr,Math.min((isModal?34:28)*dpr,Math.min(hx,hy)*.72));
       const invBezel=1/bezel;
-      const maxBend=(isModal?22:19)*dpr;
-      const centerMag=isModal?.045:.055;
-      const Lx=-0.62,Ly=-0.78;
+      const innerR=Math.max(bezel,R);
+      const shx=Math.max(0,hx-innerR),shy=Math.max(0,hy-innerR);
+      const maxBend=(isModal?33:28)*dpr;
+      const centerMag=isModal?.065:.082;
+      const st=fluid.get(el);
+      const rawLx=-0.60+(st?st.lx*.34:0),rawLy=-0.79+(st?st.ly*.34:0);
+      const lInv=1/Math.hypot(rawLx,rawLy);
+      const Lx=rawLx*lInv,Ly=rawLy*lInv;
+      const activeWaves=[];
+      if(st&&st.waves.length){
+        for(const wv of st.waves){
+          const age=nowSec-wv.t0;
+          if(age>=0&&age<.68)activeWaves.push({wx:wv.x*dpr,wy:wv.y*dpr,age,amp:wv.amp,maxR:(age*215+30)*dpr});
+        }
+      }
+      const hasWaves=activeWaves.length>0;
+      const waveK=0.245/dpr,waveDecayR=1/(145*dpr),waveCore=1/(9*dpr),waveBend=16*dpr;
+      const drop=liquidDroplets.get(el);
+      const hasDrop=Boolean(drop&&drop.visible&&drop.alpha>.015);
+      let dcx=0,dcy=0,dhx=0,dhy=0,dR=0,dihx=0,dihy=0,dBezel=0,dInvBezel=0,dShx=0,dShy=0,dAlpha=0,dPress=0;
+      if(hasDrop){
+        dAlpha=Math.min(1,drop.alpha);dPress=Math.max(0,drop.press);
+        dcx=(x+drop.xOff+drop.w*.5)*dpr;
+        dcy=(y+drop.y+drop.h*.5)*dpr;
+        dhx=drop.w*.5*drop.sx*dpr;
+        dhy=drop.h*.5*drop.sy*dpr;
+        dR=Math.min(19*dpr,dhx,dhy);
+        dihx=dhx-dR;dihy=dhy-dR;
+        dBezel=Math.max(8*dpr,Math.min(16*dpr,Math.min(dhx,dhy)*.86));
+        dInvBezel=1/dBezel;
+        const dInnerR=Math.max(dBezel,dR);
+        dShx=Math.max(0,dhx-dInnerR);dShy=Math.max(0,dhy-dInnerR);
+      }
       const src=srcPixels,sw=srcW,sh=srcH;
       const invRw=1/Math.max(1,rw*dpr),invRh=1/Math.max(1,rh*dpr);
+      const crownScale=isModal?22:27;
       for(let ly=0;ly<bh;ly++){
         const py=py0+ly+.5,dy=py-cy,ady=dy<0?-dy:dy,ay=ady-ihy;
         const qy=ay>0?ay:0,rowOff=ly*bw;
         const vNorm=(py-y*dpr)*invRh;
+        const spY=dy<-shy?-shy:(dy>shy?shy:dy),vy=dy-spY;
         for(let lx=0;lx<bw;lx++){
           const px=px0+lx+.5,dx=px-cx,adx=dx<0?-dx:dx,ax=adx-ihx;
           const qx=ax>0?ax:0;
@@ -522,61 +701,120 @@
           const cov=sdf<=-0.5?1:(sdf>=0.5?0:0.5-sdf);
           if(cov<=0)continue;
           const t=sdf<0?-sdf:0;
-          let r,g,b;
-          if(t<bezel){
-            let nx=0,ny=0;
-            if(ax>0&&ay>0&&qlen>1e-4){nx=(dx<0?-qx:qx)/qlen;ny=(dy<0?-qy:qy)/qlen;}
-            else if(ax>=ay){nx=dx<0?-1:1;}
-            else{ny=dy<0?-1:1;}
-            const u=1-t*invBezel,u2=u*u;
-            // Steep circular-droplet optical refraction curve near the outer meniscus.
-            const slope=(u2*u)/Math.sqrt(1-0.88*u2+0.045);
+          const spX=dx<-shx?-shx:(dx>shx?shx:dx),vx=dx-spX;
+          const vlen=Math.hypot(vx,vy);
+          const nx=vlen>1e-4?vx/vlen:0,ny=vlen>1e-4?vy/vlen:-1;
+          const u=t<bezel?1-t*invBezel:0;
+          const u2=u*u,u3=u2*u;
+          const dome=1-0.62*u2;
+          let offX=dx*centerMag*dome,offY=dy*centerMag*dome;
+          let bendX=0,bendY=0;
+          if(u>0){
+            const slope=(u2*(0.36+0.64*u))/Math.sqrt(1-0.90*u2+0.036);
             const bend=slope*maxBend;
-            // Smoothly blend rim lens bend with subtle convex interior magnification.
-            const dome=1-u2;
-            const bx=dx*centerMag*dome,by=dy*centerMag*dome;
-            // True RGB prismatic chromatic dispersion (different glass IOR per wavelength).
-            const dispR=bend*0.84,dispG=bend,dispB=bend*1.18;
-            r=sampleCh(src,sw,sh,px-nx*dispR-bx,py-ny*dispR-by,0);
-            g=sampleCh(src,sw,sh,px-nx*dispG-bx,py-ny*dispG-by,1);
-            b=sampleCh(src,sw,sh,px-nx*dispB-bx,py-ny*dispB-by,2);
-            // Crystal vibrancy boost (higher optical saturation & clarity, not muddy grey).
-            const lum=r*.299+g*.587+b*.114;
-            const sat=1.34;
-            r=lum+(r-lum)*sat+8;g=lum+(g-lum)*sat+10;b=lum+(b-lum)*sat+15;
-            // Asymmetric directional Fresnel specular meniscus (sharp top-left & bottom-right glints).
+            bendX=nx*bend;bendY=ny*bend;
+          }
+          // Live surface-tension capillary waves from touch / pointer wake.
+          let waveGlint=0;
+          if(hasWaves){
+            let wnx=0,wny=0;
+            for(let wi=0;wi<activeWaves.length;wi++){
+              const wv=activeWaves[wi];
+              const rx=px-wv.wx,ry=py-wv.wy;
+              if(rx>wv.maxR||rx<-wv.maxR||ry>wv.maxR||ry<-wv.maxR)continue;
+              const dist=Math.hypot(rx,ry);
+              if(dist<1||dist>wv.maxR)continue;
+              const env=wv.amp*Math.exp(-3.1*wv.age-dist*waveDecayR)*Math.min(1,dist*waveCore);
+              const wSlope=Math.cos(dist*waveK-wv.age*44)*env;
+              const invD=1/dist;
+              wnx+=rx*invD*wSlope;wny+=ry*invD*wSlope;
+            }
+            bendX+=wnx*waveBend;bendY+=wny*waveBend;
+            const wDot=wnx*Lx+wny*Ly;
+            waveGlint=wDot*42+(wDot>0?wDot*wDot*115:(wDot*wDot*38));
+          }
+          // Secondary moving convex water-droplet lens (.glass-lens) on rails.
+          let dropLight=0,dropShade=1;
+          if(hasDrop&&px>dcx-dhx-1.5&&px<dcx+dhx+1.5&&py>dcy-dhy-1.5&&py<dcy+dhy+1.5){
+            const ddx=px-dcx,ddy=py-dcy;
+            const dadx=ddx<0?-ddx:ddx,dady=ddy<0?-ddy:ddy;
+            const dax=dadx-dihx,day=dady-dihy;
+            const dqx=dax>0?dax:0,dqy=day>0?day:0;
+            const dqlen=(dqx>0&&dqy>0)?Math.hypot(dqx,dqy):(dqx+dqy);
+            const dm=dax>day?dax:day;
+            const dsdf=dqlen+(dm<0?dm:0)-dR;
+            if(dsdf<0.5){
+              const dCov=(dsdf<=-0.5?1:0.5-dsdf)*dAlpha;
+              const dt2=dsdf<0?-dsdf:0;
+              const du=dt2<dBezel?1-dt2*dInvBezel:0,du2=du*du;
+              const dspX=ddx<-dShx?-dShx:(ddx>dShx?dShx:ddx);
+              const dspY=ddy<-dShy?-dShy:(ddy>dShy?dShy:ddy);
+              const dvx=ddx-dspX,dvy=ddy-dspY,dvlen=Math.hypot(dvx,dvy);
+              const dnx=dvlen>1e-4?dvx/dvlen:0,dny=dvlen>1e-4?dvy/dvlen:-1;
+              if(du>0){
+                const dSlope=(du2*(0.40+0.60*du))/Math.sqrt(1-0.88*du2+0.042);
+                const dBend=dSlope*(18+5*dPress)*dpr*dCov;
+                bendX+=dnx*dBend;bendY+=dny*dBend;
+                const dNdotL=dnx*Lx+dny*Ly;
+                const dp=dNdotL>0?dNdotL*dNdotL:0,ds=dNdotL<0?dNdotL*dNdotL:0;
+                const du6=du2*du2*du2;
+                const dTir=Math.exp(-((du-0.75)*(du-0.75))*115);
+                const dCaus=Math.exp(-((du-0.46)*(du-0.46))*46)*(9+36*dp+26*ds);
+                dropShade=1-0.12*dTir*dCov;
+                dropLight=(du6*(16+145*dp+88*ds)+dCaus)*dCov;
+              }
+              const dMag=(0.145+0.05*dPress)*(1-0.55*du2)*dCov;
+              offX+=ddx*dMag;offY+=ddy*dMag;
+            }
+          }
+          // True RGB prismatic chromatic dispersion across all curved liquid normals.
+          const r=sampleCh(src,sw,sh,px-bendX*0.77-offX,py-bendY*0.77-offY,0);
+          const g=sampleCh(src,sw,sh,px-bendX-offX,py-bendY-offY,1);
+          const b=sampleCh(src,sw,sh,px-bendX*1.25-offX,py-bendY*1.25-offY,2);
+          const lum=r*.299+g*.587+b*.114;
+          const sat=1.28+0.12*u;
+          let cr=lum+(r-lum)*sat+(5+4*u);
+          let cg=lum+(g-lum)*sat+(8+4*u);
+          let cb=lum+(b-lum)*sat+(13+5*u);
+          // Curved upper-left convex liquid dome gloss sheet (C1 continuous across capsule).
+          const hNorm=(px-x*dpr)*invRw;
+          const crownDist=Math.hypot((hNorm-0.25)*1.08,(vNorm-0.15)*1.62);
+          const crown=crownDist<1?1-crownDist:0;
+          const gloss=crown*crown*crownScale*(1-0.32*u2);
+          cr+=gloss*0.93;cg+=gloss*0.98;cb+=gloss*1.05;
+          if(u>0){
+            // Triple-band water-droplet meniscus:
+            // 1) TIR optical wall depth trough (u ~ 0.76) creating 3D thick liquid wall volume
+            // 2) Inner focused caustic cushion (u ~ 0.47)
+            // 3) Razor-sharp outer wet Fresnel specular ridge (u ~ 0.86..1.0)
             const ndotl=nx*Lx+ny*Ly;
             const pDir=ndotl>0?ndotl*ndotl:0;
             const sDir=ndotl<0?ndotl*ndotl:0;
-            const u4=u2*u2,u6=u4*u2;
-            const rimSpec=u6*(18+225*pDir+130*sDir);
-            const caustic=(u2*(1-u2*0.65))*(6+62*pDir+38*sDir);
-            const add=rimSpec+caustic;
-            r+=add*0.95;g+=add*0.99;b+=add*1.06;
-          }else{
-            // Crystal-clear convex lens center (zero milky frosted blur).
-            const sx=px-dx*centerMag,sy=py-dy*centerMag;
-            r=sampleCh(src,sw,sh,sx,sy,0);
-            g=sampleCh(src,sw,sh,sx,sy,1);
-            b=sampleCh(src,sw,sh,sx,sy,2);
-            const lum=r*.299+g*.587+b*.114;
-            const sat=1.28;
-            const hNorm=(px-x*dpr)*invRw;
-            const sheen=Math.max(0,1-(hNorm*1.15+vNorm*1.65));
-            const glare=sheen*sheen*26;
-            r=lum+(r-lum)*sat+5+glare*0.92;
-            g=lum+(g-lum)*sat+8+glare*0.97;
-            b=lum+(b-lum)*sat+13+glare*1.04;
+            const tir=Math.exp(-((u-0.76)*(u-0.76))*115);
+            const wallShade=1-0.165*tir;
+            cr*=wallShade;cg*=wallShade;cb*=wallShade;
+            const cBand=Math.exp(-((u-0.47)*(u-0.47))*46);
+            const caustic=cBand*(11+52*pDir+36*sDir);
+            const u6=u3*u3,u10=u6*u2*u2;
+            const rimSpec=u10*(26+242*pDir+146*sDir)+u6*(7+44*pDir+26*sDir);
+            cr+=rimSpec*0.96+caustic*0.86;
+            cg+=rimSpec*1.00+caustic*0.98;
+            cb+=rimSpec*1.06+caustic*1.14;
+          }
+          if(dropShade<1){cr*=dropShade;cg*=dropShade;cb*=dropShade;}
+          const extra=dropLight+waveGlint;
+          if(extra!==0){
+            cr+=extra*0.92;cg+=extra*0.99;cb+=extra*1.08;
           }
           const idx=(rowOff+lx)<<2;
           if(cov>=0.999){
-            out[idx]=r>255?255:(r<0?0:r);
-            out[idx+1]=g>255?255:(g<0?0:g);
-            out[idx+2]=b>255?255:(b<0?0:b);
+            out[idx]=cr>255?255:(cr<0?0:cr);
+            out[idx+1]=cg>255?255:(cg<0?0:cg);
+            out[idx+2]=cb>255?255:(cb<0?0:cb);
             out[idx+3]=255;
           }else{
             const ic=1-cov;
-            const nr=r>255?255:(r<0?0:r),ng=g>255?255:(g<0?0:g),nb=b>255?255:(b<0?0:b);
+            const nr=cr>255?255:(cr<0?0:cr),ng=cg>255?255:(cg<0?0:cg),nb=cb>255?255:(cb<0?0:cb);
             out[idx]=out[idx]*ic+nr*cov;
             out[idx+1]=out[idx+1]*ic+ng*cov;
             out[idx+2]=out[idx+2]*ic+nb*cov;
@@ -586,33 +824,103 @@
       }
       ctx.putImageData(img,px0,py0);
     }
-    function draw(){
-      frame=0;
+    function collectRects(outer){
+      const all=surfaces.filter(el=>el&&el.getClientRects().length);
+      return all.map(el=>{
+        const r=el.getBoundingClientRect();
+        return {el,x:r.x-outer.x,y:r.y-outer.y,rw:r.width,rh:r.height,radius:parseFloat(getComputedStyle(el).borderTopLeftRadius)||18,isModal:false};
+      });
+    }
+    function advanceFluid(el,nowSec){
+      let active=false;
+      const st=fluid.get(el);
+      if(st){
+        if(st.waves.length){
+          st.waves=st.waves.filter(wv=>nowSec-wv.t0<.68);
+          if(st.waves.length)active=true;
+        }
+        const dlx=st.tlx-st.lx,dly=st.tly-st.ly;
+        if(Math.abs(dlx)>.004||Math.abs(dly)>.004){
+          st.lx+=dlx*.22;st.ly+=dly*.22;active=true;
+        }else{
+          st.lx=st.tlx;st.ly=st.tly;
+        }
+      }
+      const drop=liquidDroplets.get(el);
+      if(drop&&drop.moving)active=true;
+      return active;
+    }
+    function draw(fluidOnly=false){
+      if(!fluidOnly)frame=0;
       const outer=canvas.getBoundingClientRect(),w=outer.width,h=outer.height;
       const dpr=Math.min(1.5,window.devicePixelRatio||1);
-      if(!w||!h)return;
-      const dynamic=[$('devicePassword'),$('accessoryPasswordDialog')].filter(el=>el&&(el.tagName!=='DIALOG'||el.open));
-      const all=[...surfaces,...dynamic].filter(el=>el&&el.getClientRects().length);
-      const rects=all.map(el=>{
-        const r=el.getBoundingClientRect();
-        const isModal=el.id==='devicePassword'||el.id==='accessoryPasswordDialog';
-        return [r.x-outer.x,r.y-outer.y,r.width,r.height,parseFloat(getComputedStyle(el).borderTopLeftRadius)||18,isModal?1:0];
-      });
+      if(!w||!h)return false;
+      const rects=collectRects(outer);
       const {layout,image}=wallpaper(w,h);
-      const signature=[w,h,dpr,layout,Boolean(image),...rects.flat()].join(',');
-      if(signature===previous)return;previous=signature;
-      if(w!==width||h!==height||dpr!==scale||layout!==lastLayout||image!==lastImage){
-        width=w;height=h;scale=dpr;lastLayout=layout;lastImage=image;
-        canvas.width=Math.ceil(w*dpr);canvas.height=Math.ceil(h*dpr);backdrop(w,h,dpr,layout,image);
-        if(image)canvas.dataset.wallpaper=layout;else delete canvas.dataset.wallpaper;
+      const signature=[w,h,dpr,layout,Boolean(image),...rects.flatMap(r=>[r.x.toFixed(1),r.y.toFixed(1),r.rw.toFixed(1),r.rh.toFixed(1),r.radius,r.isModal?1:0])].join(',');
+      const nowSec=performance.now()*.001;
+      let keepAnimating=false;
+      const dirtyNow=new Set(dirtyEls);
+      dirtyEls.clear();
+      for(const rec of rects){
+        if(advanceFluid(rec.el,nowSec)){keepAnimating=true;dirtyNow.add(rec.el);}
       }
-      ctx.setTransform(dpr,0,0,dpr,0,0);ctx.drawImage(source,0,0,w,h);
-      for(const [x,y,rw,rh,radius,isModal] of rects){
-        renderLiquidRect(x,y,rw,rh,radius,dpr,isModal===1);
+      if(signature!==previous){
+        previous=signature;cachedRects=rects;
+        if(w!==width||h!==height||dpr!==scale||layout!==lastLayout||image!==lastImage){
+          width=w;height=h;scale=dpr;lastLayout=layout;lastImage=image;
+          canvas.width=Math.ceil(w*dpr);canvas.height=Math.ceil(h*dpr);backdrop(w,h,dpr,layout,image);
+          if(image)canvas.dataset.wallpaper=layout;else delete canvas.dataset.wallpaper;
+        }
+        ctx.setTransform(dpr,0,0,dpr,0,0);ctx.drawImage(source,0,0,w,h);
+        for(const rec of rects)renderLiquidRect(rec,dpr,nowSec,null);
+        host.dataset.glassOptics='refraction';
+        return keepAnimating;
       }
-      host.dataset.glassOptics='refraction';
+      cachedRects=rects;
+      if(!dirtyNow.size)return keepAnimating;
+      // Merge padded dirty boxes and redraw only fluid-active glass surfaces (~0.8ms/frame).
+      const boxes=[];
+      for(const rec of rects){
+        if(!dirtyNow.has(rec.el))continue;
+        const pad=rec.isModal?54:38;
+        const b=[Math.max(0,Math.floor(rec.x-pad)),Math.max(0,Math.floor(rec.y-pad)),Math.min(w,Math.ceil(rec.x+rec.rw+pad)),Math.min(h,Math.ceil(rec.y+rec.rh+pad))];
+        if(b[2]<=b[0]||b[3]<=b[1])continue;
+        let merged=false;
+        for(const ex of boxes){
+          if(b[0]<=ex[2]&&b[2]>=ex[0]&&b[1]<=ex[3]&&b[3]>=ex[1]){
+            ex[0]=Math.min(ex[0],b[0]);ex[1]=Math.min(ex[1],b[1]);
+            ex[2]=Math.max(ex[2],b[2]);ex[3]=Math.max(ex[3],b[3]);
+            merged=true;break;
+          }
+        }
+        if(!merged)boxes.push(b);
+      }
+      for(const box of boxes){
+        ctx.save();
+        ctx.setTransform(dpr,0,0,dpr,0,0);
+        ctx.beginPath();ctx.rect(box[0],box[1],box[2]-box[0],box[3]-box[1]);ctx.clip();
+        ctx.drawImage(source,0,0,w,h);
+        for(const rec of cachedRects){
+          const pad=rec.isModal?54:38;
+          if(rec.x+rec.rw+pad<=box[0]||rec.x-pad>=box[2]||rec.y+rec.rh+pad<=box[1]||rec.y-pad>=box[3])continue;
+          renderLiquidRect(rec,dpr,nowSec,box);
+        }
+        ctx.restore();
+      }
+      return keepAnimating;
     }
-    function schedule(){if(!frame)frame=requestAnimationFrame(draw);}
+    function tickFluid(){
+      animFrame=0;
+      if(draw(true))scheduleAnim();
+    }
+    function scheduleAnim(){
+      if(!animFrame&&!frame)animFrame=requestAnimationFrame(tickFluid);
+    }
+    function schedule(){
+      if(animFrame){cancelAnimationFrame(animFrame);animFrame=0;}
+      if(!frame)frame=requestAnimationFrame(()=>{if(draw(false))scheduleAnim();});
+    }
     const observer=new ResizeObserver(schedule);observer.observe(host);
     for(const surface of surfaces)if(surface)observer.observe(surface);
     new MutationObserver(schedule).observe(host,{attributes:true,attributeFilter:['class'],childList:true});

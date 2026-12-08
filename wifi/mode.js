@@ -61,7 +61,12 @@
         return urls.length?[{...server,urls}]:[];
       });
     },
-    stun:[{urls:'stun:stun.cloudflare.com:3478'},{urls:'stun:stun.l.google.com:19302'}],
+    stun:[
+      {urls:'stun:stun.hitv.com:3478'},
+      {urls:'stun:stun.chat.bilibili.com:3478'},
+      {urls:'stun:stun.miwifi.com:3478'},
+      {urls:'stun:stun.cloudflare.com:3478'}
+    ],
     description(desc){
       if(!directOnly||!desc?.sdp)return desc;
       return {...desc,sdp:desc.sdp.replace(/^a=candidate:[^\r\n]*\btyp relay\b[^\r\n]*(?:\r?\n|$)/gmi,'')};

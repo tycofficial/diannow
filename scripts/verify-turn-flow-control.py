@@ -34,7 +34,7 @@ async def verify_repair_budget():
         finally:
             sender._video_retransmit_task=None
             sender._RTCRtpSender__rtp_task=asyncio.current_task()
-    with patch('turn_flow_control.time',clock),patch('turn_flow_control.PacketPacer',lambda:PacketPacer(clock=lambda:now[0],sleep=sleep)):
+    with patch('turn_flow_control.time',clock),patch('turn_flow_control.PacketPacer',lambda **kw:PacketPacer(clock=lambda:now[0],sleep=sleep,**kw)):
         state=install_turn_flow_control(dtls,[102,103],video_sender=sender)
         await dtls._send_rtp(video)
         await repair()

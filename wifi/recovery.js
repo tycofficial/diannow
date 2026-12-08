@@ -111,14 +111,24 @@
     await slot.local;
     if(pc.iceGatheringState==='complete')return;
     await new Promise(resolve=>{
-      let timer,settle;
+      let timer,settle,bothReady=false;
       const finish=()=>{clearTimeout(timer);clearTimeout(settle);pc.removeEventListener('icecandidate',check);pc.removeEventListener('icegatheringstatechange',check);pc.removeEventListener('signalingstatechange',check);resolve();};
-      const pattern=relay?/^a=candidate:[^\r\n]+ typ relay\b/im:/^a=candidate:[^\r\n]+ typ (?:srflx|relay)\b/im;
+      const hasRelay=s=>/^a=candidate:[^\r\n]+ typ relay\b/im.test(s);
+      const hasSrflx=s=>/^a=candidate:[^\r\n]+ typ srflx\b/im.test(s);
       const check=()=>{
         if(pc.iceGatheringState==='complete'||pc.signalingState==='closed'){finish();return;}
         const media=(pc.localDescription?.sdp||'').split(/^m=/m).slice(1);
         const used=slot.separate?media.filter((m,i)=>i===0||m.startsWith('application ')):media.slice(0,1);
-        if(used.length&&used.every(section=>pattern.test(section))&&!settle)settle=setTimeout(finish,relay?110:40);
+        if(!used.length)return;
+        if(relay){
+          if(used.every(s=>hasRelay(s)&&hasSrflx(s))){
+            if(!bothReady){bothReady=true;clearTimeout(settle);settle=setTimeout(finish,75);}
+          }else if(used.every(hasRelay)&&!settle){
+            settle=setTimeout(finish,320);
+          }
+        }else if(used.every(s=>hasSrflx(s)||hasRelay(s))&&!settle){
+          settle=setTimeout(finish,85);
+        }
       };
       timer=setTimeout(finish,relay||retry?3400:1350);
       pc.addEventListener('icecandidate',check);pc.addEventListener('icegatheringstatechange',check);pc.addEventListener('signalingstatechange',check);check();

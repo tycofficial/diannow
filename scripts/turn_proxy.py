@@ -23,6 +23,10 @@ def install_turn_proxy(proxy_url,prefer_direct=True,direct_timeout=3.0):
 async def _proxy_tcp_endpoint(proxy,protocol_factory,server_addr,username,password,lifetime,channel_refresh_time,ssl):
         loop=asyncio.get_running_loop();sock=socket.socket(socket.AF_INET,socket.SOCK_STREAM);sock.setblocking(False);inner=None
         try:
+            try:
+                sock.setsockopt(socket.IPPROTO_TCP,socket.TCP_NODELAY,1)
+                sock.setsockopt(socket.SOL_SOCKET,socket.SO_SNDBUF,262144)
+            except OSError:pass
             async with asyncio.timeout(5):
                 await loop.sock_connect(sock,(proxy.hostname,proxy.port or 80))
                 host=server_addr[0]+':'+str(server_addr[1])

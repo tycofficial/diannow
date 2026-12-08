@@ -5,7 +5,7 @@
   const decoder = new TextDecoder();
   const endpoint = 'wss://0.peerjs.com/peerjs';
   const rotatedHostBuild = 65;
-  const currentHostBuild = 73;
+  const currentHostBuild = 74;
   const ice = {iceServers:window.diannowRoute.stun,relayAvailable:true};
 
   function binary(bytes) {
