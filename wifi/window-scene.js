@@ -16,12 +16,12 @@
   for(const [value,label] of [['video','连续画面'],['tiles','控件和图块']]){
     const option=make('option','',label);option.value=value;rendering.append(option);
   }
-  for(const [value,label] of [['auto','自动（优先 4K）'],['hd','高清（1080P）'],['4k','4K']]){
+  for(const [value,label] of [['auto','自动（流畅优先）'],['hd','高清（1080P · 极速）'],['2k','超清（2K · 视网膜）'],['4k','4K（原画）']]){
     const option=make('option','',label);option.value=value;quality.append(option);
   }
   try{
     const saved=sessionStorage.getItem(qualityKey);
-    quality.value=saved==='hd'||saved==='4k'?saved:'auto';
+    quality.value=saved==='hd'||saved==='2k'||saved==='4k'?saved:'auto';
   }catch{}
   qualityLabel.append(quality);
   rendering.onchange=()=>{qualityLabel.hidden=rendering.value!=='video';};
@@ -46,8 +46,9 @@
   let native=false,resizeTimer=0,frameCallback=null,layoutSignature='';
   let lastFullViewportPixels=null,fitFlight=null,fitOwner=false,correctionTimer=0,correctedFit=null;
   let workspace='';
-  let autoQuality='4k',congestedSamples=0,healthySince=null,lastQualitySample=null,qualityNotice=null;
+  let autoQuality='2k',congestedSamples=0,healthySince=null,lastQualitySample=null,qualityNotice=null;
   let qualitySamplesAfter=0;
+  let cachedMainRect=null,cachedPaperRect=null;
   let refreshAvailable=false,refreshPending=null;
   let cursorPoint={x:.5,y:.5},padAnchor=null,drag=null,gestureSequence=0;
   let imeRect=null,imeRevision=0;
@@ -112,6 +113,8 @@
     paper.style.width=size[0]+'px';paper.style.height=size[1]+'px';
     paper.style.left=left+'px';paper.style.top=top+'px';
     paper.style.transform='scale('+scale+')';
+    cachedMainRect=main.getBoundingClientRect();
+    cachedPaperRect={left:r.left+left,top:r.top+top,width:size[0]*scale,height:size[1]*scale};
     return true;
   }
   function followWindowPicture(p){
@@ -131,7 +134,7 @@
     if(r.width>0&&r.height>0&&!main.closest('.with-panel'))lastFullViewportPixels=dimensions;
     const client=window.diannowMode?.clientKind;
     return {...(lastFullViewportPixels??dimensions),phone:client==='phone',matchAspect:client==='phone'||client==='iPad',
-      quality:quality.value==='hd'?'hd':quality.value==='4k'?'4k':autoQuality};
+      quality:quality.value==='hd'||quality.value==='2k'||quality.value==='4k'?quality.value:autoQuality};
   }
   function fitSignature({width,height,quality}){return quality+' '+width+'×'+height;}
   function canFit(){
@@ -197,7 +200,7 @@
     if(isHdSize(size)!==hd)return;
     qualityNotice=null;
     const pixels=' · '+size.join(' × ');
-    window.diannowNotice?.((hd?'网络拥堵，已自动切到 1080P 档':'网络已稳定，已恢复 4K 优先')+pixels);
+    window.diannowNotice?.((hd?'网络或显卡负载偏高，已自动切到 1080P 流畅档':'已恢复 2K 视网膜流畅档')+pixels);
   }
   function resetQualitySamples(){
     congestedSamples=0;healthySince=lastQualitySample=null;
@@ -211,22 +214,23 @@
     lastQualitySample=now;
     const buffered=report.videoReceivedDelta>0&&Number.isFinite(report.bufferMs);
     const lost=report.lossDelta>0,frozen=report.videoFreezeDelta>0;
-    if(autoQuality==='4k'){
-      congestedSamples=buffered&&report.bufferMs>220||lost&&frozen?congestedSamples+1:0;
+    const lowFps=buffered&&report.videoReceivedDelta>=6&&report.videoReceivedDelta<24&&report.videoDroppedDelta>0;
+    if(autoQuality!=='hd'){
+      congestedSamples=buffered&&report.bufferMs>180||lost&&frozen||lowFps?congestedSamples+1:0;
       if(congestedSamples<3||!size||isHdSize(size))return;
       autoQuality='hd';
     }else{
-      const healthy=buffered&&report.bufferMs<=100&&!lost&&!frozen;
+      const healthy=buffered&&report.bufferMs<=100&&!lost&&!frozen&&!(report.videoDroppedDelta>0);
       healthySince=healthy?(healthySince??now):null;
       if(healthySince===null||now-healthySince<12000)return;
-      autoQuality='4k';
+      autoQuality='2k';
     }
     qualityNotice={quality:autoQuality,token,acknowledged:false};
     resetQualitySamples();requestFit();
   };
   quality.onchange=()=>{
     try{sessionStorage.setItem(qualityKey,quality.value);}catch{}
-    autoQuality='4k';qualityNotice=null;resetQualitySamples();
+    autoQuality='2k';qualityNotice=null;resetQualitySamples();
     if(native&&!selecting&&token){
       ui.closePanel();requestFit();
     }
@@ -262,6 +266,7 @@
     pendingDrag=null;cancelAnimationFrame(dragFrame);dragFrame=0;
     clearTimeout(resizeTimer);
     clearTimeout(correctionTimer);
+    cachedMainRect=cachedPaperRect=null;
     fitFlight=null;fitOwner=false;correctedFit=null;
     if(frameCallback!==null)video.cancelVideoFrameCallback?.(frameCallback);
     frameCallback=null;native=false;layoutSignature='';drag=null;touches.clear();cursor.hidden=true;
@@ -563,11 +568,11 @@
   function paintCursor(p=cursorPoint){
     cursorPoint=p;
     if(viewport.hidden||!size)return;
-    const r=main.getBoundingClientRect(),rect=paper.getBoundingClientRect();
+    const r=cachedMainRect||main.getBoundingClientRect(),rect=cachedPaperRect||paper.getBoundingClientRect();
     const screenX=rect.left+p.x*Math.max(0,rect.width-1);
     const screenY=rect.top+p.y*Math.max(0,rect.height-1);
-    cursor.style.left=(screenX-r.left)+'px';
-    cursor.style.top=(screenY-r.top)+'px';
+    cursor.style.setProperty('--cx',(screenX-r.left)+'px');
+    cursor.style.setProperty('--cy',(screenY-r.top)+'px');
     cursor.hidden=false;
   }
   function queueHover(p){

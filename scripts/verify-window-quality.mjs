@@ -20,7 +20,7 @@ try{
   await page.evaluate(()=>{
     let opened=null,now=100,frameId=0,display=[1920,1080];
     const pendingFrames=new Map(),requests=[],acks=[],notices=[];
-    const large=[3840,2160],small=[1920,1080];
+    const large=[3840,2160],medium=[2560,1440],small=[1920,1080];
     const video=document.getElementById('screen');
     Object.defineProperties(video,{
       videoWidth:{get:()=>display[0]},
@@ -41,7 +41,7 @@ try{
         acks.shift()();
       },
       frame(level){
-        now+=34;display=level==='hd'?small:large;
+        now+=34;display=level==='hd'?small:level==='2k'?medium:large;
         const callbacks=[...pendingFrames.values()];
         pendingFrames.clear();
         for(const callback of callbacks)callback(now,{width:display[0],height:display[1]});
@@ -83,7 +83,7 @@ try{
             ...result,window:'window-qa',name:'Quality fixture',video:'shared',size:large,windowSize:large,
           });
           if(type==='winFit'){
-            const size=payload.quality==='hd'?small:large;
+            const size=payload.quality==='hd'?small:payload.quality==='2k'?medium:large;
             return new Promise(resolve=>acks.push(()=>resolve({...result,size,windowSize:size})));
           }
           return Promise.resolve({ok:true});
@@ -114,27 +114,31 @@ try{
 
   await page.getByRole('button',{name:'应用窗口',exact:true}).click();
   await quality.selectOption('auto');
-  await page.evaluate(()=>window.qualityFixture.stats(true,3));
   await pendingFits(1);
-  assert.deepEqual(await fits(),['hd']);
+  await page.evaluate(()=>window.qualityFixture.ack());
+  await frame('2k');
+  await page.waitForFunction(()=>document.getElementById('windowState').textContent.includes('2560 × 1440'));
+  await page.evaluate(()=>window.qualityFixture.stats(true,5));
+  await pendingFits(2);
+  assert.deepEqual(await fits(),['2k','hd']);
   assert.deepEqual(await readNotices(),[],'No automatic announcement before the host accepts the fit');
   await page.evaluate(()=>window.qualityFixture.ack());
-  await frame('4k');
-  assert.deepEqual(await readNotices(),[],'A Windows fit ACK and another old UHD frame do not mean 1080P reached the browser');
+  await frame('2k');
+  assert.deepEqual(await readNotices(),[],'A Windows fit ACK and another old 2K frame do not mean 1080P reached the browser');
   await frame('hd');
   await page.waitForFunction(()=>window.qualityFixture.notices.length===1);
   assert.match((await readNotices())[0],/1080P/);
   assert.match(await page.locator('#windowState').textContent(),/1920 × 1080/);
 
   await page.evaluate(()=>window.qualityFixture.stats(false,18));
-  await pendingFits(2);
-  assert.deepEqual(await fits(),['hd','4k']);
+  await pendingFits(3);
+  assert.deepEqual(await fits(),['2k','hd','2k']);
   await page.evaluate(()=>window.qualityFixture.ack());
   await frame('hd');
-  assert.equal((await readNotices()).length,1,'No 4K notice while the latest decoded frame remains 1080P');
-  await frame('4k');
+  assert.equal((await readNotices()).length,1,'No 2K notice while the latest decoded frame remains 1080P');
+  await frame('2k');
   await page.waitForFunction(()=>window.qualityFixture.notices.length===2);
-  assert.match((await readNotices())[1],/4K/);
-  assert.match(await page.locator('#windowState').textContent(),/3840 × 2160/);
-  console.log('Explicit window 4K holds through congestion. Auto warns only after new 1080P and 4K frames arrive.');
+  assert.match((await readNotices())[1],/2K/);
+  assert.match(await page.locator('#windowState').textContent(),/2560 × 1440/);
+  console.log('Explicit window 4K holds through congestion. Auto smoothly adapts between 2K and 1080P.');
 }finally{await browser.close();}

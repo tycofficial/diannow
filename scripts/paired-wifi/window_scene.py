@@ -6,6 +6,7 @@ import contextlib
 import json
 import math
 import secrets
+import sys
 import threading
 import time
 import zlib
@@ -44,6 +45,9 @@ class WindowSource:
         self.first=threading.Event();self.nodes={};self.sent_nodes={};self.hashes={};self.size=None
         self.scanned=0;self.serial=0;self.processed=-1;self.pending=[];self.box=None;self.model={}
         self.drag=None
+        self._box_at=0.0
+        self._frame_pool=[]
+        self._frame_shape=None
         self.tree=None if placement else ControlTree()
         def start_capture(include_secondary):
             kwargs={'window_hwnd':hwnd,'cursor_capture':False,'minimum_update_interval':8 if placement else 32}
@@ -53,7 +57,25 @@ class WindowSource:
             @capture.event
             def on_frame_arrived(frame,control):
                 if self.closed:return
-                captured=time.perf_counter();pixels=frame.frame_buffer.copy()
+                captured=time.perf_counter()
+                src_buf=frame.frame_buffer
+                shape=src_buf.shape
+                if self._frame_shape!=shape:
+                    self._frame_shape=shape
+                    self._frame_pool=[]
+                dst=None
+                for candidate in self._frame_pool:
+                    if candidate is not self.latest and sys.getrefcount(candidate)<=3:
+                        dst=candidate
+                        break
+                if dst is None:
+                    pixels=src_buf.copy()
+                    if len(self._frame_pool)<4:
+                        self._frame_pool.append(pixels)
+                else:
+                    dst.setflags(write=True)
+                    np.copyto(dst,src_buf)
+                    pixels=dst
                 pixels.setflags(write=False)
                 with self.lock:self.latest=pixels;self.serial+=1;self.captured=captured
                 self.first.set()
@@ -146,12 +168,20 @@ class WindowSource:
         return patch or None
 
     def act(self,event,current=None,click_visible=None,drag_visible=None):
-        if self.placement:
-            with self.lock:raw=self.latest
-            if raw is not None:self.box=bounds(self.hwnd,raw.shape[1],raw.shape[0])
-        if self.closed or identity(self.hwnd)!=self.ident or not self.box:raise ValueError('窗口已经变化')
-        self.box=bounds(self.hwnd,*self.box[2:])
         kind=event.get('kind');key=event.get('node')
+        now=time.monotonic()
+        fast_motion=kind in ('hover','move','scrollBy')
+        if self.closed:raise ValueError('窗口已经变化')
+        if not fast_motion or not self.box or now-self._box_at>=.05:
+            if identity(self.hwnd)!=self.ident:raise ValueError('窗口已经变化')
+            if self.placement:
+                with self.lock:raw=self.latest
+                if raw is not None:self.box=bounds(self.hwnd,raw.shape[1],raw.shape[0])
+                elif self.box:self.box=bounds(self.hwnd,*self.box[2:])
+            elif self.box:
+                self.box=bounds(self.hwnd,*self.box[2:])
+            if not self.box:raise ValueError('窗口已经变化')
+            self._box_at=now
         if kind=='hover':
             if not self.drag:pixel_action(self.hwnd,self.box,event)
             return

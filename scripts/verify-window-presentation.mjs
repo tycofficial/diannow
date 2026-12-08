@@ -129,7 +129,7 @@ assert.equal(sent[2].event.quality,'hd');
 assert.equal(saved.get('diannow.window-quality'),'hd');
 
 const optionSetup=section("const quality=make('select')","  renderLabel.append(");
-for(const [savedValue,expected] of [[null,'auto'],['unexpected','auto'],['hd','hd'],['4k','4k']]){
+for(const [savedValue,expected] of [[null,'auto'],['unexpected','auto'],['hd','hd'],['2k','2k'],['4k','4k']]){
   const initial={rendering:{append(){}},make:()=>({append(){}}),sessionStorage:{getItem:()=>savedValue}};
   vm.createContext(initial);vm.runInContext(optionSetup,initial);
   assert.equal(vm.runInContext('quality.value',initial),expected);
@@ -148,9 +148,9 @@ const buffered={videoReceivedDelta:24,bufferMs:300};
 const smooth={videoReceivedDelta:24,bufferMs:30};
 samples(buffered,8);await settle();
 assert.equal(sent.length,3,'Manual HD ignores adaptive samples');
-env.size=[3040,2160];
+env.size=[2560,1440];
 env.quality.value='auto';env.quality.onchange();await settle();
-assert.equal(sent.at(-1).event.quality,'4k','Automatic starts at 4K');
+assert.equal(sent.at(-1).event.quality,'2k','Automatic starts at fluid 2K');
 samples(buffered,2);samples({fps:0,bufferMs:300,videoReceivedDelta:0},1);
 samples({fps:0},5);await settle();
 assert.equal(sent.length,4,'Idle or partially congested samples cannot reduce image quality');
@@ -163,12 +163,12 @@ assert.equal(notices.length,0,'A host acknowledgement alone cannot confirm the d
 env.setNativeSize(1520,1080);now+=1800;await settle();
 assert.match(notices.at(-1),/1080P/);
 samples(smooth,9);samples(buffered,1);samples(smooth,12);await settle();
-assert.equal(sent.length,5,'A brief healthy spell cannot immediately restore 4K');
+assert.equal(sent.length,5,'A brief healthy spell cannot immediately restore 2K');
 samples(smooth,1);await settle();
-assert.equal(sent.at(-1).event.quality,'4k');
+assert.equal(sent.at(-1).event.quality,'2k');
 assert.match(notices.at(-1),/1080P/,'Keep the previous notice until the new frame');
-env.setNativeSize(3040,2160);await settle();
-assert.match(notices.at(-1),/4K/);
+env.setNativeSize(2560,1440);await settle();
+assert.match(notices.at(-1),/2K/);
 {
   Object.assign(bounds,{x:71,y:166,width:818,height:1092});
   env.size=[2156,2186];env.layoutSignature='';env.fitOwner=true;

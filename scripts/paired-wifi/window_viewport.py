@@ -4,10 +4,12 @@ import ctypes as c
 from ctypes import wintypes as w
 import math
 import os
+import sys
 import threading
 import time
 
 from av import VideoFrame
+import numpy as np
 
 from display_target import displays, physical_pixels
 from window_controls import identity, user
@@ -18,7 +20,8 @@ WINDOW_RESIZE_TOLERANCE = 6
 WINDOW_RESIZE_TIMEOUT = .18
 MAX_CAPTURE_DIMENSION = 3840
 MAX_CAPTURE_PIXELS = 3840 * 2160
-WINDOW_QUALITY = {'hd': (1920, 1080), '4k': (3840, 2160)}
+WINDOW_QUALITY = {'hd': (1920, 1080), '2k': (2560, 1440), '4k': (3840, 2160)}
+QUALITY_RANK = {'hd': 1, '2k': 2, '4k': 3}
 _WORKSPACE_RESTORE_LOCK = threading.Lock()
 _LAST_WORKSPACE_RESTORE = -math.inf
 
@@ -216,10 +219,22 @@ class WindowPlacement:
                 ratio_width = usable_height * width // height
                 if ratio_width >= PORTRAIT_LAYOUT_WIDTH:
                     minimum = min(minimum, ratio_width)
-            # Render at the largest real size the 4K workspace supports.
-            # Keep Windows layout fixed when the encoded profile changes.
-            use_full_workspace = virtual is not None and sorted(screen['bounds'][2:]) == [2160, 3840]
-            width, height = fitted_size(width, height, usable_width, usable_height,
+            # Size the window on the 4K workspace to match the highest requested
+            # quality tier in this lease. Starting at 1080P/2K avoids capturing
+            # and CPU-downscaling 4K frames, while keeping Windows layout fixed
+            # whenever quality steps down mid-session (e.g. 4K/2K -> HD).
+            prior_tier = self.lease.get('placed_tier')
+            target_tier = self.quality
+            if prior_tier and QUALITY_RANK.get(prior_tier, 0) > QUALITY_RANK.get(target_tier, 0):
+                target_tier = prior_tier
+            use_full_workspace = virtual is not None and sorted(screen['bounds'][2:]) == [2160, 3840] and target_tier == '4k'
+            fit_usable_w, fit_usable_h = usable_width, usable_height
+            if virtual is not None and not use_full_workspace:
+                long_side, short_side = WINDOW_QUALITY[target_tier]
+                cap_w, cap_h = (short_side, long_side) if portrait else (long_side, short_side)
+                fit_usable_w = min(usable_width, max(cap_w, minimum))
+                fit_usable_h = min(usable_height, cap_h)
+            width, height = fitted_size(width, height, fit_usable_w, fit_usable_h,
                                         minimum_width=minimum, maximize=use_full_workspace)
             self.target_fps = max(15, min(120, screen.get('sourceHz', screen['refresh']) or 60))
             self.output = 'virtual' if virtual else 'desktop'
@@ -227,7 +242,7 @@ class WindowPlacement:
             x += (usable_width - width) // 2
             y += (usable_height - height) // 2
             geometry = (x, y, width, height)
-            layout = (screen.get('name'), tuple(screen['bounds']), portrait)
+            layout = (screen.get('name'), tuple(screen['bounds']), portrait, target_tier)
             previous_layout, previous_geometry = self.lease.get('geometry', (None, None))
             before = window_geometry(self.hwnd)
             zoomed = user.IsZoomed(self.hwnd)
@@ -250,6 +265,7 @@ class WindowPlacement:
                 # resize. Reapply once after the window is on the chosen output.
                 if user.SetWindowPos(self.hwnd, None, *geometry, flags):
                     actual = wait_for_geometry(self.hwnd, geometry)
+            self.lease['placed_tier'] = target_tier
             self.lease['geometry'] = layout, geometry
             self.lease['actual'] = actual
 
@@ -289,6 +305,8 @@ class NativeWindowFrames:
         self.fresh_frames = self.repeated_frames = 0
         self.scaled = None
         self.quality = None
+        self._scale_pool = []
+        self._scale_shape = None
 
     def wake(self):
         if not self.loop.is_closed():
@@ -329,7 +347,7 @@ class NativeWindowFrames:
                 # from the last buffer, and emit a brief post-motion tail to
                 # flush AMF's 1-frame pipeline and sharpen text quickly.
                 if self.flush_remaining > 0:
-                    flush_step = .16 if self.relayed else min(.035, self.idle_interval)
+                    flush_step = .16 if self.relayed else min(.025, self.idle_interval)
                     idle_at = self.last_sent + flush_step
                 else:
                     idle_at = math.inf if self.relayed else self.last_sent + self.idle_interval
@@ -341,8 +359,23 @@ class NativeWindowFrames:
                         if (encode_width,encode_height)!=(width & ~1,height & ~1):
                             if changed or self.scaled is None or quality_changed:
                                 import cv2
+                                target_shape = (encode_height, encode_width, pixels.shape[2])
+                                if self._scale_shape != target_shape:
+                                    self._scale_shape = target_shape
+                                    self._scale_pool = []
+                                dst = None
+                                for candidate in self._scale_pool:
+                                    if candidate is not self.scaled and sys.getrefcount(candidate) <= 3:
+                                        dst = candidate
+                                        break
+                                if dst is None:
+                                    dst = np.empty(target_shape, dtype=pixels.dtype)
+                                    if len(self._scale_pool) < 3:
+                                        self._scale_pool.append(dst)
+                                else:
+                                    dst.setflags(write=True)
                                 scaled=await asyncio.to_thread(cv2.resize,pixels,(encode_width,encode_height),
-                                                               interpolation=cv2.INTER_AREA)
+                                                               dst=dst,interpolation=cv2.INTER_LINEAR)
                                 if source is not self.source:
                                     return None
                                 scaled.setflags(write=False)
@@ -356,12 +389,12 @@ class NativeWindowFrames:
                         self.last_sent = now
                         if changed:
                             self.fresh_frames += 1
-                            # Flush AMF's 1-frame pipeline after real motion so
-                            # scrolled text never stays trapped or blurry.
+                            # Flush AMF's 1-frame pipeline after real motion without
+                            # flooding extra duplicate encodes behind active scrolls.
                             if not self.relayed:
-                                self.flush_remaining = 5 if self.fresh_frames >= 2 else 0
+                                self.flush_remaining = 2 if self.fresh_frames >= 2 else 0
                             elif self.fresh_frames >= 2:
-                                self.flush_remaining = 2
+                                self.flush_remaining = 1
                         else:
                             self.repeated_frames += 1
                             if self.flush_remaining > 0:

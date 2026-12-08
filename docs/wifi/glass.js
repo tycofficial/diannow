@@ -292,11 +292,14 @@
     path.setAttribute('d','M2 2 L20.6 15.8 L12.5 16.5 L16.1 24 Q16.7 25.4 15.2 26 L13.3 26.8 Q12 27.2 11.4 25.8 L8 18.6 L2 23 Z');
     path.setAttribute('stroke-width','1.45');path.setAttribute('stroke-linejoin','round');
     window.diannowWindowTools={request,modal,openDialog,closePanel,decorate};
+    attachLiquidLens(nav);attachLiquidLens(right);
     installGlassOptics(body,[brand,nav,right,pane,restore]);
   }else{
     const h=body.querySelector('header h1'),brand=make('div','glass-brand');h.before(brand);h.textContent='触控板';brand.append(logo(),h);
     const bar=body.querySelector('header');bar.append(side,$('desktop'));$('surface').after(pane);
-    decorate($('desktop'),'screen','桌面',true);installGlassOptics(body,[side,body.querySelector('nav[aria-label="鼠标按钮"]'),pane]);
+    decorate($('desktop'),'screen','桌面',true);
+    const padNav=body.querySelector('nav[aria-label="鼠标按钮"]');
+    installGlassOptics(body,[brand,side,padNav,$('surface'),pane]);
   }
   const dialog=modal('快速打开应用');dialog.id='appPicker';
   const searchLabel=make('label','glass-search'),search=make('input');search.type='search';search.placeholder='搜索电脑上的应用';search.setAttribute('aria-label','搜索电脑上的应用');search.autocomplete='off';
@@ -387,14 +390,56 @@
   search.oninput=render;
   appsButton.onclick=()=>{if(!openDialog(dialog))return;pickerGeneration++;search.value='';if(!matchMedia('(pointer:coarse)').matches)search.focus({preventScroll:true});
     if(apps.length)render();if(Date.now()-loadedAt>90000||!apps.length)load();};
+  function attachLiquidLens(rail){
+    if(!rail)return;
+    const lens=make('span','glass-lens');lens.setAttribute('aria-hidden','true');
+    rail.prepend(lens);
+    let current=null,hideTimer=0;
+    function move(btn,pressed=false){
+      if(!btn||btn.hidden)return;
+      clearTimeout(hideTimer);current=btn;
+      lens.style.setProperty('--lens-y',btn.offsetTop+'px');
+      lens.style.setProperty('--lens-h',btn.offsetHeight+'px');
+      lens.dataset.active='true';
+      lens.dataset.pressed=pressed?'true':'false';
+    }
+    function settle(){
+      lens.dataset.pressed='false';
+      clearTimeout(hideTimer);
+      hideTimer=setTimeout(()=>{
+        if(!rail.matches(':hover')){lens.dataset.active='false';current=null;}
+      },180);
+    }
+    rail.addEventListener('pointerover',e=>{
+      if(e.pointerType==='touch')return;
+      const btn=e.target.closest?.('button.glass-button');
+      if(btn&&rail.contains(btn))move(btn,false);
+    },{passive:true});
+    rail.addEventListener('pointerdown',e=>{
+      const btn=e.target.closest?.('button.glass-button');
+      if(btn&&rail.contains(btn))move(btn,true);
+    },{passive:true});
+    rail.addEventListener('pointerup',settle,{passive:true});
+    rail.addEventListener('pointercancel',settle,{passive:true});
+    rail.addEventListener('pointerleave',()=>{
+      lens.dataset.pressed='false';lens.dataset.active='false';current=null;
+    },{passive:true});
+    rail.addEventListener('focusin',e=>{
+      const btn=e.target.closest?.('button.glass-button');
+      if(btn&&rail.contains(btn))move(btn,false);
+    });
+    rail.addEventListener('focusout',e=>{
+      if(!rail.contains(e.relatedTarget)){lens.dataset.active='false';current=null;}
+    });
+  }
   function installGlassOptics(host,surfaces){
     const canvas=document.createElement('canvas'),source=document.createElement('canvas');
-    const ctx=canvas.getContext('2d'),bg=source.getContext('2d');
+    const ctx=canvas.getContext('2d'),bg=source.getContext('2d',{willReadFrequently:true});
     if(!ctx||!bg||!ctx.roundRect)return;
     canvas.id='glassOptics';canvas.setAttribute('aria-hidden','true');host.prepend(canvas);
     // Apple's Celosia system wallpapers, sourced from 9to5Mac's iOS 27 gallery.
     const assets=new URL('.',document.currentScript?.src||document.baseURI),images=new Map();
-    let width=0,height=0,scale=0,frame=0,previous='',lastLayout='',lastImage;
+    let width=0,height=0,scale=0,frame=0,previous='',lastLayout='',lastImage,srcPixels=null,srcW=0,srcH=0;
     function wallpaper(w,h){
       const device=Math.min(w,h)>=560?'tablet':'phone';
       const direction=w>h?'landscape':'portrait';
@@ -410,26 +455,148 @@
       return {layout,image:image.naturalWidth?image:null};
     }
     function backdrop(w,h,dpr,layout,image){
-      source.width=Math.ceil(w*dpr);source.height=Math.ceil(h*dpr);bg.setTransform(dpr,0,0,dpr,0,0);
-      bg.fillStyle='#101525';bg.fillRect(0,0,w,h);
+      srcW=Math.ceil(w*dpr);srcH=Math.ceil(h*dpr);
+      source.width=srcW;source.height=srcH;bg.setTransform(dpr,0,0,dpr,0,0);
+      bg.fillStyle='#0d1322';bg.fillRect(0,0,w,h);
       if(image){
         const cover=Math.max(w/image.naturalWidth,h/image.naturalHeight);
         const iw=image.naturalWidth*cover,ih=image.naturalHeight*cover;
         const y=layout==='phone-landscape'?.42:.5;
         bg.drawImage(image,(w-iw)*.5,(h-ih)*y,iw,ih);
         const shade=bg.createLinearGradient(0,0,0,h);
-        shade.addColorStop(0,'#04081261');shade.addColorStop(.37,'#0408121f');shade.addColorStop(1,'#04081248');
+        shade.addColorStop(0,'#04081238');shade.addColorStop(.4,'#04081212');shade.addColorStop(1,'#04081234');
         bg.fillStyle=shade;bg.fillRect(0,0,w,h);
       }
+      try{srcPixels=bg.getImageData(0,0,srcW,srcH).data;}catch{srcPixels=null;}
+    }
+    // Bilinear channel sampler with clamped edges for silky optical refraction.
+    function sampleCh(data,sw,sh,fx,fy,ch){
+      const cx=fx<0?0:(fx>sw-1.001?sw-1.001:fx);
+      const cy=fy<0?0:(fy>sh-1.001?sh-1.001:fy);
+      const x0=cx|0,y0=cy|0,tx=cx-x0,ty=cy-y0;
+      const i00=((y0*sw+x0)<<2)+ch,i10=i00+4,i01=i00+(sw<<2),i11=i01+4;
+      const top=data[i00]+(data[i10]-data[i00])*tx;
+      const bot=data[i01]+(data[i11]-data[i01])*tx;
+      return top+(bot-top)*ty;
+    }
+    // Per-pixel 3D capsule SDF Snell's-law refraction + RGB chromatic dispersion
+    // + asymmetric Fresnel specular meniscus (Apple iOS 26/27 Liquid Glass).
+    function renderLiquidRect(x,y,rw,rh,radius,dpr,isModal){
+      if(!srcPixels||rw<8||rh<8)return;
+      // Soft ambient floating shadow beneath the liquid capsule.
+      ctx.save();
+      ctx.beginPath();ctx.roundRect(x,y,rw,rh,radius);
+      ctx.shadowColor='rgba(2,6,18,.52)';ctx.shadowBlur=isModal?34:22;ctx.shadowOffsetY=isModal?14:8;
+      ctx.fillStyle='rgba(6,12,24,.18)';ctx.fill();
+      ctx.restore();
+      const px0=Math.max(0,Math.floor(x*dpr));
+      const py0=Math.max(0,Math.floor(y*dpr));
+      const px1=Math.min(srcW,Math.ceil((x+rw)*dpr));
+      const py1=Math.min(srcH,Math.ceil((y+rh)*dpr));
+      const bw=px1-px0,bh=py1-py0;
+      if(bw<2||bh<2)return;
+      const img=ctx.getImageData(px0,py0,bw,bh),out=img.data;
+      const cx=(x+rw*.5)*dpr,cy=(y+rh*.5)*dpr;
+      const hx=rw*.5*dpr,hy=rh*.5*dpr;
+      const R=Math.min(radius*dpr,hx,hy);
+      const ihx=hx-R,ihy=hy-R;
+      // Thick curved glass meniscus (14-24 CSS px depending on radius).
+      const bezel=Math.max(10*dpr,Math.min(24*dpr,R*.96,Math.min(hx,hy)*.52));
+      const invBezel=1/bezel;
+      const maxBend=(isModal?22:19)*dpr;
+      const centerMag=isModal?.045:.055;
+      const Lx=-0.62,Ly=-0.78;
+      const src=srcPixels,sw=srcW,sh=srcH;
+      const invRw=1/Math.max(1,rw*dpr),invRh=1/Math.max(1,rh*dpr);
+      for(let ly=0;ly<bh;ly++){
+        const py=py0+ly+.5,dy=py-cy,ady=dy<0?-dy:dy,ay=ady-ihy;
+        const qy=ay>0?ay:0,rowOff=ly*bw;
+        const vNorm=(py-y*dpr)*invRh;
+        for(let lx=0;lx<bw;lx++){
+          const px=px0+lx+.5,dx=px-cx,adx=dx<0?-dx:dx,ax=adx-ihx;
+          const qx=ax>0?ax:0;
+          const qlen=(qx>0&&qy>0)?Math.hypot(qx,qy):(qx+qy);
+          const m=ax>ay?ax:ay;
+          const sdf=qlen+(m<0?m:0)-R;
+          if(sdf>=0.75)continue;
+          const cov=sdf<=-0.5?1:(sdf>=0.5?0:0.5-sdf);
+          if(cov<=0)continue;
+          const t=sdf<0?-sdf:0;
+          let r,g,b;
+          if(t<bezel){
+            let nx=0,ny=0;
+            if(ax>0&&ay>0&&qlen>1e-4){nx=(dx<0?-qx:qx)/qlen;ny=(dy<0?-qy:qy)/qlen;}
+            else if(ax>=ay){nx=dx<0?-1:1;}
+            else{ny=dy<0?-1:1;}
+            const u=1-t*invBezel,u2=u*u;
+            // Steep circular-droplet optical refraction curve near the outer meniscus.
+            const slope=(u2*u)/Math.sqrt(1-0.88*u2+0.045);
+            const bend=slope*maxBend;
+            // Smoothly blend rim lens bend with subtle convex interior magnification.
+            const dome=1-u2;
+            const bx=dx*centerMag*dome,by=dy*centerMag*dome;
+            // True RGB prismatic chromatic dispersion (different glass IOR per wavelength).
+            const dispR=bend*0.84,dispG=bend,dispB=bend*1.18;
+            r=sampleCh(src,sw,sh,px-nx*dispR-bx,py-ny*dispR-by,0);
+            g=sampleCh(src,sw,sh,px-nx*dispG-bx,py-ny*dispG-by,1);
+            b=sampleCh(src,sw,sh,px-nx*dispB-bx,py-ny*dispB-by,2);
+            // Crystal vibrancy boost (higher optical saturation & clarity, not muddy grey).
+            const lum=r*.299+g*.587+b*.114;
+            const sat=1.34;
+            r=lum+(r-lum)*sat+8;g=lum+(g-lum)*sat+10;b=lum+(b-lum)*sat+15;
+            // Asymmetric directional Fresnel specular meniscus (sharp top-left & bottom-right glints).
+            const ndotl=nx*Lx+ny*Ly;
+            const pDir=ndotl>0?ndotl*ndotl:0;
+            const sDir=ndotl<0?ndotl*ndotl:0;
+            const u4=u2*u2,u6=u4*u2;
+            const rimSpec=u6*(18+225*pDir+130*sDir);
+            const caustic=(u2*(1-u2*0.65))*(6+62*pDir+38*sDir);
+            const add=rimSpec+caustic;
+            r+=add*0.95;g+=add*0.99;b+=add*1.06;
+          }else{
+            // Crystal-clear convex lens center (zero milky frosted blur).
+            const sx=px-dx*centerMag,sy=py-dy*centerMag;
+            r=sampleCh(src,sw,sh,sx,sy,0);
+            g=sampleCh(src,sw,sh,sx,sy,1);
+            b=sampleCh(src,sw,sh,sx,sy,2);
+            const lum=r*.299+g*.587+b*.114;
+            const sat=1.28;
+            const hNorm=(px-x*dpr)*invRw;
+            const sheen=Math.max(0,1-(hNorm*1.15+vNorm*1.65));
+            const glare=sheen*sheen*26;
+            r=lum+(r-lum)*sat+5+glare*0.92;
+            g=lum+(g-lum)*sat+8+glare*0.97;
+            b=lum+(b-lum)*sat+13+glare*1.04;
+          }
+          const idx=(rowOff+lx)<<2;
+          if(cov>=0.999){
+            out[idx]=r>255?255:(r<0?0:r);
+            out[idx+1]=g>255?255:(g<0?0:g);
+            out[idx+2]=b>255?255:(b<0?0:b);
+            out[idx+3]=255;
+          }else{
+            const ic=1-cov;
+            const nr=r>255?255:(r<0?0:r),ng=g>255?255:(g<0?0:g),nb=b>255?255:(b<0?0:b);
+            out[idx]=out[idx]*ic+nr*cov;
+            out[idx+1]=out[idx+1]*ic+ng*cov;
+            out[idx+2]=out[idx+2]*ic+nb*cov;
+            out[idx+3]=255;
+          }
+        }
+      }
+      ctx.putImageData(img,px0,py0);
     }
     function draw(){
       frame=0;
-      const outer=canvas.getBoundingClientRect(),w=outer.width,h=outer.height,dpr=Math.min(1.5,window.devicePixelRatio||1);
+      const outer=canvas.getBoundingClientRect(),w=outer.width,h=outer.height;
+      const dpr=Math.min(1.5,window.devicePixelRatio||1);
       if(!w||!h)return;
       const dynamic=[$('devicePassword'),$('accessoryPasswordDialog')].filter(el=>el&&(el.tagName!=='DIALOG'||el.open));
-      const rects=[...surfaces,...dynamic].filter(el=>el&&el.getClientRects().length).map(el=>{
+      const all=[...surfaces,...dynamic].filter(el=>el&&el.getClientRects().length);
+      const rects=all.map(el=>{
         const r=el.getBoundingClientRect();
-        return [r.x-outer.x,r.y-outer.y,r.width,r.height,parseFloat(getComputedStyle(el).borderTopLeftRadius)||16];
+        const isModal=el.id==='devicePassword'||el.id==='accessoryPasswordDialog';
+        return [r.x-outer.x,r.y-outer.y,r.width,r.height,parseFloat(getComputedStyle(el).borderTopLeftRadius)||18,isModal?1:0];
       });
       const {layout,image}=wallpaper(w,h);
       const signature=[w,h,dpr,layout,Boolean(image),...rects.flat()].join(',');
@@ -440,38 +607,8 @@
         if(image)canvas.dataset.wallpaper=layout;else delete canvas.dataset.wallpaper;
       }
       ctx.setTransform(dpr,0,0,dpr,0,0);ctx.drawImage(source,0,0,w,h);
-      // Sample the same artwork underneath each rounded edge with multi-ring
-      // Fresnel refraction and subtle chromatic dispersion. No remote frame is read.
-      for(const [x,y,rw,rh,radius] of rects){
-        if(rw<8||rh<8)continue;
-        const edge=Math.min(16,radius*.72),rings=10;
-        for(let i=0;i<rings;i++){
-          const inset=i*edge/rings,iw=rw-2*inset,ih=rh-2*inset;if(iw<2||ih<2)break;
-          ctx.save();ctx.beginPath();ctx.roundRect(x+inset,y+inset,iw,ih,Math.max(1,radius-inset));
-          if(i<rings-1){
-            const inner=(i+1)*edge/rings;
-            ctx.roundRect(x+inner,y+inner,Math.max(1,rw-2*inner),Math.max(1,rh-2*inner),Math.max(1,radius-inner));
-          }
-          ctx.clip('evenodd');
-          const bend=(i===rings-1?2.2:Math.sin((i+.5)*Math.PI/rings)*16);
-          const bx=Math.min(bend,rw*.15),by=Math.min(bend,rh*.15);
-          ctx.drawImage(source,(x+bx)*dpr,(y+by)*dpr,(rw-2*bx)*dpr,(rh-2*by)*dpr,x,y,rw,rh);
-          ctx.restore();
-        }
-        // Subtle chromatic dispersion along the outer glass bevel.
-        ctx.save();
-        ctx.beginPath();ctx.roundRect(x+.7,y+.7,rw-1.4,rh-1.4,Math.max(1,radius-.7));
-        const light=ctx.createLinearGradient(x,y,x+rw,y+rh);
-        light.addColorStop(0,'rgba(255,255,255,.88)');light.addColorStop(.18,'rgba(182,238,255,.52)');
-        light.addColorStop(.48,'rgba(235,248,255,.08)');light.addColorStop(.82,'rgba(198,214,255,.34)');
-        light.addColorStop(1,'rgba(206,240,255,.72)');
-        ctx.strokeStyle=light;ctx.lineWidth=1.35;ctx.stroke();
-        // Top-left caustic reflection arc inside the curved glass edge.
-        ctx.beginPath();ctx.roundRect(x+1.8,y+1.8,rw-3.6,rh-3.6,Math.max(1,radius-1.8));
-        const caustic=ctx.createLinearGradient(x,y,x+rw*.55,y+rh*.55);
-        caustic.addColorStop(0,'rgba(255,255,255,.46)');caustic.addColorStop(.45,'rgba(190,236,255,.10)');caustic.addColorStop(1,'transparent');
-        ctx.strokeStyle=caustic;ctx.lineWidth=1.1;ctx.stroke();
-        ctx.restore();
+      for(const [x,y,rw,rh,radius,isModal] of rects){
+        renderLiquidRect(x,y,rw,rh,radius,dpr,isModal===1);
       }
       host.dataset.glassOptics='refraction';
     }

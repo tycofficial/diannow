@@ -101,6 +101,22 @@ def verify_tablet_uses_real_4k_workspace():
     win = Windows(work_area=(1920, 0, 5760, 2160))
     with patch.object(viewport, 'user', win), patch.object(viewport, 'identity', return_value='tablet'), \
          patch.object(viewport, 'physical_pixels', nullcontext), patch.object(viewport, 'displays', return_value=attached):
+        # Smooth default 2k/hd avoids unnecessary 4K capture/downscale overhead.
+        smooth = viewport.WindowPlacement(25, 'tablet')
+        try:
+            smooth.resize(1980, 1520, '2k', match_aspect=True)
+            assert smooth.output == 'virtual' and smooth.fitted_window_size == (1874, 1440)
+            placed_2k = len(win.placed)
+            smooth.resize(1980, 1520, 'hd', match_aspect=True)
+            assert smooth.fitted_window_size == (1874, 1440) and len(win.placed) == placed_2k
+        finally:
+            smooth.close()
+        hd_only = viewport.WindowPlacement(27, 'tablet')
+        try:
+            hd_only.resize(1980, 1520, 'hd', match_aspect=True)
+            assert hd_only.output == 'virtual' and hd_only.fitted_window_size == (1406, 1080)
+        finally:
+            hd_only.close()
         window = viewport.WindowPlacement(26, 'tablet')
         try:
             for width, height in [(1080, 768), (817, 836)]:
