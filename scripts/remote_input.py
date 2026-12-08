@@ -650,6 +650,38 @@ class RemoteInput:
             self.tap(vk,modifiers)
         elif kind=='release':self.release_owner(owner,forget=False)
 
+    text_char_delay = 0.004
+    text_repeat_delay = 0.018
+
+    @staticmethod
+    def _text_units(text):
+        # Group UTF-16 code units into logical characters (keeping surrogate
+        # pairs atomic) and normalize CRLF/CR into Windows Enter keystrokes.
+        raw=text.replace('\r\n','\n').replace('\r','\n').encode('utf-16-le')
+        codes=[int.from_bytes(raw[i:i+2],'little') for i in range(0,len(raw),2)]
+        result=[];index=0
+        while index<len(codes):
+            code=codes[index]
+            if code==10:
+                result.append(('enter',[key(KEYS['Enter']),key(KEYS['Enter'],True)]))
+                index+=1
+            elif 0xd800<=code<=0xdbff and index+1<len(codes) and 0xdc00<=codes[index+1]<=0xdfff:
+                low=codes[index+1]
+                result.append(((code,low),[
+                    INPUT(type=1,ki=KEYBDINPUT(wScan=code,dwFlags=4)),
+                    INPUT(type=1,ki=KEYBDINPUT(wScan=code,dwFlags=6)),
+                    INPUT(type=1,ki=KEYBDINPUT(wScan=low,dwFlags=4)),
+                    INPUT(type=1,ki=KEYBDINPUT(wScan=low,dwFlags=6)),
+                ]))
+                index+=2
+            else:
+                result.append((code,[
+                    INPUT(type=1,ki=KEYBDINPUT(wScan=code,dwFlags=4)),
+                    INPUT(type=1,ki=KEYBDINPUT(wScan=code,dwFlags=6)),
+                ]))
+                index+=1
+        return result
+
     def insert_text(self,text,physical_key=False):
         if physical_key and len(text)==1 and 32<=ord(text)<127:
             mapped=user32.VkKeyScanW(text)
@@ -657,12 +689,22 @@ class RemoteInput:
                 vk=mapped&255;bits=(mapped>>8)&255
                 if text.isalpha() and user32.GetKeyState(20)&1:bits^=1
                 self.tap(vk,[value for mask,value in [(1,16),(2,17),(4,18)] if bits&mask]);return
-        # Windows expects Enter for a line break rather than a Unicode LF.
-        units=text.replace('\r\n','\n').replace('\r','\n').encode('utf-16-le')
-        inputs=[]
-        for offset in range(0,len(units),2):
-            code=int.from_bytes(units[offset:offset+2],'little')
-            if code==10:
-                inputs.extend([key(KEYS['Enter']),key(KEYS['Enter'],True)]);continue
-            inputs.extend([INPUT(type=1,ki=KEYBDINPUT(wScan=code,dwFlags=4)),INPUT(type=1,ki=KEYBDINPUT(wScan=code,dwFlags=6))])
-        emit(inputs)
+        units=self._text_units(text)
+        if not units:return
+        # Stream one logical character per SendInput call with an explicit
+        # pause before identical consecutive units (or Enter). Blasting
+        # repeated KEYEVENTF_UNICODE scan codes in one 0 ms batch causes
+        # Windows Terminal / TSF to emit extra repeat copies (e.g. nn -> nnn).
+        last=getattr(self,'_last_text_unit',None)
+        char_delay=max(0.0,float(getattr(self,'text_char_delay',0.004)))
+        repeat_delay=max(char_delay,float(getattr(self,'text_repeat_delay',0.018)))
+        for idx,(unit_key,batch) in enumerate(units):
+            if last is not None:
+                prev_key,prev_at=last
+                needed=repeat_delay if (unit_key==prev_key or prev_key=='enter') else (char_delay if idx>0 else 0.0)
+                if needed>0:
+                    wait=needed-(time.monotonic()-prev_at)
+                    if wait>0:time.sleep(wait)
+            emit(batch)
+            last=(unit_key,time.monotonic())
+            self._last_text_unit=last

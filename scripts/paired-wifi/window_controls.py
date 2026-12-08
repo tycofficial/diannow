@@ -3,6 +3,7 @@ import ctypes as c
 from ctypes import wintypes as w
 import hashlib
 import math
+import time
 
 import comtypes
 from comtypes.client import CreateObject, GetModule
@@ -240,7 +241,16 @@ def window_key(hwnd,event,target=None,current=None):
         text=event.get('text')
         if not isinstance(text,str) or not 1<=len(text)<=2048:raise ValueError('文本长度无效')
         units=text.replace('\r\n','\n').replace('\n','\r').encode('utf-16-le')
-        for i in range(0,len(units),2):send(0x102,int.from_bytes(units[i:i+2],'little'))
+        codes=[int.from_bytes(units[i:i+2],'little') for i in range(0,len(units),2)]
+        prev=None
+        for idx,code in enumerate(codes):
+            if idx>0:
+                # Keep surrogate pairs tight while pacing separate characters.
+                in_surrogate=prev is not None and 0xd800<=prev<=0xdbff and 0xdc00<=code<=0xdfff
+                if not in_surrogate:
+                    time.sleep(0.008 if (code==prev or prev==13) else 0.002)
+            send(0x102,code)
+            prev=code
         return
     code=event.get('code');down=event.get('down')
     keys={'Escape':27,'Enter':13,'Backspace':8,'Tab':9,'Delete':46,'Space':32,'Home':36,'End':35,'PageUp':33,'PageDown':34,'ArrowLeft':37,'ArrowUp':38,'ArrowRight':39,'ArrowDown':40,'Insert':45}

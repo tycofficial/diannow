@@ -41,7 +41,7 @@ once('  const offer=active.localDescription;', r'''  const offer=active.localDes
 once("let reply;\n try{reply=await api('/api/ice',{cache:'no-store'})}catch{return}","const reply=await api('/api/ice',{cache:'no-store'});")
 once("viewerRelayTransport:tcpFallback?'tcp':undefined", 'wifiRelay:fullGather')
 once('12.02 · 23</small>','v45 · 远程桌面</small>')
-once('const VIEWER_BUILD=24;','const VIEWER_BUILD=71;')
+once('const VIEWER_BUILD=24;','const VIEWER_BUILD=72;')
 once("const mode=document.getElementById('deviceMode').value;pad.hidden=mode!=='trackpad';",
      """const mode=document.getElementById('deviceMode').value;
  if(mode==='trackpad'){window.diannowRecovery.discard();window.diannowMode.select('pad');return;}
@@ -985,12 +985,27 @@ once("function fitViewport(){if(window.visualViewport&&document.documentElement?
   el.style.setProperty('--app-height',Math.round(vv.height)+'px');
  }else el.style.removeProperty('--app-height');
 }""")
-once('</head>','<meta name="apple-mobile-web-app-capable" content="yes"><meta name="mobile-web-app-capable" content="yes"><link rel="stylesheet" href="./glass.css?v=71"><script defer src="./glass.js?v=71"></script><script defer src="./window-scene.js?v=71"></script><script src="./accessory-lock.js" defer></script><script src="./files.js" defer></script><script src="./camera.js" defer></script><script src="./speaker.js" defer></script></head>')
-page=re.sub(r'(<script src="\./[a-z-]+\.js)"',r'\1?v=71"',page)
+once("typing.addEventListener('compositionstart',()=>composing=true);typing.addEventListener('compositionend',event=>{composing=false;if(typingMode.value==='draft'){manualDraft=typing.value;return}sendLiveTyping(typing.value||event.data)});\ntyping.addEventListener('input',event=>{if(typingMode.value==='draft'){manualDraft=typing.value;return}if(composing||event.isComposing)return;sendLiveTyping(typing.value)});",
+     """let liveComposingText='';
+typing.addEventListener('compositionstart',()=>{composing=true;liveComposingText='';});
+typing.addEventListener('compositionend',event=>{
+ composing=false;
+ if(typingMode.value==='draft'){manualDraft=typing.value;return;}
+ const value=typing.value||(liveComposingText?'' : event.data||'');
+ liveComposingText='';
+ if(value)sendLiveTyping(value);
+});
+typing.addEventListener('input',event=>{
+ if(typingMode.value==='draft'){manualDraft=typing.value;return;}
+ if(composing||event.isComposing)return;
+ if(typing.value){liveComposingText=typing.value;sendLiveTyping(typing.value);}
+});""")
+once('</head>','<meta name="apple-mobile-web-app-capable" content="yes"><meta name="mobile-web-app-capable" content="yes"><link rel="stylesheet" href="./glass.css?v=72"><script defer src="./glass.js?v=72"></script><script defer src="./window-scene.js?v=72"></script><script src="./accessory-lock.js" defer></script><script src="./files.js" defer></script><script src="./camera.js" defer></script><script src="./speaker.js" defer></script></head>')
+page=re.sub(r'(<script src="\./[a-z-]+\.js)"',r'\1?v=72"',page)
 for folder in (root/'wifi',root/'docs'/'wifi'):
     folder.mkdir(parents=True,exist_ok=True)
     (folder/'index.html').write_text(page,encoding='utf8',newline='\n')
-    (folder/'version.json').write_text('{"build":71}\n',encoding='utf8',newline='\n')
+    (folder/'version.json').write_text('{"build":72}\n',encoding='utf8',newline='\n')
     if folder != root/'wifi':
         for asset in ('signal.js','access.js','input-health.js','recovery.js','mode.js','pad.js','pad-gestures.js','host-directory.json','glass.js','glass.css','window-scene.js'):
             (folder/asset).write_bytes((root/'wifi'/asset).read_bytes())

@@ -112,12 +112,19 @@
   const isPad=window.diannowMode.isPad,body=document.body;
   body.classList.add(isPad?'glass-pad':'glass-desktop');
   if(matchMedia('(hover:hover) and (prefers-reduced-motion:no-preference)').matches){
-    let pendingLight=false,target,x,y;
+    let pendingLight=false,target,surface,x,y;
     body.addEventListener('pointermove',e=>{
-      target=e.target.closest?.('.glass-button,.glass-app');if(!target||e.pointerType==='touch')return;
+      if(e.pointerType==='touch')return;
+      target=e.target.closest?.('.glass-button,.glass-app');
+      surface=e.target.closest?.('.glass-rail,.glass-pane');
+      if(!target&&!surface)return;
       x=e.clientX;y=e.clientY;if(pendingLight)return;pendingLight=true;
-      requestAnimationFrame(()=>{pendingLight=false;if(!target)return;const r=target.getBoundingClientRect();
-        target.style.setProperty('--glint-x',(x-r.left)+'px');target.style.setProperty('--glint-y',(y-r.top)+'px');
+      requestAnimationFrame(()=>{pendingLight=false;
+        for(const el of [target,surface]){
+          if(!el)continue;
+          const r=el.getBoundingClientRect();
+          el.style.setProperty('--glint-x',(x-r.left)+'px');el.style.setProperty('--glint-y',(y-r.top)+'px');
+        }
       });
     },{passive:true});
   }
@@ -285,7 +292,7 @@
     path.setAttribute('d','M2 2 L20.6 15.8 L12.5 16.5 L16.1 24 Q16.7 25.4 15.2 26 L13.3 26.8 Q12 27.2 11.4 25.8 L8 18.6 L2 23 Z');
     path.setAttribute('stroke-width','1.45');path.setAttribute('stroke-linejoin','round');
     window.diannowWindowTools={request,modal,openDialog,closePanel,decorate};
-    installGlassOptics(body,[nav,right,pane,restore]);
+    installGlassOptics(body,[brand,nav,right,pane,restore]);
   }else{
     const h=body.querySelector('header h1'),brand=make('div','glass-brand');h.before(brand);h.textContent='触控板';brand.append(logo(),h);
     const bar=body.querySelector('header');bar.append(side,$('desktop'));$('surface').after(pane);
@@ -419,7 +426,8 @@
       frame=0;
       const outer=canvas.getBoundingClientRect(),w=outer.width,h=outer.height,dpr=Math.min(1.5,window.devicePixelRatio||1);
       if(!w||!h)return;
-      const rects=surfaces.filter(el=>el&&el.getClientRects().length).map(el=>{
+      const dynamic=[$('devicePassword'),$('accessoryPasswordDialog')].filter(el=>el&&(el.tagName!=='DIALOG'||el.open));
+      const rects=[...surfaces,...dynamic].filter(el=>el&&el.getClientRects().length).map(el=>{
         const r=el.getBoundingClientRect();
         return [r.x-outer.x,r.y-outer.y,r.width,r.height,parseFloat(getComputedStyle(el).borderTopLeftRadius)||16];
       });
@@ -432,36 +440,45 @@
         if(image)canvas.dataset.wallpaper=layout;else delete canvas.dataset.wallpaper;
       }
       ctx.setTransform(dpr,0,0,dpr,0,0);ctx.drawImage(source,0,0,w,h);
-      // Sample the same artwork underneath each rounded edge, with a larger
-      // displacement on the steep part of the bevel. No remote frame is read.
+      // Sample the same artwork underneath each rounded edge with multi-ring
+      // Fresnel refraction and subtle chromatic dispersion. No remote frame is read.
       for(const [x,y,rw,rh,radius] of rects){
         if(rw<8||rh<8)continue;
-        const edge=Math.min(11,radius*.62);
-        for(let i=0;i<8;i++){
-          const inset=i*edge/8,iw=rw-2*inset,ih=rh-2*inset;if(iw<2||ih<2)break;
+        const edge=Math.min(16,radius*.72),rings=10;
+        for(let i=0;i<rings;i++){
+          const inset=i*edge/rings,iw=rw-2*inset,ih=rh-2*inset;if(iw<2||ih<2)break;
           ctx.save();ctx.beginPath();ctx.roundRect(x+inset,y+inset,iw,ih,Math.max(1,radius-inset));
-          if(i<7){
-            const inner=(i+1)*edge/8;
+          if(i<rings-1){
+            const inner=(i+1)*edge/rings;
             ctx.roundRect(x+inner,y+inner,Math.max(1,rw-2*inner),Math.max(1,rh-2*inner),Math.max(1,radius-inner));
           }
           ctx.clip('evenodd');
-          const bend=(i===7?1.4:Math.sin((i+.5)*Math.PI/8)*12);
-          const bx=Math.min(bend,rw*.12),by=Math.min(bend,rh*.12);
+          const bend=(i===rings-1?2.2:Math.sin((i+.5)*Math.PI/rings)*16);
+          const bx=Math.min(bend,rw*.15),by=Math.min(bend,rh*.15);
           ctx.drawImage(source,(x+bx)*dpr,(y+by)*dpr,(rw-2*bx)*dpr,(rh-2*by)*dpr,x,y,rw,rh);
           ctx.restore();
         }
+        // Subtle chromatic dispersion along the outer glass bevel.
+        ctx.save();
+        ctx.beginPath();ctx.roundRect(x+.7,y+.7,rw-1.4,rh-1.4,Math.max(1,radius-.7));
         const light=ctx.createLinearGradient(x,y,x+rw,y+rh);
-        light.addColorStop(0,'#f5fbffaa');light.addColorStop(.24,'#b6d9ff58');
-        light.addColorStop(.6,'#ebf6ff0a');light.addColorStop(1,'#c4e2ff85');
-        ctx.beginPath();ctx.roundRect(x+.6,y+.6,rw-1.2,rh-1.2,Math.max(1,radius-.6));
-        ctx.strokeStyle=light;ctx.lineWidth=1.2;ctx.stroke();
+        light.addColorStop(0,'rgba(255,255,255,.88)');light.addColorStop(.18,'rgba(182,238,255,.52)');
+        light.addColorStop(.48,'rgba(235,248,255,.08)');light.addColorStop(.82,'rgba(198,214,255,.34)');
+        light.addColorStop(1,'rgba(206,240,255,.72)');
+        ctx.strokeStyle=light;ctx.lineWidth=1.35;ctx.stroke();
+        // Top-left caustic reflection arc inside the curved glass edge.
+        ctx.beginPath();ctx.roundRect(x+1.8,y+1.8,rw-3.6,rh-3.6,Math.max(1,radius-1.8));
+        const caustic=ctx.createLinearGradient(x,y,x+rw*.55,y+rh*.55);
+        caustic.addColorStop(0,'rgba(255,255,255,.46)');caustic.addColorStop(.45,'rgba(190,236,255,.10)');caustic.addColorStop(1,'transparent');
+        ctx.strokeStyle=caustic;ctx.lineWidth=1.1;ctx.stroke();
+        ctx.restore();
       }
       host.dataset.glassOptics='refraction';
     }
     function schedule(){if(!frame)frame=requestAnimationFrame(draw);}
     const observer=new ResizeObserver(schedule);observer.observe(host);
     for(const surface of surfaces)if(surface)observer.observe(surface);
-    new MutationObserver(schedule).observe(host,{attributes:true,attributeFilter:['class']});
+    new MutationObserver(schedule).observe(host,{attributes:true,attributeFilter:['class'],childList:true});
     window.addEventListener('resize',schedule,{passive:true});schedule();
   }
 })();

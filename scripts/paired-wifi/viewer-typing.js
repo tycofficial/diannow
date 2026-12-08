@@ -91,7 +91,7 @@ function submitTyping(){
  const stream=backendFeatures.includes('textStreaming');
  pendingTyping={
   text:value,confirmed:0,sent:0,parts:[],draft:stream?++inputId:null,
-  credit:stream?(target===null?4:3):1,chunkSize:stream?512:192,
+  credit:stream?2:1,chunkSize:stream?64:64,
   peer:pc,channel:control,target,failed:false,timer:null,poll:null,
  };
  sendTyping.disabled=true;sendTyping.textContent='正在发送…';typing.readOnly=true;typingMode.disabled=true;

@@ -18,12 +18,18 @@ assert len(captured)==10
 assert [item.ki.dwFlags for item in captured]==[4,6]*5
 captured.clear();batch_count=len(batches)
 remote.apply({'type':'text','text':'甲\r\n😀\n乙\r丙'})
-assert len(batches)==batch_count+1
+assert len(batches)==batch_count+7,'Each logical character streams in its own SendInput batch'
 assert len(captured)==16
 assert [(item.ki.wScan,item.ki.dwFlags) for item in captured if item.ki.dwFlags in [8,10]]==[(28,8),(28,10)]*3
 unicode_units=[item.ki.wScan for item in captured if item.ki.dwFlags==4]
 assert unicode_units==[ord('甲'),0xd83d,0xde00,ord('乙'),ord('丙')]
 assert all(item.ki.dwFlags in [4,6,8,10] for item in captured)
+captured.clear();batches.clear()
+remote.apply({'type':'text','text':'diannow worktrees'})
+assert len(batches)==17
+assert [item.ki.wScan for item in captured if item.ki.dwFlags==4]==[ord(ch) for ch in 'diannow worktrees']
+assert batches[4][0]-batches[3][0]>=.014,'Consecutive identical n must separate cleanly'
+assert batches[15][0]-batches[14][0]>=.014,'Consecutive identical e must separate cleanly'
 captured.clear();remote.apply({'type':'key','key':'a','modifiers':['Control']})
 assert [(item.ki.wScan,item.ki.dwFlags) for item in captured]==[(29,8),(30,8),(30,10),(29,10)]
 assert batches[-1][0]-batches[-2][0]>=.035
