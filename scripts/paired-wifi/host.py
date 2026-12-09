@@ -45,16 +45,19 @@ MAX_SDP = 100000
 
 
 @contextlib.asynccontextmanager
-async def registered_socket(client, endpoint, params, registration_seconds=4.5):
+async def registered_socket(client, endpoint, params, registration_seconds=6.0):
     # A half-open TLS/WebSocket connection must not hold the host registration
     # slot indefinitely after an interface change. Existing media run separately.
     ws=None
+    proxy=getattr(client,'_diannow_broker_proxy',None)
+    if endpoint.startswith(('http://127.0.0.1','ws://127.0.0.1','http://localhost','ws://localhost')):
+        proxy=None
     try:
         async with asyncio.timeout(registration_seconds):
             # PeerServer's JSON heartbeat is separate from WebSocket ping/pong.
-            # A four-second heartbeat allowed only two seconds for a pong and
-            # repeatedly closed the live registration on delayed broker replies.
-            ws=await client.ws_connect(endpoint,params=params,heartbeat=30,
+            # Fifteen seconds keeps a 7.5s pong window while clearing dead
+            # post-reboot or post-resume sockets twice as fast.
+            ws=await client.ws_connect(endpoint,params=params,proxy=proxy,heartbeat=15,
                 timeout=aiohttp.ClientWSTimeout(ws_close=1),max_msg_size=180000)
             first=await ws.receive_json()
             if first.get('type')!='OPEN':
@@ -63,6 +66,17 @@ async def registered_socket(client, endpoint, params, registration_seconds=4.5):
     finally:
         if ws is not None:
             await ws.close()
+
+
+async def _local_broker_proxy():
+    try:
+        reader,writer=await asyncio.wait_for(asyncio.open_connection('127.0.0.1',7890),0.2)
+    except (OSError,asyncio.TimeoutError):
+        return None
+    writer.close()
+    with contextlib.suppress(OSError):
+        await writer.wait_closed()
+    return 'http://127.0.0.1:7890'
 
 
 class Blob(ctypes.Structure):
@@ -746,13 +760,26 @@ class Service:
             before_sleep=time.monotonic()
             await asyncio.sleep(self.heartbeat_interval)
             if ws.closed:return
-            if time.monotonic()-before_sleep>self.heartbeat_interval+8:
+            now=time.monotonic()
+            if now-before_sleep>self.heartbeat_interval+8:
+                # Windows just resumed from sleep or hibernation: the pre-sleep
+                # broker TCP connection is stale on PeerServer, so reset it now.
+                self.workspace_retry_count=0
                 self.schedule_workspace_check()
+                await ws.close()
+                return
             if self.rolling_can_retire():
                 self.drained=True;await ws.close();return
+            if (not self.rolling and isinstance(self.stats.get('workspaceStartup'),dict)
+                    and self.stats['workspaceStartup'].get('state')=='unavailable'
+                    and getattr(self,'workspace_retry_count',0)<8
+                    and now-getattr(self,'workspace_retry_at',0)>=6):
+                self.workspace_retry_count=getattr(self,'workspace_retry_count',0)+1
+                self.workspace_retry_at=now
+                self.schedule_workspace_check()
             await ws.send_json({'type':'HEARTBEAT'})
-            if time.monotonic()-last_announcement>=2*self.heartbeat_interval:
-                last_announcement=time.monotonic()
+            if now-last_announcement>=2*self.heartbeat_interval:
+                last_announcement=now
                 with contextlib.suppress(OSError):self.status()
             if self.media_cleanup_task is None or self.media_cleanup_task.done():
                 # One service-owned cleanup survives broker reconnects. A
@@ -782,7 +809,8 @@ class Service:
 
     async def run(self):
         delay = .35
-        registration_seconds = 4.5
+        registration_seconds = 6.0
+        prefer_proxy = False
         self.warming=asyncio.create_task(asyncio.to_thread(importlib.import_module,'rtc_agent'))
         self.status(registered=False)
         if not self.rolling:
@@ -791,12 +819,15 @@ class Service:
         copies=AnswerCopies(None)
         async with aiohttp.ClientSession(trust_env=False) as client:
             while True:
+                client._diannow_broker_proxy = await _local_broker_proxy() if prefer_proxy else None
                 try:
                     params = {'key':'peerjs','id':self.host+(f'-media{self.rolling_slot}' if self.rolling else ''),'token':self.token,'version':'1.5.5'}
                     async with registered_socket(client,BROKER,params,registration_seconds) as ws:
                         delay = .35
-                        registration_seconds = 4.5
-                        self.status(registered=True, lastRegistration=int(time.time()))
+                        registration_seconds = 6.0
+                        self.status(registered=True, lastRegistration=int(time.time()),
+                                    lastBrokerRoute='desktop-proxy' if client._diannow_broker_proxy else 'direct',
+                                    lastTransportError=None)
                         if not self.rolling:
                             if not primed:
                                 self.prime_direct_soon()
@@ -846,7 +877,9 @@ class Service:
                                 self.stats['lastTransportError'] = reason
                 except (aiohttp.ClientError, OSError, ValueError, asyncio.TimeoutError, TypeError) as error:
                     if isinstance(error,asyncio.TimeoutError):
-                        registration_seconds = min(12,registration_seconds * 1.6)
+                        registration_seconds = min(12,registration_seconds * 1.5)
+                    if not isinstance(error,ValueError):
+                        prefer_proxy = not prefer_proxy
                     self.status(lastTransportError=type(error).__name__)
                 self.status(registered=False)
                 if self.drained:copies.close();return

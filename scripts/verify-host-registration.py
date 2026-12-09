@@ -4,7 +4,8 @@ import sys
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
 
 import aiohttp
 from aiohttp import web
@@ -205,12 +206,95 @@ async def verify_reconnect_rechecks_workspace():
                 await service.warming
 
 
+async def verify_wake_and_proxy_recovery():
+    # Sleep/wake must close a stale pre-sleep socket immediately and recheck workspace,
+    # and a direct broker timeout must alternate to the local proxy fallback.
+    service = host.Service.__new__(host.Service)
+    service.rolling = False
+    service.drained = False
+    service.heartbeat_interval = .01
+    service.stats = {'workspaceStartup': {'state': 'unavailable', 'error': 'WorkspaceModeUnsupported'}}
+    checks = []
+    service.schedule_workspace_check = lambda: checks.append('workspace')
+    service.rolling_can_retire = lambda: False
+
+    class WakeSocket:
+        def __init__(self):
+            self.closed = False
+            self.sent = []
+        async def send_json(self, value):
+            self.sent.append(value)
+        async def close(self):
+            self.closed = True
+
+    ws = WakeSocket()
+    now = [100.0]
+    async def jump_sleep(_seconds):
+        now[0] = 125.0
+    fake_time = SimpleNamespace(monotonic=lambda: now[0], time=time.time)
+    with patch.object(host, 'time', fake_time), patch.object(host.asyncio, 'sleep', jump_sleep):
+        await service.maintain(ws)
+    assert ws.closed and checks == ['workspace'] and ws.sent == [], 'Wake jump must close stale socket without waiting for heartbeat timeout'
+
+    # Test proxy fallback alternation on direct TimeoutError.
+    service2 = host.Service.__new__(host.Service)
+    service2.host = 'test-host'
+    service2.token = 'test-token'
+    service2.rolling = True
+    service2.rolling_slot = 70
+    service2.drained = False
+    service2.stats = {}
+    service2.status = lambda **kw: service2.stats.update(kw)
+    native_ready = asyncio.Event()
+    proxies_seen = []
+    connected = asyncio.Event()
+
+    async def fake_native_load(fn, module):
+        await native_ready.wait()
+
+    @asynccontextmanager
+    async def fake_socket(client, _endpoint, _params, _timeout):
+        proxy = getattr(client, '_diannow_broker_proxy', None)
+        proxies_seen.append(proxy)
+        if len(proxies_seen) == 1:
+            raise asyncio.TimeoutError()
+        connected.set()
+        class Live:
+            closed = False
+            close_code = None
+            def exception(self): return None
+            def __aiter__(self): return self
+            async def __anext__(self): await asyncio.Future()
+        yield Live()
+
+    async def fake_maintain(_ws):
+        await asyncio.Future()
+
+    service2.maintain = fake_maintain
+    with patch.object(host, 'registered_socket', fake_socket), \
+         patch.object(host, '_local_broker_proxy', new=AsyncMock(return_value='http://127.0.0.1:7890')), \
+         patch.object(host.asyncio, 'to_thread', fake_native_load):
+        task = asyncio.create_task(service2.run())
+        try:
+            await asyncio.wait_for(connected.wait(), 3)
+            assert proxies_seen == [None, 'http://127.0.0.1:7890']
+            assert service2.stats.get('lastBrokerRoute') == 'desktop-proxy'
+            assert service2.stats.get('lastTransportError') is None
+        finally:
+            native_ready.set()
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            if service2.warming:
+                await service2.warming
+
+
 async def main():
     await verify()
     await verify_startup_primes_once(rolling=False)
     await verify_startup_primes_once(rolling=True)
     await verify_reconnect_rechecks_workspace()
-    print('Primary starts one direct warm peer after registration without waiting for native import. Rolling host and reconnect skip startup warming.')
+    await verify_wake_and_proxy_recovery()
+    print('Primary starts one direct warm peer after registration without waiting for native import. Rolling host and reconnect skip startup warming. Wake reset and proxy fallback verified.')
 
 
 if __name__=='__main__':
