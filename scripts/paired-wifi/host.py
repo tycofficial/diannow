@@ -279,8 +279,24 @@ class Service:
         self.workspace_task = None
         self.relay_warm_task = None
         self.last_used = time.monotonic()
-        self.stats = {'registered': False, 'offers': 0, 'answers': 0, 'nativeErrors': 0, 'pid': os.getpid(), 'passwordLogin':bool(self.browsers.password.config), 'mediaBuild':MEDIA_BUILD, 'sharedMicrophone':1,
+        self.stats = {'registered': False, 'offers': 0, 'answers': 0, 'nativeErrors': 0, 'framesReceived': 0, 'unpackRejected': 0, 'pid': os.getpid(), 'passwordLogin':bool(self.browsers.password.config), 'mediaBuild':MEDIA_BUILD, 'sharedMicrophone':1,
                       'accessoryProtection':bool(self.accessory_password and self.accessory_password.configured)}
+
+    def diag(self, event, **fields):
+        # Non-secret connection trace for diagnosing failed client attempts.
+        if not getattr(self, 'state', None):
+            return
+        try:
+            path = self.state / ('rolling-diag.log' if getattr(self, 'rolling', False) else 'host-diag.log')
+            if path.exists() and path.stat().st_size > 131072:
+                prev = path.with_suffix('.prev.log')
+                with contextlib.suppress(OSError):
+                    path.replace(prev)
+            entry = {'t': time.strftime('%Y-%m-%d %H:%M:%S'), 'pid': os.getpid(), 'ev': event, **fields}
+            with path.open('a', encoding='utf8') as f:
+                f.write(json.dumps(entry, ensure_ascii=False, separators=(',', ':')) + '\n')
+        except OSError:
+            pass
 
     def status(self, **values):
         self.stats.update(values)
@@ -326,24 +342,36 @@ class Service:
         timings[key]=item
         with contextlib.suppress(OSError):self.status()
 
+    def _reject_unpack(self, reason, src=None, req=None, handle=None, **extra):
+        stats = getattr(self, 'stats', None)
+        if isinstance(stats, dict):
+            stats['unpackRejected'] = stats.get('unpackRejected', 0) + 1
+            stats['lastSignal'] = {'at': int(time.time()), 'event': 'unpack-rejected', 'reason': reason}
+        self.diag('unpack_reject', reason=reason, src=(src[:14] if isinstance(src, str) else None),
+                  req=(req[:12] if isinstance(req, str) else None), handle=(handle[:10] if isinstance(handle, str) else None), **extra)
+        if isinstance(stats, dict):
+            with contextlib.suppress(OSError):
+                self.status()
+        return None
+
     def unpack(self, wire, copies=None):
         if wire.get('type') != 'OFFER':
             return None
         src = wire.get('src')
         payload = wire.get('payload')
         if not isinstance(src, str) or not ID.fullmatch(src) or not isinstance(payload, dict):
-            return None
+            return self._reject_unpack('bad_src_or_payload', src=src)
         req = payload.get('connectionId')
         packet = payload.get('metadata')
         if not isinstance(req, str) or not CONNECTION.fullmatch(req) or not isinstance(packet, dict) or packet.get('v') != 1:
-            return None
+            return self._reject_unpack('bad_req_or_meta', src=src, req=req)
         now = time.monotonic()
         self.seen = {k: v for k, v in self.seen.items() if v > now}
         if (src, req) in self.seen or len(self.seen) >= 256:
-            return None
+            return self._reject_unpack('seen_or_full', src=src, req=req, seen=len(self.seen))
         iv = dec(packet.get('iv'))
         if len(iv) != 12:
-            return None
+            return self._reject_unpack('bad_iv', src=src, req=req)
         handle=packet.get('key')
         access_epoch=self.grants.generation()
         offer_key,answer_key=self.offer,self.answer
@@ -354,36 +382,39 @@ class Service:
             key=dec(self.grants.record(handle,epoch=access_epoch)['key'])
             offer_key,answer_key=AESGCM(derive(key,'offer')),AESGCM(derive(key,'answer'))
         elif access_epoch is not None:
-            return None
+            return self._reject_unpack('missing_handle_for_epoch', src=src, req=req)
         ciphertext=dec(packet.get('box'))
         plain = offer_key.decrypt(iv, ciphertext, aad('OFFER', src, self.host, req))
         obj = json.loads(plain)
-        if (not isinstance(obj, dict) or type(obj.get('at')) not in (int, float)
-                or not math.isfinite(obj['at']) or abs(time.time()*1000-obj['at']) > 120000):
-            return None
+        skew = abs(time.time()*1000-obj['at']) if isinstance(obj, dict) and type(obj.get('at')) in (int, float) and math.isfinite(obj['at']) else None
+        if skew is None or skew > 120000:
+            return self._reject_unpack('clock_skew', src=src, req=req, handle=handle, skewMs=None if skew is None else round(skew))
         desc = obj.get('value')
         if handle and handle.startswith('r-'):
             allowed=('request-access',)
         else:
             allowed=('enroll',) if handle and handle.startswith('i-') else ('offer','epoch-offer','ice-config','pad-config','runtime-query','answer-copy')
         if not isinstance(desc, dict) or desc.get('type') not in allowed:
-            return None
+            return self._reject_unpack('disallowed_type', src=src, req=req, handle=handle, got=desc.get('type') if isinstance(desc, dict) else None)
         epoch_offer=desc['type']=='epoch-offer'
         if epoch_offer:
             epoch=desc.get('offerReplayEpoch')
             if (not copies or copies.ws is None or copies.ws.closed or not isinstance(epoch,str)
                     or not REGISTRATION_EPOCH.fullmatch(epoch) or not handle or not handle.startswith('d-')
                     or desc.get('answerCopy')!=1):
-                return None
+                return self._reject_unpack('bad_epoch_offer', src=src, req=req, handle=handle)
             if epoch!=copies.epoch:
-                if not isinstance(desc.get('sdp'),str) or not desc['sdp'].startswith('v=0') or len(desc['sdp'])>MAX_SDP:return None
+                if not isinstance(desc.get('sdp'),str) or not desc['sdp'].startswith('v=0') or len(desc['sdp'])>MAX_SDP:
+                    return self._reject_unpack('bad_epoch_offer_sdp', src=src, req=req, handle=handle)
                 binding=(src,handle,hashlib.sha256(key).digest(),req,enc(hashlib.sha256(ciphertext).digest()))
                 self.seen[(src,req)]=now+245
+                self.diag('unpack_ok', kind='offer-epoch-expired', src=src[:14], req=req[:12], handle=handle[:10])
                 return src,req,{'type':'offer-epoch-expired','offerReplayEpoch':epoch,'_copyBinding':binding,'_accessEpoch':access_epoch},handle,answer_key,packet.get('pub')
-            if any(previous==req for _,previous in self.seen):return None
+            if any(previous==req for _,previous in self.seen):
+                return self._reject_unpack('dup_epoch_req', src=src, req=req, handle=handle)
             desc['type']='offer'
         if desc['type']=='offer' and (not isinstance(desc.get('sdp'),str) or not desc['sdp'].startswith('v=0') or len(desc['sdp']) > MAX_SDP):
-            return None
+            return self._reject_unpack('bad_offer_sdp', src=src, req=req, handle=handle)
         # These fields are local provenance, never values supplied by a browser.
         desc.pop('_copyBinding',None);desc.pop('_copyUntil',None);desc.pop('_offerEpoch',None)
         desc['_accessEpoch']=access_epoch
@@ -403,6 +434,7 @@ class Service:
             if reservation and (not epoch_offer or reservation[0]!=desc.get('_copyBinding')):return None
             copies.missing.pop(req,None)
         self.seen[(src, req)] = now + 245
+        self.diag('unpack_ok', kind=desc['type'], mode=desc.get('mode'), src=src[:14], req=req[:12], handle=(handle[:10] if isinstance(handle, str) else None))
         return src, req, desc, handle, answer_key,packet.get('pub')
 
     async def relay_configuration(self):
@@ -705,9 +737,14 @@ class Service:
         except Exception as error:
             if not enrollment_only:
                 failure=type(error).__name__
+                self.diag('respond_error', kind=desc.get('type'), mode=desc.get('mode'), error=failure, detail=str(error)[:160])
                 self.status(nativeErrors=self.stats['nativeErrors']+1,lastNativeError=failure,
                             lastNativeFailure={'at':int(time.time()),'operation':desc.get('type'),'error':failure})
             outcome['error'] = 'media-unavailable'
+        else:
+            if not enrollment_only and isinstance(getattr(self, 'stats', None), dict):
+                self.stats['lastSignal'] = {'at': int(time.time()), 'event': desc.get('type'), 'ok': True}
+                self.diag('respond_ok', kind=desc.get('type'), mode=desc.get('mode'), req=req[:12], approved=outcome.get('value',{}).get('approved') if desc.get('type')=='request-access' else None)
         finally:
             if copies and binding:copies.preparing.pop(binding,None)
         if access_epoch!=self.grants.generation():
@@ -828,6 +865,7 @@ class Service:
                         self.status(registered=True, lastRegistration=int(time.time()),
                                     lastBrokerRoute='desktop-proxy' if client._diannow_broker_proxy else 'direct',
                                     lastTransportError=None)
+                        self.diag('broker_open', route='desktop-proxy' if client._diannow_broker_proxy else 'direct')
                         if not self.rolling:
                             if not primed:
                                 self.prime_direct_soon()
@@ -842,10 +880,17 @@ class Service:
                             async for frame in ws:
                                 if frame.type != aiohttp.WSMsgType.TEXT:
                                     continue
+                                wire = None
                                 try:
                                     wire = json.loads(frame.data)
+                                    if isinstance(wire, dict) and wire.get('type') == 'OFFER':
+                                        self.stats['framesReceived'] = self.stats.get('framesReceived', 0) + 1
                                     obj = self.unpack(wire,copies) if isinstance(wire, dict) else None
-                                except Exception:
+                                except Exception as error:
+                                    src = wire.get('src') if isinstance(wire, dict) else None
+                                    meta = wire.get('payload', {}).get('metadata') if isinstance(wire, dict) and isinstance(wire.get('payload'), dict) else None
+                                    handle = meta.get('key') if isinstance(meta, dict) else None
+                                    self._reject_unpack('exc_' + type(error).__name__, src=src, handle=handle)
                                     continue
                                 if obj:
                                     # Discovery never allocates media or consumes a negotiation slot.
@@ -873,6 +918,7 @@ class Service:
                             error = ws.exception()
                             reason = type(error).__name__ if error is not None else None
                             self.stats['lastBrokerClose'] = {'at': int(time.time()), 'code': ws.close_code, 'error': reason}
+                            self.diag('broker_close', code=ws.close_code, error=reason)
                             if reason is not None:
                                 self.stats['lastTransportError'] = reason
                 except (aiohttp.ClientError, OSError, ValueError, asyncio.TimeoutError, TypeError) as error:
@@ -880,6 +926,7 @@ class Service:
                         registration_seconds = min(12,registration_seconds * 1.5)
                     if not isinstance(error,ValueError):
                         prefer_proxy = not prefer_proxy
+                    self.diag('broker_error', error=type(error).__name__, nextProxy=prefer_proxy)
                     self.status(lastTransportError=type(error).__name__)
                 self.status(registered=False)
                 if self.drained:copies.close();return
