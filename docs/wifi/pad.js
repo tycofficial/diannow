@@ -5,12 +5,15 @@
   const STUN=window.diannowRoute.stun;
   let peer,channel,credential,generation=0,retry,watch,lastReply=0,lastApplied=0,opened=0,usedRelay=false,stopped=false;
   let x=0,y=0,sentX=0,sentY=0,wheel=0,sentWheel=0,sequence=0;
-  let heart=null,applied=null,route='测量中',confirmedRelay=null,pings=new Map(),acks=new Map();
+  let iceRtt=null,heart=null,applied=null,route='测量中',confirmedRelay=null,pings=new Map(),acks=new Map();
   let negotiated=false,legacyOnly=false,actionId=0,manualProbe=null,iceGrace,attemptTimer,attemptUntil=0,attemptedMedia=false,offerAbort=null;
   let outageAt=0,readyMs=null,lastTiming=-Infinity;
   const actions=[],motionInFlight=new Set();
   let nextMotionAt=0,motionTimer=null,lastActionSeq=0;
-  function render(){el('stats').textContent=route+' · 心跳 '+(heart===null?'—':heart.toFixed(1))+' ms · 操作确认 '+(applied===null?'—':applied.toFixed(1))+' ms';}
+  function render(){
+    const ms=value=>value===null?'—':value.toFixed(1);
+    el('stats').textContent=route+' · ICE 网络往返 '+ms(iceRtt)+' ms · 心跳 '+ms(heart)+' ms · 操作确认 '+ms(applied)+' ms';
+  }
   function remember(relay){confirmedRelay=usedRelay=relay;try{if(relay)localStorage.setItem('diannow.pad.relay',String(Date.now()+600000));else localStorage.removeItem('diannow.pad.relay');}catch{}}
   function cleanup(){
     clearTimeout(retry);clearInterval(watch);clearTimeout(iceGrace);clearTimeout(attemptTimer);attemptUntil=0;
@@ -18,7 +21,7 @@
     clearTimeout(motionTimer);motionTimer=null;nextMotionAt=0;lastActionSeq=0;motionInFlight.clear();
     clearTimeout(manualProbe?.timer);manualProbe=null;releaseInput();
     if(peer){const old=peer;peer=channel=null;old.close();}
-    actions.length=0;pings.clear();acks.clear();x=y=sentX=sentY=wheel=sentWheel=sequence=0;opened=lastApplied=lastReply=0;heart=applied=null;
+    actions.length=0;pings.clear();acks.clear();x=y=sentX=sentY=wheel=sentWheel=sequence=0;opened=lastApplied=lastReply=0;iceRtt=heart=applied=null;
     route='测量中';lastTiming=-Infinity;readyMs=null;actionId=0;negotiated=false;gestures.cancel();el('drag').setAttribute('aria-pressed','false');
   }
   function transmit(packet,seq,map){
@@ -228,6 +231,7 @@
         if(checkingRoute)return;checkingRoute=true;
         try{
           const stats=await pc.getStats();if(!current())return;
+          iceRtt=window.diannowRoute.controlIceRtt?.(pc,stats)??null;
           let pair;
           for(const s of stats.values())if(s.type==='transport'&&s.selectedCandidatePairId){pair=stats.get(s.selectedCandidatePairId);if(pair)break;}
           if(!pair){const nominated=[...stats.values()].filter(s=>s.type==='candidate-pair'&&s.nominated&&s.state==='succeeded');if(nominated.length===1)pair=nominated[0];}
@@ -238,7 +242,7 @@
           }
           else route='测量中';
           render();
-        }catch{}finally{checkingRoute=false;}
+        }catch{if(current()){iceRtt=null;render();}}finally{checkingRoute=false;}
       }
       ch.onopen=()=>{
         if(!current())return;clearTimeout(attemptTimer);opened=performance.now();el('status').textContent='正在等待电脑确认触控板操作';checkWindowsInput();frame(3);render();

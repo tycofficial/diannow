@@ -1058,7 +1058,8 @@ class DesktopSession:
         self.video_sender=pc.addTrack(track);independent_media_sender(self.video_sender,cnames['video']);self.last_keyframe_request=0
         install_media_encoder(self.video_sender)
         install_shared_catchup(self.video_sender)
-        install_encoded_pipeline(self.video_sender,direct_zero_queue=True)
+        # Let one frame prepare while a paced keyframe is transmitted.
+        install_encoded_pipeline(self.video_sender)
         install_video_retransmission(self.video_sender)
         print(json.dumps({'sessionId':self.session_id,'streamStarted':True,'width':width,'height':height,'targetFps':fps}),flush=True)
         fast_audio=getattr(self.owner,'wifi_audio_setup',None) if offer.get('wifiFast') else None

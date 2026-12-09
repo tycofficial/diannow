@@ -338,23 +338,23 @@ class RemoteInput:
             position=self._virtual_position(x,y)
             if position is None:return False
             prior=self._capture_foreign_cursor(x,y)
+            wait=settle if prior else 0
             down_flag,up_flag=(8,16) if button==2 else (2,4)
             pressed=False
             try:
-                # Move first so Chromium/Electron registers cursor hover and monitor
-                # DPI before receiving the button down/up sequence.
+                # Keep the DPI transition delay only when moving between monitors.
                 emit([position])
-                if settle>0:time.sleep(settle)
+                if wait>0:time.sleep(wait)
                 if not current():return True
                 target=user32.WindowFromPoint(POINT(x,y))
                 if not window_belongs_to(target,hwnd) or elevated_window(target):
                     return False
                 emit([mouse(down_flag)])
                 pressed=True
-                if settle>0:time.sleep(settle)
+                if wait>0:time.sleep(wait)
                 emit([mouse(up_flag)])
                 pressed=False
-                if prior and settle>0:time.sleep(min(settle,0.006))
+                if wait>0:time.sleep(min(wait,0.006))
                 return True
             finally:
                 if pressed:

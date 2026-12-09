@@ -38,23 +38,29 @@
   const recovery=recoveryTiming();
   function observe(channel) {
     if (!channel || streams.has(channel)) return;
-    const record = {lastSent: -Infinity, confirmed: -Infinity, confirmedSent: -Infinity, rtt: null, pending: new Map()};
+    const record = {lastSent: -Infinity, confirmed: -Infinity, confirmedSent: -Infinity,
+      probeSent: -Infinity, probeAt: -Infinity, probeRtt: null, pending: new Map()};
     streams.set(channel, record);
     channel.addEventListener('message', event => {
       let ack;
       try { ack = JSON.parse(event.data); } catch { return; }
       if (ack.type==='inputSuperseded'){record.pending.delete(ack.id);return;}
       if (!['inputAck','appsReply'].includes(ack.type) || !record.pending.has(ack.id)) return;
-      const sent = record.pending.get(ack.id);
+      const {at:sent,probe} = record.pending.get(ack.id);
       record.pending.delete(ack.id);
+      const now=performance.now();
       if(!ack.error&&ack.type==='inputAck'){
-        recovery.receipt(channel,sent,performance.now());
+        recovery.receipt(channel,sent,now);
+        // Only a matched probe measures the operation channel. User actions
+        // and app callbacks can spend additional time in the Windows queue.
+        if(probe&&sent>=record.probeSent){
+          record.probeSent=sent;record.probeAt=now;record.probeRtt=now-sent;
+        }
       }
       if (ack.error || sent < record.confirmedSent) return;
       const wasReady = ready(channel);
-      record.confirmed = performance.now();
+      record.confirmed = now;
       record.confirmedSent = Math.max(record.confirmedSent, sent);
-      record.rtt = record.confirmed - sent;
       channel.dispatchEvent(new Event('diannowinputconfirmed'));
       if (!wasReady) channel.dispatchEvent(new Event('diannowinputready'));
     });
@@ -78,7 +84,7 @@
     if (!force && now - record.lastSent < (ready(channel) ? 1800 : 700)) return;
     const id = 'input-probe-' + (++sequence);
     record.lastSent = now;record.probeId=id;
-    track(channel,id);
+    track(channel,id,true);
     try { channel.send(JSON.stringify({type: 'relative', dx: 0, dy: 0, id})); return id; }
     catch { record.pending.delete(id); }
   }
@@ -118,11 +124,11 @@
       sendProbe();
     });
   }
-  function track(channel,id) {
+  function track(channel,id,probe=false) {
     observe(channel);
     const pending=streams.get(channel).pending, now=performance.now();
-    pending.set(id,now);
-    for(const [key,at] of pending){
+    pending.set(id,{at:now,probe});
+    for(const [key,{at}] of pending){
       if(now-at<=10000&&pending.size<=256)break;
       pending.delete(key);
     }
@@ -233,7 +239,7 @@
         return count<(kind==='wheel'?2:1);
       },
       sent(channel,event,kind=event.type){
-        if(!event.id||!(kind==='fallbackMotion'||kind==='wheel'||kind==='relative'&&event.checkpoint))return;
+        if(!event.id||!(kind==='fallbackMotion'||kind==='wheel'||(kind==='relative'||kind==='wheelStream')&&event.checkpoint))return;
         let pending=channels.get(channel);
         if(!pending){pending=new Map();channels.set(channel,pending);}
         pending.set(event.id,kind);
@@ -241,5 +247,9 @@
       ack(channel,reply){channels.get(channel)?.delete(reply.id);}
     };
   }
-  window.diannowInputHealth = {gestureReceipts, actionTiming, recovery, ready, recent, confirmedSince, missedProbe, probe, confirm, track, actionFeedback, rtt: channel => ready(channel) ? streams.get(channel).rtt : null};
+  function rtt(channel){
+    const record=streams.get(channel);
+    return channel?.readyState==='open'&&record&&performance.now()-record.probeAt<5200?record.probeRtt:null;
+  }
+  window.diannowInputHealth = {gestureReceipts, actionTiming, recovery, ready, recent, confirmedSince, missedProbe, probe, confirm, track, actionFeedback, rtt};
 })();

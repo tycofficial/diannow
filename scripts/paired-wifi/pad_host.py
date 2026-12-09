@@ -2,10 +2,11 @@
 import asyncio
 import json
 import struct
-from aiortc import RTCBundlePolicy, RTCConfiguration, RTCPeerConnection, RTCSessionDescription
+from aiortc import RTCBundlePolicy, RTCSessionDescription
 from remote_input import RemoteInput, MOTION_SUPERSEDED
 from turn_fast_path import install_turn_fast_path
 from ice_mdns import enable_deferred_mdns
+from warm_transport import DirectPeer, new_peer
 
 MOVE, WHEEL, PING, BUTTON, RELEASE = 1, 2, 3, 4, 5
 CHECK = 6
@@ -146,8 +147,10 @@ class PadHost:
 
     def prepare(self, servers):
         if self.prepared is not None:return
-        pc=RTCPeerConnection(RTCConfiguration(iceServers=servers,bundlePolicy=RTCBundlePolicy.MAX_BUNDLE))
+        pc=new_peer(servers, RTCBundlePolicy.MAX_BUNDLE)
         channel=pc.createDataChannel('pad',ordered=False,negotiated=True,id=0)
+        if isinstance(pc, DirectPeer):
+            pc.prepare_direct_stun()
         gathering=asyncio.create_task(pc.sctp.transport.transport.iceGatherer.gather())
         async def expire():
             try:
@@ -174,7 +177,7 @@ class PadHost:
                 raise
             except Exception:
                 await pc.close()
-        pc=RTCPeerConnection(RTCConfiguration(iceServers=servers,bundlePolicy=RTCBundlePolicy.MAX_BUNDLE))
+        pc=new_peer(servers, RTCBundlePolicy.MAX_BUNDLE)
         return pc,pc.createDataChannel('pad',ordered=False,negotiated=True,id=0)
 
     async def close(self, owner):
@@ -191,7 +194,7 @@ class PadHost:
         if media!=['m=application']:raise ValueError('Expected a single data transport')
         fast=desc.get('padProtocol')==2
         if fast:pc,fixed=await self.take(servers)
-        else:pc,fixed=RTCPeerConnection(RTCConfiguration(iceServers=servers,bundlePolicy=RTCBundlePolicy.MAX_BUNDLE)),None
+        else:pc,fixed=new_peer(servers, RTCBundlePolicy.MAX_BUNDLE),None
         if len(self.sessions)>=5:
             await pc.close()
             raise RuntimeError('Touchpad session limit')

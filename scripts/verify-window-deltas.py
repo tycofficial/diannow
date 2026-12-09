@@ -102,10 +102,12 @@ def verify_foreground_click():
     with patch.object(scene,'bounds',return_value=src.box),patch.object(scene,'identity',return_value=src.ident), \
          patch.object(scene,'focus_window',return_value=True),patch.object(window_controls,'user',windows), \
          patch.object(remote_input,'user32',windows),patch.object(remote_input,'elevated_window',return_value=False), \
-         patch.object(remote_input,'emit',side_effect=proof.extend):
+         patch.object(remote_input,'emit',side_effect=proof.extend), \
+         patch.object(remote_input.time,'sleep') as sleep:
         click={'kind':'click','x':.25,'y':.75}
         src.act(click,lambda:True,click_visible=pointer)
         assert [entry.mi.dwFlags for entry in proof]==[0xc001,2,4]
+        sleep.assert_not_called()
         assert not windows.messages,'An already focused and visible app must receive the native click'
         proof.clear()
         windows.hit=105
@@ -135,7 +137,8 @@ def verify_foreground_click():
         # Clicking on a different monitor (virtual 4K screen) restores the user's
         # physical mouse cursor back to their primary monitor afterward.
         windows.hit=81
-        router.click_visible_window(src.hwnd,2200,500,lambda:True,settle=0)
+        router.click_visible_window(src.hwnd,2200,500,lambda:True)
+        assert [call.args[0] for call in sleep.call_args_list]==[.01,.01,.006]
         assert restored_pos==[(300,400)]
         restored_pos.clear()
         assert router.start_visible_drag(src.hwnd,2200,500,lambda:True)

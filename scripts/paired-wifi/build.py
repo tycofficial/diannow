@@ -41,7 +41,7 @@ once('  const offer=active.localDescription;', r'''  const offer=active.localDes
 once("let reply;\n try{reply=await api('/api/ice',{cache:'no-store'})}catch{return}","const reply=await api('/api/ice',{cache:'no-store'});")
 once("viewerRelayTransport:tcpFallback?'tcp':undefined", 'wifiRelay:fullGather')
 once('12.02 · 23</small>','v45 · 远程桌面</small>')
-once('const VIEWER_BUILD=24;','const VIEWER_BUILD=77;')
+once('const VIEWER_BUILD=24;','const VIEWER_BUILD=78;')
 once("const mode=document.getElementById('deviceMode').value;pad.hidden=mode!=='trackpad';",
      """const mode=document.getElementById('deviceMode').value;
  if(mode==='trackpad'){window.diannowRecovery.discard();window.diannowMode.select('pad');return;}
@@ -652,9 +652,10 @@ once("sourceFps=null;pingRtt=null;", "sourceFps=null;hostEncodeMs=null;pingRtt=n
 once("statsEl.textContent=(video.videoWidth?", "window.diannowWindowQualitySample?.(hostEncodeMs!==null?{...receiverReport,hostEncodeMs}:receiverReport);window.diannowRecovery.tuneReceiver(statsPeer,videoTrack,inbound,receiverReport,observedRoute);statsEl.textContent=routeDescription+' · '+(video.videoWidth?")
 once("function notice(message)", "window.diannowNotice=notice;\nfunction notice(message)")
 once("+' · '+(mbps===null?'—':mbps.toFixed(1))+' Mbps'", "+' · 画面接收 '+(mbps===null?'—':mbps.toFixed(1))+' Mbps'")
-once("' ms · 视频往返 '","' ms · ICE 网络往返 '")
+once("' ms · 视频往返 '","' ms · 控制 ICE 往返 '+formatMs(controlIceRtt)+' ms · 视频 ICE 往返 '")
 once("' ms · 画面缓冲 '","' ms · 本秒丢帧 '+(receiverReport.videoDroppedDelta??'—')+' · 画面缓冲 '")
 once("audio:{echoCancellation:true,noiseSuppression:true,autoGainControl:true}", "audio:{channelCount:{ideal:1},sampleRate:{ideal:48000},latency:{ideal:0.01},echoCancellation:true,noiseSuppression:true,autoGainControl:true}")
+once('pendingWheel=null;motionQueue?.discardPending();', 'pendingWheel=null;window.diannowDiscardWheelTail?.();motionQueue?.discardPending();')
 once('motionQueue.flush();if(pendingMove&&send(pendingMove,true))pendingMove=null;if(pendingWheel&&send(pendingWheel))pendingWheel=null;requestAnimationFrame(moveLoop)', 'if(motionQueue.pendingTouch||motionQueue.pendingRelative||motionQueue.pendingMove||pendingMove||pendingWheel)scheduleMotion();requestAnimationFrame(moveLoop)')
 once('const now=performance.now();if(now-lastRelativeCheckpoint>=150)', 'const now=performance.now();if(connected)touchGestures.keepAlive(now);if(now-lastRelativeCheckpoint>=150)')
 once("return value==='original'?'原电脑桌面':'虚拟显示器 · 镜像'", "return ({original:'原电脑桌面',virtual:'虚拟显示器 · 镜像',adaptive:'跟随方向 · 1080P',adaptive4k:'跟随方向 · 4K',virtualCustom:'独立虚拟屏 · 自定义尺寸'})[value]||value")
@@ -864,9 +865,9 @@ once("else if(value.type==='inputAck'){", """else if(value.type==='inputSupersed
   touchTiming.ack(value);actionFeedback.ack(channel,value);pendingInputTimes.delete(value.id);
  }else if(value.type==='inputAck'){""")
 once('pendingInputTimes.clear();inputAckMs=null;', 'pendingInputTimes.clear();touchTiming.reset();inputAckMs=null;')
-once('receiverReport={connectMs:sessionConnectMs','receiverReport={...touchTiming.report(),firstFrameMs,recoveryGapMs:document.hidden?null:inputHealth.recovery.duration,connectMs:sessionConnectMs')
+once('receiverReport={connectMs:sessionConnectMs','receiverReport={...touchTiming.report(),controlIceRttMs:rounded(controlIceRtt),videoIceRttMs:rounded(rtt),firstFrameMs,recoveryGapMs:document.hidden?null:inputHealth.recovery.duration,connectMs:sessionConnectMs')
 once("document.getElementById('diagnostics').textContent=statsEl.textContent+", "document.getElementById('diagnostics').textContent=statsEl.textContent+(Number.isFinite(receiverReport.actionPeakMs)?' · 最近 15 秒操作峰值 '+formatMs(receiverReport.actionPeakMs)+' ms（'+receiverReport.actionSamples+' 次采样），其中本地排队 '+formatMs(receiverReport.actionLocalQueueMs)+' ms、主机执行 '+formatMs(receiverReport.actionHostApplyMs)+' ms':'')+")
-once("rememberRoute(pair,report);let playbackQuality=", "rememberRoute(pair,report);const inputAudioRoutes=window.diannowRoute.channelRoutes(statsPeer,report,pair,Boolean(micCapture));let playbackQuality=")
+once("rememberRoute(pair,report);let playbackQuality=", "rememberRoute(pair,report);const inputAudioRoutes=window.diannowRoute.channelRoutes(statsPeer,report,pair,Boolean(micCapture));const controlIceRtt=window.diannowRoute.controlIceRtt(statsPeer,report,pair);let playbackQuality=")
 once("document.getElementById('diagnostics').textContent=statsEl.textContent+", "document.getElementById('diagnostics').textContent=statsEl.textContent+' · '+inputAudioRoutes+")
 once("if(request&&actual===request.value&&(!adaptiveMode(actual)||request.event.resolution===lastFitMode)&&(!request.accepted||request.stage==='applied'||request.peer!==pc)){", '''if(request&&adaptiveMode(actual)&&actual===request.value&&request.event.resolution===lastFitMode){
   if(window.diannowWindowActive){window.diannowReturnToDesktop?.();}
@@ -1004,12 +1005,12 @@ typing.addEventListener('input',event=>{
  if(composing||event.isComposing)return;
  if(typing.value){liveComposingText=typing.value;sendLiveTyping(typing.value);}
 });""")
-once('</head>','<meta name="apple-mobile-web-app-capable" content="yes"><meta name="mobile-web-app-capable" content="yes"><link rel="stylesheet" href="./glass.css?v=77"><script defer src="./glass.js?v=77"></script><script defer src="./window-scene.js?v=77"></script><script src="./accessory-lock.js" defer></script><script src="./files.js" defer></script><script src="./camera.js" defer></script><script src="./speaker.js" defer></script></head>')
-page=re.sub(r'(<script src="\./[a-z-]+\.js)"',r'\1?v=77"',page)
+once('</head>','<meta name="apple-mobile-web-app-capable" content="yes"><meta name="mobile-web-app-capable" content="yes"><link rel="stylesheet" href="./glass.css?v=78"><script defer src="./glass.js?v=78"></script><script defer src="./window-scene.js?v=78"></script><script src="./accessory-lock.js" defer></script><script src="./files.js" defer></script><script src="./camera.js" defer></script><script src="./speaker.js" defer></script></head>')
+page=re.sub(r'(<script src="\./[a-z-]+\.js)"',r'\1?v=78"',page)
 for folder in (root/'wifi',root/'docs'/'wifi'):
     folder.mkdir(parents=True,exist_ok=True)
     (folder/'index.html').write_text(page,encoding='utf8',newline='\n')
-    (folder/'version.json').write_text('{"build":77}\n',encoding='utf8',newline='\n')
+    (folder/'version.json').write_text('{"build":78}\n',encoding='utf8',newline='\n')
     if folder != root/'wifi':
         for asset in ('signal.js','access.js','input-health.js','recovery.js','mode.js','pad.js','pad-gestures.js','host-directory.json','glass.js','glass.css','window-scene.js'):
             (folder/asset).write_bytes((root/'wifi'/asset).read_bytes())

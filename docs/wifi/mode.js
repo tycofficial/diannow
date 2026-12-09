@@ -14,6 +14,47 @@
   let policy='auto';
   try{const saved=localStorage.getItem(directKey);policy=saved==='1'?'direct':saved==='tcp'?'tcp':'auto';}catch{}
   const directOnly=policy==='direct';
+  const succeededPair=pair=>pair?.type==='candidate-pair'&&pair.state==='succeeded';
+  function compareIceCandidate(candidate,record){
+    if(!candidate||!record)return null;
+    const live=[candidate.type,candidate.protocol,candidate.address,candidate.port];
+    const sample=[record.candidateType,record.protocol,record.address||record.ip,record.port];
+    const known=value=>value!==null&&value!==undefined&&value!=='';
+    if(live.some((value,index)=>known(value)&&known(sample[index])&&value!==sample[index]))return false;
+    return live.every((value,index)=>known(value)&&known(sample[index]))?true:null;
+  }
+  function controlIceRtt(pc,report,videoPair){
+    const dtls=pc.sctp?.transport,ice=dtls?.iceTransport;
+    if(!ice||!['connected','completed'].includes(ice.state))return null;
+    const records=[...report.values()];
+    const transportPair=record=>report.get(record?.selectedCandidatePairId);
+    const selected=[...new Set(records.filter(record=>record.type==='transport').map(transportPair).filter(succeededPair))];
+    const sctp=records.find(record=>record.type==='sctp-transport');
+    const sctpPair=transportPair(report.get(sctp?.transportId));
+    const receivers=pc.getReceivers();
+    const media=[...receivers,...pc.getSenders()];
+    const sharedVideo=receivers.some(receiver=>receiver.track?.kind==='video'&&receiver.transport===dtls)&&
+      receivers.every(receiver=>receiver.track?.kind!=='video'||receiver.transport===dtls);
+    let pair=succeededPair(sctpPair)?sctpPair:sharedVideo&&succeededPair(videoPair)?videoPair:null;
+    if(!pair&&selected.length===1&&media.every(stream=>!stream.transport||stream.transport===dtls))pair=selected[0];
+    let live;
+    try{live=ice.getSelectedCandidatePair?.();}catch{/* Older browsers can still identify the transport in stats. */}
+    if(live===null)return null;
+    if(live){
+      const comparison=candidatePair=>{
+        const local=compareIceCandidate(live.local,report.get(candidatePair.localCandidateId));
+        const remote=compareIceCandidate(live.remote,report.get(candidatePair.remoteCandidateId));
+        return local===false||remote===false?false:local===true&&remote===true?true:null;
+      };
+      // A switch can occur after getStats(). Correlate the actual control
+      // tuple and withhold stale video/other transport measurements.
+      const matching=selected.filter(candidatePair=>comparison(candidatePair)===true);
+      if(matching.length===1)pair=matching[0];
+      else if((pair&&comparison(pair)===false)||(matching.length>1&&!matching.includes(pair)))return null;
+    }
+    const seconds=pair?.currentRoundTripTime;
+    return Number.isFinite(seconds)&&seconds>=0&&pair.responsesReceived!==0?seconds*1000:null;
+  }
   function channelRoutes(pc,report,videoPair,micOn){
     const transports=Array.from(report.values());
     const selected=record=>report.get(report.get(record?.transportId)?.selectedCandidatePairId);
@@ -51,6 +92,7 @@
   }
   window.diannowRoute={
     channelRoutes,
+    controlIceRtt,
     directOnly,
     relayOnly:policy==='tcp',
     mobileLink:()=>phone||navigator.connection?.type==='cellular',

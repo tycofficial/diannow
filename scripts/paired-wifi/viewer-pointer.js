@@ -42,20 +42,47 @@ function previewPointer(p){cursorMovedAt=performance.now();paintCursor(p);}
 // Send the first sample immediately. Keep the latest coordinates locally
 // between updates, including on high-rate touchscreens and slow routes.
 let lastMotionFlush=-Infinity,motionTimer=0,wheelStreamSeq=0,wheelStreamTotal=0;
-function resetWheelStream(){wheelStreamSeq=0;wheelStreamTotal=0;}
+let wheelTail=null,wheelTailTimer=null;
+function discardWheelTail(){
+ clearTimeout(wheelTailTimer);wheelTailTimer=null;wheelTail=null;
+}
+function resetWheelStream(){discardWheelTail();wheelStreamSeq=0;wheelStreamTotal=0;}
 window.diannowResetWheelStream=resetWheelStream;
+window.diannowDiscardWheelTail=discardWheelTail;
+function wheelCheckpointReady(){
+ return control?.readyState==='open'&&control.bufferedAmount<512&&!reliableInputs.length&&gestureReceipts.canSend(control,'wheelStream');
+}
+function writeWheelStream(channel,wheel,checkpoint=false){
+ const total=wheelStreamTotal+wheel.delta;
+ const packet={type:'wheelStream',seq:wheelStreamSeq+1,total:Math.round(total)};
+ if(wheel.x!==undefined&&wheel.y!==undefined){packet.x=wheel.x;packet.y=wheel.y;}
+ if(checkpoint){packet.id=++inputId;packet.checkpoint=true;}
+ if(!writeInput(channel,packet))return false;
+ wheelStreamSeq=packet.seq;wheelStreamTotal=total;
+ discardWheelTail();
+ if(!checkpoint){
+  // The latest cumulative sample is sufficient if any fast packet was lost,
+  // including the final sample when a scroll ends.
+  wheelTail={...wheel,delta:0};wheelTailTimer=setTimeout(flushWheelTail,35);
+ }
+ return true;
+}
+function flushWheelTail(){
+ wheelTailTimer=null;
+ if(!wheelTail||!connected||window.diannowWindowActive||performance.now()-wheelTail.at>250){discardWheelTail();return;}
+ if(wheelCheckpointReady()&&writeWheelStream(control,wheelTail,true))return;
+ wheelTailTimer=setTimeout(flushWheelTail,25);
+}
 function flushMotion(){
  motionTimer=0;lastMotionFlush=performance.now();
  motionQueue.flush();
  if(pendingMove&&send(pendingMove,true))pendingMove=null;
  if(pendingWheel){
   if(performance.now()-pendingWheel.at>400){pendingWheel=null;}
-  else if(backendFeatures.includes('wheelStream')&&inputHealth.ready(motion)&&motion.bufferedAmount<512){
-   const w=pendingWheel;
-   wheelStreamTotal+=w.delta;
-   const pkt={type:'wheelStream',seq:++wheelStreamSeq,total:Math.round(wheelStreamTotal)};
-   if(w.x!==undefined&&w.y!==undefined){pkt.x=w.x;pkt.y=w.y;}
-   if(writeInput(motion,pkt))pendingWheel=null;
+  else if(backendFeatures.includes('wheelStream')&&!window.diannowWindowActive){
+   if(inputHealth.ready(motion)&&motion.bufferedAmount<512){
+    if(writeWheelStream(motion,pendingWheel))pendingWheel=null;
+   }else if(wheelCheckpointReady()&&writeWheelStream(control,pendingWheel,true))pendingWheel=null;
   }else if(send(pendingWheel))pendingWheel=null;
  }
 }

@@ -8,7 +8,7 @@ from unittest.mock import AsyncMock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent/'paired-wifi'))
 from aiortc import RTCConfiguration, RTCPeerConnection, RTCIceServer
-from host import Service, STUN
+from host import DIRECT_ICE, EXTRA_STUNS, Service, STUN
 from realtime_clock import run_realtime
 from warm_transport import WarmTransport
 
@@ -23,7 +23,7 @@ async def check_negotiation():
     service.warming = asyncio.get_running_loop().create_future()
     service.warming.set_result(SimpleNamespace(desktop_ice_servers=servers))
     service.relay_configuration = AsyncMock(side_effect=AssertionError('unexpected TURN'))
-    direct = servers({'iceServers':[STUN]})
+    direct = servers({'iceServers':DIRECT_ICE})
     service.prime_direct_soon()
     await service.direct_job
     await service.direct_warm.gather
@@ -86,7 +86,8 @@ async def check_credential_contention():
     await asyncio.wait_for(ask('normal',wifiRelay=False),.25)
     await asyncio.wait_for(ask('strict',wifiRelay=True,directOnly=True),.25)
     resume.set();await relay
-    assert paths == [('normal',[STUN['urls']]),('strict',[STUN['urls']]),
+    direct_urls = [STUN['urls'], *EXTRA_STUNS['urls']]
+    assert paths == [('normal',direct_urls),('strict',direct_urls),
                      ('relay',[STUN['urls'],'turn:127.0.0.1:3478'])]
     p=WarmTransport();p.start([])
     miss=await p.take(servers({'iceServers':[STUN]}))

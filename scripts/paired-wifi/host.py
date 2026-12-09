@@ -29,7 +29,7 @@ from browser_access import BrowserAccess
 SCRIPTS = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(SCRIPTS))
 BROKER = 'wss://0.peerjs.com/peerjs'
-MEDIA_BUILD = 77
+MEDIA_BUILD = 78
 PAGE = 'https://tycofficial.github.io/diannow/'
 STUN = {'urls': 'stun:stun.hitv.com:3478'}
 EXTRA_STUNS = {'urls': [
@@ -37,6 +37,7 @@ EXTRA_STUNS = {'urls': [
     'stun:stun.miwifi.com:3478',
     'stun:stun.cloudflare.com:3478',
 ]}
+DIRECT_ICE = [STUN, EXTRA_STUNS]
 ID = re.compile(r'dn-ipad-[0-9a-f]{32}\Z')
 CONNECTION = re.compile(r'mc_[0-9a-f]{32}\Z')
 ANSWER_INBOX = re.compile(r'dn-answer-[0-9a-f]{32}\Z')
@@ -336,7 +337,7 @@ class Service:
         item={'at':now,'connectMs':round(connect_ms),'heartbeatMs':round(heartbeat_ms,1),'windowsAckMs':round(applied_ms,1)}
         if type(rendered) in (int,float) and 0<=rendered<=240:item['displayFps']=round(rendered,1)
         if isinstance(action,dict):
-            for name in ('firstFrameMs','recoveryGapMs','actionPeakMs','actionLocalQueueMs','actionHostApplyMs','actionHostReplyMs','actionSamples','bufferMs','decodeMs','receivedFps','mbps','videoRttMs','encodeMs'):
+            for name in ('firstFrameMs','recoveryGapMs','actionPeakMs','actionLocalQueueMs','actionHostApplyMs','actionHostReplyMs','actionSamples','bufferMs','decodeMs','receivedFps','mbps','controlIceRttMs','videoIceRttMs','videoRttMs','encodeMs'):
                 value=action.get(name)
                 if type(value) in (int,float) and 0<=value<=180000:item[name]=round(value,1)
         timings[key]=item
@@ -535,7 +536,7 @@ class Service:
             if self.direct_warm is None:self.direct_warm=WarmTransport()
             if self.direct_warm.peer is not None and time.monotonic()-self.direct_warm.created>100:
                 await self.direct_warm.close()
-            self.direct_warm.start(native.desktop_ice_servers({'iceServers':[STUN]}))
+            self.direct_warm.start(native.desktop_ice_servers({'iceServers':DIRECT_ICE}))
         self.direct_job=asyncio.create_task(prepare())
         self.direct_job.add_done_callback(lambda task:None if task.cancelled() else task.exception())
 
@@ -544,7 +545,7 @@ class Service:
         urls = [url for server in servers for url in ([server.urls] if isinstance(server.urls,str) else server.urls)]
         if not any(url.startswith(('turn:','turns:')) for url in urls):
             # A host-only request must also remain host-only.
-            if urls!=[STUN['urls']]:return new_peer(servers)
+            if urls!=[STUN['urls'], *EXTRA_STUNS['urls']]:return new_peer(servers)
             self.prime_direct_soon()
             await asyncio.shield(self.direct_job)
             peer=await self.direct_warm.take(servers,claim_gather=True)
@@ -585,7 +586,7 @@ class Service:
         if desc.get('mode')=='pad':
             from pad_host import PadHost
             native=await self.warming
-            config={'iceServers':[STUN]}
+            config={'iceServers':DIRECT_ICE}
             if desc.get('preferences',{}).get('wifiRelay') and not desc.get('preferences',{}).get('directOnly'):
                 config=await self.resolved_relay_configuration()
             if self.pad is None:self.pad=PadHost(self.input_timing,self.apps)
@@ -595,7 +596,7 @@ class Service:
             return answer
         strict=desc.get('preferences',{}).get('directOnly') is True
         use_relay=bool(desc.get('preferences',{}).get('wifiRelay')) and not strict
-        config={'iceServers':[STUN]}
+        config={'iceServers':DIRECT_ICE}
         if use_relay:
             self.relay_last_used=time.monotonic()
             config=await self.resolved_relay_configuration()
@@ -732,7 +733,7 @@ class Service:
             elif desc['type'] in ('ice-config','pad-config'):
                 self.last_used=time.monotonic()
                 if desc.get('directOnly') is True:
-                    config={'iceServers':[STUN],'relayAvailable':False}
+                    config={'iceServers':DIRECT_ICE,'relayAvailable':False}
                 else:
                     config=await self.resolved_relay_configuration(wait_selected=1.2)
                 if desc['type']=='ice-config' and not desc.get('directOnly'):

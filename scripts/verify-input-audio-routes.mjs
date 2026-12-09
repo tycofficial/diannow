@@ -7,7 +7,7 @@ vm.runInNewContext(await readFile(new URL('../wifi/mode.js',import.meta.url),'ut
   window,document:new EventTarget(),navigator:{},location:new URL('https://test.invalid/'),
   sessionStorage:{getItem(){}},localStorage:{getItem(){}}
 });
-const {channelRoutes}=window.diannowRoute;
+const {channelRoutes,controlIceRtt}=window.diannowRoute;
 const unknown='线路测量中',direct='直连 · UDP',relay='中继 · TCP';
 const receiver={track:{kind:'video'}},sender={track:{kind:'audio'}};
 const pc={getReceivers:()=>[receiver],getSenders:()=>[sender],sctp:{}};
@@ -56,6 +56,56 @@ sender.track=null;
 expectRoutes(direct,unknown);
 expectRoutes(direct,'关闭',false);
 console.log('Verified current ICE routes, bundled and separate transports, statistics fallbacks, unknown routes and inactive microphones.');
+
+const controlPair=statsPair('control','srflx','prflx');
+const videoTiming={type:'transport',selectedCandidatePairId:'video'};
+const controlTiming={type:'transport',selectedCandidatePairId:'control'};
+stats.set('videoTransport',videoTiming);
+stats.set('controlTransport',controlTiming);
+const currentPair=(candidatePair,localPort,remotePort,rtt)=>{
+  candidatePair.currentRoundTripTime=rtt;
+  return Object.fromEntries(['local','remote'].map(side=>{
+    const record=stats.get(candidatePair[side+'CandidateId']);
+    const address=side==='local'?'192.0.2.3':'198.51.100.2';
+    const port=side==='local'?localPort:remotePort;
+    Object.assign(record,{address,port});
+    return [side,{type:record.candidateType,protocol:record.protocol,address,port}];
+  }));
+};
+const liveVideo=currentPair(videoPair,20000,30000,.008);
+const liveControl=currentPair(controlPair,20001,30001,.0195);
+const controlIce={state:'connected',getSelectedCandidatePair:()=>liveControl};
+const separate={iceTransport:controlIce};
+pc.sctp.transport=separate;
+assert.equal(controlIceRtt(pc,stats,videoPair),19.5,'The selected SCTP pair is distinct from the 8 ms video pair');
+controlIce.getSelectedCandidatePair=()=>({...liveControl,local:{...liveControl.local,port:20002}});
+assert.equal(controlIceRtt(pc,stats,videoPair),null,'Withhold RTT while a newly selected pair is absent from stats');
+delete controlIce.getSelectedCandidatePair;
+assert.equal(controlIceRtt(pc,stats,videoPair),null,'A split control transport cannot borrow video RTT');
+stats.set('sctp',{type:'sctp-transport',transportId:'controlTransport'});
+assert.equal(controlIceRtt(pc,stats,videoPair),19.5,'An explicit SCTP transport ID is authoritative when the getter is absent');
+controlIce.getSelectedCandidatePair=()=>null;
+assert.equal(controlIceRtt(pc,stats,videoPair),null,'No currently selected pair means no current RTT');
+stats.delete('sctp');
+pc.sctp.transport=bundled;
+ice.getSelectedCandidatePair=()=>liveVideo;
+assert.equal(controlIceRtt(pc,stats,videoPair),8,'BUNDLE shares the current ICE pair');
+ice.getSelectedCandidatePair=()=>{throw new Error('unavailable')};
+assert.equal(controlIceRtt(pc,stats,videoPair),8,'BUNDLE can use the identified video statistics');
+ice.state='disconnected';
+assert.equal(controlIceRtt(pc,stats,videoPair),null);
+ice.state='connected';
+delete videoPair.currentRoundTripTime;
+assert.equal(controlIceRtt(pc,stats,videoPair),null,'A browser without RTT support leaves the number blank');
+stats.delete('videoTransport');
+stats.delete('T');
+const pad={sctp:{transport:separate},getReceivers:()=>[],getSenders:()=>[]};
+delete controlIce.getSelectedCandidatePair;
+assert.equal(controlIceRtt(pad,stats),19.5,'A touchpad-only peer has a single identified stats transport');
+controlPair.responsesReceived=0;
+controlPair.currentRoundTripTime=0;
+assert.equal(controlIceRtt(pad,stats),null,'Do not report zero when ICE has yet to receive an RTT sample');
+console.log('Verified selected control ICE RTT with split, bundled, touchpad-only, switched, and unavailable candidate pairs.');
 
 vm.runInNewContext(await readFile(new URL('../wifi/recovery.js',import.meta.url),'utf8'),{window});
 const {tuneAudioReceiver}=window.diannowRecovery;
