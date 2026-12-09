@@ -41,7 +41,7 @@ once('  const offer=active.localDescription;', r'''  const offer=active.localDes
 once("let reply;\n try{reply=await api('/api/ice',{cache:'no-store'})}catch{return}","const reply=await api('/api/ice',{cache:'no-store'});")
 once("viewerRelayTransport:tcpFallback?'tcp':undefined", 'wifiRelay:fullGather')
 once('12.02 · 23</small>','v45 · 远程桌面</small>')
-once('const VIEWER_BUILD=24;','const VIEWER_BUILD=76;')
+once('const VIEWER_BUILD=24;','const VIEWER_BUILD=77;')
 once("const mode=document.getElementById('deviceMode').value;pad.hidden=mode!=='trackpad';",
      """const mode=document.getElementById('deviceMode').value;
  if(mode==='trackpad'){window.diannowRecovery.discard();window.diannowMode.select('pad');return;}
@@ -466,7 +466,7 @@ once("return {fps:change!==null?change/elapsed:null,delta:change,source,age:",
      "const lastFrameAt=windowVideo?lastWindowPresentedFrame:(lastPresentedFrame||videoWatchStarted);\n return {fps:change!==null?change/elapsed:null,delta:change,source,age:")
 once("lastFrame=Date.now();lastPresentedFrame=Date.now();lastReceivedFrame=Date.now();decoderRecoveryAttempts=0;videoWatchStarted=Date.now();observeVideoFrames();",
      "beginVideoWatch();")
-once('async function closeConnection(){resetInputRepair();','async function closeConnection(){if(intentional)window.diannowRecovery.clearStill();else if(lastPresentedFrame&&wantsDesktopVideo())window.diannowRecovery.holdStill(video);window.diannowMediaOfferAbort?.abort();window.diannowMediaOfferAbort=null;discardPreviousInput();resetInputRepair();')
+once('async function closeConnection(){resetInputRepair();','async function closeConnection(){window.diannowResetWheelStream?.();if(intentional)window.diannowRecovery.clearStill();else if(lastPresentedFrame&&wantsDesktopVideo())window.diannowRecovery.holdStill(video);window.diannowMediaOfferAbort?.abort();window.diannowMediaOfferAbort=null;discardPreviousInput();resetInputRepair();')
 once("document.getElementById('stop').onclick=async()=>{intentional=true;","document.getElementById('stop').onclick=async()=>{intentional=true;resetRecoveryInterval();window.diannowRecovery.discard();")
 once('function writeInput(channel,event){', "window.diannowAppChannel=()=>control?.readyState==='open'?control:null;\nwindow.diannowDistantRoute=()=>observedRoute||(inputHealth.rtt(control)||0)>120||(pingRtt||0)>150;\nfunction writeInput(channel,event){")
 once("window.diannowAppChannel=()=>control?.readyState==='open'?control:null;", """window.diannowAppChannel=()=>control?.readyState==='open'?control:null;
@@ -645,7 +645,11 @@ once("if(!local||!remote)return;", """if(!local?.candidateType||!remote?.candida
  const protocol=(relay?.relayProtocol||local.protocol||remote.protocol||'').toUpperCase();
  routeDescription=(relay?'中继':'直连')+(protocol?' · '+protocol:'');""")
 once("let pickedFps=false,observedRoute=null;", "let pickedFps=false,observedRoute=null,routeDescription='线路测量中';")
-once("statsEl.textContent=(video.videoWidth?", "window.diannowWindowQualitySample?.(receiverReport);window.diannowRecovery.tuneReceiver(statsPeer,videoTrack,inbound,receiverReport,observedRoute);statsEl.textContent=routeDescription+' · '+(video.videoWidth?")
+once("sourceFps=Number.isFinite(value.fps)&&value.fps>=0?value.fps:null;",
+     "sourceFps=Number.isFinite(value.fps)&&value.fps>=0?value.fps:null;hostEncodeMs=Number.isFinite(value.encodeMs)&&value.encodeMs>=0?value.encodeMs:null;")
+once("pingRtt=null,sourceFps=null,", "pingRtt=null,sourceFps=null,hostEncodeMs=null,")
+once("sourceFps=null;pingRtt=null;", "sourceFps=null;hostEncodeMs=null;pingRtt=null;")
+once("statsEl.textContent=(video.videoWidth?", "window.diannowWindowQualitySample?.(hostEncodeMs!==null?{...receiverReport,hostEncodeMs}:receiverReport);window.diannowRecovery.tuneReceiver(statsPeer,videoTrack,inbound,receiverReport,observedRoute);statsEl.textContent=routeDescription+' · '+(video.videoWidth?")
 once("function notice(message)", "window.diannowNotice=notice;\nfunction notice(message)")
 once("+' · '+(mbps===null?'—':mbps.toFixed(1))+' Mbps'", "+' · 画面接收 '+(mbps===null?'—':mbps.toFixed(1))+' Mbps'")
 once("' ms · 视频往返 '","' ms · ICE 网络往返 '")
@@ -1000,12 +1004,12 @@ typing.addEventListener('input',event=>{
  if(composing||event.isComposing)return;
  if(typing.value){liveComposingText=typing.value;sendLiveTyping(typing.value);}
 });""")
-once('</head>','<meta name="apple-mobile-web-app-capable" content="yes"><meta name="mobile-web-app-capable" content="yes"><link rel="stylesheet" href="./glass.css?v=76"><script defer src="./glass.js?v=76"></script><script defer src="./window-scene.js?v=76"></script><script src="./accessory-lock.js" defer></script><script src="./files.js" defer></script><script src="./camera.js" defer></script><script src="./speaker.js" defer></script></head>')
-page=re.sub(r'(<script src="\./[a-z-]+\.js)"',r'\1?v=76"',page)
+once('</head>','<meta name="apple-mobile-web-app-capable" content="yes"><meta name="mobile-web-app-capable" content="yes"><link rel="stylesheet" href="./glass.css?v=77"><script defer src="./glass.js?v=77"></script><script defer src="./window-scene.js?v=77"></script><script src="./accessory-lock.js" defer></script><script src="./files.js" defer></script><script src="./camera.js" defer></script><script src="./speaker.js" defer></script></head>')
+page=re.sub(r'(<script src="\./[a-z-]+\.js)"',r'\1?v=77"',page)
 for folder in (root/'wifi',root/'docs'/'wifi'):
     folder.mkdir(parents=True,exist_ok=True)
     (folder/'index.html').write_text(page,encoding='utf8',newline='\n')
-    (folder/'version.json').write_text('{"build":76}\n',encoding='utf8',newline='\n')
+    (folder/'version.json').write_text('{"build":77}\n',encoding='utf8',newline='\n')
     if folder != root/'wifi':
         for asset in ('signal.js','access.js','input-health.js','recovery.js','mode.js','pad.js','pad-gestures.js','host-directory.json','glass.js','glass.css','window-scene.js'):
             (folder/asset).write_bytes((root/'wifi'/asset).read_bytes())

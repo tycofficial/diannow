@@ -29,7 +29,7 @@ from browser_access import BrowserAccess
 SCRIPTS = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(SCRIPTS))
 BROKER = 'wss://0.peerjs.com/peerjs'
-MEDIA_BUILD = 75
+MEDIA_BUILD = 77
 PAGE = 'https://tycofficial.github.io/diannow/'
 STUN = {'urls': 'stun:stun.hitv.com:3478'}
 EXTRA_STUNS = {'urls': [
@@ -336,7 +336,7 @@ class Service:
         item={'at':now,'connectMs':round(connect_ms),'heartbeatMs':round(heartbeat_ms,1),'windowsAckMs':round(applied_ms,1)}
         if type(rendered) in (int,float) and 0<=rendered<=240:item['displayFps']=round(rendered,1)
         if isinstance(action,dict):
-            for name in ('firstFrameMs','recoveryGapMs','actionPeakMs','actionLocalQueueMs','actionHostApplyMs','actionHostReplyMs','actionSamples'):
+            for name in ('firstFrameMs','recoveryGapMs','actionPeakMs','actionLocalQueueMs','actionHostApplyMs','actionHostReplyMs','actionSamples','bufferMs','decodeMs','receivedFps','mbps','videoRttMs','encodeMs'):
                 value=action.get(name)
                 if type(value) in (int,float) and 0<=value<=180000:item[name]=round(value,1)
         timings[key]=item
@@ -955,7 +955,7 @@ if __name__ == '__main__':
     args.add_argument('--approve-browser',metavar='REQUEST_ID')
     args.add_argument('--password-upgrade',type=int,metavar='PREVIOUS_PID',help='Serve password enrollment while a previous running host drains')
     args.add_argument('--rolling',action='store_true',help='Accept new sessions while the previous host drains')
-    args.add_argument('--rolling-slot',type=int,choices=(41,51,52,54,55,56,57,58,59,60,61,62,63,64,65,67,68,69,70,71,72,73,74,MEDIA_BUILD),default=41)
+    args.add_argument('--rolling-slot',type=int,choices=(41,51,52,54,55,56,57,58,59,60,61,62,63,64,65,67,68,69,70,71,72,73,74,75,76,MEDIA_BUILD),default=41)
     opt = args.parse_args()
     if opt.password_upgrade:
         from password_upgrade import serve

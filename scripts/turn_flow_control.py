@@ -4,10 +4,10 @@ from rtp_scheduling import PacketPacer
 from repair_headroom import RepairHeadroom
 
 # The underlying datagram transport can queue writes on Windows even with
-# direct UDP ICE. Reserve room for DTLS (SCTP input receipts), RTCP and audio.
-# At the 8 Mbps default a full 16 KiB FIFO represents about 16 ms of data.
-UDP_VIDEO_HIGH = 16 * 1024
-UDP_VIDEO_LOW = 4 * 1024
+# direct UDP ICE. Keep generous room for full-speed direct frames/IDRs while
+# bounding extreme backpressure and preserving audio/control priority.
+UDP_VIDEO_HIGH = 128 * 1024
+UDP_VIDEO_LOW = 32 * 1024
 CAMERA_AUDIO_HIGH = 6 * 1024
 CAMERA_AUDIO_LOW = 2 * 1024
 
@@ -34,7 +34,8 @@ def install_turn_flow_control(dtls,video_payload_types,high_water=8192,video_sen
     state={'videoPayloadTypes':set(video_payload_types),'videoSenders':[video_sender] if video_sender is not None else [],'waits':0,'skippedStaleRetransmits':0,'maxQueuedBytes':0,'configuredWriters':set(),'lastLog':0.0,'nextPacketAt':0.0,'audioEnabled':False,'pacingBitsPerSecond':0,'relayed':False,'minimumRtt':None,'congestedUntil':0.0}
     # This wrapper already keeps congestion active for ten seconds. Do not
     # append a second ten-second hold after that window in the repair policy.
-    dtls._turn_video_flow=state;original=dtls._send_rtp;pacer=PacketPacer();direct_pacer=PacketPacer(burst_seconds=.004);headroom=RepairHeadroom(clock=time.monotonic,hold_seconds=0)
+    dtls._turn_video_flow=state;original=dtls._send_rtp;pacer=PacketPacer();direct_pacer=PacketPacer(burst_seconds=.008);headroom=RepairHeadroom(clock=time.monotonic,hold_seconds=0)
+    configured_udp=set()
     state.update(primaryWireBytes=0,repairWireBytes=0,repairBlockReason='no-feedback',
                  udpWaits=0,udpWaitMs=0.0,maxUdpQueuedBytes=0)
     state['cameraSender']=video_sender if camera else None
@@ -50,6 +51,13 @@ def install_turn_flow_control(dtls,video_payload_types,high_water=8192,video_sen
             while writer is not None:
                 if dtls.state in ('closed', 'failed') or connection._closed or writer.is_closing():
                     raise ConnectionError('Selected datagram transport closed')
+                if id(writer) not in configured_udp:
+                    configured_udp.add(id(writer))
+                    try: sock = writer.get_extra_info('socket')
+                    except (AttributeError, OSError): sock = None
+                    if sock is not None:
+                        try: sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 524288)
+                        except OSError: pass
                 queued = writer.get_write_buffer_size()
                 state['maxUdpQueuedBytes'] = max(state['maxUdpQueuedBytes'], queued)
                 # Preserve every fragment, including the rest of an IDR. Admit
@@ -156,12 +164,12 @@ def install_turn_flow_control(dtls,video_payload_types,high_water=8192,video_sen
                 await pacer.wait(len(data)+64,budget)
                 state['nextPacketAt']=pacer.next_at
             elif primary or repair:
-                # Allow normal P-frames (up to ~24 KiB burst in 4 ms) through
-                # with zero delay; gently pace large bursts (such as 4K IDRs)
-                # so they do not overflow Wi-Fi or Windows IOCP buffers.
+                # Wire-speed direct transmission: allow full P-frames and large
+                # IDRs (up to ~250 KiB burst in 8 ms) out with zero artificial
+                # sleep while preventing runaway unbounded kernel overflow.
                 encoder=getattr(sender,'_RTCRtpSender__encoder',None)
                 estimate=getattr(encoder,'profile_bitrate',24000000)
-                direct_budget=max(48000000,min(80000000,round(estimate*2.5)))
+                direct_budget=max(250000000,round(estimate*8))
                 if direct_pacer.next_at is None:
                     direct_pacer.next_at=direct_pacer.clock()-direct_pacer.burst_seconds
                 await direct_pacer.wait(len(data)+64,direct_budget)

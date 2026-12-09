@@ -162,36 +162,52 @@ class ControlTree:
             getattr(pat,method)();return True
         return False
 
+_SCROLL_TARGET_CACHE=(0,0,0,0,False,0.0)
+
+
 def pixel_action(hwnd,box,event,held=None,click_visible=None):
+    global _SCROLL_TARGET_CACHE
     kind=event.get('kind');x=event.get('x');y=event.get('y')
     if type(x) not in (int,float) or type(y) not in (int,float) or not (math.isfinite(x) and math.isfinite(y) and 0<=x<=1 and 0<=y<=1):raise ValueError('窗口坐标无效')
     sx=box[0]+round(x*(box[2]-1));sy=box[1]+round(y*(box[3]-1));pt=w.POINT(sx,sy)
     if click_visible and click_visible(sx,sy):return
-    target=held or user.WindowFromPoint(pt)
-    if not target or user.GetAncestor(target,2)!=hwnd:
-        # WGC can show a covered window. Resolve a point only within that
-        # window's own child hierarchy; never deliver to the covering app.
-        target=hwnd
-        for _ in range(32):
-            local=w.POINT(sx,sy);user.ScreenToClient(target,c.byref(local))
-            child=user.ChildWindowFromPointEx(target,local,1|2|4)
-            if not child:
-                if target==hwnd:raise ValueError('点按的位置在窗口客户区之外')
-                break
-            if child==target:break
-            if user.GetAncestor(child,2)!=hwnd:raise ValueError('窗口已经变化')
-            target=child
-    # Chromium/Electron child surfaces (Chrome_RenderWidgetHostHWND and
-    # Intermediate D3D Window) ignore synchronous SendMessageTimeoutW wheel and
-    # mouse messages. Posting directly to the top-level Chrome_WidgetWin_*
-    # delivers scroll/click/drag without moving the physical mouse cursor.
-    top_class=classname(hwnd)
-    target_class=classname(target)
-    use_post=False
-    if top_class.startswith('Chrome_WidgetWin_') and (
-            target==hwnd or target_class in ('Chrome_RenderWidgetHostHWND','Intermediate D3D Window')):
-        target=hwnd
-        use_post=hasattr(user,'PostMessageW')
+    now=time.monotonic()
+    cached_hwnd,cached_sx,cached_sy,cached_target,cached_post,cached_at=_SCROLL_TARGET_CACHE
+    if (kind=='scroll' and held is None and cached_hwnd==hwnd and abs(sx-cached_sx)<=4 and abs(sy-cached_sy)<=4
+            and now-cached_at<.15 and cached_target):
+        target,use_post=cached_target,cached_post
+    else:
+        target=held or user.WindowFromPoint(pt)
+        if not target or user.GetAncestor(target,2)!=hwnd:
+            # WGC can show a covered window. Resolve a point only within that
+            # window's own child hierarchy; never deliver to the covering app.
+            target=hwnd
+            for _ in range(32):
+                local=w.POINT(sx,sy);user.ScreenToClient(target,c.byref(local))
+                child=user.ChildWindowFromPointEx(target,local,1|2|4)
+                if not child:
+                    if target==hwnd:raise ValueError('点按的位置在窗口客户区之外')
+                    break
+                if child==target:break
+                if user.GetAncestor(child,2)!=hwnd:raise ValueError('窗口已经变化')
+                target=child
+        # Chromium/Electron child surfaces (Chrome_RenderWidgetHostHWND and
+        # Intermediate D3D Window) ignore synchronous SendMessageTimeoutW wheel and
+        # mouse messages. Posting directly to the top-level Chrome_WidgetWin_*
+        # delivers scroll/click/drag without moving the physical mouse cursor.
+        top_class=classname(hwnd)
+        target_class=classname(target)
+        use_post=False
+        if top_class.startswith('Chrome_WidgetWin_') and (
+                target==hwnd or target_class in ('Chrome_RenderWidgetHostHWND','Intermediate D3D Window')):
+            target=hwnd
+            use_post=hasattr(user,'PostMessageW')
+        elif kind=='scroll' and hasattr(user,'PostMessageW'):
+            # WM_MOUSEWHEEL is natively an asynchronous queued input message on
+            # Windows; posting avoids blocking WindowUI up to 180 ms per tick.
+            use_post=True
+        if kind=='scroll' and held is None:
+            _SCROLL_TARGET_CACHE=(hwnd,sx,sy,target,use_post,now)
     user.ScreenToClient(target,c.byref(pt))
     lp=(pt.x&65535)|((pt.y&65535)<<16)
     def send(msg,wp,coord,timeout=180):

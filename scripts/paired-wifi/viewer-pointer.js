@@ -41,13 +41,22 @@ showPointerMode();
 function previewPointer(p){cursorMovedAt=performance.now();paintCursor(p);}
 // Send the first sample immediately. Keep the latest coordinates locally
 // between updates, including on high-rate touchscreens and slow routes.
-let lastMotionFlush=-Infinity,motionTimer=0;
+let lastMotionFlush=-Infinity,motionTimer=0,wheelStreamSeq=0,wheelStreamTotal=0;
+function resetWheelStream(){wheelStreamSeq=0;wheelStreamTotal=0;}
+window.diannowResetWheelStream=resetWheelStream;
 function flushMotion(){
  motionTimer=0;lastMotionFlush=performance.now();
  motionQueue.flush();
  if(pendingMove&&send(pendingMove,true))pendingMove=null;
  if(pendingWheel){
-  if(performance.now()-pendingWheel.at>400||send(pendingWheel))pendingWheel=null;
+  if(performance.now()-pendingWheel.at>400){pendingWheel=null;}
+  else if(backendFeatures.includes('wheelStream')&&inputHealth.ready(motion)&&motion.bufferedAmount<512){
+   const w=pendingWheel;
+   wheelStreamTotal+=w.delta;
+   const pkt={type:'wheelStream',seq:++wheelStreamSeq,total:Math.round(wheelStreamTotal)};
+   if(w.x!==undefined&&w.y!==undefined){pkt.x=w.x;pkt.y=w.y;}
+   if(writeInput(motion,pkt))pendingWheel=null;
+  }else if(send(pendingWheel))pendingWheel=null;
  }
 }
 function queueWheel(event){
@@ -56,7 +65,8 @@ function queueWheel(event){
 }
 function scheduleMotion(){
  if(motionTimer)return;
- const interval=(inputHealth.rtt(motion)||inputHealth.rtt(control)||0)>120?32:12;
+ const rtt=inputHealth.rtt(motion)||inputHealth.rtt(control)||0;
+ const interval=rtt>120?24:rtt>45?8:0;
  const remaining=interval-(performance.now()-lastMotionFlush);
  if(remaining<=0)flushMotion();else motionTimer=setTimeout(flushMotion,remaining);
 }

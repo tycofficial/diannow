@@ -50,7 +50,7 @@ class WindowSource:
         self._frame_shape=None
         self.tree=None if placement else ControlTree()
         def start_capture(include_secondary):
-            kwargs={'window_hwnd':hwnd,'cursor_capture':False,'minimum_update_interval':8 if placement else 32}
+            kwargs={'window_hwnd':hwnd,'cursor_capture':False,'minimum_update_interval':0 if placement else 32}
             if include_secondary:
                 kwargs['secondary_window']=True
             capture=WindowsCapture(**kwargs)

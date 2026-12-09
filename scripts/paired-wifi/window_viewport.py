@@ -347,7 +347,7 @@ class NativeWindowFrames:
                 # from the last buffer, and emit a brief post-motion tail to
                 # flush AMF's 1-frame pipeline and sharpen text quickly.
                 if self.flush_remaining > 0:
-                    flush_step = .16 if self.relayed else min(.025, self.idle_interval)
+                    flush_step = .16 if self.relayed else min(.010, self.idle_interval)
                     idle_at = self.last_sent + flush_step
                 else:
                     idle_at = math.inf if self.relayed else self.last_sent + self.idle_interval

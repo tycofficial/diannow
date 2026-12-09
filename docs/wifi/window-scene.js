@@ -46,7 +46,7 @@
   let native=false,resizeTimer=0,frameCallback=null,layoutSignature='';
   let lastFullViewportPixels=null,fitFlight=null,fitOwner=false,correctionTimer=0,correctedFit=null;
   let workspace='';
-  let autoQuality='2k',congestedSamples=0,healthySince=null,lastQualitySample=null,qualityNotice=null;
+  let autoQuality='2k',congestedSamples=0,healthySince=null,lastQualitySample=null,qualityNotice=null,encodeOverloaded2k=false;
   let qualitySamplesAfter=0;
   let cachedMainRect=null,cachedPaperRect=null;
   let refreshAvailable=false,refreshPending=null;
@@ -215,12 +215,16 @@
     const buffered=report.videoReceivedDelta>0&&Number.isFinite(report.bufferMs);
     const lost=report.lossDelta>0,frozen=report.videoFreezeDelta>0;
     const lowFps=buffered&&report.videoReceivedDelta>=6&&report.videoReceivedDelta<24&&report.videoDroppedDelta>0;
+    const slowEncode=Number.isFinite(report.hostEncodeMs)&&report.hostEncodeMs>14.5;
     if(autoQuality!=='hd'){
-      congestedSamples=buffered&&report.bufferMs>180||lost&&frozen||lowFps?congestedSamples+1:0;
-      if(congestedSamples<3||!size||isHdSize(size))return;
+      const overtaxed=buffered&&report.bufferMs>90||lost&&frozen||lowFps||slowEncode;
+      congestedSamples=overtaxed?congestedSamples+1:0;
+      if(congestedSamples<(slowEncode?2:3)||!size||isHdSize(size))return;
+      if(slowEncode)encodeOverloaded2k=true;
       autoQuality='hd';
     }else{
-      const healthy=buffered&&report.bufferMs<=100&&!lost&&!frozen&&!(report.videoDroppedDelta>0);
+      if(encodeOverloaded2k)return;
+      const healthy=buffered&&report.bufferMs<=65&&!lost&&!frozen&&!(report.videoDroppedDelta>0);
       healthySince=healthy?(healthySince??now):null;
       if(healthySince===null||now-healthySince<12000)return;
       autoQuality='2k';
@@ -230,7 +234,7 @@
   };
   quality.onchange=()=>{
     try{sessionStorage.setItem(qualityKey,quality.value);}catch{}
-    autoQuality='2k';qualityNotice=null;resetQualitySamples();
+    autoQuality='2k';encodeOverloaded2k=false;qualityNotice=null;resetQualitySamples();
     if(native&&!selecting&&token){
       ui.closePanel();requestFit();
     }
@@ -598,7 +602,10 @@
   function moveDrag(p){
     if(!drag)return;
     pendingDrag={type:'winMotion',window:token,gesture:drag.gesture,seq:++drag.seq,...p};
-    if(!dragFrame)dragFrame=requestAnimationFrame(flushDrag);
+    if(!window.diannowDistantRoute?.()){
+      if(dragFrame){cancelAnimationFrame(dragFrame);dragFrame=0;}
+      flushDrag();
+    }else if(!dragFrame)dragFrame=requestAnimationFrame(flushDrag);
   }
   function endDrag(p,cancel=false){
     if(!drag)return false;
@@ -613,15 +620,16 @@
     if(streaming)scrollTotal+=delta;
     pendingScroll={p,delta:Math.max(-960,Math.min(960,(pendingScroll?.delta||0)+delta)),window:token,at:performance.now()};
     if(streaming){
-      // Send the first meaningful movement before the next paint. Later
-      // movements use a single cumulative checkpoint and a bounded cadence.
+      // On fast direct routes dispatch every scroll sample immediately with
+      // zero artificial timer hold; keep 12 ms coalescing only on distant routes.
       if(scrollTimer===null){
-        const delay=12-(performance.now()-lastScrollSent);
+        const cadence=window.diannowDistantRoute?.()?12:0;
+        const delay=cadence-(performance.now()-lastScrollSent);
         if(delay<=0)void flushScroll();else scrollTimer=setTimeout(flushScroll,delay);
       }
       clearTimeout(scrollEndTimer);
       scrollTail={p,window:token,at:performance.now()};
-      scrollEndTimer=setTimeout(finishScroll,85);
+      scrollEndTimer=setTimeout(finishScroll,35);
     }else if(!scrollBusy&&scrollTimer===null)scrollTimer=setTimeout(flushScroll,0);
   }
   function finishScroll(){
@@ -692,7 +700,7 @@
           break;
         }
       }
-      const moveLimit=e.pointerType==='touch'?12:6;
+      const moveLimit=e.pointerType==='touch'?5:4;
       if(Math.hypot(e.clientX-start.x,e.clientY-start.y)<=moveLimit)return;
       // Never drop a quick click when pointerup lands slightly past the threshold
       // without an intervening pointermove that initiated dragging.

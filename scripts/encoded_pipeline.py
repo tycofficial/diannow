@@ -9,9 +9,10 @@ from aiortc import MediaStreamError
 
 
 class EncodedPipeline:
-    def __init__(self,sender,clock=time.perf_counter,maximum_age=.1):
+    def __init__(self,sender,clock=time.perf_counter,maximum_age=.1,*,direct_zero_queue=False):
         self.sender=sender;self.original=sender._next_encoded_frame
-        self.clock=clock;self.maximum_age=maximum_age;self.pending=None;self.closed=False;self.tasks=set();self.invalidated=False
+        self.clock=clock;self.maximum_age=maximum_age;self.direct_zero_queue=bool(direct_zero_queue)
+        self.pending=None;self.closed=False;self.tasks=set();self.invalidated=False
         self.stats={'prepared':0,'returned':0,'agedReturned':0,'staleDiscarded':0,'invalidatedDiscarded':0,'profileDiscarded':0,'keyframeRefreshes':0,'maximumPreparing':0}
         self.preparing=0
 
@@ -80,7 +81,11 @@ class EncodedPipeline:
                 # The next raw read already refreshes stale pixels upstream.
                 self.stats['agedReturned']+=1
         self.stats['returned']+=int(frame is not None)
-        self._arm(codec)
+        # On direct low-latency links, sending a frame takes <1 ms; skip
+        # pre-arming the next encode so zero extra frames queue behind the
+        # active frame. Relayed paths still overlap encode with slow TCP send.
+        if not self.direct_zero_queue or getattr(self.sender.track,'wifi_relay_video',False):
+            self._arm(codec)
         return frame
 
     def close(self):
@@ -97,10 +102,10 @@ class EncodedPipeline:
         self.tasks.difference_update(tasks);self.pending=None
 
 
-def install_encoded_pipeline(sender,*,clock=time.perf_counter,maximum_age=.1):
+def install_encoded_pipeline(sender,*,clock=time.perf_counter,maximum_age=.1,direct_zero_queue=False):
     existing=getattr(sender,'_encoded_pipeline',None)
     if existing is not None:return existing
-    pipeline=EncodedPipeline(sender,clock,maximum_age);sender._encoded_pipeline=pipeline
+    pipeline=EncodedPipeline(sender,clock,maximum_age,direct_zero_queue=direct_zero_queue);sender._encoded_pipeline=pipeline
     sender._next_encoded_frame=pipeline.next_frame
     original_stop=sender.stop
     async def stop():

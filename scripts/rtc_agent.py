@@ -360,7 +360,7 @@ class FastH264Encoder(H264Encoder):
                     codec.framerate=fractions.Fraction(int(target_fps));codec.time_base=fractions.Fraction(1,90000);codec.gop_size=max(60,int(target_fps*30));codec.max_b_frames=0
                     if encoder=='libx264':codec.profile='Baseline'
                     level='6.0' if frame.width*frame.height*target_fps>3840*2160*60 else ('5.2' if frame.width*frame.height>1920*1080 else '4.2')
-                    codec.options=({'usage':'ultralowlatency','quality':'speed','rc':'cbr','profile':'constrained_baseline','forced_idr':'1','async_depth':'1','enforce_hrd':'0','filler_data':'0'} if encoder=='h264_amf' else {'preset':'ultrafast','tune':'zerolatency','level':level,'x264-params':'bframes=0:rc-lookahead=0:sync-lookahead=0:scenecut=0'})
+                    codec.options=({'usage':'ultralowlatency','quality':'speed','rc':'cbr','profile':'constrained_baseline','forced_idr':'1','async_depth':'1','enforce_hrd':'0','filler_data':'0','latency':'true','preencode':'0','preanalysis':'0','vbaq':'0','me_quarter_pel':'0','high_motion_quality_boost_enable':'0'} if encoder=='h264_amf' else {'preset':'ultrafast','tune':'zerolatency','level':level,'x264-params':'bframes=0:rc-lookahead=0:sync-lookahead=0:scenecut=0'})
                     codec.thread_count=4;codec.open();self.codec=codec;self.created=time.monotonic();self.applied_bitrate=self.target_bitrate;self.applied_profile=profile;self.parameter_sets={};self.codec_generations=getattr(self,'codec_generations',0)+1
                     details={'encoder':encoder,'targetFps':target_fps,'fixedProfile':self.fixed_profile,'bitrate':self.applied_bitrate,'sessionId':metadata.get('sessionId')}
                     if window_video:
@@ -374,7 +374,10 @@ class FastH264Encoder(H264Encoder):
         if self.codec.name!='h264_amf':self.codec.bit_rate=self.target_bitrate
         self.submitted_stamps.append(self.input_stamp(frame))
         started=time.perf_counter();packets=self.codec.encode(frame)
-        self.encode_total=getattr(self,'encode_total',0)+(time.perf_counter()-started);self.encode_count=getattr(self,'encode_count',0)+1
+        elapsed_s=time.perf_counter()-started
+        self.encode_total=getattr(self,'encode_total',0)+elapsed_s;self.encode_count=getattr(self,'encode_count',0)+1
+        prev_ema=getattr(self,'recent_encode_ms',None)
+        self.recent_encode_ms=elapsed_s*1000 if prev_ema is None else (prev_ema*0.8+elapsed_s*200)
         if self.encode_count%300==0:print(json.dumps({'encodeMs':round(1000*self.encode_total/self.encode_count,2),'sessionId':metadata.get('sessionId')}),flush=True)
         # FFmpeg can return several pictures from one hardware submission.
         # Each AVPacket needs its own RTP timestamp and final marker.
@@ -606,6 +609,19 @@ class DesktopTrack(VideoStreamTrack):
         await self.streaming.wait()
         if self.readyState!='live':raise MediaStreamError
         loop=asyncio.get_running_loop()
+        # When DXCamera already paces capture at the target display refresh,
+        # avoid stacking a second out-of-phase asyncio.sleep timer and a stale
+        # prefetched frame on top of it: read the newest hardware frame on demand.
+        hardware_paced=(getattr(self.camera,'is_capturing',False)
+                        and self.delivery.fps>=getattr(self.frame_source,'refresh',self.delivery.fps)
+                        and getattr(self,'prefetch',None) is None)
+        if hardware_paced:
+            try:frame=await asyncio.wait_for(loop.run_in_executor(self.capture_pool,self.read_frame),self.frame_timeout)
+            except asyncio.TimeoutError:raise RuntimeError('Desktop frame preparation stalled; reconnecting.') from None
+            if epoch != getattr(self, 'stream_epoch', 0):return None
+            self.last_delivery=time.perf_counter()
+            self.sent+=1;self.frame_samples.append((self.last_delivery,self.sent))
+            return frame
         if getattr(self,'prefetch',None) is None:self.prefetch=loop.run_in_executor(self.capture_pool,self.read_frame)
         pending = self.prefetch
         interval=1/self.delivery.fps;deadline=self.last_delivery+interval;now=time.perf_counter()
@@ -620,7 +636,7 @@ class DesktopTrack(VideoStreamTrack):
         except asyncio.TimeoutError:raise RuntimeError('Desktop frame preparation stalled; reconnecting.') from None
         if epoch != getattr(self, 'stream_epoch', 0):return None
         prepared=getattr(frame,'opaque',None)
-        if isinstance(prepared,dict) and (frame.width!=self.width or frame.height!=self.height or time.perf_counter()-prepared.get('capturedAt',prepared.get('preparedAt',time.perf_counter()))>max(.045,2/self.delivery.fps)):
+        if isinstance(prepared,dict) and (frame.width!=self.width or frame.height!=self.height or time.perf_counter()-prepared.get('capturedAt',prepared.get('preparedAt',time.perf_counter()))>max(.020,1.25/self.delivery.fps)):
             self.prefetch=loop.run_in_executor(self.capture_pool,self.read_frame)
             try:frame=await asyncio.wait_for(asyncio.shield(self.prefetch),self.frame_timeout)
             except asyncio.TimeoutError:raise RuntimeError('Desktop frame refresh stalled; reconnecting.') from None
@@ -629,7 +645,7 @@ class DesktopTrack(VideoStreamTrack):
         # A single prepared frame overlaps conversion with the previous
         # frame's AMF encoder. Never accumulate a queue under CPU load.
         if epoch == getattr(self, 'stream_epoch', 0):
-            self.prefetch=loop.run_in_executor(self.capture_pool,self.read_frame)
+            self.prefetch=None if (getattr(self.camera,'is_capturing',False) and self.delivery.fps>=getattr(self.frame_source,'refresh',self.delivery.fps)) else loop.run_in_executor(self.capture_pool,self.read_frame)
         return frame
     def stop(self):
         super().stop()
@@ -770,7 +786,7 @@ class DesktopSession:
         played_at=getattr(self.mic_sink,'last_played_at',0)
         callback_at=getattr(self.mic_sink,'last_callback',0)
         now=time.monotonic()
-        features=['keyState','nativeTouch','relativePointer','cooperativeViewers','inputStreamRetirement','textStreaming','windowScrollV2']
+        features=['keyState','nativeTouch','relativePointer','cooperativeViewers','inputStreamRetirement','textStreaming','windowScrollV2','wheelStream']
         if getattr(self.owner,'wifi_apps',None):features.extend(('windowHardwareKeys','windowIme','windowHover'))
         if getattr(self.owner,'wifi_files',None):features.append('fileTransfer')
         if getattr(self.owner,'wifi_files',None):features.extend(('speakerPlayback','speakerPlayer'))
@@ -781,8 +797,13 @@ class DesktopSession:
         if getattr(self,'camera_send',None):features.append('cameraShare')
         if getattr(self,'camera_send',None) and getattr(self,'wifi_audio',None):features.append('cameraAudio')
         if getattr(track,'window_frames',None):features.append('sharedWindowVideo')
+        encoder=getattr(getattr(self,'video_sender',None),'_RTCRtpSender__encoder',None)
+        recent_encode=getattr(encoder,'recent_encode_ms',None)
+        if recent_encode is None and getattr(encoder,'shared_stream',None) is not None:
+            recent_encode=getattr(encoder.shared_stream.encoder,'recent_encode_ms',None)
         value={'type':'pong','time':event.get('time'),'sent':track.sent,'stateProtocol':1,'displayProtocol':1,
                'fps':self.recent_fps(track),'videoEnabled':self.video_enabled,
+               'encodeMs':round(recent_encode,1) if isinstance(recent_encode,(int,float)) and math.isfinite(recent_encode) else None,
                'inputError':self.input.error,'touchInputMode':'native' if self.input.native_touch else 'compatible',
                'cursor':self.input.cursor(),'display':{'virtual':bool(self.owner.display.get('virtual')),
                    'mode':'virtual' if self.owner.display.get('virtual') else 'original',
@@ -830,7 +851,16 @@ class DesktopSession:
             self.last_report_log=now
             timing=getattr(self,'wifi_timing',None)
             if timing and values.get('viewerVisible')==1:
-                timing('desktop',self.wifi_client,report.get('connectMs'),report.get('heartbeatMs'),report.get('controlAckMs'),values.get('presentedFps'),report)
+                extra=dict(report)
+                sender=getattr(self,'video_sender',None)
+                rtt=getattr(sender,'_RTCRtpSender__rtt',None)
+                if isinstance(rtt,(int,float)) and math.isfinite(rtt):extra['videoRttMs']=round(rtt*1000,1)
+                encoder=getattr(sender,'_RTCRtpSender__encoder',None)
+                enc_ms=getattr(encoder,'recent_encode_ms',None)
+                if enc_ms is None and getattr(encoder,'shared_stream',None) is not None:
+                    enc_ms=getattr(encoder.shared_stream.encoder,'recent_encode_ms',None)
+                if isinstance(enc_ms,(int,float)) and math.isfinite(enc_ms):extra['encodeMs']=round(enc_ms,1)
+                timing('desktop',self.wifi_client,report.get('connectMs'),report.get('heartbeatMs'),report.get('controlAckMs'),values.get('presentedFps'),extra)
             diagnostics=self.track.delivery_diagnostics() if getattr(self,'track',None) else {}
             print(json.dumps({'wallTime':round(time.time(),3),'sessionId':self.session_id,'receiverReport':values,'videoDiagnostics':self.video_diagnostics(),**diagnostics}),flush=True)
     def video_diagnostics(self):
@@ -1028,7 +1058,7 @@ class DesktopSession:
         self.video_sender=pc.addTrack(track);independent_media_sender(self.video_sender,cnames['video']);self.last_keyframe_request=0
         install_media_encoder(self.video_sender)
         install_shared_catchup(self.video_sender)
-        install_encoded_pipeline(self.video_sender)
+        install_encoded_pipeline(self.video_sender,direct_zero_queue=True)
         install_video_retransmission(self.video_sender)
         print(json.dumps({'sessionId':self.session_id,'streamStarted':True,'width':width,'height':height,'targetFps':fps}),flush=True)
         fast_audio=getattr(self.owner,'wifi_audio_setup',None) if offer.get('wifiFast') else None
@@ -1277,7 +1307,7 @@ class DesktopSession:
                                            video_sender=transceiver.sender,camera=camera)
             if camera:self.camera_flow=flow
             else:self.turn_flow=flow
-        playout=configure_video_playout_delay(pc,offer['sdp'],maximum_ms=150)
+        playout=configure_video_playout_delay(pc,offer['sdp'],minimum_ms=0,maximum_ms=0,relay_maximum_ms=40)
         print(json.dumps({'sessionId':self.session_id,'videoPlayoutDelay':playout}),flush=True)
         answer=independent_media_description(await pc.createAnswer(),cnames,wifi_microphone=bool(fast_audio))
         if self.separate_control:answer,_=isolate_control(answer)

@@ -80,7 +80,7 @@ export class TouchGestures {
         else if(!g.moved)g.lastY=y;
       }
     }else{
-      if(Math.hypot(event.clientX-g.startClientX,event.clientY-g.startClientY)>8)g.moved=true;
+      if(Math.hypot(event.clientX-g.startClientX,event.clientY-g.startClientY)>5)g.moved=true;
       if(Math.hypot(event.clientX-g.last.clientX,event.clientY-g.last.clientY)>0){
         if(g.mode==='native'&&g.moved)this.nativeUpdate(g,this.point(event),this.clock());
         else if(g.mode==='drag'&&g.moved){

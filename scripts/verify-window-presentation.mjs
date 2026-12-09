@@ -29,7 +29,7 @@ const env={paper,size:[1508,1080],native:true,fill:false,viewport:{getBoundingCl
   paintCursor(){},fitCandidate(){},selecting:false,token:'window-a',layoutSignature:'',resizeTimer:0,
   lastFullViewportPixels:null,fitFlight:null,fitOwner:false,correctionTimer:0,correctedFit:null,
   quality:{value:'hd'},qualityKey:'diannow.window-quality',
-  autoQuality:'4k',congestedSamples:0,healthySince:null,lastQualitySample:null,qualityNotice:null,qualitySamplesAfter:0,
+  autoQuality:'4k',congestedSamples:0,healthySince:null,lastQualitySample:null,qualityNotice:null,encodeOverloaded2k:false,qualitySamplesAfter:0,
   sessionStorage:{setItem:(key,value)=>saved.set(key,value)},
   ui:{closePanel(){panel=false;closed++;},
     request:async(type,event)=>{sent.push({type,event});return {monitor:'virtual',monitorSize:[2160,3840],targetFps:60};}},

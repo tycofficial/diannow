@@ -140,7 +140,7 @@ class MotionInputQueue(queue.Queue):
         event=item[0]
         if event.get('checkpoint') or (event.get('id') and event.get('motionSample') is not True):return None
         kind=event.get('type')
-        if kind=='move' or kind=='relative' and 'totalX' in event and 'totalY' in event:
+        if kind=='move' or kind=='relative' and 'totalX' in event and 'totalY' in event or kind=='wheelStream':
             return (event.get('_owner','legacy'),kind,event.get('_inputEpoch'),event.get('_ownerEpoch'))
         if kind=='touch' and event.get('phase')=='move':
             return (event.get('_owner','legacy'),kind,event.get('gesture'),event.get('_inputEpoch'),event.get('_ownerEpoch'))
@@ -274,7 +274,7 @@ class RemoteInput:
                     else:result=self.apply(event)
                 # Pointer movement and an empty release do not prove that the
                 # user's failed click or key reached its target program.
-                if event.get('type') in ['button','wheel','key','text','touch','keyState']:self.error=None
+                if event.get('type') in ['button','wheel','wheelStream','key','text','touch','keyState']:self.error=None
                 if on_result and event.get('id'):on_result(event['id'],result)
             except Exception as error:
                 self.error=str(error)
@@ -626,14 +626,39 @@ class RemoteInput:
             else:
                 state['buttons'].discard(button)
                 if not any(button in value['buttons'] for value in self.owners.values()):self._release_button(button)
-        elif kind=='wheel':
-            value=max(-1200,min(1200,int(event.get('delta',0))))
+        elif kind in ('wheel','wheelStream'):
+            if kind=='wheelStream':
+                seq=event.get('seq');total=event.get('total')
+                if type(seq) is not int or type(total) not in (int,float) or not (-1e9<total<1e9):return
+                prev_seq,applied=state.get('wheelProgress',(0,0))
+                if seq<=prev_seq:return MOTION_SUPERSEDED if event.get('motionSample') else None
+                delta=round(total-applied)
+                state['wheelProgress']=(seq,applied+delta)
+                value=max(-1200,min(1200,delta))
+            else:
+                value=max(-1200,min(1200,int(event.get('delta',0))))
             if not value:return
             state['pointerArmed']=True
+            batch=[]
+            moved_pos=False
             if 'x' in event and 'y' in event:
-                self.apply({'type':'move','x':event['x'],'y':event['y'],'_owner':owner})
+                px=max(0,min(1,float(event['x'])));py=max(0,min(1,float(event['y'])))
+                last_pos=state.get('lastWheelPos')
+                if last_pos is None or abs(px-last_pos[0])>1e-4 or abs(py-last_pos[1])>1e-4:
+                    moved_pos=True
+                    state['lastWheelPos']=(px,py)
+                    if self.bounds:
+                        left,top,width,height=self.bounds;vx=user32.GetSystemMetrics(76);vy=user32.GetSystemMetrics(77);vw=user32.GetSystemMetrics(78);vh=user32.GetSystemMetrics(79)
+                        mx=(left+px*(width-1)-vx)/max(1,vw-1);my=(top+py*(height-1)-vy)/max(1,vh-1)
+                    else:
+                        mx,my=px,py
+                    batch.append(mouse(0x8001|(0x4000 if self.bounds else 0),x=round(mx*65535),y=round(my*65535)))
+            batch.append(mouse(0x0800,value))
+            emit(batch)
+            now=time.monotonic()
+            if 'x' in event and 'y' in event and (moved_pos or now-state.get('lastWheelFocus',0)>.35):
+                state['lastWheelFocus']=now
                 self.focus_pointer_window()
-            emit([mouse(0x0800,value)])
         elif kind=='text':
             if 'draft' in event:
                 draft=state.get('draftInput')

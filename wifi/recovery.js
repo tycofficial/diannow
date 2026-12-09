@@ -192,8 +192,13 @@
     const frameMs=1000/Math.max(24,stats.receivedFps||60);
     const jitterMs=1000*inbound.jitter;
     const late=stats.videoDroppedDelta>0||stats.videoFreezeDelta>0;
-    const desired=Math.round(Math.min(relay?35:20,Math.max(0,jitterMs*1.25-2)+(late&&jitterMs>2?frameMs*.35:0)));
-    const target=desired>=previous?desired:Math.max(desired,previous-2);
+    // Keep healthy direct links at true zero receiver buffering (0 ms for
+    // jitter <= 10 ms); only apply a tight 10 ms cushion under severe jitter or drops.
+    const desired=relay===true
+      ?Math.round(Math.min(25,Math.max(0,jitterMs*1.1-2)+(late&&jitterMs>3?frameMs*.3:0)))
+      :Math.round(Math.min(10,Math.max(0,jitterMs-10)+(late&&jitterMs>5?frameMs*.25:0)));
+    const decay=relay===true?4:5;
+    const target=desired>=previous?desired:Math.max(desired,previous-decay);
     if(target!==previous)setReceiverDelay(receiver,target);
   }
   let still;

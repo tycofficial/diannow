@@ -38,12 +38,12 @@ def _video_offers(offer_sdp):
     return {section['mid']:section for section in sections if section['kind']=='video'}
 
 
-def _wrap_sender(sender,identifier,value):
+def _wrap_sender(sender,identifier,value,relay_value=None):
     original_send=sender.send
     extension_map=getattr(sender,'_RTCRtpSender__rtp_header_extensions_map',None)
     if extension_map is None:return False
     installed=getattr(sender,'_low_latency_playout_delay',None)
-    if installed is not None:return installed==(identifier,value)
+    if installed is not None:return installed==(identifier,value,relay_value)
     original_set=extension_map.set
     activated=False;enabled=False
 
@@ -56,20 +56,23 @@ def _wrap_sender(sender,identifier,value):
                 if not enabled:return profile,raw
                 extensions=unpack_header_extensions(profile,raw)
                 # Keep every existing negotiated extension intact.
-                if not any(extension_id==identifier for extension_id,_ in extensions):extensions.append((identifier,value))
+                if not any(extension_id==identifier for extension_id,_ in extensions):
+                    current=relay_value if (relay_value is not None and getattr(sender.track,'wifi_relay_video',False)) else value
+                    extensions.append((identifier,current))
                 return pack_header_extensions(extensions)
             extension_map.set=set_with_playout_delay
             activated=True
         await original_send(parameters)
 
     sender.send=send
-    sender._low_latency_playout_delay=(identifier,value)
+    sender._low_latency_playout_delay=(identifier,value,relay_value)
     return True
 
 
-def configure_video_playout_delay(pc,offer_sdp,minimum_ms=0,maximum_ms=0):
+def configure_video_playout_delay(pc,offer_sdp,minimum_ms=0,maximum_ms=0,*,relay_maximum_ms=None):
     """Return enabled video mids; unsupported offers leave the sender untouched."""
     encoded=playout_delay_bytes(minimum_ms,maximum_ms)
+    relay_encoded=playout_delay_bytes(minimum_ms,relay_maximum_ms) if relay_maximum_ms is not None else None
     parsed=sdp.SessionDescription.parse(offer_sdp)
     raw_sections=_video_offers(offer_sdp)
     enabled=[]
@@ -84,8 +87,10 @@ def configure_video_playout_delay(pc,offer_sdp,minimum_ms=0,maximum_ms=0):
         transceiver=next((item for item in pc.getTransceivers() if item.kind=='video' and item.mid==media.rtp.muxId),None)
         if transceiver is None:continue
         if any(extension.id==identifier and extension.uri!=PLAYOUT_DELAY_URI for extension in transceiver._headerExtensions):continue
-        if not _wrap_sender(transceiver.sender,identifier,encoded):continue
+        if not _wrap_sender(transceiver.sender,identifier,encoded,relay_encoded):continue
         if not any(extension.uri==PLAYOUT_DELAY_URI for extension in transceiver._headerExtensions):
             transceiver._headerExtensions.append(RTCRtpHeaderExtensionParameters(id=identifier,uri=PLAYOUT_DELAY_URI))
-        enabled.append({'mid':media.rtp.muxId,'extensionId':identifier,'minimumMs':minimum_ms,'maximumMs':maximum_ms})
+        entry={'mid':media.rtp.muxId,'extensionId':identifier,'minimumMs':minimum_ms,'maximumMs':maximum_ms}
+        if relay_maximum_ms is not None:entry['relayMaximumMs']=relay_maximum_ms
+        enabled.append(entry)
     return enabled
