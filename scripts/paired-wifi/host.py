@@ -29,7 +29,7 @@ from browser_access import BrowserAccess
 SCRIPTS = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(SCRIPTS))
 BROKER = 'wss://0.peerjs.com/peerjs'
-MEDIA_BUILD = 74
+MEDIA_BUILD = 75
 PAGE = 'https://tycofficial.github.io/diannow/'
 STUN = {'urls': 'stun:stun.hitv.com:3478'}
 EXTRA_STUNS = {'urls': [
@@ -386,9 +386,14 @@ class Service:
         ciphertext=dec(packet.get('box'))
         plain = offer_key.decrypt(iv, ciphertext, aad('OFFER', src, self.host, req))
         obj = json.loads(plain)
-        skew = abs(time.time()*1000-obj['at']) if isinstance(obj, dict) and type(obj.get('at')) in (int, float) and math.isfinite(obj['at']) else None
-        if skew is None or skew > 120000:
-            return self._reject_unpack('clock_skew', src=src, req=req, handle=handle, skewMs=None if skew is None else round(skew))
+        now_ms = time.time()*1000
+        diff_ms = (now_ms-obj['at']) if isinstance(obj, dict) and type(obj.get('at')) in (int, float) and math.isfinite(obj['at']) else None
+        if diff_ms is None:
+            return self._reject_unpack('bad_timestamp', src=src, req=req, handle=handle)
+        if abs(diff_ms) > 120000:
+            self._reject_unpack('clock_skew', src=src, req=req, handle=handle, skewMs=round(diff_ms))
+            self.seen[(src, req)] = now + 245
+            return src, req, {'type': 'clock-sync', 'serverAt': int(now_ms), '_accessEpoch': access_epoch}, handle, answer_key, packet.get('pub')
         desc = obj.get('value')
         if handle and handle.startswith('r-'):
             allowed=('request-access',)
@@ -675,6 +680,12 @@ class Service:
             else:self.record_answer_write('epochExpiredWritten')
             return
         if desc['type']=='offer-epoch-expired':return
+        if desc['type']=='clock-sync':
+            frame=self.answer_frame(src,req,answer_key,{'value':{'type':'clock-sync','serverAt':desc['serverAt']}})
+            try:await ws.send_json(frame)
+            except (aiohttp.ClientError,OSError,RuntimeError):self.diag('clock_sync_send_failed',req=req[:12])
+            else:self.diag('clock_sync_sent',req=req[:12],serverAt=desc['serverAt'])
+            return
         if desc['type']=='answer-copy':
             if copies and binding and not enrollment_only:
                 via_inbox=desc.get('viaInbox') is True
@@ -894,7 +905,7 @@ class Service:
                                     continue
                                 if obj:
                                     # Discovery never allocates media or consumes a negotiation slot.
-                                    if obj[2]['type'] in ('runtime-query','answer-copy','offer-epoch-expired'):
+                                    if obj[2]['type'] in ('runtime-query','answer-copy','offer-epoch-expired','clock-sync'):
                                         await self.respond(ws,*obj,copies=copies)
                                         continue
                                     is_media=obj[2]['type']=='offer'
@@ -944,7 +955,7 @@ if __name__ == '__main__':
     args.add_argument('--approve-browser',metavar='REQUEST_ID')
     args.add_argument('--password-upgrade',type=int,metavar='PREVIOUS_PID',help='Serve password enrollment while a previous running host drains')
     args.add_argument('--rolling',action='store_true',help='Accept new sessions while the previous host drains')
-    args.add_argument('--rolling-slot',type=int,choices=(41,51,52,54,55,56,57,58,59,60,61,62,63,64,65,67,68,69,70,71,72,73,MEDIA_BUILD),default=41)
+    args.add_argument('--rolling-slot',type=int,choices=(41,51,52,54,55,56,57,58,59,60,61,62,63,64,65,67,68,69,70,71,72,73,74,MEDIA_BUILD),default=41)
     opt = args.parse_args()
     if opt.password_upgrade:
         from password_upgrade import serve

@@ -5,8 +5,23 @@
   const decoder = new TextDecoder();
   const endpoint = 'wss://0.peerjs.com/peerjs';
   const rotatedHostBuild = 65;
-  const currentHostBuild = 74;
+  const currentHostBuild = 75;
   const ice = {iceServers:window.diannowRoute.stun,relayAvailable:true};
+  const clockOffsetKey = 'diannow.host-clock-offset';
+  let clockOffsetMs = 0;
+  try {
+    const savedOffset = Number(sessionStorage.getItem(clockOffsetKey));
+    if (Number.isFinite(savedOffset) && Math.abs(savedOffset) <= 86400000 * 365 * 5) clockOffsetMs = savedOffset;
+  } catch {}
+  const hostNow = () => Date.now() + clockOffsetMs;
+  function updateClockOffset(serverAt) {
+    if (!Number.isFinite(serverAt)) return false;
+    const next = Math.round(serverAt - Date.now());
+    if (!Number.isFinite(next) || Math.abs(next) > 86400000 * 365 * 5) return false;
+    clockOffsetMs = next;
+    try { sessionStorage.setItem(clockOffsetKey, String(next)); } catch {}
+    return true;
+  }
 
   function binary(bytes) {
     let result = '';
@@ -210,7 +225,11 @@
         if(packet?.v!==1||typeof packet.box!=='string')return;
         const plain=await crypto.subtle.decrypt({name:'AES-GCM',iv:decode(packet.iv),additionalData:aad('ANSWER',entry.identity,id,req)},k.answer,decode(packet.box));
         const value=await answerContents(plain);if(state.closed||state.pending.get(req)!==entry)return;
-        if(!Number.isFinite(value.at)||Math.abs(Date.now()-value.at)>120000)return;
+        if(value.value?.type==='clock-sync'&&Number.isFinite(value.value.serverAt)){
+          if(updateClockOffset(value.value.serverAt)&&entry.onClockSync){entry.onClockSync();return;}
+          entry.reject(Error('设备时间偏差过大，正在同步时间重试'));return;
+        }
+        if(!Number.isFinite(value.at)||Math.abs(hostNow()-value.at)>120000)return;
         if(value.error){entry.reject(Error('电脑端暂时无法建立视频连接，请稍后重试'));return;}
         if(entry.expect==='answer'&&!viaInbox&&value.value?.type==='offer-missing'){
           entry.redeliver?.(value.value);return;
@@ -259,7 +278,7 @@
     if(inbox)value.answerInbox=inbox;
     // A prior host revision cannot accidentally accept a request for this registration.
     if(epoch){value.type='epoch-offer';value.offerReplayEpoch=epoch;}
-    const body=encoder.encode(JSON.stringify({at:Date.now(),value}));
+    const body=encoder.encode(JSON.stringify({at:hostNow(),value}));
     const box=await crypto.subtle.encrypt({name:'AES-GCM',iv,additionalData:aad('OFFER',state.id,k.host,id)},k.offer,body);
     const fingerprint=canCopy?encode(new Uint8Array(await crypto.subtle.digest('SHA-256',box))):null;
     if(cancel?.aborted)throw cancel.reason;
@@ -284,7 +303,9 @@
       const timer=setTimeout(()=>finish(reject,Error('电脑未应答，请检查电脑端和网络连接')),timeoutMs??(expect==='runtime'?3500:24000));
       const abort=()=>finish(reject,cancel.reason);
       cancel?.addEventListener('abort',abort,{once:true});
-      const entry={host:destination||k.host,identity:k.host,expect,onPreparing:canCopy?hooks.onAnswerPreparing:null,resolve:v=>{
+      const entry={host:destination||k.host,identity:k.host,expect,onPreparing:canCopy?hooks.onAnswerPreparing:null,
+        onClockSync:hooks._clockSynced?null:()=>finish(resolve,exchange(state,offer,expect,destination,timeoutMs,{...hooks,_clockSynced:true})),
+        resolve:v=>{
         if(['runtime','access','ice-config'].includes(expect)){
           const elapsed=performance.now()-sentAt;
           state.setupRtt=Math.max(state.setupRtt||0,elapsed);
