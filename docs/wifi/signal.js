@@ -6,20 +6,30 @@
   const endpoint = 'wss://0.peerjs.com/peerjs';
   const rotatedHostBuild = 65;
   const currentHostBuild = 75;
+  const viewerBuild = 76;
   const ice = {iceServers:window.diannowRoute.stun,relayAvailable:true};
   const clockOffsetKey = 'diannow.host-clock-offset';
   let clockOffsetMs = 0;
+  let clockBaseHostMs = null;
+  let clockBasePerfMs = null;
   try {
-    const savedOffset = Number(sessionStorage.getItem(clockOffsetKey));
-    if (Number.isFinite(savedOffset) && Math.abs(savedOffset) <= 86400000 * 365 * 5) clockOffsetMs = savedOffset;
+    const rawOffset = sessionStorage.getItem(clockOffsetKey) ?? localStorage.getItem(clockOffsetKey);
+    const savedOffset = rawOffset !== null && rawOffset !== '' ? Number(rawOffset) : NaN;
+    if (Number.isFinite(savedOffset)) clockOffsetMs = savedOffset;
   } catch {}
-  const hostNow = () => Date.now() + clockOffsetMs;
+  const hostNow = () => (clockBaseHostMs !== null
+    ? Math.round(clockBaseHostMs + (performance.now() - clockBasePerfMs))
+    : Date.now() + clockOffsetMs);
   function updateClockOffset(serverAt) {
-    if (!Number.isFinite(serverAt)) return false;
+    if (!Number.isFinite(serverAt) || serverAt <= 0) return false;
+    clockBaseHostMs = serverAt;
+    clockBasePerfMs = performance.now();
     const next = Math.round(serverAt - Date.now());
-    if (!Number.isFinite(next) || Math.abs(next) > 86400000 * 365 * 5) return false;
-    clockOffsetMs = next;
-    try { sessionStorage.setItem(clockOffsetKey, String(next)); } catch {}
+    if (Number.isFinite(next)) {
+      clockOffsetMs = next;
+      try { sessionStorage.setItem(clockOffsetKey, String(next)); } catch {}
+      try { localStorage.setItem(clockOffsetKey, String(next)); } catch {}
+    }
     return true;
   }
 
@@ -230,6 +240,7 @@
           entry.reject(Error('设备时间偏差过大，正在同步时间重试'));return;
         }
         if(!Number.isFinite(value.at)||Math.abs(hostNow()-value.at)>120000)return;
+        if(clockBaseHostMs===null||value.at>clockBaseHostMs)updateClockOffset(value.at);
         if(value.error){entry.reject(Error('电脑端暂时无法建立视频连接，请稍后重试'));return;}
         if(entry.expect==='answer'&&!viaInbox&&value.value?.type==='offer-missing'){
           entry.redeliver?.(value.value);return;
@@ -496,8 +507,8 @@
   });
   function response(value,status=200){return new Response(JSON.stringify(value),{status,headers:{'Content-Type':'application/json'}});}
   function prepareRelay(state) {
-    if(prepared?.secret===state.secret&&prepared.expires>Date.now())return prepared;
-    const entry={secret:state.secret,expires:Date.now()+45000,config:null,ready:null};
+    if(prepared?.secret===state.secret&&prepared.expires>performance.now())return prepared;
+    const entry={secret:state.secret,expires:performance.now()+45000,config:null,ready:null};
     prepared=entry;
     entry.ready=iceConfig(state,'ice-config',config=>{entry.config=config;})
       .then(config=>{entry.config=entry.config||config;return entry.config;})
@@ -563,9 +574,9 @@
       finally{onSent=null;idleClose(state);}
     },
     async padServers(secret){
-      if(padConfig?.secret===secret&&padConfig.until>Date.now())return padConfig.latest||padConfig.promise;
+      if(padConfig?.secret===secret&&padConfig.until>performance.now())return padConfig.latest||padConfig.promise;
       const state=open(secret);
-      const entry={secret,until:Date.now()+45000};
+      const entry={secret,until:performance.now()+45000};
       padConfig=entry;
       entry.promise=iceConfig(state,'pad-config',config=>{entry.latest=config.iceServers;padVersion(secret,config.padProtocol||1);})
         .then(config=>{if(config.padProtocol)padVersion(secret,config.padProtocol);return config.iceServers;})
@@ -589,7 +600,7 @@
       return entry.config||entry.ready;
     },
     async api(path,options,secret){
-      if(path==='/api/version')return response({build:currentHostBuild});
+      if(path==='/api/version')return response({build:viewerBuild});
       if(!secret)return response({},401);
       if(path==='/api/ice'&&window.diannowRoute.directOnly){
         const state=open(secret);
