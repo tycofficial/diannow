@@ -188,7 +188,7 @@ async function newestHostKeepsPriority(){
 }
 async function rotatedHostDiscovery(){
   for(const path of ['current','primary','previous']){
-    const f=await fixture(),current=f.host+'-media79',previous=f.host+'-media65';
+    const f=await fixture(),current=f.host+'-media80',previous=f.host+'-media65';
     f.secret.authEpoch='a'.repeat(32);
     f.route.target={current,primary:f.host,previous}[path];
     f.route.receive=async ({value,socket,id,dst})=>{

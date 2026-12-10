@@ -67,43 +67,83 @@ async def camera_voice_priority():
 
 async def direct_keyframe_pacing():
     now = 0.0
-    wire_free = 0.0
-    queue_delay = []
     sent = []
+    waits = []
 
     def clock():
         return now
 
     async def sleep(delay):
         nonlocal now
+        waits.append(delay)
         now += delay
 
     async def enqueue(packet):
-        nonlocal wire_free
-        # Model a 25 Mbps upstream link. The OS accepts each datagram
-        # immediately, so the actual bottleneck is invisible to the writer.
-        queue_delay.append(max(0, wire_free - now))
-        wire_free = max(wire_free, now) + (len(packet) + 64) * 8 / 25_000_000
         sent.append(packet)
 
     writer = DatagramWriter()
     connection = SimpleNamespace(_nominated={1: candidate(writer)}, _closed=False)
     dtls = SimpleNamespace(transport=SimpleNamespace(_connection=connection), state='connected', _send_rtp=enqueue)
-    encoder = SimpleNamespace(target_bitrate=8_000_000)
-    sender = SimpleNamespace(_RTCRtpSender__rtp_task=asyncio.current_task(), _RTCRtpSender__encoder=encoder)
-    with patch('turn_flow_control.PacketPacer', side_effect=lambda *args, **kwargs:
-               PacketPacer(*args, clock=clock, sleep=sleep, **kwargs)):
+    sender = SimpleNamespace(_RTCRtpSender__rtp_task=asyncio.current_task())
+    simulated_time = SimpleNamespace(monotonic=clock,perf_counter=clock)
+    with patch('turn_flow_control.time',simulated_time),patch('turn_flow_control.PacketPacer', side_effect=lambda *args, **kwargs:
+            PacketPacer(*args, clock=clock, sleep=sleep, **kwargs)):
         state = install_turn_flow_control(dtls, [102], video_sender=sender)
+        feed = state['directFeedback']
+        packets = [bytes([128,102,fragment%256])+bytes(1197) for fragment in range(240)]
 
-    packets = [bytes([128, 102, fragment]) + bytes(1197) for fragment in range(80)]
-    for packet in packets:
-        await dtls._send_rtp(packet)
+        async def transmit():
+            for packet in packets:
+                await dtls._send_rtp(packet)
 
-    assert sent == packets
-    assert state['pacingBitsPerSecond'] == 20_000_000
-    assert max(queue_delay) < .006, 'A direct keyframe must not fill the upstream FIFO'
-    assert state['udpWaits'] == 0, 'The modeled WAN queue is downstream of the OS'
-    print(f'Modeled 25 Mbps direct path: 96 KB keyframe, peak downstream queue {1000*max(queue_delay):.2f} ms.')
+        await transmit()
+        assert sent==packets and not waits and state['pacingBitsPerSecond']==0
+        feed(10,1.3,sample=1)
+        now+=1
+        await transmit()
+        feed(25,1.3,1_800_000,sample=2)
+        assert not waits and state['pacingBitsPerSecond']==0
+        now+=1
+        await transmit()
+        feed(27,1.3,1_800_000,sample=2)
+        feed(27,1.3,1_800_000,sample=1)
+        await dtls._send_rtp(packets[0])
+        assert state['pacingBitsPerSecond']==0,'A repeated measurement cannot establish queue growth'
+        feed(27,1.3,1_800_000,sample=3)
+        await transmit()
+        assert state['pacingBitsPerSecond']==1_710_000 and waits
+
+        for sample in (4,5):
+            now+=.4
+            feed(11,1.3,sample=sample)
+        waits.clear()
+        await transmit()
+        assert not waits and state['pacingBitsPerSecond']==0,'Clear feedback releases pacing'
+
+        async def trigger_without_receiver_capacity(now_before,first_sample):
+            nonlocal now
+            for sample in (first_sample,first_sample+1):
+                now=max(now,now_before)+(1 if sample==first_sample else .8)
+                await transmit()
+                feed(26,1.25,sample=sample)
+            await dtls._send_rtp(packets[0])
+            assert state['pacingBitsPerSecond']>0
+        await trigger_without_receiver_capacity(now,6)
+        assert state['pacingBitsPerSecond']==1_300_000
+        now+=6.1
+        waits.clear()
+        await dtls._send_rtp(packets[0])
+        assert not waits and state['pacingBitsPerSecond']==0,'Unrefreshed pressure must expire'
+
+        feed(10,1.3,sample=8)
+        await trigger_without_receiver_capacity(now,9)
+        connection._nominated[1]=candidate(DatagramWriter())
+        waits.clear()
+        await transmit()
+        assert not waits and state['pacingBitsPerSecond']==0,'A new ICE pair cannot inherit pacing'
+        assert state['udpWaits']==0
+
+    print('Verified unpaced healthy UDP, measured-capacity and goodput pacing, recovery, expiry and ICE migration.')
 
 
 async def main():

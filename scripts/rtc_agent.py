@@ -846,6 +846,18 @@ class DesktopSession:
         gate=getattr(self,'state_gate',None)
         if requested in (0,1) and (gate is None or gate.allows_legacy({'type':'videoState'})):self.set_video_enabled(bool(requested))
         if getattr(self,'track',None):self.track.delivery.receiver_feedback(values,now=now)
+        flow=getattr(self,'turn_flow',None)
+        feedback=flow.get('directFeedback') if flow else None
+        if feedback and values.get('viewerVisible')==1 and requested!=0:
+            # ICE consent RTT can repeat for many seconds. On BUNDLE the
+            # fresh state-channel echo traverses the same video socket.
+            sctp=getattr(getattr(self,'pc',None),'sctp',None)
+            video=getattr(self,'video_sender',None)
+            bundled=sctp is not None and video is not None and sctp.transport is video.transport
+            rtt=report.get('heartbeatMs' if bundled else 'videoIceRttMs')
+            sample=report.get('heartbeatSample' if bundled else 'videoIceResponses')
+            if type(sample) is int and sample>0:
+                feedback(rtt,values.get('mbps'),report.get('videoAvailableBps'),sample=sample)
         if now-self.last_report_log<5:return
         if values:
             self.last_report_log=now

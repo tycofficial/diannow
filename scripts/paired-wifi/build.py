@@ -41,7 +41,7 @@ once('  const offer=active.localDescription;', r'''  const offer=active.localDes
 once("let reply;\n try{reply=await api('/api/ice',{cache:'no-store'})}catch{return}","const reply=await api('/api/ice',{cache:'no-store'});")
 once("viewerRelayTransport:tcpFallback?'tcp':undefined", 'wifiRelay:fullGather')
 once('12.02 · 23</small>','v45 · 远程桌面</small>')
-once('const VIEWER_BUILD=24;','const VIEWER_BUILD=79;')
+once('const VIEWER_BUILD=24;','const VIEWER_BUILD=80;')
 once("const mode=document.getElementById('deviceMode').value;pad.hidden=mode!=='trackpad';",
      """const mode=document.getElementById('deviceMode').value;
  if(mode==='trackpad'){window.diannowRecovery.discard();window.diannowMode.select('pad');return;}
@@ -873,7 +873,7 @@ once("else if(value.type==='inputAck'){", """else if(value.type==='inputSupersed
   touchTiming.ack(value);actionFeedback.ack(channel,value);pendingInputTimes.delete(value.id);
  }else if(value.type==='inputAck'){""")
 once('pendingInputTimes.clear();inputAckMs=null;', 'pendingInputTimes.clear();touchTiming.reset();inputAckMs=null;')
-once('receiverReport={connectMs:sessionConnectMs','receiverReport={...touchTiming.report(),...inputHealth.probeStats(control),controlIceRttMs:rounded(controlIceRtt),videoIceRttMs:rounded(rtt),firstFrameMs,recoveryGapMs:document.hidden?null:inputHealth.recovery.duration,connectMs:sessionConnectMs')
+once('receiverReport={connectMs:sessionConnectMs','receiverReport={...touchTiming.report(),...inputHealth.probeStats(control),controlIceRttMs:rounded(controlIceRtt),videoIceRttMs:rounded(rtt),videoIceResponses:rounded(pair?.responsesReceived),heartbeatSample:Date.now()-lastPong<=5000?lastPong:null,videoAvailableBps:rounded(pair?.availableIncomingBitrate),firstFrameMs,recoveryGapMs:document.hidden?null:inputHealth.recovery.duration,connectMs:sessionConnectMs')
 once("document.getElementById('diagnostics').textContent=statsEl.textContent+", "document.getElementById('diagnostics').textContent=statsEl.textContent+(receiverReport.controlProbeSamples>=5?' · 控制探测 P50/P95 '+formatMs(receiverReport.controlProbeP50Ms)+'/'+formatMs(receiverReport.controlProbeP95Ms)+' ms（'+receiverReport.controlProbeSamples+' 次）':'')+(receiverReport.actionPercentileSamples>=5?' · 实际操作 P50/P95 '+formatMs(receiverReport.actionP50Ms)+'/'+formatMs(receiverReport.actionP95Ms)+' ms（'+receiverReport.actionPercentileSamples+' 次）':'')+(Number.isFinite(receiverReport.actionPeakMs)?' · 最近 15 秒操作峰值 '+formatMs(receiverReport.actionPeakMs)+' ms（'+receiverReport.actionSamples+' 次采样），其中本地排队 '+formatMs(receiverReport.actionLocalQueueMs)+' ms、主机执行 '+formatMs(receiverReport.actionHostApplyMs)+' ms':'')+")
 once("rememberRoute(pair,report);let playbackQuality=", "rememberRoute(pair,report);const inputAudioRoutes=window.diannowRoute.channelRoutes(statsPeer,report,pair,Boolean(micCapture));const controlIceRtt=window.diannowRoute.controlIceRtt(statsPeer,report,pair);let playbackQuality=")
 once("document.getElementById('diagnostics').textContent=statsEl.textContent+", "document.getElementById('diagnostics').textContent=statsEl.textContent+' · '+inputAudioRoutes+")
@@ -1013,12 +1013,12 @@ typing.addEventListener('input',event=>{
  if(composing||event.isComposing)return;
  if(typing.value){liveComposingText=typing.value;sendLiveTyping(typing.value);}
 });""")
-once('</head>','<meta name="apple-mobile-web-app-capable" content="yes"><meta name="mobile-web-app-capable" content="yes"><link rel="stylesheet" href="./glass.css?v=79"><script defer src="./glass.js?v=79"></script><script defer src="./window-scene.js?v=79"></script><script src="./accessory-lock.js" defer></script><script src="./files.js" defer></script><script src="./camera.js" defer></script><script src="./speaker.js" defer></script></head>')
-page=re.sub(r'(<script src="\./[a-z-]+\.js)"',r'\1?v=79"',page)
+once('</head>','<meta name="apple-mobile-web-app-capable" content="yes"><meta name="mobile-web-app-capable" content="yes"><link rel="stylesheet" href="./glass.css?v=80"><script defer src="./glass.js?v=80"></script><script defer src="./window-scene.js?v=80"></script><script src="./accessory-lock.js" defer></script><script src="./files.js" defer></script><script src="./camera.js" defer></script><script src="./speaker.js" defer></script></head>')
+page=re.sub(r'(<script src="\./[a-z-]+\.js)"',r'\1?v=80"',page)
 for folder in (root/'wifi',root/'docs'/'wifi'):
     folder.mkdir(parents=True,exist_ok=True)
     (folder/'index.html').write_text(page,encoding='utf8',newline='\n')
-    (folder/'version.json').write_text('{"build":79}\n',encoding='utf8',newline='\n')
+    (folder/'version.json').write_text('{"build":80}\n',encoding='utf8',newline='\n')
     if folder != root/'wifi':
         for asset in ('signal.js','access.js','input-health.js','recovery.js','mode.js','pad.js','pad-gestures.js','host-directory.json','glass.js','glass.css','window-scene.js'):
             (folder/asset).write_bytes((root/'wifi'/asset).read_bytes())

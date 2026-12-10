@@ -1,5 +1,5 @@
 """Bound video backlog on the selected ICE transport while preserving control."""
-import asyncio,socket,time,json
+import asyncio,math,socket,time,json
 from ipaddress import ip_address
 from rtp_scheduling import PacketPacer
 from repair_headroom import RepairHeadroom
@@ -28,7 +28,7 @@ def nominated_datagram_writer(connection):
     return None
 
 def routed_direct_pair(pair):
-    """Use tighter pacing on public direct routes without assuming their RTT."""
+    """Use tighter local queue admission on public direct routes."""
     local = getattr(pair, 'local_candidate', None)
     remote = getattr(pair, 'remote_candidate', None)
     kinds = (getattr(local, 'type', None), getattr(remote, 'type', None))
@@ -47,6 +47,66 @@ def routed_direct_pair(pair):
     return source.version != target.version or source.packed[:prefix_bytes] != target.packed[:prefix_bytes]
 
 
+class DirectQueuePacing:
+    """Make bursts unpaced unless fresh feedback shows active buffer growth."""
+
+    feedback_lifetime = 6
+
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        self.budget = 0
+        self.previous = None
+        self.minimum_rtt = None
+        self.congested = 0
+        self.clear = 0
+
+    def active_budget(self, now):
+        if self.previous is not None and now-self.previous[0] >= self.feedback_lifetime:
+            self.reset()
+        return self.budget
+
+    def feedback(self, now, offered_bytes, rtt, received_mbps, capacity, sample):
+        if type(rtt) not in (float,int) or not math.isfinite(rtt) or not 0 < rtt < 60000:
+            return
+        if type(received_mbps) not in (float,int) or not math.isfinite(received_mbps) or not 0 <= received_mbps <= 10000:
+            return
+        self.active_budget(now)
+        previous = self.previous
+        if previous is not None:
+            last_time, last_bytes, last_sample = previous
+            repeated = sample is not None and sample == last_sample
+            reordered = type(sample) in (int,float) and type(last_sample) in (int,float) and sample < last_sample
+            if now-last_time < .35 or repeated or reordered:
+                return
+        self.previous = (now, offered_bytes, sample)
+        self.minimum_rtt = min(self.minimum_rtt or rtt, rtt)
+        if previous is None:
+            return
+
+        offered = (offered_bytes-last_bytes)*8/(now-last_time)
+        received = received_mbps*1_000_000
+        has_capacity = type(capacity) in (float,int) and math.isfinite(capacity) and 96000 <= capacity <= 10_000_000_000
+        active = offered >= 250000 and received >= 100000
+        inflated = rtt-self.minimum_rtt
+        threshold = max(8, min(25, .20*self.minimum_rtt))
+        # Throughput by itself is not capacity on a mostly static desktop.
+        # Require both RTT inflation and load pressure before pacing.
+        pressure = offered > 1.15*received or has_capacity and offered > .95*capacity
+        if active and inflated >= threshold and pressure:
+            self.congested += 1
+            self.clear = 0
+            if self.congested >= 2:
+                measured = capacity*.95 if has_capacity else received*1.04
+                self.budget = max(96000, round(min(measured, offered*.96)))
+        else:
+            self.congested = 0
+            self.clear = self.clear+1 if not active or inflated < threshold/2 else 0
+            if self.clear >= 2:
+                self.budget = 0
+
+
 def install_turn_flow_control(dtls,video_payload_types,high_water=8192,video_sender=None,*,camera=False):
     existing=getattr(dtls,'_turn_video_flow',None)
     if existing is not None:
@@ -63,6 +123,28 @@ def install_turn_flow_control(dtls,video_payload_types,high_water=8192,video_sen
     state['cameraSender']=video_sender if camera else None
     camera_path={'minimumRtt':None,'congestedUntil':0.0}
     direct_pair=None
+    direct_queue=DirectQueuePacing()
+    direct_wire_bytes=0
+
+    def selected_pair():
+        nonlocal direct_pair
+        connection=dtls.transport._connection
+        selected=connection._nominated.get(1)
+        if selected is not direct_pair:
+            direct_pair=selected
+            state['routedDirect']=routed_direct_pair(selected)
+            direct_queue.reset()
+            direct_pacer.next_at=None
+        return selected
+
+    def direct_feedback(rtt_ms, received_mbps, available_bps=None, *, sample=None):
+        selected=selected_pair()
+        kinds=[getattr(getattr(selected,name,None),'type',None) for name in ('local_candidate','remote_candidate')]
+        if None in kinds or 'relay' in kinds or nominated_datagram_writer(dtls.transport._connection) is None:
+            return
+        direct_queue.feedback(time.monotonic(),direct_wire_bytes,rtt_ms,received_mbps,available_bps,sample)
+
+    state['directFeedback']=direct_feedback
 
     async def await_datagram_room(size,audio_priority,routed):
         connection = dtls.transport._connection
@@ -120,7 +202,7 @@ def install_turn_flow_control(dtls,video_payload_types,high_water=8192,video_sen
         state['maxQueuedBytes']=max(state['maxQueuedBytes'],queued)
         return queued
     async def send(data):
-        nonlocal direct_pair
+        nonlocal direct_wire_bytes
         routed=False
         is_video=len(data)>=2 and (data[1]&127) in state['videoPayloadTypes'];repair=False
         if is_video:
@@ -135,6 +217,7 @@ def install_turn_flow_control(dtls,video_payload_types,high_water=8192,video_sen
             repair=repair_sender is not None
             sender=primary_sender or repair_sender
             camera_video=sender is not None and sender is state['cameraSender']
+            selected_pair()
             audio_priority=camera_video and state['audioEnabled']
             video_limit=min(high_water,CAMERA_AUDIO_HIGH) if audio_priority else high_water
             if not primary and not repair and queue_size()>video_limit:
@@ -187,26 +270,16 @@ def install_turn_flow_control(dtls,video_payload_types,high_water=8192,video_sen
                 await pacer.wait(len(data)+64,budget)
                 state['nextPacketAt']=pacer.next_at
             elif primary or repair:
-                # Bound keyframe bursts before they enter the downstream Wi-Fi
-                # or WAN queue. Pace relative to the actual encoder target while
-                # leaving headroom for frame-size variation.
-                encoder=getattr(sender,'_RTCRtpSender__encoder',None)
-                estimate=getattr(encoder,'target_bitrate',getattr(encoder,'profile_bitrate',8000000))
-                selected=dtls.transport._connection._nominated.get(1)
-                if selected is not direct_pair:
-                    direct_pair=selected
-                    state['routedDirect']=routed_direct_pair(selected)
-                    direct_pacer.next_at=None
                 routed=state['routedDirect']
-                # Preserve the local transfer's fast keyframes. On routed
-                # paths, leave capacity for SCTP and audio during a keyframe.
-                multiplier, minimum = (1.45, 2_000_000) if routed else (2.5, 12_000_000)
-                direct_pacer.burst_seconds=.0015 if routed else .004
-                direct_budget=max(minimum,min(80_000_000,round(estimate*multiplier)))
-                state['pacingBitsPerSecond']=direct_budget
-                if direct_pacer.next_at is None:
-                    direct_pacer.next_at=direct_pacer.clock()-direct_pacer.burst_seconds
-                await direct_pacer.wait(len(data)+64,direct_budget)
+                budget=0 if camera_video else direct_queue.active_budget(time.monotonic())
+                state['pacingBitsPerSecond']=budget
+                if budget:
+                    direct_pacer.burst_seconds=.0015
+                    await direct_pacer.wait(len(data)+64,budget)
+                    state['nextPacketAt']=direct_pacer.next_at
+                else:
+                    direct_pacer.next_at=None
+                    state['nextPacketAt']=0.0
             # Only the sender and independent RTX worker may wait here. Socket
             # selection and free space must be checked *after* any pacer sleep.
             if primary or repair:
@@ -215,6 +288,7 @@ def install_turn_flow_control(dtls,video_payload_types,high_water=8192,video_sen
         if is_video:
             wire_bytes=len(data)+64
             state['repairWireBytes' if repair else 'primaryWireBytes']+=wire_bytes
+            if primary and not camera_video and not state['relayed']:direct_wire_bytes+=wire_bytes
             if repair:headroom.record_repair(wire_bytes)
     dtls._send_rtp=send
     return state
