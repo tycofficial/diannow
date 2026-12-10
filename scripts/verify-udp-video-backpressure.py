@@ -1,6 +1,9 @@
 """Exercise direct/BUNDLE and TURN/UDP queue bounds without opening sockets."""
 import asyncio
 from types import SimpleNamespace
+from unittest.mock import patch
+
+from rtp_scheduling import PacketPacer
 
 from turn_flow_control import install_turn_flow_control, UDP_VIDEO_HIGH, UDP_VIDEO_LOW, CAMERA_AUDIO_HIGH, CAMERA_AUDIO_LOW
 
@@ -62,8 +65,50 @@ async def camera_voice_priority():
     assert camera_encoder.capacity_bitrate==1_200_000 and desktop_encoder.capacity_bitrate==8_000_000
 
 
+async def direct_keyframe_pacing():
+    now = 0.0
+    wire_free = 0.0
+    queue_delay = []
+    sent = []
+
+    def clock():
+        return now
+
+    async def sleep(delay):
+        nonlocal now
+        now += delay
+
+    async def enqueue(packet):
+        nonlocal wire_free
+        # Model a 25 Mbps upstream link. The OS accepts each datagram
+        # immediately, so the actual bottleneck is invisible to the writer.
+        queue_delay.append(max(0, wire_free - now))
+        wire_free = max(wire_free, now) + (len(packet) + 64) * 8 / 25_000_000
+        sent.append(packet)
+
+    writer = DatagramWriter()
+    connection = SimpleNamespace(_nominated={1: candidate(writer)}, _closed=False)
+    dtls = SimpleNamespace(transport=SimpleNamespace(_connection=connection), state='connected', _send_rtp=enqueue)
+    encoder = SimpleNamespace(target_bitrate=8_000_000)
+    sender = SimpleNamespace(_RTCRtpSender__rtp_task=asyncio.current_task(), _RTCRtpSender__encoder=encoder)
+    with patch('turn_flow_control.PacketPacer', side_effect=lambda *args, **kwargs:
+               PacketPacer(*args, clock=clock, sleep=sleep, **kwargs)):
+        state = install_turn_flow_control(dtls, [102], video_sender=sender)
+
+    packets = [bytes([128, 102, fragment]) + bytes(1197) for fragment in range(80)]
+    for packet in packets:
+        await dtls._send_rtp(packet)
+
+    assert sent == packets
+    assert state['pacingBitsPerSecond'] == 20_000_000
+    assert max(queue_delay) < .006, 'A direct keyframe must not fill the upstream FIFO'
+    assert state['udpWaits'] == 0, 'The modeled WAN queue is downstream of the OS'
+    print(f'Modeled 25 Mbps direct path: 96 KB keyframe, peak downstream queue {1000*max(queue_delay):.2f} ms.')
+
+
 async def main():
     await camera_voice_priority()
+    await direct_keyframe_pacing()
     writer = DatagramWriter()
     dtls, connection, written, state = channel(writer)
     # Three ordered FU-A fragments of an IDR, then a P frame.

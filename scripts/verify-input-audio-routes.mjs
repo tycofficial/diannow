@@ -4,7 +4,7 @@ import vm from 'node:vm';
 
 const window=new EventTarget();
 vm.runInNewContext(await readFile(new URL('../wifi/mode.js',import.meta.url),'utf8'),{
-  window,document:new EventTarget(),navigator:{},location:new URL('https://test.invalid/'),
+  window,document:new EventTarget(),navigator:{},URL,location:new URL('https://test.invalid/'),
   sessionStorage:{getItem(){}},localStorage:{getItem(){}}
 });
 const {channelRoutes,controlIceRtt}=window.diannowRoute;
@@ -78,6 +78,26 @@ const controlIce={state:'connected',getSelectedCandidatePair:()=>liveControl};
 const separate={iceTransport:controlIce};
 pc.sctp.transport=separate;
 assert.equal(controlIceRtt(pc,stats,videoPair),19.5,'The selected SCTP pair is distinct from the 8 ms video pair');
+const controlLocal=stats.get(controlPair.localCandidateId),controlRemote=stats.get(controlPair.remoteCandidateId);
+const redactedPair={
+  local:{...liveControl.local,address:'dummy.local'},
+  remote:{...liveControl.remote,address:'[2001:db8:0:0:0:0:0:2]',type:'host'}
+};
+delete controlLocal.address;
+controlRemote.address='2001:db8::2';
+controlIce.getSelectedCandidatePair=()=>redactedPair;
+assert.equal(controlIceRtt(pc,stats,videoPair),19.5,'Match the selected Chromium tuple through mDNS redaction, IPv6 notation and a peer-reflexive stats alias');
+controlRemote.address='2001:db8::3';
+assert.equal(controlIceRtt(pc,stats,videoPair),null,'Distinct known IP addresses with identical port numbers do not match');
+delete controlRemote.address;
+const ambiguous=statsPair('secondControl','srflx','prflx');
+Object.assign(stats.get(ambiguous.localCandidateId),controlLocal);
+Object.assign(stats.get(ambiguous.remoteCandidateId),controlRemote);
+stats.set('secondTransport',{type:'transport',selectedCandidatePairId:'secondControl'});
+assert.equal(controlIceRtt(pc,stats,videoPair),null,'Two transports with indistinguishable redacted tuples cannot provide a trustworthy RTT');
+stats.delete('secondTransport');
+controlLocal.address=liveControl.local.address;
+controlRemote.address=liveControl.remote.address;
 controlIce.getSelectedCandidatePair=()=>({...liveControl,local:{...liveControl.local,port:20002}});
 assert.equal(controlIceRtt(pc,stats,videoPair),null,'Withhold RTT while a newly selected pair is absent from stats');
 delete controlIce.getSelectedCandidatePair;

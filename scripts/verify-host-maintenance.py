@@ -101,6 +101,7 @@ async def verify():
     await verify_teardown_does_not_block_offer()
     service = Service.__new__(Service)
     service.rolling = False
+    service.stats = {}
     service.heartbeat_interval = .01
     service.desktop_gate_timeout = .03
     service.media_cleanup_task = None

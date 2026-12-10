@@ -15,13 +15,29 @@
   try{const saved=localStorage.getItem(directKey);policy=saved==='1'?'direct':saved==='tcp'?'tcp':'auto';}catch{}
   const directOnly=policy==='direct';
   const succeededPair=pair=>pair?.type==='candidate-pair'&&pair.state==='succeeded';
-  function compareIceCandidate(candidate,record){
+  function canonicalIceAddress(value){
+    if(!value)return '';
+    const address=value.toLowerCase().replace(/\.$/,'');
+    if(!address.includes(':'))return address;
+    const literal=address.replace(/^\[|\]$/g,'').split('%',1)[0];
+    try{return new URL('http://['+literal+']/').hostname;}catch{return address;}
+  }
+  function compareIceCandidate(candidate,record,remote=false){
     if(!candidate||!record)return null;
-    const live=[candidate.type,candidate.protocol,candidate.address,candidate.port];
-    const sample=[record.candidateType,record.protocol,record.address||record.ip,record.port];
-    const known=value=>value!==null&&value!==undefined&&value!=='';
-    if(live.some((value,index)=>known(value)&&known(sample[index])&&value!==sample[index]))return false;
-    return live.every((value,index)=>known(value)&&known(sample[index]))?true:null;
+    const liveProtocol=candidate.protocol?.toLowerCase(),sampleProtocol=record.protocol?.toLowerCase();
+    const livePort=Number.isInteger(candidate.port),samplePort=Number.isInteger(record.port);
+    if(liveProtocol&&sampleProtocol&&liveProtocol!==sampleProtocol||livePort&&samplePort&&candidate.port!==record.port)return false;
+    const liveType=candidate.type,sampleType=record.candidateType;
+    // Chromium can expose a discovered remote peer through its signaled
+    // candidate in the getter and as peer-reflexive in the statistics.
+    if(liveType&&sampleType&&liveType!==sampleType&&
+       !(remote&&(liveType==='prflx'&&['host','srflx'].includes(sampleType)||sampleType==='prflx'&&['host','srflx'].includes(liveType))))return false;
+    const liveAddress=canonicalIceAddress(candidate.address),sampleAddress=canonicalIceAddress(record.address||record.ip);
+    // An mDNS name and its resolved address describe the same socket.
+    if(liveAddress&&sampleAddress&&liveAddress.endsWith('.local')===sampleAddress.endsWith('.local')&&liveAddress!==sampleAddress)return false;
+    // Privacy redaction can remove the address altogether. A unique pair of
+    // ports and protocols across selected transports still identifies it.
+    return livePort&&samplePort&&liveProtocol&&sampleProtocol?true:null;
   }
   function controlIceRtt(pc,report,videoPair){
     const dtls=pc.sctp?.transport,ice=dtls?.iceTransport;
@@ -43,7 +59,7 @@
     if(live){
       const comparison=candidatePair=>{
         const local=compareIceCandidate(live.local,report.get(candidatePair.localCandidateId));
-        const remote=compareIceCandidate(live.remote,report.get(candidatePair.remoteCandidateId));
+        const remote=compareIceCandidate(live.remote,report.get(candidatePair.remoteCandidateId),true);
         return local===false||remote===false?false:local===true&&remote===true?true:null;
       };
       // A switch can occur after getStats(). Correlate the actual control
