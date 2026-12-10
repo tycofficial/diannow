@@ -252,7 +252,7 @@ async def viewer(client, peer):
     print(json.dumps({"status": "encrypted-offer-ready"}), flush=True)
     async with asyncio.timeout(110):
         while True:
-            address = f"https://raw.githubusercontent.com/{REPO}/refs/heads/diagnostic-answer/{room}/diagnostic/answer.json"
+            address = f"https://raw.githubusercontent.com/{REPO}/diagnostic-answer/{room}/diagnostic/answer.json"
             url = URL(address).update_query(nonce=str(int(time.time())))
             async with client.get(url) as response:
                 if response.status == 200:
