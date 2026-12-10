@@ -9,8 +9,6 @@ jobs:
   synthetic-direct-path:
     runs-on: ubuntu-latest
     timeout-minutes: 4
-    env:
-      DIANNOW_BENCH_SIGNAL_DIR: ${{ runner.temp }}/wan-artifact
     steps:
       - uses: actions/checkout@v4
         with:
@@ -21,8 +19,9 @@ jobs:
       - run: python -m pip -q install aiortc==1.15.0 aiohttp==3.14.5
       - name: Gather encrypted ICE offer
         run: |
-          d="$DIANNOW_BENCH_SIGNAL_DIR"
+          d="$RUNNER_TEMP/wan-artifact"
           mkdir -p "$d"
+          export DIANNOW_BENCH_SIGNAL_DIR="$d"
           (set +e; python scripts/diannow-wan-proof.py viewer >"$d/viewer.log" 2>&1; echo "$?" >"$d/done") &
           for i in $(seq 1 50); do
             if test -s "$d/offer.json"; then exit 0; fi
@@ -38,7 +37,7 @@ jobs:
           retention-days: 1
       - name: Wait for synthetic WAN proof
         run: |
-          d="$DIANNOW_BENCH_SIGNAL_DIR"
+          d="$RUNNER_TEMP/wan-artifact"
           for i in $(seq 1 145); do
             if test -s "$d/done"; then cat "$d/viewer.log"; exit "$(cat "$d/done")"; fi
             sleep 1
