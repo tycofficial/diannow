@@ -1,7 +1,6 @@
 """Ephemeral DIANNOW WAN fixture. No desktop capture, input, microphone or production state."""
 import argparse
 import asyncio
-import contextlib
 import json
 import math
 import os
@@ -32,7 +31,6 @@ REPO = "tycofficial/diannow"
 WORKFLOW = ".github/workflows/diannow-wan-proof.yml"
 BRANCH_PREFIX = "diagnostic/wan-"
 OIDC = "https://token.actions.githubusercontent.com"
-BROKER = "wss://0.peerjs.com/peerjs"
 STUN = ["stun:stun.hitv.com:3478", "stun:stun.chat.bilibili.com:3478", "stun:stun.miwifi.com:3478",
         "stun:stun.cloudflare.com:3478"]
 IDLE_SECONDS, LOADED_SECONDS = 2, 5
@@ -101,35 +99,6 @@ async def verify_claim(client, room, jwt):
                                   int.from_bytes(decode(key["n"]), "big")).public_key()
     public.verify(decode(signature), (header + "." + payload).encode(), padding.PKCS1v15(), hashes.SHA256())
 
-
-def identity(room, role):
-    return "diannow-proof-" + sha256(decode(room)).hexdigest()[:26] + "-" + role
-
-
-async def read_frame(socket, check):
-    while True:
-        value = await socket.receive_json()
-        if check(value):
-            return value
-
-
-@contextlib.asynccontextmanager
-async def signaling(client, room, role):
-    params = {"key": "peerjs", "id": identity(room, role), "token": secrets.token_hex(16), "version": "1.5.5"}
-    async with client.ws_connect(BROKER, params=params, max_msg_size=100_000) as socket:
-        await asyncio.wait_for(read_frame(socket, lambda frame: frame.get("type") == "OPEN"), 10)
-
-        async def heartbeat():
-            while True:
-                await asyncio.sleep(5)
-                await socket.send_json({"type": "HEARTBEAT"})
-
-        task = asyncio.create_task(heartbeat())
-        try:
-            yield socket
-        finally:
-            task.cancel()
-            await asyncio.gather(task, return_exceptions=True)
 
 
 def candidate_types(peer):
@@ -222,35 +191,36 @@ async def host(client, peer):
                 except (ValueError, AttributeError):
                     result.set_exception(ValueError("Invalid workflow aggregate"))
 
-    async with signaling(client, room, "host") as socket:
-        print(json.dumps({"status": "ready", "branch": BRANCH_PREFIX + room}), flush=True)
-        wire = await asyncio.wait_for(read_frame(socket, lambda frame: frame.get("type") == "OFFER"
-                                      and frame.get("src") == identity(room, "viewer")), 330)
-        payload = wire["payload"]
-        cipher = exchange_key(private, payload["pub"], room)
-        invitation = unseal(cipher, "offer", payload["box"])
-        await verify_claim(client, room, invitation["oidc"])
-        cid = payload["connectionId"]
-        print(json.dumps({"status": "authenticated-github-hosted-runner"}), flush=True)
-        await peer.setRemoteDescription(read_sdp(invitation, "offer"))
-        await peer.setLocalDescription(await peer.createAnswer())
-        await socket.send_json({"type": "ANSWER", "dst": wire["src"], "payload": {
-            "type": "media", "connectionId": cid, "box": seal(cipher, "answer", {"sdp": peer.localDescription.sdp})
-        }})
-        try:
-            timings = await asyncio.wait_for(result, 40)
-            proof = {"measurement": "H264-sized synthetic SRTP and SCTP control, no desktop IO",
-                     "independentGithubRunner": True, "route": candidate_types(peer), **timings}
-            if job is not None:
-                flow = await asyncio.wait_for(job, 10)
-                proof.update(pacingMbps=round(flow["pacingBitsPerSecond"] / 1_000_000, 2),
-                             videoSentBytes=flow["primaryWireBytes"])
-            print(json.dumps(proof), flush=True)
-        finally:
-            if job is not None and not job.done():
-                job.cancel()
-                await asyncio.gather(job, return_exceptions=True)
-
+    mailbox = Path(os.environ["DIANNOW_BENCH_SIGNAL_DIR"])
+    print(json.dumps({"status": "ready", "branch": BRANCH_PREFIX + room}), flush=True)
+    async with asyncio.timeout(235):
+        while not (mailbox / "offer.json").is_file():
+            await asyncio.sleep(.3)
+    payload = json.loads((mailbox / "offer.json").read_text(encoding="ascii"))
+    cipher = exchange_key(private, payload["pub"], room)
+    invitation = unseal(cipher, "offer", payload["box"])
+    await verify_claim(client, room, invitation["oidc"])
+    print(json.dumps({"status": "authenticated-github-hosted-runner"}), flush=True)
+    await peer.setRemoteDescription(read_sdp(invitation, "offer"))
+    await peer.setLocalDescription(await peer.createAnswer())
+    answer = {"box": seal(cipher, "answer", {"sdp": peer.localDescription.sdp})}
+    temporary = mailbox / "answer.tmp"
+    temporary.write_text(json.dumps(answer, separators=(",", ":")), encoding="ascii")
+    temporary.replace(mailbox / "answer.json")
+    print(json.dumps({"status": "encrypted-answer-ready"}), flush=True)
+    try:
+        timings = await asyncio.wait_for(result, 90)
+        proof = {"measurement": "H264-sized synthetic SRTP and SCTP control, no desktop IO",
+                 "independentGithubRunner": True, "route": candidate_types(peer), **timings}
+        if job is not None:
+            flow = await asyncio.wait_for(job, 10)
+            proof.update(pacingMbps=round(flow["pacingBitsPerSecond"] / 1_000_000, 2),
+                         videoSentBytes=flow["primaryWireBytes"])
+        print(json.dumps(proof), flush=True)
+    finally:
+        if job is not None and not job.done():
+            job.cancel()
+            await asyncio.gather(job, return_exceptions=True)
 
 async def viewer(client, peer):
     branch = os.environ["GITHUB_REF_NAME"]
@@ -259,7 +229,6 @@ async def viewer(client, peer):
     room = branch.removeprefix(BRANCH_PREFIX)
     private = x25519.X25519PrivateKey.generate()
     cipher = exchange_key(private, room, room)
-    cid = "bench_" + secrets.token_hex(16)
     channel = peer.createDataChannel("diannow-wan-control")
     opened, load_ready = asyncio.Event(), asyncio.Event()
     replies = asyncio.Queue()
@@ -272,44 +241,53 @@ async def viewer(client, peer):
         elif isinstance(value, bytes) and len(value) == 4:
             replies.put_nowait((value, time.perf_counter()))
 
-    async with signaling(client, room, "viewer") as socket:
-        token = await request_claim(client, room)
-        await peer.setLocalDescription(await peer.createOffer())
-        payload = {"type": "media", "connectionId": cid, "pub": encode(private.public_key().public_bytes_raw()),
-                   "box": seal(cipher, "offer", {"sdp": peer.localDescription.sdp, "oidc": token})}
-        await socket.send_json({"type": "OFFER", "dst": identity(room, "host"), "payload": payload})
-        wire = await asyncio.wait_for(read_frame(socket, lambda frame: frame.get("type") == "ANSWER"
-                                     and frame.get("src") == identity(room, "host")
-                                     and frame.get("payload", {}).get("connectionId") == cid), 22)
-        await peer.setRemoteDescription(read_sdp(unseal(cipher, "answer", wire["payload"]["box"]), "answer"))
-        await asyncio.wait_for(opened.wait(), 18)
-        print(json.dumps({"status": "direct-data-channel-open", "route": candidate_types(peer)}), flush=True)
+    mailbox = Path(os.environ["DIANNOW_BENCH_SIGNAL_DIR"])
+    token = await request_claim(client, room)
+    await peer.setLocalDescription(await peer.createOffer())
+    offer = {"pub": encode(private.public_key().public_bytes_raw()),
+             "box": seal(cipher, "offer", {"sdp": peer.localDescription.sdp, "oidc": token})}
+    temporary = mailbox / "offer.tmp"
+    temporary.write_text(json.dumps(offer, separators=(",", ":")), encoding="ascii")
+    temporary.replace(mailbox / "offer.json")
+    print(json.dumps({"status": "encrypted-offer-ready"}), flush=True)
+    async with asyncio.timeout(110):
+        while True:
+            address = f"https://raw.githubusercontent.com/{REPO}/refs/heads/diagnostic-answer/{room}/diagnostic/answer.json"
+            url = URL(address).update_query(nonce=str(int(time.time())))
+            async with client.get(url) as response:
+                if response.status == 200:
+                    reply = await response.json(content_type=None)
+                    break
+            await asyncio.sleep(2)
+    await peer.setRemoteDescription(read_sdp(unseal(cipher, "answer", reply["box"]), "answer"))
+    await asyncio.wait_for(opened.wait(), 20)
+    print(json.dumps({"status": "direct-data-channel-open", "route": candidate_types(peer)}), flush=True)
 
-        async def measure(seconds, initial):
-            count = seconds * PROBES_PER_SECOND
-            sent = {}
-            begin = time.perf_counter()
-            for index in range(count):
-                await asyncio.sleep(max(0, begin + index / PROBES_PER_SECOND - time.perf_counter()))
-                key = (initial + index).to_bytes(4, "big")
-                sent[key] = time.perf_counter()
-                channel.send(key)
-            samples = []
-            async with asyncio.timeout(7):
-                while sent:
-                    key, received_at = await replies.get()
-                    if key in sent:
-                        samples.append(received_at - sent.pop(key))
-            return metric(samples)
+    async def measure(seconds, initial):
+        count = seconds * PROBES_PER_SECOND
+        sent = {}
+        begin = time.perf_counter()
+        for index in range(count):
+            await asyncio.sleep(max(0, begin + index / PROBES_PER_SECOND - time.perf_counter()))
+            key = (initial + index).to_bytes(4, "big")
+            sent[key] = time.perf_counter()
+            channel.send(key)
+        samples = []
+        async with asyncio.timeout(7):
+            while sent:
+                key, received_at = await replies.get()
+                if key in sent:
+                    samples.append(received_at - sent.pop(key))
+        return metric(samples)
 
-        idle = await measure(IDLE_SECONDS, 0)
-        channel.send("load")
-        await asyncio.wait_for(load_ready.wait(), 3)
-        loaded = await measure(LOADED_SECONDS, IDLE_SECONDS * PROBES_PER_SECOND)
-        result = {"idle": idle, "synthetic8Mbps": loaded}
-        channel.send("result:" + json.dumps(result, separators=(",", ":")))
-        print(json.dumps(result), flush=True)
-        await asyncio.sleep(3)
+    idle = await measure(IDLE_SECONDS, 0)
+    channel.send("load")
+    await asyncio.wait_for(load_ready.wait(), 3)
+    loaded = await measure(LOADED_SECONDS, IDLE_SECONDS * PROBES_PER_SECOND)
+    result = {"idle": idle, "synthetic8Mbps": loaded}
+    channel.send("result:" + json.dumps(result, separators=(",", ":")))
+    print(json.dumps(result), flush=True)
+    await asyncio.sleep(3)
 
 
 async def main(role):

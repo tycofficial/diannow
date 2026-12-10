@@ -1,4 +1,4 @@
-name: DIANNOW ephemeral WAN proof
+name: DIANNOW ephemeral WAN artifact proof
 on:
   push:
     branches: ["diagnostic/wan-*"]
@@ -9,6 +9,8 @@ jobs:
   synthetic-direct-path:
     runs-on: ubuntu-latest
     timeout-minutes: 4
+    env:
+      DIANNOW_BENCH_SIGNAL_DIR: ${{ runner.temp }}/wan-artifact
     steps:
       - uses: actions/checkout@v4
         with:
@@ -17,4 +19,29 @@ jobs:
         with:
           python-version: "3.12"
       - run: python -m pip -q install aiortc==1.15.0 aiohttp==3.14.5
-      - run: python scripts/diannow-wan-proof.py viewer
+      - name: Gather encrypted ICE offer
+        run: |
+          d="$DIANNOW_BENCH_SIGNAL_DIR"
+          mkdir -p "$d"
+          (set +e; python scripts/diannow-wan-proof.py viewer >"$d/viewer.log" 2>&1; echo "$?" >"$d/done") &
+          for i in $(seq 1 50); do
+            if test -s "$d/offer.json"; then exit 0; fi
+            if test -s "$d/done"; then cat "$d/viewer.log"; exit 1; fi
+            sleep .25
+          done
+          exit 1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: diannow-encrypted-offer
+          path: ${{ runner.temp }}/wan-artifact/offer.json
+          if-no-files-found: error
+          retention-days: 1
+      - name: Wait for synthetic WAN proof
+        run: |
+          d="$DIANNOW_BENCH_SIGNAL_DIR"
+          for i in $(seq 1 145); do
+            if test -s "$d/done"; then cat "$d/viewer.log"; exit "$(cat "$d/done")"; fi
+            sleep 1
+          done
+          cat "$d/viewer.log"
+          exit 1
