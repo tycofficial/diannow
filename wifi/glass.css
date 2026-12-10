@@ -1,20 +1,47 @@
-:root{--ink:#f8fcff;--muted:#d9e8f5;--edge:rgba(240,250,255,.24);--glass-clear-blur:blur(3px) saturate(215%) contrast(1.07) brightness(1.06);--clear:linear-gradient(154deg,rgba(255,255,255,.05) 0%,rgba(205,240,255,.015) 36%,rgba(6,16,32,.05) 70%,rgba(182,232,255,.045) 100%);--rim:inset 0 1.25px .5px rgba(255,255,255,.68),inset 0 3.5px 6px rgba(3,10,24,.20),inset 0 -2px 5px rgba(150,224,255,.30),0 12px 30px rgba(2,6,18,.30)}
-body.glass-desktop,body.glass-pad{position:relative;isolation:isolate;margin:0;color:var(--ink);color-scheme:dark;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI Variable","Microsoft YaHei UI",sans-serif;background:radial-gradient(ellipse at 10% 22%,#1f3f54,transparent 57%),radial-gradient(ellipse at 95% 85%,#313e5d,transparent 60%),#0d1524}
+:root{
+  --ink:#fafbff;
+  --muted:#e3e7f3;
+  --glass-clear:linear-gradient(153deg,#fff2,#12101b22 38%,#0b071d33 76%,#f3eaff14);
+  --glass-regular:linear-gradient(155deg,rgba(42,39,58,.87),rgba(16,16,29,.85));
+  --glass-rim:inset 0 1px 1px #fff8,inset 0 -1px 2px #dfd3f66b,0 2px 5px #0906173d,0 12px 30px #08061246;
+}
+body.glass-desktop,body.glass-pad{
+  --wallpaper-image:url('./wallpaper-phone.webp');
+  --wallpaper:linear-gradient(155deg,#0f132622,#0c102331 60%,#0a10265c),var(--wallpaper-image);
+  position:relative;
+  isolation:isolate;
+  margin:0;
+  color:var(--ink);
+  color-scheme:dark;
+  font-family:-apple-system,BlinkMacSystemFont,"Segoe UI Variable","Microsoft YaHei UI",sans-serif;
+  background-color:#0d1524;
+  background-image:var(--wallpaper);
+  background-position:center;
+  background-size:cover;
+  background-repeat:no-repeat;
+}
+@media(min-width:560px) and (min-height:560px) and (orientation:landscape){
+  body.glass-desktop,body.glass-pad{--wallpaper-image:url('./wallpaper-tablet-landscape.webp')}
+}
+@media(min-width:560px) and (min-height:560px) and (orientation:portrait){
+  body.glass-desktop,body.glass-pad{--wallpaper-image:url('./wallpaper-tablet-portrait.webp')}
+}
+
 :is(.glass-desktop,.glass-pad) *{box-sizing:border-box}
 :is(.glass-desktop,.glass-pad) [hidden],.glass-dialog:not([open]){display:none!important}
-#glassOptics{position:absolute;inset:0;z-index:0;width:100%;height:100%;pointer-events:none!important}
+
 .glass-desktop{display:block!important;height:var(--app-height,100dvh)!important;overflow:hidden!important;padding:0!important}
 #glassWorkspace{position:relative;z-index:1;isolation:isolate;height:100%;min-height:0;display:grid;--rail-width:clamp(72px,6.7vw,98px);--panel-h:0px;grid-template:"top top top" auto "left screen right" minmax(0,1fr) "left panel right" var(--panel-h) / var(--rail-width) minmax(0,1fr) var(--rail-width);column-gap:8px;row-gap:4px;padding:max(7px,env(safe-area-inset-top)) max(8px,env(safe-area-inset-right)) max(5px,env(safe-area-inset-bottom)) max(8px,env(safe-area-inset-left))}
 #glassWorkspace.with-panel{--panel-h:clamp(140px,40%,360px)}
 #glassWorkspace .glass-top{grid-area:top;position:static;min-width:0;min-height:36px;display:flex!important;flex-direction:row!important;align-items:center;justify-content:space-between;gap:10px;background:transparent;border:0;padding:0 2px 3px}
-.glass-brand{position:relative;isolation:isolate;display:flex;align-items:center;gap:8px;flex:none;padding:4px 13px 4px 5px;border-radius:20px;border:1px solid rgba(255,255,255,.24);background:linear-gradient(152deg,rgba(255,255,255,.06),rgba(195,236,255,.015) 45%,rgba(8,18,34,.04) 100%);box-shadow:inset 0 1.25px .5px rgba(255,255,255,.74),inset 0 -1.5px 4px rgba(154,226,255,.28)}
+.glass-brand{position:relative;isolation:isolate;display:flex;align-items:center;gap:8px;flex:none;padding:4px 13px 4px 5px;border-radius:20px}
 .glass-desktop .glass-brand h1{-webkit-user-select:none;user-select:none;-webkit-touch-callout:none}
 .glass-brand h1,.glass-pad header h1{display:block!important;margin:0!important;font-size:15px!important;line-height:1.05;letter-spacing:.09em;font-weight:650;color:var(--ink);text-shadow:0 1px 2px rgba(2,6,16,.88)}
-.glass-logo{display:grid;place-items:center;width:26px;height:26px;color:#f2fbff;border:1px solid rgba(255,255,255,.46);border-radius:12px;background:radial-gradient(120% 95% at 26% 14%,rgba(240,252,255,.42),rgba(130,204,250,.10) 52%,rgba(8,20,38,.16) 78%,rgba(182,236,255,.26) 100%);box-shadow:inset 0 1.25px .5px rgba(255,255,255,.90),inset 0 -1.5px 3px rgba(146,224,255,.42),0 3px 9px rgba(4,12,26,.26)}
+.glass-logo{display:grid;place-items:center;width:26px;height:26px;color:#fbfaff;border:1px solid #fffe;border-radius:12px;background:linear-gradient(150deg,#fff4,#9d92c633 58%,#fff2);box-shadow:inset 0 1px 1px #fff8,0 2px 5px #09061459}
 .glass-icon{width:21px;height:21px;display:block;fill:none;stroke:currentColor;stroke-width:1.65;stroke-linecap:round;stroke-linejoin:round;flex:none;pointer-events:none;filter:drop-shadow(0 1px 2px rgba(2,6,16,.82))}
 .glass-logo .glass-icon{width:19px;height:19px}
-.glass-summary{position:relative;isolation:isolate;display:flex;align-items:center;justify-content:flex-end;flex-wrap:wrap;gap:2px 11px;min-width:0;text-align:right;padding:5px 14px;border-radius:20px;border:1px solid rgba(255,255,255,.20);background:radial-gradient(125% 96% at 24% 10%,rgba(255,255,255,.22) 0%,rgba(196,238,255,.05) 44%,rgba(6,16,32,.14) 76%,rgba(162,226,255,.13) 100%);-webkit-backdrop-filter:var(--glass-clear-blur);backdrop-filter:var(--glass-clear-blur);box-shadow:inset 0 1.25px .5px rgba(255,255,255,.84),inset 0 3px 5px rgba(3,10,24,.24),inset 0 -2px 5px rgba(148,224,255,.36),0 8px 22px rgba(2,6,18,.30)}
-.glass-summary::before{content:"";position:absolute;inset:-1px;border-radius:inherit;padding:1.3px;pointer-events:none;background:linear-gradient(142deg,rgba(255,255,255,.90) 0%,rgba(166,232,255,.34) 22%,rgba(255,255,255,.03) 50%,rgba(190,222,255,.24) 78%,rgba(235,250,255,.74) 100%);-webkit-mask:linear-gradient(#000 0 0) content-box,linear-gradient(#000 0 0);-webkit-mask-composite:xor;mask:linear-gradient(#000 0 0) content-box,linear-gradient(#000 0 0);mask-composite:exclude}
+.glass-summary{position:relative;isolation:isolate;display:flex;align-items:center;justify-content:flex-end;flex-wrap:wrap;gap:2px 11px;min-width:0;text-align:right;padding:5px 14px;border-radius:20px}
+
 #actionReceipt{font-size:12px;color:#ade2d3;font-variant-numeric:tabular-nums}
 #actionReceipt[data-state=waiting],#actionReceipt[data-state=unconfirmed],#actionReceipt[data-state=error]{color:#f0c28f}
 #glassWorkspace .glass-summary>:is(#status,#notice,#overlay){position:static!important;inset:auto!important;display:block;transform:none!important;max-width:100%;margin:0;padding:0;border:0;background:none;color:var(--muted);font-size:12px;line-height:1.4;letter-spacing:.015em;overflow-wrap:anywhere}
@@ -25,21 +52,104 @@ body.glass-desktop,body.glass-pad{position:relative;isolation:isolate;margin:0;c
 #glassWorkspace #leftRail,#glassWorkspace #glassFooter{z-index:1;position:static!important;inset:auto!important;align-self:center;display:block!important;min-width:0;max-height:100%;height:auto!important;width:100%!important;overflow:auto;overscroll-behavior:contain;scrollbar-width:none;padding:0!important;margin:0;border:0!important;background:transparent!important}
 #glassWorkspace #leftRail{grid-area:left}#glassWorkspace #glassFooter{grid-area:right}
 #glassWorkspace .glass-rail,#glassWorkspace #tools{display:flex!important;flex-direction:column!important;align-items:stretch;justify-content:flex-start;gap:1px;width:100%;padding:4px!important;overflow:hidden;border-radius:26px}
-.glass-rail,.glass-pane,.glass-pad nav,.glass-pad #surface,#glassWorkspace #restoreTools{border:1px solid rgba(255,255,255,.16)!important;background:var(--clear)!important;box-shadow:var(--rim)!important}
-.glass-rail,.glass-pane,.glass-pad nav,.glass-pad #surface{position:relative;isolation:isolate}
-.glass-rail::before,.glass-pane::before,.glass-pad nav:not(.glass-side)::before,.glass-pad #surface::before{content:"";position:absolute;z-index:2;inset:-1px;border-radius:inherit;padding:1.35px;pointer-events:none;background:linear-gradient(140deg,rgba(255,255,255,.92) 0%,rgba(164,232,255,.36) 19%,rgba(255,255,255,.02) 48%,rgba(188,222,255,.24) 79%,rgba(236,250,255,.76) 100%);-webkit-mask:linear-gradient(#000 0 0) content-box,linear-gradient(#000 0 0);-webkit-mask-composite:xor;mask:linear-gradient(#000 0 0) content-box,linear-gradient(#000 0 0);mask-composite:exclude}
-.glass-rail::after,.glass-pane::after{content:"";position:absolute;z-index:0;inset:0;border-radius:inherit;pointer-events:none;background:radial-gradient(circle 128px at var(--glint-x,22%) var(--glint-y,12%),rgba(240,252,255,.18),rgba(148,224,255,.05) 42%,transparent 74%)}
-.glass-lens{position:absolute;z-index:0;left:4px;right:4px;top:0;height:46px;border-radius:20px;pointer-events:none;opacity:0;will-change:transform,height,opacity;transform-origin:center;background:radial-gradient(120% 92% at 28% 14%,rgba(255,255,255,.32) 0%,rgba(196,240,255,.07) 40%,rgba(6,18,34,.10) 70%,rgba(154,226,255,.22) 100%);border:1px solid rgba(255,255,255,.52);box-shadow:inset 0 1.5px 1px rgba(255,255,255,.95),inset 0 3.5px 6px rgba(4,12,28,.22),inset 0 -2.5px 5px rgba(144,224,255,.48),0 8px 20px rgba(2,8,22,.28);transition:background .16s ease,box-shadow .16s ease,border-color .16s ease}
-.glass-lens[data-pressed=true]{border-color:rgba(255,255,255,.78);background:radial-gradient(120% 95% at 28% 14%,rgba(255,255,255,.44) 0%,rgba(186,238,255,.12) 44%,rgba(6,18,34,.10) 70%,rgba(176,236,255,.32) 100%);box-shadow:inset 0 2px 1.5px #fff,inset 0 4px 7px rgba(4,14,30,.24),inset 0 -3px 6px rgba(164,232,255,.64),0 10px 24px rgba(2,8,22,.34)}
+[data-glass-material]{
+  position:relative;
+  isolation:isolate;
+  --glass-bevel:clamp(4px,.65vw,8px);
+  --glass-refraction-strength:1.032;
+  --glass-edge-opacity:.87;
+  border:1px solid #fffa;
+  border-color:#fffb #eee3ff42 #f6edff72 #ffffff60;
+  background:var(--glass-clear)!important;
+  box-shadow:var(--glass-rim)!important;
+}
+:is([data-glass-material=regular],#devicePassword,#accessoryPasswordDialog){
+  background:var(--glass-regular)!important;
+  -webkit-backdrop-filter:blur(12px) saturate(125%);
+  backdrop-filter:blur(12px) saturate(125%);
+  --glass-edge-opacity:.48;
+  --glass-refraction-strength:1.018;
+}
+.glass-refraction{
+  position:absolute;
+  inset:0;
+  z-index:-1;
+  overflow:hidden;
+  border-radius:inherit;
+  padding:var(--glass-bevel);
+  pointer-events:none;
+  opacity:var(--glass-edge-opacity);
+  -webkit-mask:linear-gradient(#000 0 0) content-box,linear-gradient(#000 0 0);
+  -webkit-mask-composite:xor;
+  mask:linear-gradient(#000 0 0) content-box,linear-gradient(#000 0 0);
+  mask-composite:exclude;
+}
+.glass-refraction-image{
+  position:absolute;
+  top:calc(-1 * var(--optics-y,0px));
+  left:calc(-1 * var(--optics-x,0px));
+  width:var(--optics-width,0px);
+  height:var(--optics-height,0px);
+  background-image:var(--wallpaper);
+  background-position:center;
+  background-size:cover;
+  background-repeat:no-repeat;
+  transform-origin:var(--optics-center-x,50%) var(--optics-center-y,50%);
+  transform:scale(var(--glass-refraction-strength));
+}
+[data-glass-material]::after{
+  content:"";
+  position:absolute;
+  z-index:0;
+  inset:0;
+  padding:1px;
+  border-radius:inherit;
+  pointer-events:none;
+  background:linear-gradient(137deg,#fff9 0%,#fff2 27%,#fff0 50%,#deccf46b 80%,#fff7);
+  -webkit-mask:linear-gradient(#000 0 0) content-box,linear-gradient(#000 0 0);
+  -webkit-mask-composite:xor;
+  mask:linear-gradient(#000 0 0) content-box,linear-gradient(#000 0 0);
+  mask-composite:exclude;
+}
+
+
+
+.glass-lens{
+  position:absolute;
+  z-index:0;
+  top:0;
+  left:0;
+  width:var(--lens-w,0);
+  height:var(--lens-h,0);
+  border-radius:20px;
+  border:1px solid #fff8;
+  box-shadow:inset 0 1px .5px #fff9,inset 0 -2px 4px #f5e1ff52,0 3px 8px #0706144d;
+  background:radial-gradient(ellipse at var(--light-x,28%) var(--light-y,14%),#fff6,#f5eeff17 42%,#a499c115 70%,#fff3);
+  pointer-events:none;
+  opacity:0;
+  --lens-scale:scale(1);
+  transform:translate3d(var(--lens-x,0px),var(--lens-y,0px),0) var(--lens-scale);
+  transition:opacity .18s ease-out,transform .18s cubic-bezier(.2,.78,.25,1.08);
+}
+.glass-lens[data-active=true]{opacity:1}
+.glass-lens[data-moving=true]{transition-duration:.18s,.28s}
+.glass-lens[data-pressed=true]{--lens-scale:scale(1.055,.92);border-color:#fffe;opacity:1;transition-duration:.07s,.11s}
 .glass-rail .glass-label,.glass-summary,.glass-pad header{text-shadow:0 1px 2px rgba(2,6,16,.94),0 0 8px rgba(4,10,24,.68)}
 :is(.glass-desktop,.glass-pad) button{font:inherit;color:var(--ink);touch-action:manipulation;cursor:pointer;-webkit-tap-highlight-color:transparent;transition:transform .22s cubic-bezier(.34,1.56,.64,1),background .18s ease,box-shadow .18s ease,border-color .18s ease}
 :is(.glass-desktop,.glass-pad) button:focus-visible,.glass-search input:focus-visible,#desktopInput:focus-visible{outline:2px solid #acdbff;outline-offset:-3px}
 .glass-button,#glassWorkspace .glass-rail button,#glassWorkspace #restoreTools,.glass-pad header button,.glass-close{display:flex!important;flex-direction:column;align-items:center;justify-content:center;position:relative;z-index:1;gap:3px;min-height:46px;min-width:0;width:100%;padding:4px 2px!important;background:transparent!important;border:0!important;border-radius:19px!important;color:var(--ink)!important;line-height:1.2;font-size:12px!important;font-weight:550;white-space:normal}
 .glass-label{display:block!important;text-align:center;line-height:1.25;pointer-events:none;word-break:keep-all}
 .glass-visually-hidden{position:absolute!important;clip-path:inset(50%);width:1px;height:1px;overflow:hidden}
-@media(hover:hover){:is(.glass-desktop,.glass-pad) .glass-button:hover,.glass-app:hover{background:radial-gradient(ellipse at var(--glint-x,50%) var(--glint-y,28%),rgba(240,252,255,.16),transparent 80%)!important}}
-:is(.glass-desktop,.glass-pad) .glass-button:active,.glass-app:active,.glass-other button:active,.glass-pane .oskRow button:active,.window-option:active,.window-return:active{transform:scale(1.06,.93);background:radial-gradient(120% 95% at 28% 14%,rgba(255,255,255,.36) 0%,rgba(176,232,255,.10) 48%,rgba(8,20,38,.12) 74%,rgba(182,238,255,.26) 100%)!important;box-shadow:inset 0 1.5px 1px rgba(255,255,255,.92),inset 0 3px 5px rgba(4,12,28,.20),inset 0 -2px 4px rgba(158,228,255,.52)!important}
-:is(.glass-desktop,.glass-pad) button[aria-pressed=true]{background:radial-gradient(120% 95% at 28% 14%,rgba(255,255,255,.32) 0%,rgba(140,216,255,.10) 46%,rgba(8,20,38,.14) 74%,rgba(172,234,255,.24) 100%)!important;box-shadow:inset 0 1.5px 1px rgba(255,255,255,.90),inset 0 3px 5px rgba(4,12,28,.22),inset 0 -2px 5px rgba(146,224,255,.46),inset 0 0 0 1px rgba(232,248,255,.38)!important}
+@media(hover:hover){.glass-app:hover,.glass-pad header .glass-button:hover{background:#fff2!important}}
+.glass-app:active,.glass-other button:active,.glass-pane .oskRow button:active,.window-option:active,.window-return:active,.glass-pad header .glass-button:active{
+  transform:scale(.96);
+  background:#ffffff28!important;
+}
+.glass-rail .glass-button:active,.glass-pad nav .glass-button:active{transform:scale(.97)}
+:is(.glass-desktop,.glass-pad) button[aria-pressed=true]{
+  background:linear-gradient(145deg,#fff4,#fff1 55%,#e8ccff30)!important;
+  box-shadow:inset 0 1px 1px #fff7,inset 0 -1px 3px #e6ceff4d,0 1px 5px #0b071938!important;
+}
 #glassWorkspace #glassScreen{grid-area:screen;position:relative!important;inset:auto!important;isolation:isolate;align-self:stretch;display:block;min-width:0;min-height:0;width:100%!important;height:100%!important;overflow:hidden;background:#080e16;margin:0!important;border-radius:15px;outline:1px solid rgba(224,246,255,.26);box-shadow:0 16px 40px rgba(2,8,20,.46)}
 #glassScreen #screen,#glassScreen #desktopInput{position:absolute;inset:0;width:100%;height:100%;padding:0;margin:0;border:0;border-radius:inherit}
 #glassScreen #screen{z-index:0;object-fit:contain;display:block;pointer-events:none!important;background:transparent}
@@ -134,7 +244,7 @@ body:not(.focusMode) #glassWorkspace #restoreTools,.focusMode #glassWorkspace :i
   .glass-accessories.with-both{grid-template-columns:minmax(0,1fr);grid-template-rows:minmax(0,1fr) clamp(68px,14vh,108px)}
 }
 body.glass-pad{display:flex!important;flex-direction:column;gap:8px;height:100dvh;overflow:hidden;padding:max(10px,env(safe-area-inset-top)) max(12px,env(safe-area-inset-right)) max(9px,env(safe-area-inset-bottom)) max(12px,env(safe-area-inset-left))}
-.glass-pad>*:not(#glassOptics){position:relative;z-index:1}
+.glass-pad>*{position:relative;z-index:1}
 .glass-pad header{display:flex;align-items:center;flex-direction:row;gap:7px;justify-content:flex-start}
 .glass-pad header .glass-brand{margin-right:auto}
 .glass-pad header .glass-side{position:static;display:block;width:auto;margin:0;border:0!important;background:transparent!important;box-shadow:none!important}
@@ -142,23 +252,38 @@ body.glass-pad{display:flex!important;flex-direction:column;gap:8px;height:100dv
 .glass-pad header button .glass-icon{width:17px;height:17px}
 .glass-pad #surface{flex:1;min-height:35px;border-radius:20px;touch-action:none;color:#d9e9f5;font-size:13px}
 .glass-pad .glass-pane{flex:0 1 35%;min-height:120px}
-.glass-pad nav:not(.glass-side){display:flex;flex-wrap:nowrap;gap:4px;padding:4px;border-radius:17px}.glass-pad nav:not(.glass-side) button{flex:1;min-height:42px}
+.glass-pad nav:not(.glass-side){position:relative;isolation:isolate;display:flex;flex-wrap:nowrap;gap:4px;padding:4px;border-radius:17px}.glass-pad nav:not(.glass-side) button{flex:1;min-height:42px;position:relative;z-index:1;border-color:transparent!important;background:transparent!important;box-shadow:none!important}
 .glass-pad footer{display:flex;justify-content:space-between}.glass-pad #stats{color:var(--muted);font-size:11px}
-@media(max-width:650px){#glassWorkspace{--rail-width:50px;column-gap:3px;padding-inline:max(3px,env(safe-area-inset-left)) max(3px,env(safe-area-inset-right))}#glassWorkspace .glass-rail,#glassWorkspace #tools{padding:2px!important;border-radius:15px}#glassWorkspace .glass-lens{left:2px;right:2px;border-radius:13px}#glassWorkspace .glass-rail button{font-size:11px!important;min-height:48px;padding:4px 0!important;gap:2px}#glassWorkspace .glass-top{gap:5px}.glass-brand h1{font-size:13px!important}.glass-summary{gap:1px 6px}#glassWorkspace .glass-summary>:is(#status,#notice,#overlay){font-size:10px}#glassWorkspace #glassScreen{border-radius:8px}.glass-pane .glass-dialog,.glass-pane .glass-panel{padding:8px!important}.glass-pane .oskRow{gap:1px}.glass-pane .oskRow button{font-size:10px;padding:2px;min-height:28px}}
+@media(max-width:650px){#glassWorkspace{--rail-width:50px;column-gap:3px;padding-inline:max(3px,env(safe-area-inset-left)) max(3px,env(safe-area-inset-right))}#glassWorkspace .glass-rail,#glassWorkspace #tools{padding:2px!important;border-radius:15px}#glassWorkspace .glass-lens{border-radius:13px}#glassWorkspace .glass-rail button{font-size:11px!important;min-height:48px;padding:4px 0!important;gap:2px}#glassWorkspace .glass-top{gap:5px}.glass-brand h1{font-size:13px!important}.glass-summary{gap:1px 6px}#glassWorkspace .glass-summary>:is(#status,#notice,#overlay){font-size:10px}#glassWorkspace #glassScreen{border-radius:8px}.glass-pane .glass-dialog,.glass-pane .glass-panel{padding:8px!important}.glass-pane .oskRow{gap:1px}.glass-pane .oskRow button{font-size:10px;padding:2px;min-height:28px}}
 @media (orientation:portrait) and (min-width:651px){
  #glassWorkspace{--rail-width:clamp(56px,6.2vw,64px);column-gap:4px}
  #glassWorkspace .glass-rail,#glassWorkspace #tools{padding:2px!important;border-radius:18px}
- #glassWorkspace .glass-lens{left:2px;right:2px;border-radius:16px}
+ #glassWorkspace .glass-lens{border-radius:16px}
  #glassWorkspace .glass-rail button{font-size:11px!important;min-height:48px;padding-inline:0!important;gap:2px}
  #glassWorkspace .glass-rail .glass-label{overflow-wrap:anywhere}
 }
 .glass-phone #glassWorkspace{--rail-width:50px;column-gap:3px;padding-inline:max(3px,env(safe-area-inset-left)) max(3px,env(safe-area-inset-right))}
 .glass-phone #glassWorkspace .glass-rail,.glass-phone #glassWorkspace #tools{padding:2px!important;border-radius:15px}
-.glass-phone #glassWorkspace .glass-lens{left:2px;right:2px;border-radius:13px}
+.glass-phone #glassWorkspace .glass-lens{border-radius:13px}
 .glass-phone #glassWorkspace .glass-rail button{font-size:11px!important;min-height:42px;gap:2px}
 @media(max-height:530px){#glassWorkspace .glass-rail button{min-height:43px;gap:1px;padding-block:3px!important}#glassWorkspace .glass-rail .glass-icon{width:15px;height:15px}#glassWorkspace .glass-top{min-height:24px}.glass-logo{width:22px;height:22px}#glassWorkspace.with-panel{--panel-h:44%}}
-@media(prefers-reduced-transparency:reduce),(prefers-contrast:more){.glass-rail,.glass-pane,.glass-pad nav,.glass-pad #surface,#glassWorkspace #restoreTools,.glass-brand,.glass-summary,#devicePassword,#accessoryPasswordDialog{-webkit-backdrop-filter:none!important;backdrop-filter:none!important;background:#233242!important;border-color:#a9bfd0!important}}
-@media(prefers-reduced-motion:reduce){:is(.glass-desktop,.glass-pad) *{scroll-behavior:auto!important;transition:none!important;transform:none!important}}
+@media(prefers-reduced-transparency:reduce),(prefers-contrast:more){
+  [data-glass-material],#devicePassword,#accessoryPasswordDialog,#glassWorkspace #restoreTools::before,.camera-toolbar{
+    -webkit-backdrop-filter:none!important;
+    backdrop-filter:none!important;
+    background:#252535!important;
+    border-color:#b7b5c4!important;
+  }
+  .glass-refraction,[data-glass-material]::after{display:none}
+}
+@media(prefers-reduced-motion:reduce){
+  :is(.glass-desktop,.glass-pad) :is(button,.glass-lens,.glass-pane,.glass-rail){
+    scroll-behavior:auto!important;
+    transition:none!important;
+  }
+  .glass-lens[data-pressed=true]{--lens-scale:scale(1)}
+  :is(.glass-desktop,.glass-pad) button:active{transform:none}
+}
 .window-view #glassScreen>:is(#screen,#desktopInput,#remoteCursor,canvas),.window-view #actionReceipt{visibility:hidden!important;pointer-events:none!important}
 .window-view.window-video #glassScreen>#screen{visibility:visible!important}
 .window-viewport{position:absolute;inset:0;z-index:4;overflow:hidden;background:#0a121b;touch-action:none;user-select:none;-webkit-user-select:none;-webkit-touch-callout:none;outline:none}
@@ -167,7 +292,7 @@ body.glass-pad{display:flex!important;flex-direction:column;gap:8px;height:100dv
 .window-ime-candidate[hidden]{display:none}
 .window-render-label{display:flex;align-items:center;gap:10px;justify-content:space-between}
 #speakerPanel audio{width:100%;min-width:0;flex:none}
-#speakerPanel .speaker-player{display:grid;gap:5px;min-width:0;padding:10px 12px;border:1px solid rgba(255,255,255,.22);border-radius:20px;background:var(--clear);box-shadow:var(--rim)}
+#speakerPanel .speaker-player{display:grid;gap:5px;min-width:0;padding:10px 12px;border:1px solid rgba(255,255,255,.22);border-radius:20px;background:var(--glass-clear);box-shadow:var(--glass-rim)}
 #speakerPanel .speaker-now{display:flex;justify-content:space-between;align-items:baseline;gap:10px;min-width:0}
 #speakerPanel .speaker-now strong{overflow-wrap:anywhere;min-width:0}
 #speakerPanel .speaker-now span,#speakerPanel .speaker-slider span{color:var(--muted);font-size:.83rem;white-space:nowrap;font-variant-numeric:tabular-nums}

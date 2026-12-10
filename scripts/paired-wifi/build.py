@@ -41,7 +41,7 @@ once('  const offer=active.localDescription;', r'''  const offer=active.localDes
 once("let reply;\n try{reply=await api('/api/ice',{cache:'no-store'})}catch{return}","const reply=await api('/api/ice',{cache:'no-store'});")
 once("viewerRelayTransport:tcpFallback?'tcp':undefined", 'wifiRelay:fullGather')
 once('12.02 · 23</small>','v45 · 远程桌面</small>')
-once('const VIEWER_BUILD=24;','const VIEWER_BUILD=78;')
+once('const VIEWER_BUILD=24;','const VIEWER_BUILD=79;')
 once("const mode=document.getElementById('deviceMode').value;pad.hidden=mode!=='trackpad';",
      """const mode=document.getElementById('deviceMode').value;
  if(mode==='trackpad'){window.diannowRecovery.discard();window.diannowMode.select('pad');return;}
@@ -65,6 +65,14 @@ function rememberRoute(pair,report){
  const local=report.get(pair.localCandidateId),remote=report.get(pair.remoteCandidateId);
  if(!local||!remote)return;
  const isRelay=[local.candidateType,remote.candidateType].includes('relay');
+ const sctp=pc?.sctp?.transport;
+ const media=pc?.getReceivers().filter(receiver=>receiver.track?.kind==='video')||[];
+ const bundled=sctp&&media.length>0&&media.every(receiver=>receiver.transport===sctp);
+ let controlPair;
+ try{controlPair=sctp?.iceTransport?.getSelectedCandidatePair?.()}catch{}
+ const controlTypes=[controlPair?.local?.type,controlPair?.remote?.type];
+ if(isRelay||controlTypes.includes('relay'))window.diannowRecovery.rememberDirectPath(false);
+ else if(bundled||controlTypes.every(type=>['host','srflx','prflx'].includes(type)))window.diannowRecovery.rememberDirectPath(true);
  if(observedRoute===isRelay)return;observedRoute=isRelay;
  try{
   if(isRelay)localStorage.setItem('diannow.wifi.relayUntil',String(Date.now()+86400000));
@@ -794,7 +802,7 @@ once("if(usedRelayRecently())fullGatherNext=true;observedRoute=null;", """if(!pa
   }
   const {directOnly,relayOnly}=window.diannowRoute;
   attemptRoute=directOnly?'direct':relayOnly?'tcp':nextAutomaticRoute??
-   (fullGatherNext||!retryDirect&&(usedRelayRecently()||window.diannowRoute.mobileLink())?'mixed':'direct');
+   (fullGatherNext||!retryDirect&&(usedRelayRecently()||window.diannowRoute.mobileLink()&&!window.diannowRecovery.hasRecentDirectPath())?'mixed':'direct');
   routeSelected=true;
   fullGatherNext=attemptRoute!=='direct';
   if(fullGatherNext)statusEl.textContent=attemptRoute==='tcp'?'正在尝试 TCP/TLS 中继…':'正在尝试直连或中继…';
@@ -865,8 +873,8 @@ once("else if(value.type==='inputAck'){", """else if(value.type==='inputSupersed
   touchTiming.ack(value);actionFeedback.ack(channel,value);pendingInputTimes.delete(value.id);
  }else if(value.type==='inputAck'){""")
 once('pendingInputTimes.clear();inputAckMs=null;', 'pendingInputTimes.clear();touchTiming.reset();inputAckMs=null;')
-once('receiverReport={connectMs:sessionConnectMs','receiverReport={...touchTiming.report(),controlIceRttMs:rounded(controlIceRtt),videoIceRttMs:rounded(rtt),firstFrameMs,recoveryGapMs:document.hidden?null:inputHealth.recovery.duration,connectMs:sessionConnectMs')
-once("document.getElementById('diagnostics').textContent=statsEl.textContent+", "document.getElementById('diagnostics').textContent=statsEl.textContent+(Number.isFinite(receiverReport.actionPeakMs)?' · 最近 15 秒操作峰值 '+formatMs(receiverReport.actionPeakMs)+' ms（'+receiverReport.actionSamples+' 次采样），其中本地排队 '+formatMs(receiverReport.actionLocalQueueMs)+' ms、主机执行 '+formatMs(receiverReport.actionHostApplyMs)+' ms':'')+")
+once('receiverReport={connectMs:sessionConnectMs','receiverReport={...touchTiming.report(),...inputHealth.probeStats(control),controlIceRttMs:rounded(controlIceRtt),videoIceRttMs:rounded(rtt),firstFrameMs,recoveryGapMs:document.hidden?null:inputHealth.recovery.duration,connectMs:sessionConnectMs')
+once("document.getElementById('diagnostics').textContent=statsEl.textContent+", "document.getElementById('diagnostics').textContent=statsEl.textContent+(receiverReport.controlProbeSamples>=5?' · 控制探测 P50/P95 '+formatMs(receiverReport.controlProbeP50Ms)+'/'+formatMs(receiverReport.controlProbeP95Ms)+' ms（'+receiverReport.controlProbeSamples+' 次）':'')+(receiverReport.actionPercentileSamples>=5?' · 实际操作 P50/P95 '+formatMs(receiverReport.actionP50Ms)+'/'+formatMs(receiverReport.actionP95Ms)+' ms（'+receiverReport.actionPercentileSamples+' 次）':'')+(Number.isFinite(receiverReport.actionPeakMs)?' · 最近 15 秒操作峰值 '+formatMs(receiverReport.actionPeakMs)+' ms（'+receiverReport.actionSamples+' 次采样），其中本地排队 '+formatMs(receiverReport.actionLocalQueueMs)+' ms、主机执行 '+formatMs(receiverReport.actionHostApplyMs)+' ms':'')+")
 once("rememberRoute(pair,report);let playbackQuality=", "rememberRoute(pair,report);const inputAudioRoutes=window.diannowRoute.channelRoutes(statsPeer,report,pair,Boolean(micCapture));const controlIceRtt=window.diannowRoute.controlIceRtt(statsPeer,report,pair);let playbackQuality=")
 once("document.getElementById('diagnostics').textContent=statsEl.textContent+", "document.getElementById('diagnostics').textContent=statsEl.textContent+' · '+inputAudioRoutes+")
 once("if(request&&actual===request.value&&(!adaptiveMode(actual)||request.event.resolution===lastFitMode)&&(!request.accepted||request.stage==='applied'||request.peer!==pc)){", '''if(request&&adaptiveMode(actual)&&actual===request.value&&request.event.resolution===lastFitMode){
@@ -1005,12 +1013,12 @@ typing.addEventListener('input',event=>{
  if(composing||event.isComposing)return;
  if(typing.value){liveComposingText=typing.value;sendLiveTyping(typing.value);}
 });""")
-once('</head>','<meta name="apple-mobile-web-app-capable" content="yes"><meta name="mobile-web-app-capable" content="yes"><link rel="stylesheet" href="./glass.css?v=78"><script defer src="./glass.js?v=78"></script><script defer src="./window-scene.js?v=78"></script><script src="./accessory-lock.js" defer></script><script src="./files.js" defer></script><script src="./camera.js" defer></script><script src="./speaker.js" defer></script></head>')
-page=re.sub(r'(<script src="\./[a-z-]+\.js)"',r'\1?v=78"',page)
+once('</head>','<meta name="apple-mobile-web-app-capable" content="yes"><meta name="mobile-web-app-capable" content="yes"><link rel="stylesheet" href="./glass.css?v=79"><script defer src="./glass.js?v=79"></script><script defer src="./window-scene.js?v=79"></script><script src="./accessory-lock.js" defer></script><script src="./files.js" defer></script><script src="./camera.js" defer></script><script src="./speaker.js" defer></script></head>')
+page=re.sub(r'(<script src="\./[a-z-]+\.js)"',r'\1?v=79"',page)
 for folder in (root/'wifi',root/'docs'/'wifi'):
     folder.mkdir(parents=True,exist_ok=True)
     (folder/'index.html').write_text(page,encoding='utf8',newline='\n')
-    (folder/'version.json').write_text('{"build":78}\n',encoding='utf8',newline='\n')
+    (folder/'version.json').write_text('{"build":79}\n',encoding='utf8',newline='\n')
     if folder != root/'wifi':
         for asset in ('signal.js','access.js','input-health.js','recovery.js','mode.js','pad.js','pad-gestures.js','host-directory.json','glass.js','glass.css','window-scene.js'):
             (folder/asset).write_bytes((root/'wifi'/asset).read_bytes())

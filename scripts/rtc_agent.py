@@ -894,7 +894,7 @@ class DesktopSession:
         send_time=getattr(sender,'_desktop_rtp_send_time',None)
         if send_time is not None:result['sendTime']=dict(send_time.state)
         flow=getattr(self,'turn_flow',None)
-        if flow is not None:result['pacing']={key:flow.get(key) for key in ('pacingBitsPerSecond','waits','maxQueuedBytes','udpWaits','udpWaitMs','maxUdpQueuedBytes','skippedStaleRetransmits','primaryWireBytes','repairWireBytes','repairWireBitsPerSecond','repairHeadroomBitsPerSecond','repairHeadroomBlocked','repairBlockReason')}
+        if flow is not None:result['pacing']={key:flow.get(key) for key in ('pacingBitsPerSecond','routedDirect','waits','maxQueuedBytes','udpWaits','udpWaitMs','maxUdpQueuedBytes','skippedStaleRetransmits','primaryWireBytes','repairWireBytes','repairWireBitsPerSecond','repairHeadroomBitsPerSecond','repairHeadroomBlocked','repairBlockReason')}
         rtt=getattr(sender,'_RTCRtpSender__rtt',None)
         if isinstance(rtt,(int,float)):result['videoRttMs']=round(rtt*1000,2)
         return result

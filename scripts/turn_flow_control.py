@@ -1,5 +1,6 @@
 """Bound video backlog on the selected ICE transport while preserving control."""
 import asyncio,socket,time,json
+from ipaddress import ip_address
 from rtp_scheduling import PacketPacer
 from repair_headroom import RepairHeadroom
 
@@ -8,6 +9,8 @@ from repair_headroom import RepairHeadroom
 # of outgoing SCTP and audio packets. Keep the queue small for both routes.
 UDP_VIDEO_HIGH = 16 * 1024
 UDP_VIDEO_LOW = 4 * 1024
+ROUTED_VIDEO_HIGH = 6 * 1024
+ROUTED_VIDEO_LOW = 2 * 1024
 CAMERA_AUDIO_HIGH = 6 * 1024
 CAMERA_AUDIO_LOW = 2 * 1024
 
@@ -24,6 +27,26 @@ def nominated_datagram_writer(connection):
         return writer
     return None
 
+def routed_direct_pair(pair):
+    """Use tighter pacing on public direct routes without assuming their RTT."""
+    local = getattr(pair, 'local_candidate', None)
+    remote = getattr(pair, 'remote_candidate', None)
+    kinds = (getattr(local, 'type', None), getattr(remote, 'type', None))
+    if 'relay' in kinds or None in kinds:
+        return False
+    if any(kind in ('srflx', 'prflx') for kind in kinds):
+        return True
+    try:
+        source = ip_address(local.host)
+        target = ip_address(remote.host)
+    except (AttributeError, ValueError):
+        return False
+    if not (source.is_global and target.is_global):
+        return False
+    prefix_bytes = 8 if source.version == 6 else 3
+    return source.version != target.version or source.packed[:prefix_bytes] != target.packed[:prefix_bytes]
+
+
 def install_turn_flow_control(dtls,video_payload_types,high_water=8192,video_sender=None,*,camera=False):
     existing=getattr(dtls,'_turn_video_flow',None)
     if existing is not None:
@@ -36,16 +59,22 @@ def install_turn_flow_control(dtls,video_payload_types,high_water=8192,video_sen
     # append a second ten-second hold after that window in the repair policy.
     dtls._turn_video_flow=state;original=dtls._send_rtp;pacer=PacketPacer();direct_pacer=PacketPacer();headroom=RepairHeadroom(clock=time.monotonic,hold_seconds=0)
     state.update(primaryWireBytes=0,repairWireBytes=0,repairBlockReason='no-feedback',
-                 udpWaits=0,udpWaitMs=0.0,maxUdpQueuedBytes=0)
+                 udpWaits=0,udpWaitMs=0.0,maxUdpQueuedBytes=0,routedDirect=False)
     state['cameraSender']=video_sender if camera else None
     camera_path={'minimumRtt':None,'congestedUntil':0.0}
+    direct_pair=None
 
-    async def await_datagram_room(size,audio_priority):
+    async def await_datagram_room(size,audio_priority,routed):
         connection = dtls.transport._connection
         writer = nominated_datagram_writer(connection)
         waiting_on = None
         began = None
-        high,low=(CAMERA_AUDIO_HIGH,CAMERA_AUDIO_LOW) if audio_priority else (UDP_VIDEO_HIGH,UDP_VIDEO_LOW)
+        if audio_priority:
+            high,low=CAMERA_AUDIO_HIGH,CAMERA_AUDIO_LOW
+        elif routed:
+            high,low=ROUTED_VIDEO_HIGH,ROUTED_VIDEO_LOW
+        else:
+            high,low=UDP_VIDEO_HIGH,UDP_VIDEO_LOW
         try:
             while writer is not None:
                 if dtls.state in ('closed', 'failed') or connection._closed or writer.is_closing():
@@ -91,6 +120,8 @@ def install_turn_flow_control(dtls,video_payload_types,high_water=8192,video_sen
         state['maxQueuedBytes']=max(state['maxQueuedBytes'],queued)
         return queued
     async def send(data):
+        nonlocal direct_pair
+        routed=False
         is_video=len(data)>=2 and (data[1]&127) in state['videoPayloadTypes'];repair=False
         if is_video:
             # RTCP NACK handling runs inside the DTLS receive loop. Waiting
@@ -161,7 +192,17 @@ def install_turn_flow_control(dtls,video_payload_types,high_water=8192,video_sen
                 # leaving headroom for frame-size variation.
                 encoder=getattr(sender,'_RTCRtpSender__encoder',None)
                 estimate=getattr(encoder,'target_bitrate',getattr(encoder,'profile_bitrate',8000000))
-                direct_budget=max(12000000,min(80000000,round(estimate*2.5)))
+                selected=dtls.transport._connection._nominated.get(1)
+                if selected is not direct_pair:
+                    direct_pair=selected
+                    state['routedDirect']=routed_direct_pair(selected)
+                    direct_pacer.next_at=None
+                routed=state['routedDirect']
+                # Preserve the local transfer's fast keyframes. On routed
+                # paths, leave capacity for SCTP and audio during a keyframe.
+                multiplier, minimum = (1.45, 2_000_000) if routed else (2.5, 12_000_000)
+                direct_pacer.burst_seconds=.0015 if routed else .004
+                direct_budget=max(minimum,min(80_000_000,round(estimate*multiplier)))
                 state['pacingBitsPerSecond']=direct_budget
                 if direct_pacer.next_at is None:
                     direct_pacer.next_at=direct_pacer.clock()-direct_pacer.burst_seconds
@@ -169,7 +210,7 @@ def install_turn_flow_control(dtls,video_payload_types,high_water=8192,video_sen
             # Only the sender and independent RTX worker may wait here. Socket
             # selection and free space must be checked *after* any pacer sleep.
             if primary or repair:
-                await await_datagram_room(len(data)+64,audio_priority)
+                await await_datagram_room(len(data)+64,audio_priority,routed)
         await original(data)
         if is_video:
             wire_bytes=len(data)+64

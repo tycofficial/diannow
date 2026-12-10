@@ -39,7 +39,7 @@
   function observe(channel) {
     if (!channel || streams.has(channel)) return;
     const record = {lastSent: -Infinity, confirmed: -Infinity, confirmedSent: -Infinity,
-      probeSent: -Infinity, probeAt: -Infinity, probeRtt: null, pending: new Map()};
+      probeSent: -Infinity, probeAt: -Infinity, probeRtt: null, probes: [], pending: new Map()};
     streams.set(channel, record);
     channel.addEventListener('message', event => {
       let ack;
@@ -55,6 +55,8 @@
         // and app callbacks can spend additional time in the Windows queue.
         if(probe&&sent>=record.probeSent){
           record.probeSent=sent;record.probeAt=now;record.probeRtt=now-sent;
+          record.probes.push({at:now,elapsed:now-sent});
+          if(record.probes.length>80)record.probes.shift();
         }
       }
       if (ack.error || sent < record.confirmedSent) return;
@@ -182,9 +184,21 @@
       }
     };
   }
+  function latencyPercentiles(samples, after) {
+    const values=samples.filter(sample=>sample.at>=after).map(sample=>sample.elapsed).sort((a,b)=>a-b);
+    if(!values.length)return null;
+    return {count:values.length,p50:values[Math.ceil(values.length*.50)-1],p95:values[Math.ceil(values.length*.95)-1]};
+  }
+  function probeStats(channel) {
+    const latest=rtt(channel);
+    if(latest===null)return {};
+    const stats=latencyPercentiles(streams.get(channel).probes,performance.now()-60000);
+    return stats?{controlProbeSamples:stats.count,controlProbeP50Ms:stats.p50,controlProbeP95Ms:stats.p95}:{};
+  }
+
   function actionTiming(now=()=>performance.now()){
     let origins=new WeakMap();
-    const pending=new Map(), buckets=new Map();
+    const pending=new Map(), buckets=new Map(), samples=[];
     function start(event){
       if(!origins.has(event))origins.set(event,now());
     }
@@ -194,7 +208,7 @@
       return copy;
     }
     function sent(event){
-      if(!Number.isInteger(event.id)||!['button','wheel','move','relative','touch','key','keyState','text'].includes(event.type))return;
+      if(!Number.isInteger(event.id)||!['button','wheel','wheelStream','move','relative','touch','key','keyState','text'].includes(event.type))return;
       const sentAt=now();
       pending.set(event.id,{sentAt,at:origins.get(event)??sentAt});
       if(pending.size>256)pending.delete(pending.keys().next().value);
@@ -206,6 +220,8 @@
       const bucket=buckets.get(second)||{count:0,peak:null};
       bucket.count++;
       const elapsed=at-mark.at;
+      samples.push({at,elapsed});
+      if(samples.length>120)samples.shift();
       if(!bucket.peak||elapsed>bucket.peak.actionPeakMs){
         bucket.peak={actionPeakMs:elapsed,actionLocalQueueMs:mark.sentAt-mark.at};
         if(Number.isFinite(reply.hostQueueApplyMs))bucket.peak.actionHostApplyMs=reply.hostQueueApplyMs;
@@ -223,9 +239,11 @@
         if(!peak||bucket.peak.actionPeakMs>peak.actionPeakMs)peak=bucket.peak;
       }
       if(!peak)return {};
-      return {...peak,actionSamples:count};
+      const distribution=latencyPercentiles(samples,first*1000);
+      return {...peak,actionSamples:count,actionPercentileSamples:distribution.count,
+        actionP50Ms:distribution.p50,actionP95Ms:distribution.p95};
     }
-    function reset(){origins=new WeakMap();pending.clear();buckets.clear();}
+    function reset(){origins=new WeakMap();pending.clear();buckets.clear();samples.length=0;}
     return {start,copy,sent,ack,report,reset};
   }
   function gestureReceipts(){
@@ -251,5 +269,5 @@
     const record=streams.get(channel);
     return channel?.readyState==='open'&&record&&performance.now()-record.probeAt<5200?record.probeRtt:null;
   }
-  window.diannowInputHealth = {gestureReceipts, actionTiming, recovery, ready, recent, confirmedSince, missedProbe, probe, confirm, track, actionFeedback, rtt};
+  window.diannowInputHealth = {gestureReceipts, actionTiming, recovery, ready, recent, confirmedSince, missedProbe, probe, confirm, track, actionFeedback, rtt, probeStats};
 })();

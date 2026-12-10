@@ -2,6 +2,19 @@
 (() => {
   'use strict';
   let spare=null,epoch=0,preparing=null,directPreparation=null;
+  const directPathKey='diannow.direct-path-until',directPathLifetime=90000;
+  function rememberDirectPath(direct){
+    try{
+      if(direct)localStorage.setItem(directPathKey,String(Date.now()+directPathLifetime));
+      else localStorage.removeItem(directPathKey);
+    }catch{}
+  }
+  function hasRecentDirectPath(){
+    try{
+      const now=Date.now(),until=Number(localStorage.getItem(directPathKey));
+      return until>now&&until<=now+directPathLifetime;
+    }catch{return false;}
+  }
   function newPeer(iceServers,separate,relayOnly=false){
     return new RTCPeerConnection({iceServers,iceTransportPolicy:relayOnly?'relay':'all',bundlePolicy:separate?'balanced':'max-bundle'});
   }
@@ -106,33 +119,67 @@
     slot.input.addEventListener('open',()=>{if(spare===slot){ping();slot.beacon=setInterval(ping,1800);}}, {once:true});
     try{await slot.negotiated;}catch{if(spare===slot)discard();}
   }
-  async function gather(slot,relay,retry=false){
-    const pc=slot.peer;
-    await slot.local;
-    if(pc.iceGatheringState==='complete')return;
-    await new Promise(resolve=>{
-      let timer,settle,bothReady=false;
-      const finish=()=>{clearTimeout(timer);clearTimeout(settle);pc.removeEventListener('icecandidate',check);pc.removeEventListener('icegatheringstatechange',check);pc.removeEventListener('signalingstatechange',check);resolve();};
-      const hasRelay=s=>/^a=candidate:[^\r\n]+ typ relay\b/im.test(s);
-      const hasSrflx=s=>/^a=candidate:[^\r\n]+ typ srflx\b/im.test(s);
+  function candidatePaths(sdp){
+    let mapped=false,nativeIPv6=false,relay=false;
+    for(const [,protocol,address,type] of sdp.matchAll(/^a=candidate:\S+[ \t]+\d+[ \t]+(UDP|TCP)[ \t]+\d+[ \t]+(\S+)[ \t]+\d+[ \t]+typ[ \t]+(host|srflx|prflx|relay)\b/gim)){
+      if(type==='relay'){relay=true;continue;}
+      if(protocol.toLowerCase()!=='udp')continue;
+      if(type==='srflx'||type==='prflx')mapped=true;
+      // A numeric global IPv6 host candidate can cross networks without
+      // STUN. Link-local addresses, private IPv6 and mDNS names cannot
+      // supply that proof.
+      else if (/^[23][a-f\d]{3}:/i.test(address))nativeIPv6=true;
+    }
+    return {mapped,nativeIPv6,relay};
+  }
+  function waitForCandidates(pc,{relay,separate=false,retry=false,pad=false}){
+    if(pc.iceGatheringState==='complete')return Promise.resolve();
+    return new Promise(resolve=>{
+      const started=performance.now();
+      let timer,settle,settlingForDirect=false;
+      const finish=()=>{
+        clearTimeout(timer);clearTimeout(settle);
+        pc.removeEventListener('icecandidate',check);
+        pc.removeEventListener('icegatheringstatechange',check);
+        pc.removeEventListener('signalingstatechange',check);
+        resolve();
+      };
       const check=()=>{
         if(pc.iceGatheringState==='complete'||pc.signalingState==='closed'){finish();return;}
-        const media=(pc.localDescription?.sdp||'').split(/^m=/m).slice(1);
-        const used=slot.separate?media.filter((m,i)=>i===0||m.startsWith('application ')):media.slice(0,1);
+        const sdp=pc.localDescription?.sdp||'';
+        const media=sdp.split(/^m=/m).slice(1);
+        const used=separate?media.filter((m,i)=>i===0||m.startsWith('application ')):
+          media.length?media.slice(0,1):pad?[sdp]:[];
         if(!used.length)return;
-        if(relay){
-          if(used.every(s=>hasRelay(s)&&hasSrflx(s))){
-            if(!bothReady){bothReady=true;clearTimeout(settle);settle=setTimeout(finish,75);}
-          }else if(used.every(hasRelay)&&!settle){
-            settle=setTimeout(finish,320);
-          }
-        }else if(used.every(s=>hasSrflx(s)||hasRelay(s))&&!settle){
-          settle=setTimeout(finish,85);
+        const paths=used.map(candidatePaths);
+        const directReady=paths.every(path=>path.mapped||path.nativeIPv6);
+        const relayReady=paths.every(path=>path.relay);
+        if(directReady&&(!relay||relayReady)){
+          if(settlingForDirect)return;
+          settlingForDirect=true;clearTimeout(settle);
+          // Give the other IP family a short chance to arrive without
+          // delaying every connection until all STUN servers answer.
+          settle=setTimeout(finish,paths.every(path=>path.mapped)?80:160);
+        }else if(relayReady&&!settle){
+          // Keep the fallback ready, but let public candidates arrive before
+          // framing a non-trickle SDP. This is bounded even on a blocked path.
+          const grace=window.diannowRoute?.relayOnly?85:Math.max(85,900-(performance.now()-started));
+          settle=setTimeout(finish,relay?grace:85);
         }
       };
-      timer=setTimeout(finish,relay||retry?3400:1350);
-      pc.addEventListener('icecandidate',check);pc.addEventListener('icegatheringstatechange',check);pc.addEventListener('signalingstatechange',check);check();
+      timer=setTimeout(finish,relay||retry?(pad?2600:3400):(pad?1250:1350));
+      pc.addEventListener('icecandidate',check);
+      pc.addEventListener('icegatheringstatechange',check);
+      pc.addEventListener('signalingstatechange',check);
+      check();
     });
+  }
+  async function gather(slot,relay,retry=false){
+    await slot.local;
+    return waitForCandidates(slot.peer,{relay,separate:slot.separate,retry});
+  }
+  function gatherPad(pc,relay){
+    return waitForCandidates(pc,{relay,pad:true});
   }
   const jitterTargets=new WeakMap();
   function setReceiverDelay(receiver,target){
@@ -243,7 +290,10 @@
       }catch{/* A browser without pair statistics uses the normal ICE deadline. */}
     },empty?1200:2200);
   }
-  window.diannowRecovery={take,canTake,prime,gather,desktopInbound,tuneReceiver,tuneAudioReceiver,resetReceiverDelay,discard,healthy,holdStill,clearStill,watchHandshake,afterProof,prepareReconnect,preparedFor,cancelReconnect};
+  window.diannowRecovery={take,canTake,prime,gather,gatherPad,rememberDirectPath,hasRecentDirectPath,desktopInbound,tuneReceiver,tuneAudioReceiver,resetReceiverDelay,discard,healthy,holdStill,clearStill,watchHandshake,afterProof,prepareReconnect,preparedFor,cancelReconnect};
   window.addEventListener('pagehide',()=>{discard();clearStill();});
-  window.addEventListener('offline',discard);
+  window.addEventListener('offline',()=>{rememberDirectPath(false);discard();});
+  window.addEventListener('diannow-network-change',event=>{
+    if(event.detail?.authenticatedAfterOffline!==true)rememberDirectPath(false);
+  });
 })();

@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import vm from 'node:vm';
 
 async function run({gather=0,answer=0,ice=0,dtls=0,empty=false,pair='in-progress',silent=false,loss=false,measuredRelay=false,secondFailure='',strict=true,handoff,drop,ackDelay=5,mobile=false,
-                    waitForTcp=false,manualRelay=false,tcpAvailable=true,allowTcp=true}){
+                    waitForTcp=false,manualRelay=false,tcpAvailable=true,allowTcp=true,recentDirect=false,configDelay=0}){
  let now=0,id=0,peerCount=0;
  const pending=new Map(),starts=[],opened=[],applied=[],configs=[],policies=[],peerPolicies=[],routes=[],aborted=[];
  const automaticServers=[{urls:['stun:fixture','turn:fixture:3478?transport=udp']}];
@@ -17,7 +17,7 @@ async function run({gather=0,answer=0,ice=0,dtls=0,empty=false,pair='in-progress
  const ns={addEventListener(name,cb){winEvents[name]=cb;},diannowMode:{isPad:true},
    diannowRoute:{directOnly:strict,relayOnly:manualRelay,stun:[],mobileLink:()=>mobile,
       compatibleRelays:()=>tcpAvailable?tcpServers:[]},diannowAccess:{get:async()=>({})},
-   diannowWifi:{resetTransport(){},padServers:async()=>{configs.push(peerCount+1);return mobile||manualRelay?automaticServers:[];},
+   diannowWifi:{resetTransport(){},padServers:async()=>{configs.push(peerCount+1);if(configDelay)await delay(configDelay);return mobile||manualRelay?automaticServers:[];},
       padVersion:()=>2,padAnswer:async(_credential,offer,signal)=>{
     const attempt=starts.length;
     policies.push(offer.preferences.wifiRelay);
@@ -78,7 +78,7 @@ async function run({gather=0,answer=0,ice=0,dtls=0,empty=false,pair='in-progress
      }
    }
  }
- const env={window:ns,localStorage:{getItem(){},removeItem(){},setItem(){}},navigator:{onLine:true},Date:{now:()=>100000+now},performance:{now:()=>now},
+ const env={window:ns,localStorage:{getItem(key){if(recentDirect&&key==='diannow.direct-path-until')return '160000';},removeItem(){},setItem(){}},navigator:{onLine:true},Date:{now:()=>100000+now},performance:{now:()=>now},
     document:{hidden:false,addEventListener(name,cb){docEvents[name]=cb;},getElementById:id=>elems[id]??={value:'1',addEventListener(){},setAttribute(){}}},
     console,DataView,ArrayBuffer,AbortController,RTCPeerConnection:Peer,setTimeout:timeout,clearTimeout:i=>pending.delete(i),setInterval:periodic,clearInterval:i=>cancelled.add(i)};
  vm.createContext(env);
@@ -134,6 +134,14 @@ for(const [name,opt,when,next] of [
  else assert.equal(got.offers[1],next);
 }
 
+const remembered=await run({strict:false,mobile:true,recentDirect:true,configDelay:900,ice:50,dtls:25});
+assert.equal(remembered.offers[0],0,'Known direct touchpad must not wait for fallback credentials');
+assert.deepEqual(remembered.routes,['direct'],'A recently measured mobile direct link does not enter TURN negotiations');
+assert.deepEqual(remembered.policies,[false]);
+const rememberedBlocked=await run({strict:false,mobile:true,recentDirect:true,waitForTcp:true,ice:50,dtls:25});
+assert.deepEqual(rememberedBlocked.routes,['direct','mixed','tcp']);
+assert.deepEqual(rememberedBlocked.policies,[false,true,true]);
+assert.equal(rememberedBlocked.ack,10780,'A previously usable path still has mixed and TCP fallback');
 const cellular=await run({strict:false,mobile:true,waitForTcp:true,ice:50,dtls:25});
 assert.deepEqual(cellular.routes,['mixed','tcp']);
 assert.deepEqual(cellular.policies,[true,true]);

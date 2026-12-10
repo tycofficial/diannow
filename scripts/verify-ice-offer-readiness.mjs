@@ -1,0 +1,126 @@
+import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
+import vm from 'node:vm';
+
+const recovery=readFileSync(new URL('../wifi/recovery.js',import.meta.url),'utf8');
+const ipv4='a=candidate:1 1 UDP 1 203.0.113.4 1234 typ srflx raddr 192.0.2.1 rport 1234';
+const ipv6='a=candidate:2 1 udp 2 2001:db8::1 1234 typ host';
+const relay='a=candidate:3 1 UDP 3 198.51.100.4 1999 typ relay raddr 0.0.0.0 rport 0';
+const video=(...candidates)=>['m=video 9 UDP/TLS/RTP/SAVPF 96',...candidates].join('\r\n')+'\r\n';
+const control=(...candidates)=>['m=application 9 UDP/DTLS/SCTP webrtc-datachannel',...candidates].join('\r\n')+'\r\n';
+
+function fixture(relayOnly=false){
+  let now=0,id=0;
+  const pending=new Map(),storage=new Map();
+  const window=new EventTarget(),pc=new EventTarget();
+  window.diannowRoute={relayOnly};
+  pc.iceGatheringState='gathering';pc.signalingState='have-local-offer';
+  const setTimeout=(action,delay)=>{pending.set(++id,{at:now+delay,action});return id;};
+  const clearTimeout=timer=>pending.delete(timer);
+  vm.runInNewContext(recovery,{window,Date:{now:()=>100000+now},performance:{now:()=>now},
+    setTimeout,clearTimeout,localStorage:{
+      getItem:key=>storage.get(key),setItem:(key,value)=>storage.set(key,value),removeItem:key=>storage.delete(key)
+    }});
+  function update(body){
+    pc.localDescription={type:'offer',sdp:body};
+    pc.dispatchEvent(new Event('icecandidate'));
+  }
+  async function advance(target){
+    while(true){
+      const next=[...pending].sort((a,b)=>a[1].at-b[1].at)[0];
+      if(!next||next[1].at>target)break;
+      pending.delete(next[0]);now=next[1].at;next[1].action();
+      await Promise.resolve();await Promise.resolve();
+    }
+    now=target;
+    await Promise.resolve();await Promise.resolve();
+  }
+  async function gather({mixed=false,pad=false,separate=false}={}){
+    const api=window.diannowRecovery;
+    const result={at:null,sdp:null};
+    (pad?api.gatherPad(pc,mixed):api.gather({peer:pc,local:Promise.resolve(),separate},mixed)).then(()=>{
+      result.at=now;result.sdp=pc.localDescription.sdp;
+    });
+    await Promise.resolve();await Promise.resolve();
+    return result;
+  }
+  return {window,pc,gather,advance,update,api:window.diannowRecovery};
+}
+
+for(const pad of [false,true]){
+  const mixed=fixture();
+  const sdp=pad?control:video;
+  mixed.update(sdp(relay));
+  const proved=await mixed.gather({mixed:true,pad});
+  await mixed.advance(480);
+  assert.equal(proved.at,null,'A quick TURN path must not exclude a slightly later public IPv4 candidate');
+  mixed.update(sdp(relay,ipv4));
+  await mixed.advance(560);
+  assert.equal(proved.at,560);
+  assert.ok(proved.sdp.includes('typ srflx'));
+
+  const onlyRelay=fixture();
+  onlyRelay.update(sdp(relay));
+  const fallback=await onlyRelay.gather({mixed:true,pad});
+  await onlyRelay.advance(900);
+  assert.equal(fallback.at,900,'Automatic fallback must retain its bounded deadline');
+
+  const ipv6Ready=fixture();
+  ipv6Ready.update(sdp(ipv6));
+  const early=await ipv6Ready.gather({pad});
+  await ipv6Ready.advance(160);
+  assert.equal(early.at,160,'Routable native IPv6 need not wait on a slow IPv4 STUN server');
+
+  const stableIPv6=fixture();
+  stableIPv6.update(sdp(relay,ipv6));
+  const mixedIPv6=await stableIPv6.gather({mixed:true,pad});
+  await stableIPv6.advance(160);
+  assert.equal(mixedIPv6.at,160,'Mixed mode retains both native IPv6 and relay');
+}
+
+for(const address of ['fe80::1','fd00::2','redacted.local','192.168.1.3']){
+  const local=fixture();
+  local.update(video(ipv6.replace('2001:db8::1',address)));
+  const gathered=await local.gather();
+  await local.advance(1300);
+  assert.equal(gathered.at,null,'Private or redacted candidates are not proof of a routable link');
+  await local.advance(1350);
+  assert.equal(gathered.at,1350);
+}
+
+{
+  const separate=fixture();
+  separate.update(video(ipv6)+control());
+  const complete=await separate.gather({separate:true});
+  await separate.advance(200);
+  assert.equal(complete.at,null,'A separate control transport also needs candidates');
+  separate.update(video(ipv6)+control(ipv4));
+  await separate.advance(360);
+  assert.equal(complete.at,360);
+}
+{
+  const manual=fixture(true);
+  manual.update(control(relay.replace(' UDP ',' TCP ')+' tcptype passive'));
+  const ready=await manual.gather({mixed:true,pad:true});
+  await manual.advance(85);
+  assert.equal(ready.at,85,'Explicit relay does not wait for an excluded direct path');
+}
+{
+  const hint=fixture();
+  assert.equal(hint.api.hasRecentDirectPath(),false);
+  hint.api.rememberDirectPath(true);
+  assert.equal(hint.api.hasRecentDirectPath(),true);
+  hint.window.dispatchEvent(new Event('diannow-network-change'));
+  assert.equal(hint.api.hasRecentDirectPath(),false);
+  hint.api.rememberDirectPath(true);
+  hint.window.dispatchEvent(new Event('offline'));
+  assert.equal(hint.api.hasRecentDirectPath(),false);
+  hint.api.rememberDirectPath(true);
+  await hint.advance(90000);
+  assert.equal(hint.api.hasRecentDirectPath(),false);
+  hint.api.rememberDirectPath(true);
+  hint.api.rememberDirectPath(false);
+  assert.equal(hint.api.hasRecentDirectPath(),false);
+}
+
+console.log('Verified public IPv6, delayed mapped IPv4, bounded relay, separate control and route-hint lifecycle for desktop and touchpad.');

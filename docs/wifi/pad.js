@@ -14,7 +14,7 @@
     const ms=value=>value===null?'—':value.toFixed(1);
     el('stats').textContent=route+' · ICE 网络往返 '+ms(iceRtt)+' ms · 心跳 '+ms(heart)+' ms · 操作确认 '+ms(applied)+' ms';
   }
-  function remember(relay){confirmedRelay=usedRelay=relay;try{if(relay)localStorage.setItem('diannow.pad.relay',String(Date.now()+600000));else localStorage.removeItem('diannow.pad.relay');}catch{}}
+  function remember(relay){confirmedRelay=usedRelay=relay;window.diannowRecovery.rememberDirectPath(!relay);try{if(relay)localStorage.setItem('diannow.pad.relay',String(Date.now()+600000));else localStorage.removeItem('diannow.pad.relay');}catch{}}
   function cleanup(){
     clearTimeout(retry);clearInterval(watch);clearTimeout(iceGrace);clearTimeout(attemptTimer);attemptUntil=0;
     offerAbort?.abort();offerAbort=null;
@@ -118,28 +118,6 @@
   el('left').onclick=()=>gestures.click(0);el('right').onclick=()=>gestures.click(2);el('drag').onclick=()=>el('drag').setAttribute('aria-pressed',String(gestures.toggleDrag()));
   try{const s=localStorage.getItem('diannow.pad.speed');if(['1','1.5','2','3'].includes(s))el('speed').value=s;usedRelay=Number(localStorage.getItem('diannow.pad.relay'))>Date.now();}catch{}
   el('speed').onchange=()=>{try{localStorage.setItem('diannow.pad.speed',el('speed').value);}catch{}};
-  function gather(pc,needsRelay){
-    return new Promise(resolve=>{
-      let timer,settle,bothReady=false;
-      const end=()=>{clearTimeout(timer);clearTimeout(settle);pc.removeEventListener('icecandidate',check);pc.removeEventListener('icegatheringstatechange',check);resolve();};
-      function check(){
-        if(pc.iceGatheringState==='complete'){end();return;}
-        const sdp=pc.localDescription?.sdp||'';
-        const hasSrflx=/^a=candidate:[^\r\n]+ typ srflx\b/im.test(sdp);
-        if(!needsRelay){
-          if((hasSrflx||/^a=candidate:[^\r\n]+ typ relay\b/im.test(sdp))&&!settle)settle=setTimeout(end,80);
-          return;
-        }
-        const routes=sdp.match(/^a=candidate:[^\r\n]+ typ relay\b/gim)||[];
-        if(routes.length&&hasSrflx){
-          if(!bothReady){bothReady=true;clearTimeout(settle);settle=setTimeout(end,70);}
-          return;
-        }
-        if(routes.length&&!settle)settle=setTimeout(end,280);
-      }
-      timer=setTimeout(end,needsRelay?2600:1250);pc.addEventListener('icecandidate',check);pc.addEventListener('icegatheringstatechange',check);check();
-    });
-  }
   function reconnect(immediate=false){
     if(stopped||navigator.onLine===false)return;
     if(outageAt===null)outageAt=performance.now();
@@ -151,7 +129,7 @@
     const {directOnly:strict,relayOnly:manualRelay}=window.diannowRoute;
     const mobile=window.diannowRoute.mobileLink?.()===true;
     const attempt=strict?'direct':manualRelay?'tcp':routePreference??
-      (usedRelay||mobile&&!attemptedMedia?'mixed':'direct');
+      (usedRelay||mobile&&!attemptedMedia&&!window.diannowRecovery.hasRecentDirectPath()?'mixed':'direct');
     const needsRelay=attempt!=='direct';
     const retryDirect=!needsRelay&&confirmedRelay===false&&lastApplied>0;confirmedRelay=null;
     const gen=++generation;cleanup();stopped=false;
@@ -174,7 +152,11 @@
       if(!retryDirect){
         const relayServers=window.diannowWifi.padServers(credential);
         if(needsRelay)servers=await relayServers;
-        else{
+        else if((strict||mobile||routePreference==='direct')&&window.diannowWifi.padVersion(credential)===2){
+          // The saved protocol is sufficient to begin the direct peer while
+          // signaling prepares the optional relay for a later fallback.
+          relayServers.catch(()=>{});
+        }else{
           const recent=await Promise.race([relayServers.catch(()=>null),new Promise(resolve=>setTimeout(()=>resolve(null),120))]);
           if(!strict&&!mobile&&routePreference!=='direct'&&recent?.length)servers=recent;
         }
@@ -283,7 +265,7 @@
           },Math.max(650,Math.min(1900,2*(heart??350)+200)));
         }
       };
-      await pc.setLocalDescription(await pc.createOffer());await gather(pc,needsRelay);if(!current())return;
+      await pc.setLocalDescription(await pc.createOffer());await window.diannowRecovery.gatherPad(pc,needsRelay);if(!current())return;
       const offer=pc.localDescription;
       const offerHasRelay=/^a=candidate:[^\r\n]+ typ relay\b/im.test(offer.sdp);
       if(!/^a=candidate:/m.test(offer.sdp)||manualRelay&&!offerHasRelay){
