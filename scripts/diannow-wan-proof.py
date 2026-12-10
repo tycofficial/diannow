@@ -108,7 +108,12 @@ def identity(room, role):
 
 async def read_frame(socket, check):
     while True:
-        value = await socket.receive_json()
+        item = await socket.receive()
+        if item.type not in (aiohttp.WSMsgType.TEXT, aiohttp.WSMsgType.BINARY):
+            print(json.dumps({"status": "broker-closed", "messageType": item.type.name,
+                              "closeCode": socket.close_code}), flush=True)
+            raise ConnectionError("PeerBroker socket closed")
+        value = json.loads(item.data)
         if check(value):
             return value
 
@@ -116,7 +121,7 @@ async def read_frame(socket, check):
 @contextlib.asynccontextmanager
 async def signaling(client, room, role):
     params = {"key": "peerjs", "id": identity(room, role), "token": secrets.token_hex(16), "version": "1.5.5"}
-    async with client.ws_connect(BROKER, params=params, max_msg_size=100_000) as socket:
+    async with client.ws_connect(BROKER, params=params, max_msg_size=180_000, heartbeat=15, timeout=aiohttp.ClientWSTimeout(ws_close=1)) as socket:
         await asyncio.wait_for(read_frame(socket, lambda frame: frame.get("type") == "OPEN"), 10)
 
         async def heartbeat():
@@ -273,8 +278,11 @@ async def viewer(client, peer):
             replies.put_nowait((value, time.perf_counter()))
 
     async with signaling(client, room, "viewer") as socket:
+        print(json.dumps({"status": "broker-ready"}), flush=True)
         token = await request_claim(client, room)
+        print(json.dumps({"status": "ephemeral-auth-ready"}), flush=True)
         await peer.setLocalDescription(await peer.createOffer())
+        print(json.dumps({"status": "synthetic-offer-ready"}), flush=True)
         payload = {"type": "media", "connectionId": cid, "pub": encode(private.public_key().public_bytes_raw()),
                    "box": seal(cipher, "offer", {"sdp": peer.localDescription.sdp, "oidc": token})}
         await socket.send_json({"type": "OFFER", "dst": identity(room, "host"), "payload": payload})
