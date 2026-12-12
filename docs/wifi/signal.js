@@ -5,8 +5,8 @@
   const decoder = new TextDecoder();
   const endpoint = 'wss://0.peerjs.com/peerjs';
   const rotatedHostBuild = 65;
-  const currentHostBuild = 80;
-  const viewerBuild = 80;
+  const currentHostBuild = 81;
+  const viewerBuild = 81;
   const ice = {iceServers:window.diannowRoute.stun,relayAvailable:true};
   const clockOffsetKey = 'diannow.host-clock-offset';
   let clockOffsetMs = 0;
@@ -285,6 +285,13 @@
     const inbox=canCopy&&state.inboxHosts.has(destination)?'dn-answer-'+hex(random(16)):null;
     const epoch=canCopy&&state.offerEpochs.get(destination);
     let value=offer.type==='offer'&&typeof DecompressionStream==='function'?{...offer,acceptGzip:true}:offer;
+    if(sender.handle?.startsWith('d-')&&['runtime-query','ice-config','pad-config','offer'].includes(offer.type)){
+      // These bounded fields are inside the authenticated envelope. No raw
+      // candidates, IPs, peer IDs or user-agent strings enter diagnostics.
+      const diagnostic=window.diannowRecovery?.iceDiagnostic?.();
+      value={...value,clientKind:value.clientKind||window.diannowMode?.clientKind,
+        iceStage:diagnostic?.iceStage,iceCount:diagnostic?.iceCount};
+    }
     if(canCopy)value={...value,answerCopy:1};
     if(inbox)value.answerInbox=inbox;
     // A prior host revision cannot accidentally accept a request for this registration.
@@ -518,6 +525,12 @@
   }
   window.diannowWifi={
     signalStats:()=>({...answerSignals}),
+    async lateRelay(secret){
+      const entry=prepared;
+      if(!entry||entry.secret!==secret||entry.expires<=performance.now())return false;
+      const conf=entry.config||await Promise.race([entry.ready,new Promise(resolve=>setTimeout(resolve,1250,null))]);
+      return prepared===entry&&conf?.relayAvailable&&window.diannowRoute.compatibleRelays(conf.iceServers).length>0;
+    },
     authenticatedAfterOffline,
     warmForReconnect(secret){
       if(!secret||document.hidden||navigator.onLine===false)return;
@@ -611,7 +624,9 @@
         const state=open(secret);
         const entry=prepareRelay(state);
         if(options.relayAttempt){
-          const config=entry.config||await Promise.race([entry.ready,new Promise(resolve=>setTimeout(resolve,3500,null))]);
+          // A TCP-only attempt cannot start without the signed TURN config.
+          // Give it the time already reserved by the TCP handshake deadline.
+          const config=entry.config||await Promise.race([entry.ready,new Promise(resolve=>setTimeout(resolve,options.tcpAttempt?5500:3500,null))]);
           return response(config||{...ice,relayAvailable:false});
         }
         // Gather direct candidates immediately while the relay credentials load

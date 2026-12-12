@@ -10,6 +10,11 @@ def isolate_control(description,enabled=True):
     application=applications[0]
     # max-bundle / bundle-only offers do not have an independent data port.
     if application.port==0:return description,False
+    # A partially gathered TCP fallback can have a relay for video only.
+    # Accept BUNDLE in that case rather than stranding the control stream.
+    if (any(c.type=='relay' for c in media[0].ice_candidates)
+            and not any(c.type=='relay' for c in application.ice_candidates)):
+        return description,False
     control_mid=application.rtp.muxId
     changed=False
     for group in parsed.group:

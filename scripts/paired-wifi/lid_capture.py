@@ -1,0 +1,166 @@
+"""Follow the primary mirrored VDD when Windows removes the laptop panel.
+
+Observe active paths only. Never change display topology or the saved display
+preference, and never redirect a desktop viewer to the separate app workspace.
+"""
+import asyncio
+import json
+from pathlib import Path
+
+import display_target as outputs
+import display_workspace as ccd
+
+
+def topology():
+    snapshot = ccd.paths()
+    return tuple(sorted((key, ccd.record_key(path.source), ccd.source_bounds(snapshot, path),
+                         path.target.rotation, path.target.refresh.hz())
+                        for key, path in ccd.active_paths(snapshot).items()))
+
+
+def primary_vdd(state, active):
+    # The app monitor has the same model and friendly name as the mirror.
+    # Only a non-workspace VDD on the real desktop origin may replace it.
+    with (Path(state) / 'workspace-monitor-id.txt').open('rb') as handle:
+        workspace = handle.read(513).decode('ascii').strip().casefold()
+    parts = workspace.split('\\')
+    if (len(workspace) > 512 or len(parts) != 3 or parts[0] != 'display'
+            or not parts[1].startswith('mtt') or not parts[2]):
+        raise ValueError('Invalid workspace identity')
+    snapshot = ccd.paths()
+    candidates = []
+    for path in ccd.active_paths(snapshot).values():
+        virtual, model, *_ = ccd.target_model(path.target)
+        if not virtual:
+            raise RuntimeError('The panel is still transitioning')
+        if model != parts[1] or ccd.monitor_instance(path) == workspace:
+            continue
+        bounds = ccd.source_bounds(snapshot, path)
+        source = ccd.name(path.source, False).name
+        candidates.extend(item for item in active if item['name'] == source and item['primary']
+                          and item.get('independent') and item['virtual']
+                          and bounds[:2] == (0, 0) and tuple(item['bounds']) == bounds)
+    if len(candidates) != 1:
+        raise RuntimeError('No verified primary mirror VDD is active')
+    if not outputs.interactive_desktop():
+        raise PermissionError('The Windows user desktop is unavailable')
+    return dict(candidates[0], headless=True)
+
+
+def graphics_target(target):
+    from wgc_desktop import matching_monitor
+
+    if not outputs.interactive_desktop():
+        raise PermissionError('The Windows user desktop is unavailable')
+    with outputs.physical_pixels():
+        matching_monitor(target.get('captureName') or target['name'], tuple(target['bounds']))
+    return dict(target, captureBackend='wgc'), None, None
+
+
+def desktop_target(state, *, stalled=False):
+    active = [item for item in outputs.displays() if item['attached'] and min(item['bounds'][2:]) > 0]
+    if any(not item['virtual'] for item in active):
+        target = outputs.select_capture_display(active, outputs.get_preference())
+    else:
+        target = primary_vdd(state, active)
+    mirrored = target.get('headless') or target.get('mirrored')
+    if stalled and mirrored:
+        return graphics_target(target)
+    try:
+        adapter, output, _, _ = outputs.live_output(target)
+    except outputs.OutputMissing:
+        # The indirect display driver may publish only an HMONITOR. Never
+        # turn a permission error, COM failure or protected frame into a retry.
+        if not mirrored:
+            raise
+        return graphics_target(target)
+    return target, adapter, output
+
+
+def create_desktop_agent(native, state):
+    signature = topology()
+    agent = native.DesktopAgent(desktop_target=desktop_target(state))
+    agent.desktop_topology = signature
+    return agent
+
+
+async def rebind(agent, target, output, signature):
+    """Release just the stale camera. Keep peers, media tracks and input owners."""
+    from shared_video import SharedVideoProfiles
+
+    await agent.reconfigure_display_capture(agent.camera.prepare_output)
+    try:
+        agent.capture_rate = agent.capture_ready_rate = 0
+        agent.adopt_capture_display(target, output, True)
+        agent.frame_source.refresh = agent.refresh
+        agent.frame_source.video_profiles = SharedVideoProfiles()
+        agent.desktop_topology = signature
+    finally:
+        agent.display_changing = False
+        agent.update_capture_demand()
+    print(json.dumps({'desktopRebound': True, 'headless': bool(target.get('headless')),
+                      'backend': target.get('captureBackend', 'dxgi')}), flush=True)
+
+
+def probe(agent, state):
+    signature = topology()
+    stalled = False
+    if signature == agent.desktop_topology:
+        # Screen-off can halt duplication without removing the panel from CCD.
+        # Ignore a single stall, resource pressure and COM / access failures.
+        if (not agent.capture_ready_rate or agent.display.get('captureBackend') == 'wgc'
+                or not (agent.display.get('headless') or agent.display.get('mirrored'))):
+            return
+        stats = agent.camera.diagnostics
+        if stats['lastError'] != 'RuntimeError' or stats['consecutiveFailures'] < 2:
+            return
+        stalled = True
+    if not outputs.interactive_desktop():
+        raise PermissionError('The Windows user desktop is unavailable')
+    selected = desktop_target(state, stalled=stalled)
+    if topology() == signature:
+        return signature, selected
+
+
+async def refresh_desktop(agent, state):
+    switch = agent.display_switch
+    current = agent.display
+    if agent.closed or switch.pending is not None or switch.restarting:
+        return
+    result = await asyncio.to_thread(probe, agent, state)
+    if not result or agent.closed or agent.display is not current or switch.pending is not None or switch.restarting:
+        return
+    signature, (target, adapter, output) = result
+    if current != target or agent.capture_output != (adapter, output):
+        # Serialize a lid transition with a simultaneous viewer display request.
+        task = asyncio.create_task(rebind(agent, target, (adapter, output), signature))
+        switch.pending = {'key': object(), 'task': task}
+        try:
+            # Shutdown must wait for the native camera release and matching
+            # geometry update before DesktopAgent.close() releases resources.
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            await asyncio.gather(task, return_exceptions=True)
+            raise
+        finally:
+            switch.pending = None
+    else:
+        agent.desktop_topology = signature
+
+
+async def watch_desktop(agent, state):
+    warned = None
+    while not agent.closed:
+        await asyncio.sleep(1)
+        # The host keeps a short-lived idle desktop after the last viewer.
+        # Follow a lid transition now without starting a capture producer.
+        if agent.closed or agent.display_switch.pending is not None:
+            continue
+        try:
+            await refresh_desktop(agent, state)
+            warned = None
+        except Exception as error:
+            # QueryDisplayConfig and DXGI may settle on different ticks.
+            if warned != type(error).__name__:
+                warned = type(error).__name__
+                print(json.dumps({'desktopRebindPending': warned}), flush=True)

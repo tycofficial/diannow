@@ -150,6 +150,38 @@ def independent_media_description(description,cnames,wifi_microphone=False):
     return RTCSessionDescription(sdp=str(parsed),type=description.type)
 
 class DeliveryPolicy:
+    relay_rescue_bps=None
+    relay_bad=relay_good=0
+    relay_seen=None
+
+    def relay_feedback(self, values, now):
+        """Protect control and sound on a collapsing TURN route only.
+
+        A quiet desktop, a low REMB or a single delayed packet is not evidence
+        of a bad path. Require decoder starvation AND actual loss/repair.
+        Keep the resolution and the user's requested profile for recovery.
+        """
+        if values.get('viewerVisible')!=1 or values.get('videoRequestedEnabled')!=1:return
+        if self.relay_seen is not None:
+            if now-self.relay_seen<.75:return
+            if now-self.relay_seen>6:self.relay_good=self.relay_bad=0
+        self.relay_seen=now
+        loss=values.get('lossDelta',0)
+        decoded=values.get('videoDecodedDelta',values.get('fps'))
+        if decoded is None:return
+        waiting=values.get('videoPresentationAgeMs',0)>1200 or decoded<=2
+        broken=waiting and (loss>=10 or loss>=2 and values.get('videoPliDelta',0)>=1)
+        self.relay_bad=self.relay_bad+1 if broken else 0
+        self.relay_good=self.relay_good+1 if loss<=1 and decoded>2 and not waiting else 0
+        if self.relay_rescue_bps is None and (self.relay_bad>=2 or broken and loss>=50):
+            mbps=values.get('mbps',0)
+            if 0<=mbps<self.bandwidth/1e6:
+                self.relay_rescue_bps=max(350000,round(mbps*850000))
+                self.relay_good=0
+        elif self.relay_rescue_bps is not None and self.relay_good>=4:
+            self.relay_rescue_bps=None
+            self.relay_good=self.relay_bad=0
+
     def __init__(self,max_fps,fixed=False):
         self.max_fps=max_fps;self.fps=max_fps;self.fixed=bool(fixed);self.bandwidth=14000000;self.frame_bytes=0;self.updated=0
         self.last_feedback=None;self.last_buffer=None;self.congestion_streak=0;self.buffer_growth_streak=0;self.reason='fixed-profile' if self.fixed else 'target-no-confirmed-congestion'
@@ -255,6 +287,11 @@ class FastH264Encoder(H264Encoder):
         force_keyframe=force_keyframe or window_refresh or meta.get('captureResumed') is True
         strict_refresh,self.strict_refresh=self.strict_refresh,False
         pool=meta.get('sharedVideo') if meta.get('fixedProfile') else None
+        rescue=getattr(meta.get('delivery'),'relay_rescue_bps',None)
+        if rescue and meta.get('wifiRelayVideo') and not meta.get('windowVideo') and not meta.get('cameraVideo'):
+            # Snapshot before entering the pool. Feedback changes concurrently.
+            pool=None
+            frame.opaque={**meta,'relayRescueBps':rescue}
         profile=(frame.width,frame.height,meta.get('fps'),bool(meta.get('wifiRelayVideo')),frame.format.name)
         if pool is not None:
             if getattr(self,'shared_key',None)!=profile or getattr(self,'shared_pool',None) is not pool:
@@ -271,10 +308,10 @@ class FastH264Encoder(H264Encoder):
             entry=self.shared_stream.read(self.shared_serial,frame,meta['capturedAt'],self.wait_shared_idr,FastH264Encoder.encode_native)
             self.fixed_profile=True
             self.relay_window_video=False
-            self.profile_bitrate=self.shared_stream.encoder.profile_bitrate
+            self.profile_bitrate=getattr(self.shared_stream.encoder,'profile_bitrate',None) or stream_bitrate(frame.width,frame.height,meta['fps'])
             self.applied_profile=(frame.width,frame.height,meta['fps'],True)
             self.delivery=meta.get('delivery')
-            self.codec_generations=self.shared_stream.encoder.codec_generations
+            self.codec_generations=getattr(self.shared_stream.encoder,'codec_generations',0)
             return self.shared_delivery(entry)
         if getattr(self,'shared_stream',None) is not None:
             self.shared_stream=self.shared_key=self.shared_pool=None
@@ -317,6 +354,26 @@ class FastH264Encoder(H264Encoder):
             yield from units
 
     def _submit(self, frame, force_keyframe):
+        # PyAV raises MemoryError both for a failed frame conversion and for
+        # ENOMEM returned by a hardware encoder. Letting it escape permanently
+        # ends aiortc's RTP task, including for every viewer sharing this codec.
+        # Discard dependent pictures, back off briefly and restart on an IDR.
+        # No packets or successful frames are reported for the failed input.
+        retry=getattr(self,'memory_retry_at',0)
+        if retry and time.monotonic()<retry:return
+        try:
+            self._submit_picture(frame,force_keyframe)
+        except MemoryError:
+            self.codec=None
+            self.ready_pictures.clear()
+            self.submitted_stamps.clear()
+            self.last_keyframe_seconds=None
+            self.memory_retries=getattr(self,'memory_retries',0)+1
+            self.memory_retry_at=time.monotonic()+(.25 if retry else .05)
+        else:
+            if retry:self.memory_retry_at=0
+
+    def _submit_picture(self, frame, force_keyframe):
         metadata=frame.opaque if isinstance(frame.opaque,dict) else {'fps':frame.opaque or 60}
         window_video=metadata.get('windowVideo') is True
         self.camera_video=metadata.get('cameraVideo') is True
@@ -326,6 +383,12 @@ class FastH264Encoder(H264Encoder):
         self.profile_bitrate=stream_bitrate(frame.width,frame.height,metadata['fps'])
         if relayed:
             self.profile_bitrate=min(self.profile_bitrate,max(900000,round(self.profile_bitrate*.375)))
+        rescue=metadata.get('relayRescueBps') if relayed else None
+        if rescue:
+            self.profile_bitrate=min(self.profile_bitrate,rescue)
+        if rescue!=getattr(self,'active_relay_rescue',None):
+            self.active_relay_rescue=rescue
+            self.codec=None;force_keyframe=True;self.last_keyframe_seconds=None
         if self.camera_video:
             self.profile_bitrate=min(self.profile_bitrate,2400000 if relayed else 5000000)
         if relay_window and not getattr(self,'relay_window_video',False):
@@ -366,6 +429,10 @@ class FastH264Encoder(H264Encoder):
                     if window_video:
                         details.update(windowVideo=True,width=frame.width,height=frame.height,relayed=relayed)
                     print(json.dumps(details),flush=True);break
+                except MemoryError:
+                    # Starting a second codec while the first allocation
+                    # failed only increases memory pressure.
+                    raise
                 except Exception as error:
                     if encoder=='h264_amf':self.hardware_failed=True
                     print(json.dumps({'encoderFallback':encoder,'reason':str(error)}),flush=True)
@@ -439,10 +506,17 @@ class SharedFrameSource:
         self.grabs=0;self.conversions=0;self.hardware=hardware;self.conversion_locks={};self.local=threading.local()
         self.condition=threading.Condition();self.reader=None;self.generation=0;self.reader_error=None
         self.capture_epoch = 0
+        self.camera_diagnostics=None
     def _capture(self):
+        next_sample=0
         while not self.closed:
             if not self.camera.is_capturing:time.sleep(.025);continue
             try:
+                # The diagnostics property takes the same lock as native
+                # DXGI teardown/startup. Never acquire it on the ICE loop.
+                if time.monotonic()>=next_sample:
+                    self.camera_diagnostics=getattr(self.camera,'diagnostics',None)
+                    next_sample=time.monotonic()+1
                 with self.condition:epoch=self.capture_epoch
                 # DXcam already paces its producer and blocks this call until
                 # the next buffered frame. A second sleep drifts below 60Hz
@@ -602,6 +676,30 @@ class DesktopTrack(VideoStreamTrack):
                     self.last_output_pts=frame.pts
                 return frame
 
+    def _producer_paced(self):
+        # Streaming is enabled by update_capture_tracks only after a successful
+        # start. is_capturing can block for seconds behind the producer lock
+        # during recovery. The worker validates availability before conversion.
+        return self.camera is not None and self.delivery.fps>=getattr(self.frame_source,'refresh',self.delivery.fps)
+
+    async def _prepared_frame(self,pending):
+        # Keep exactly one worker for a frame even when the event loop was
+        # descheduled. A delayed timeout can run before an already queued
+        # worker callback. Give it one short, bounded chance to drain.
+        started=time.perf_counter()
+        try:
+            done,_=await asyncio.wait((pending,),timeout=self.frame_timeout)
+            if not done:
+                now=time.perf_counter()
+                if now-started>=self.frame_timeout+.25 or now<getattr(self,'loop_grace_until',0):
+                    await asyncio.wait((pending,),timeout=1)
+            if not pending.done():
+                raise RuntimeError('Desktop frame preparation stalled; reconnecting.')
+            return pending.result()
+        finally:
+            if not pending.done() and pending is not getattr(self,'prefetch',None):
+                pending.cancel()
+
     async def _read_streaming(self, epoch):
         if self.readyState!='live':raise MediaStreamError
         # A video ICE transport may finish before control/audio do. Until the
@@ -612,12 +710,9 @@ class DesktopTrack(VideoStreamTrack):
         # When DXCamera already paces capture at the target display refresh,
         # avoid stacking a second out-of-phase asyncio.sleep timer and a stale
         # prefetched frame on top of it: read the newest hardware frame on demand.
-        hardware_paced=(getattr(self.camera,'is_capturing',False)
-                        and self.delivery.fps>=getattr(self.frame_source,'refresh',self.delivery.fps)
-                        and getattr(self,'prefetch',None) is None)
+        hardware_paced=self._producer_paced() and getattr(self,'prefetch',None) is None
         if hardware_paced:
-            try:frame=await asyncio.wait_for(loop.run_in_executor(self.capture_pool,self.read_frame),self.frame_timeout)
-            except asyncio.TimeoutError:raise RuntimeError('Desktop frame preparation stalled; reconnecting.') from None
+            frame=await self._prepared_frame(loop.run_in_executor(self.capture_pool,self.read_frame))
             if epoch != getattr(self, 'stream_epoch', 0):return None
             self.last_delivery=time.perf_counter()
             self.sent+=1;self.frame_samples.append((self.last_delivery,self.sent))
@@ -632,20 +727,18 @@ class DesktopTrack(VideoStreamTrack):
         if pause>0:await asyncio.sleep(pause)
         self.last_delivery=deadline
         if epoch != getattr(self, 'stream_epoch', 0):return None
-        try:frame=await asyncio.wait_for(asyncio.shield(pending),self.frame_timeout)
-        except asyncio.TimeoutError:raise RuntimeError('Desktop frame preparation stalled; reconnecting.') from None
+        frame=await self._prepared_frame(pending)
         if epoch != getattr(self, 'stream_epoch', 0):return None
         prepared=getattr(frame,'opaque',None)
         if isinstance(prepared,dict) and (frame.width!=self.width or frame.height!=self.height or time.perf_counter()-prepared.get('capturedAt',prepared.get('preparedAt',time.perf_counter()))>max(.020,1.25/self.delivery.fps)):
             self.prefetch=loop.run_in_executor(self.capture_pool,self.read_frame)
-            try:frame=await asyncio.wait_for(asyncio.shield(self.prefetch),self.frame_timeout)
-            except asyncio.TimeoutError:raise RuntimeError('Desktop frame refresh stalled; reconnecting.') from None
+            frame=await self._prepared_frame(self.prefetch)
         if epoch != getattr(self, 'stream_epoch', 0):return None
         self.sent+=1;self.frame_samples.append((time.perf_counter(),self.sent))
         # A single prepared frame overlaps conversion with the previous
         # frame's AMF encoder. Never accumulate a queue under CPU load.
         if epoch == getattr(self, 'stream_epoch', 0):
-            self.prefetch=None if (getattr(self.camera,'is_capturing',False) and self.delivery.fps>=getattr(self.frame_source,'refresh',self.delivery.fps)) else loop.run_in_executor(self.capture_pool,self.read_frame)
+            self.prefetch=None if self._producer_paced() else loop.run_in_executor(self.capture_pool,self.read_frame)
         return frame
     def stop(self):
         super().stop()
@@ -720,6 +813,7 @@ class DesktopSession:
         self.pc=None;self.track=None;self.audio_track=None;self.mic_sink=None;self.mic_task=None;self.closed=False;self.audio_error=None;self.move_sequence=0
         self.session_id=session_id or str(uuid.uuid4());self.created_at=time.monotonic();self.last_activity=self.created_at;self.watchdog=None;self.answer_result=None;self.close_task=None
         self.fps_samples=deque();self.last_report_log=0;self.video_enabled=True
+        self.loop_delays=deque(maxlen=60)
         self.input_retired=False
         self.state_gate=SessionStateGate()
         self.display_tasks=set();self.legacy_display_request=0
@@ -845,7 +939,10 @@ class DesktopSession:
         # Keep the legacy signal only until this session uses versioned state.
         gate=getattr(self,'state_gate',None)
         if requested in (0,1) and (gate is None or gate.allows_legacy({'type':'videoState'})):self.set_video_enabled(bool(requested))
-        if getattr(self,'track',None):self.track.delivery.receiver_feedback(values,now=now)
+        if getattr(self,'track',None):
+            self.track.delivery.receiver_feedback(values,now=now)
+            if getattr(self.track,'wifi_relay_video',False) and not getattr(self.track,'window_frames',None):
+                self.track.delivery.relay_feedback(values,now)
         flow=getattr(self,'turn_flow',None)
         feedback=flow.get('directFeedback') if flow else None
         if feedback and values.get('viewerVisible')==1 and requested!=0:
@@ -864,6 +961,7 @@ class DesktopSession:
             timing=getattr(self,'wifi_timing',None)
             if timing and values.get('viewerVisible')==1:
                 extra=dict(report)
+                extra['hostLoopMaxMs']=self.loop_peak_ms()
                 sender=getattr(self,'video_sender',None)
                 rtt=getattr(sender,'_RTCRtpSender__rtt',None)
                 if isinstance(rtt,(int,float)) and math.isfinite(rtt):extra['videoRttMs']=round(rtt*1000,1)
@@ -883,8 +981,10 @@ class DesktopSession:
                 'audioCaptureDropped':getattr(getattr(self,'audio_track',None),'capture_dropped',0)}
         route=getattr(getattr(self,'owner',None),'ice_config',{})
         result.update({key:route[key] for key in ('turnRouteCandidates','turnRouteSucceeded','turnRouteAllocationMs','turnRouteCached') if key in route})
-        capture=getattr(getattr(getattr(self,'owner',None),'camera',None),'diagnostics',None)
+        capture=getattr(getattr(getattr(self,'owner',None),'frame_source',None),'camera_diagnostics',None)
         if isinstance(capture,dict):result['capture']=capture
+        producer=getattr(getattr(encoder,'shared_stream',None),'encoder',encoder)
+        if producer is not None:result['encoderMemoryRetries']=getattr(producer,'memory_retries',0)
         connection=getattr(getattr(getattr(sender,'transport',None),'transport',None),'_connection',None)
         if connection is not None:
             result['turnClientTransport']=getattr(connection,'turn_transport',None)
@@ -989,6 +1089,30 @@ class DesktopSession:
             except Exception as error:
                 manager.restart_failed(self.session_id,event.get('requestId'),error)
                 acknowledge({**reply,'error':str(error)[:240]})
+    def record_loop_delay(self,now,delay):
+        self.loop_delays.append((now,max(0,delay)))
+        progress=getattr(self,'media_progress',None)
+        if (delay>=.25 and progress is not None and self.track is not None
+                and getattr(self,'delayed_progress',None) is not progress):
+            # Do not mistake OS scheduling starvation for a dead sender.
+            # This is a one-shot allowance per real packet, never a synthetic
+            # advance of RTP or FPS, and never extends the ICE consent window.
+            self.delayed_progress=progress
+            self.track.loop_grace_until=now+1.25
+
+    def loop_peak_ms(self):
+        cutoff=time.perf_counter()-15
+        return round(max((delay for at,delay in getattr(self,'loop_delays',()) if at>=cutoff),default=0)*1000,2)
+
+    def retry_capture_start(self):
+        # A transient DXGI startup failure leaves the reader waiting on
+        # streaming.wait(). Re-drive demand without recreating the peer.
+        owner=self.owner
+        if (not self.closed and self.video_enabled and self.pc and self.pc.connectionState=='connected'
+                and not owner.closed and not getattr(owner,'display_changing',False)
+                and not owner.capture_ready_rate and owner.capture_job is None):
+            owner.update_capture_demand()
+
     def media_failure(self,now=None):
         """A live data channel cannot keep a dead video sender alive forever."""
         track=getattr(self,'track',None);sender=getattr(self,'video_sender',None)
@@ -1011,6 +1135,8 @@ class DesktopSession:
         progress=track.sent if packet_count is None else packet_count
         previous=getattr(self,'media_progress',None)
         if previous is None or progress!=previous[0]:self.media_progress=(progress,now)
+        elif previous is getattr(self,'delayed_progress',None) and now<getattr(track,'loop_grace_until',0):
+            return None
         elif source is not None:
             # Static relay windows send periodic refreshes without the
             # keepalive cadence used by direct viewers.
@@ -1253,9 +1379,12 @@ class DesktopSession:
             def on_close():
                 scene=getattr(self,'window_scene',None)
                 if scene and scene.channel is channel:scene.detach()
-                if channel not in retired_inputs and (channel.label!='input' or channel is self.primary_input or not any(c is not channel and c.readyState=='open' for c in self.input_channels)):
-                    try:self.input.release_owner(self.session_id)
-                    except OSError as error:print(json.dumps({'releaseInputError':str(error)}),flush=True)
+                if not self.closed and channel not in retired_inputs and (channel.label!='input' or channel is self.primary_input or not any(c is not channel and c.readyState=='open' for c in self.input_channels)):
+                    # Retire pending commands before new input. Let the same
+                    # Windows FIFO release held keys in order without taking
+                    # its state lock from the ICE receive callback.
+                    self.input.discard_owner_input(self.session_id)
+                    self.input.submit({'type':'release','_owner':self.session_id},None)
                 if channel.label=='input':
                     self.input_channels.discard(channel)
                     if not any(ch.readyState=='open' for ch in self.input_channels):
@@ -1284,9 +1413,16 @@ class DesktopSession:
             self.owner.update_input_state()
             if pc.connectionState in ['failed','closed']:asyncio.create_task(self.close('transport-'+pc.connectionState))
         async def expire_idle():
+            next_check=time.perf_counter()+1
             while not self.closed:
-                await asyncio.sleep(1)
-                failure=self.media_failure()
+                due=time.perf_counter()+.25
+                await asyncio.sleep(.25)
+                now=time.perf_counter()
+                self.record_loop_delay(now,now-due)
+                if now<next_check:continue
+                next_check=now+1
+                self.retry_capture_start()
+                failure=self.media_failure(now)
                 if failure=='window-video-sender-stalled':
                     self.recover_stalled_window()
                     continue
@@ -1390,8 +1526,8 @@ class DesktopSession:
         debug('session-stopped')
 
 class DesktopAgent:
-    def __init__(self):
-        self.display,device_index,output_index=capture_target()
+    def __init__(self, *, desktop_target=None):
+        self.display,device_index,output_index=capture_target() if desktop_target is None else desktop_target
         self.capture_output=(device_index,output_index)
         print(json.dumps({'captureDisplay':self.display,'captureDevice':device_index,'captureOutput':output_index}),flush=True)
         async def refresh_displays():return await asyncio.to_thread(displays)
@@ -1567,7 +1703,11 @@ class DesktopAgent:
                     break
                 self.update_capture_tracks()
         except Exception as error:
-            self.capture_ready_rate = self.capture_rate if self.camera.is_capturing else 0
+            # RecoveringCamera.is_capturing means "requested", even if
+            # DXGI failed. Do not reuse the previous successful rate or a
+            # reconnect can wait forever on a producer which never started.
+            self.capture_ready_rate=self.capture_rate=0
+            self.update_capture_tracks()
             print(json.dumps({'captureTransitionError':type(error).__name__}),flush=True)
             raise
         finally:
@@ -1595,7 +1735,10 @@ class DesktopAgent:
                   (has_viewer and s.session_id!=session_id and getattr(s,'viewer_id',None)==viewer))]
         if retiring:
             for s in retiring:
-                try:self.input.release_owner(s.session_id)
+                # Fence stale commands immediately. _close already releases
+                # held keys on a worker, so don't contend with a slow Win32
+                # foreground operation on the shared ICE/signaling loop.
+                try:self.input.discard_owner_input(s.session_id)
                 except Exception:pass
             # close() shields each owned teardown. Keep reconnects snappy by
             # waiting briefly while slow media teardown finishes asynchronously.

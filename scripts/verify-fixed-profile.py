@@ -9,6 +9,17 @@ from stream_profile import stream_bitrate
 from aiortc.codecs.h264 import h264_depayload
 
 policy=module.DeliveryPolicy(60,fixed=True)
+route=module.DeliveryPolicy(60,fixed=True)
+report=dict(viewerVisible=1,videoRequestedEnabled=1,lossDelta=0,videoDecodedDelta=0,mbps=.1)
+for t in (1,3,5):route.relay_feedback(report,t)
+assert route.relay_rescue_bps is None
+route.relay_feedback(dict(report,lossDelta=20),7)
+route.relay_feedback(dict(report,lossDelta=20),7.1)
+assert route.relay_rescue_bps is None
+route.relay_feedback(dict(report,lossDelta=20),9)
+assert route.relay_rescue_bps==350000 and route.fps==60
+for t in (11,13,15,17):route.relay_feedback(dict(report,videoDecodedDelta=50),t)
+assert route.relay_rescue_bps is None
 for second in range(1,180):
     policy.bandwidth=350000
     policy.observe(64000,now=second)

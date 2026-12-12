@@ -4,8 +4,8 @@ import vm from 'node:vm';
 
 const html=fs.readFileSync(process.argv[2]||'wifi/index.html','utf8');
 const section=(a,b)=>html.slice(html.indexOf(a),html.indexOf(b,html.indexOf(a)));
-const main=section('async function connect(){','function point(event)'),restart=section('function advanceConnectionRoute(',"window.addEventListener('pagehide'"),queue=section('function queueReconnect(){','let attemptUntil=');
-async function scenario({answer=0,ice=0,dtls=0,strict=false,relay=false,gather=0,retry=false,silent=false,empty=false,pair='in-progress',loss,measured=false,secondFails=false,noCandidates=false,handoff,progress=[],relayOnly=false,tcpAvailable=true,rememberRelay=false,confirmOnAttempt=0,mobile=false},duration=26000){
+const main=section('async function connect(){','function point(event)'),restart=section('function advanceConnectionRoute(',"window.addEventListener('pagehide'"),queue=section('function queueReconnect(stillNeeded){','let attemptUntil=');
+async function scenario({answer=0,ice=0,dtls=0,strict=false,relay=false,gather=0,retry=false,silent=false,empty=false,pair='in-progress',loss,measured=false,secondFails=false,noCandidates=false,handoff,progress=[],relayOnly=false,tcpAvailable=true,rememberRelay=false,confirmOnAttempt=0,mobile=false,loadGap=0},duration=26000){
  let now=0,seq=0,peers=0;const timers=new Map(),trace=[];
  const defer=(callback,delay)=>{const id=++seq;timers.set(id,{at:now+delay,callback});return id;};
  const delay=ms=>new Promise(resolve=>defer(resolve,ms));
@@ -43,6 +43,12 @@ async function scenario({answer=0,ice=0,dtls=0,strict=false,relay=false,gather=0
           if(handoff!=='permanent')defer(()=>{if(env.pc===this){this.connectionState='connected';this.onconnectionstatechange();}},resume+550);
         }
       }
+      if(n===1&&loadGap){
+        this.sctp={state:'connected'};
+        defer(()=>{env.observedRoute=false;this.connectionState='disconnected';this.onconnectionstatechange();},100);
+        for(const ms of [450,1250,2200])defer(()=>env.checkNetwork(false),ms);
+        defer(()=>{if(env.pc===this){this.connectionState='connected';this.onconnectionstatechange();}},100+loadGap);
+      }
       if(loss&&n===1)defer(()=>{env.observedRoute=measured;this.connectionState=loss;this.onconnectionstatechange();},ice+dtls+60);
     }};
    return {peer:p,input:{readyState:'open'},pointer:{},state:{},audio:{}};
@@ -55,7 +61,7 @@ async function scenario({answer=0,ice=0,dtls=0,strict=false,relay=false,gather=0
  };
  if(confirmOnAttempt){
   Object.assign(env,{primed:false,inputConnectedAt:0,repairChannel:null,repairStarted:0,inputOpenedAt:0,lastPresentedFrame:0,
-   pingRtt:0,backendFeatures:[],startInputRepair:ms=>{env.repairStarted=ms;},paintCursor:noop,remoteCursorPoint:{},
+   pingRtt:0,backendFeatures:[],checkingInputPath:null,startInputRepair:ms=>{env.repairStarted=ms;},paintCursor:noop,remoteCursorPoint:{},
    syncVideoState:()=>trace.push(['input-confirmed',now])});
   Object.assign(env.inputHealth,{ready:()=>peers===confirmOnAttempt,probe:noop,rtt:()=>0});
   vm.runInContext(section('function checkInput(){','async function closeConnection('),env);
@@ -64,6 +70,11 @@ async function scenario({answer=0,ice=0,dtls=0,strict=false,relay=false,gather=0
  async function drain(){for(let i=0;i<24;i++)await Promise.resolve();}
  while(now<=duration){await drain();const next=[...timers].sort((a,b)=>a[1].at-b[1].at)[0];if(!next||next[1].at>duration)break;now=next[1].at;timers.delete(next[0]);next[1].callback();}
  await drain();return trace;
+}
+for(const loadGap of [1200,3200,8000]){
+ const trace=await scenario({loadGap},9000);
+ const offers=trace.filter(e=>e[0]==='offer').map(e=>e[1]);
+ assert.deepEqual(offers,loadGap<3600?[0]:[0,3700],'Keep a live SCTP connection during load; do not extend a dead one forever');
 }
 for(const handoff of ['checking','short','offline','permanent']){
  const trace=await scenario({handoff,ice:handoff==='checking'?3200:20},7000);
@@ -128,8 +139,8 @@ if(!process.argv.includes('--baseline')){
  const phoneTrial=await scenario({mobile:true,answer:Infinity},24000);
  assert.deepEqual(routeAttempts(phoneTrial),['mixed','tcp','direct','mixed']);
  assert.deepEqual(phoneTrial.filter(e=>e[0]==='policy').map(e=>e.slice(1)),[
-   [null,false],['preferred',false],[null,false],[null,false]
- ],'Automatic mobile fallback must use one bundled peer while still allowing direct candidates.');
+   [null,false],['preferred',true],[null,false],[null,false]
+ ],'Keep the normal phone path bundled and isolate TCP controls from queued desktop frames.');
  const manualPhone=await scenario({mobile:true,relayOnly:true,answer:Infinity},8000);
  assert.equal(manualPhone.find(e=>e[0]==='policy')[1],'only');
  const slowRelay=await scenario({relay:true,retry:true,answer:9200,progress:[6700]},11000);

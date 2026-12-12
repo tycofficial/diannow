@@ -188,7 +188,7 @@ async function newestHostKeepsPriority(){
 }
 async function rotatedHostDiscovery(){
   for(const path of ['current','primary','previous']){
-    const f=await fixture(),current=f.host+'-media80',previous=f.host+'-media65';
+    const f=await fixture(),current=f.host+'-media81',previous=f.host+'-media65';
     f.secret.authEpoch='a'.repeat(32);
     f.route.target={current,primary:f.host,previous}[path];
     f.route.receive=async ({value,socket,id,dst})=>{
@@ -255,7 +255,7 @@ async function cachedReturn(previous=false){
   assert.equal(f.sockets[0].readyState,3);
   f.events.length=0;
   const gate=holdDiscovery(f),start=performance.now();
-  const queue=html.indexOf('function queueReconnect()'),check=html.indexOf('function checkNetwork(');
+  const queue=html.indexOf('function queueReconnect(stillNeeded)'),check=html.indexOf('function checkNetwork(');
   const body=i=>html.slice(i,html.indexOf('\n}',i)+2);
   let fire,submitted,offerReady;
   Object.assign(env,{intentional:false,connected:false,connecting:false,pairingKey:f.secret,pc:null,autoRetry:null,

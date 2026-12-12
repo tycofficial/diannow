@@ -24,16 +24,25 @@ page=page[:begin]+"""let pairingKey=null;
 function showPairing(){statusEl.textContent='等待设备授权';overlay.textContent='首次打开此浏览器时，确认完成后本页会自动连接。'}
 async function api(path,options={}){
  if(!pairingKey)pairingKey=await window.diannowAccess.get();
- return window.diannowWifi.api(path,{...options,relayAttempt:fullGatherNext},pairingKey);
+ return window.diannowWifi.api(path,{...options,relayAttempt:fullGatherNext,tcpAttempt:attemptRoute==='tcp'},pairingKey);
 }
 """+page[end:]
 begin = page.index('  const attemptServers=tcpFallback?')
 end = page.index('pc=new RTCPeerConnection', begin)
 page = page[:begin] + '  const attemptServers=iceServers;' + page[end:]
 once('await gatherForOffer(active,relayAvailable,!fullGather);','await gatherForOffer(active,relayAvailable&&fullGather,true);')
-once('  const offer=active.localDescription;', r'''  const offer=active.localDescription;
-  const candidatePattern=forceRelay?/^a=candidate:[^\r\n]+ typ relay\b/im:/^a=candidate:/m;
-  if(!candidatePattern.test(offer.sdp)){
+once('  const offer=active.localDescription;', r'''  const allowReverse=forceRelay||(attemptRoute==='mixed'&&(!fullGather||!window.diannowRoute.compatibleRelays(iceServers).length));
+  const offer=window.diannowRecovery.localOffer(active,allowReverse);
+  // A mobile browser with no local candidates cannot use an empty first
+  // offer on a UDP-blocked network. Reuse a late authenticated TURN reply
+  // immediately, while preserving reverse ICE if no TCP path is configured.
+  if(offer.reverse&&!fullGather&&attemptRoute==='mixed'&&!/^a=candidate:/m.test(offer.sdp)){
+   const ready=await window.diannowWifi.lateRelay?.(pairingKey);
+   if(!current())return;
+   if(ready){restartPending(false);return;}
+  }
+  const candidatePattern=window.diannowRoute.relayOnly?/^a=candidate:[^\r\n]+ typ relay\b/im:/^a=candidate:/m;
+  if(!candidatePattern.test(offer.sdp)&&!offer.reverse){
    if(window.diannowRoute.directOnly)throw Error('当前网络尚未找到直连路径');
    if(forceRelay)throw Error('TCP/TLS 中继未提供可用地址');
    throw Error('当前网络未取得可用线路，正在重新连接');
@@ -41,7 +50,7 @@ once('  const offer=active.localDescription;', r'''  const offer=active.localDes
 once("let reply;\n try{reply=await api('/api/ice',{cache:'no-store'})}catch{return}","const reply=await api('/api/ice',{cache:'no-store'});")
 once("viewerRelayTransport:tcpFallback?'tcp':undefined", 'wifiRelay:fullGather')
 once('12.02 · 23</small>','v45 · 远程桌面</small>')
-once('const VIEWER_BUILD=24;','const VIEWER_BUILD=80;')
+once('const VIEWER_BUILD=24;','const VIEWER_BUILD=81;')
 once("const mode=document.getElementById('deviceMode').value;pad.hidden=mode!=='trackpad';",
      """const mode=document.getElementById('deviceMode').value;
  if(mode==='trackpad'){window.diannowRecovery.discard();window.diannowMode.select('pad');return;}
@@ -95,7 +104,7 @@ page=page[:begin]+"""const forceRelay=attemptRoute==='tcp';
   const fallbackServers=forceRelay&&fullGather?window.diannowRoute.compatibleRelays(iceServers):[];
   if(forceRelay&&!fallbackServers.length)throw Error('电脑未提供 TCP/TLS 中继，正在重新尝试');
   const slot=window.diannowRecovery.take(forceRelay?fallbackServers:attemptServers,routeLost,
-    !window.diannowRoute.mobileLink()&&(fullGather||separateOnRetry),retryDirect?previousPeer:null,
+    forceRelay||!window.diannowRoute.mobileLink()&&(fullGather||separateOnRetry),retryDirect?previousPeer:null,
     forceRelay?(window.diannowRoute.relayOnly?'only':'preferred'):null);
   pc=slot.peer;"""+page[end:]
 begin=page.index("  control=pc.createDataChannel('input'")
@@ -105,7 +114,7 @@ page=page[:begin]+"""  control=slot.input;motion=slot.pointer;stateChannel=slot.
   cameraSlot=slot;
   """+page[end:]
 begin=page.index('  const localOffer=await active.createOffer();')
-end=page.index('  const offer=active.localDescription;',begin)
+end=page.index('  const allowReverse=',begin)
 page=page[:begin]+"""  if(slot.negotiated){
    if(inputHealth.ready(slot.input)&&!document.hidden){slot.input.send(JSON.stringify({type:'videoState',enabled:true}));slot.input.send(JSON.stringify({type:'video-recover'}));}
    await slot.negotiated;if(!current())return;
@@ -127,9 +136,12 @@ once('async function connect(){',"""function primeRecovery(){
   const reply=await api('/api/offer',{method:'POST',body:JSON.stringify(payload)});if(!reply.ok)throw Error('备用线路尚未就绪');return reply.json();
  }).catch(()=>{});
 }
-function queueReconnect(){
+function queueReconnect(stillNeeded){
  if(intentional||document.hidden||connecting||navigator.onLine===false)return;
- clearTimeout(autoRetry);autoRetry=setTimeout(()=>{if(!intentional)connect()},100);
+ const previous=pc;
+ clearTimeout(autoRetry);autoRetry=setTimeout(()=>{
+  if(!intentional&&!connecting&&pc===previous&&(!stillNeeded||stillNeeded()))connect();
+ },100);
 }
 let attemptUntil=0,attemptedMedia=false,resumeProbe=0,attemptRoute='direct',nextAutomaticRoute=null;
 function advanceConnectionRoute(){
@@ -149,10 +161,16 @@ function waitForLink(peer){
  if(intentional||document.hidden||navigator.onLine===false)return;
  window.diannowWifi.warmForReconnect?.(pairingKey);
  if(observedRoute===false)window.diannowRecovery.prepareReconnect?.(peer);
+ // A brief upload or scheduling spike can make ICE report disconnected
+ // while SCTP and the media tracks are still usable. Keep the existing
+ // transport alive. A closed channel or actual ICE failure retries quickly.
+ const live=peer.sctp?.state==='connected'&&peer.iceConnectionState!=='failed';
+ const grace=live?3600:900;
+ const since=peer.diannowLinkGap??=performance.now();
  recoveryTimer=setTimeout(()=>{
-  if(pc!==peer||peer.connectionState!=='disconnected'||intentional||document.hidden||navigator.onLine===false)return;
+  if(pc!==peer||!['disconnected','connecting'].includes(peer.connectionState)||intentional||document.hidden||navigator.onLine===false)return;
   relayNext=false;fullGatherNext=observedRoute!==false;connecting=false;connect();
- },900);
+ },Math.max(0,grace-(performance.now()-since)));
 }
 function checkNetwork(changed){
  if(document.hidden||navigator.onLine===false||intentional)return;
@@ -163,9 +181,12 @@ function checkNetwork(changed){
   queueReconnect();return;
  }
  const peer=pc,ch=control,check=++resumeProbe;
- inputHealth.confirm(ch,1800).then(ok=>{
+ const budget=changed?1800:3600;
+ inputHealth.confirm(ch,budget).then(ok=>{
   if(check!==resumeProbe||peer!==pc||ch!==control||document.hidden||intentional||ok)return;
-  if(!window.diannowWindowAlive?.(ch,1800)&&Date.now()-lastPresentedFrame>1800)queueReconnect();
+  const quiet=()=>!window.diannowWindowAlive?.(ch,budget)&&Date.now()-lastPresentedFrame>budget&&
+   !inputHealth.recent?.(ch,budget);
+  if(quiet())queueReconnect(quiet);
   else if(backendFeatures.includes('inputStreamRetirement'))startInputRepair(performance.now());
   else checkInput();
  });
@@ -254,7 +275,13 @@ function checkInput(){
  if(!inputConnectedAt)inputConnectedAt=now;
  inputHealth.probe(control);inputHealth.probe(motion);
  const fenced=backendFeatures.includes('inputStreamRetirement');
- const wait=Math.min(2200,Math.max(650,(inputHealth.rtt(control)||pingRtt||360)*1.8+200));
+ const measured=inputHealth.rtt(control)||pingRtt||360;
+ // Replacing a stream retires its in-flight input. A slow relay may still be
+ // delivering the original Windows probes. Use this channel's recent tail
+ // latency for the extra confirmation, never for normal input dispatch.
+ const samples=measured>=400&&observedRoute===true?inputHealth.probeStats?.(control):null;
+ const tail=samples?.controlProbeSamples>=3?samples.controlProbeP95Ms:0;
+ const wait=Math.max(Math.min(2200,Math.max(650,measured*1.8+200)),Math.min(4600,(tail||0)+300));
  if(fenced&&primed&&!repairStarted&&inputHealth.missedProbe(control,motion,wait))checkReliablePath(pc,control,wait);
  let confirmed=fenced&&repairStarted?inputHealth.confirmedSince(control,repairStarted):inputHealth.ready(control);
  if(!fenced&&!confirmed&&!repairStarted&&primed&&window.diannowWindowActive&&control?.readyState==='open'){
@@ -290,12 +317,16 @@ function checkInput(){
  statusEl.textContent=video.videoWidth?'画面已连 · 等待电脑确认操作':'已连接电脑 · 正在确认操作';
  if(control?.readyState==='connecting'&&now-inputConnectedAt<6200)return;
  if(control?.readyState==='open'&&now-(inputOpenedAt||inputConnectedAt)<2500)return;
+ if(!repairStarted&&checkingInputPath===control&&control?.readyState==='open')return;
  if(!repairStarted)startInputRepair(now);
  const videoActive=Date.now()-lastPresentedFrame<2500;
- const repairBudget=window.diannowRecovery.healthy()?1500:videoActive?4500:3000;
+ // A video or window update proves the existing transport is still alive.
+ // Give the replacement stream a chance before tearing down the decoder.
+ const repairBudget=videoActive||window.diannowWindowAlive?.(control,2500)?6200:4200;
  if(now-repairStarted<=repairBudget||!primed&&now-inputConnectedAt<12000)return;
  if(!primed)advanceConnectionRoute();
- queueReconnect();
+ const started=repairStarted;
+ queueReconnect(()=>repairStarted===started);
 }
 """+page[end:]
 once('resetInputRepair();lastInputRepair=0;', 'resetInputRepair();')
@@ -355,12 +386,12 @@ document.getElementById('connect').onclick=async()=>{
   connect();
  }finally{manualCheck=false;}
 };""")
-once("function queueReconnect(){", """function transportLost(){
+once("function queueReconnect(stillNeeded){", """function transportLost(){
  if(!pc)return false;
  return ['failed','closed','disconnected'].includes(pc.connectionState)||pc.sctp?.state==='closed'||
   [control,motion,stateChannel].every(ch=>ch&&ch.readyState==='closed');
 }
-function queueReconnect(){""")
+function queueReconnect(stillNeeded){""")
 once("channel?.bufferedAmount<(fast?4096:critical?8192:65536)","channel?.bufferedAmount<(fast?(channel===motion?1536:512):critical?8192:65536)")
 once("writeState:event=>stateChannel?.readyState==='open'&&stateChannel.bufferedAmount<2048&&writeInput(stateChannel,event)",
      """writeState:event=>{
@@ -383,7 +414,9 @@ once("function syncVideoState(force=false){const enabled=!document.hidden,now=Da
 };
 function syncVideoState(force=false){const enabled=!document.hidden&&!window.diannowWindowActive,now=Date.now();
  if(!enabled&&firstFrameMs===null)frameTimingStart=null;
- if(enabled&&!primed&&!inputHealth.ready(control)&&(!connected||control?.readyState!=='open'))return false;""")
+ // Confirm the Windows input path before filling a TCP relay with the
+ // first keyframe. A local connection still starts video immediately.
+ if(enabled&&!primed&&!inputHealth.ready(control)&&(attemptRoute!=='direct'||!connected||control?.readyState!=='open'))return false;""")
 once("function syncVideoState(force=false){const enabled=!document.hidden&&!window.diannowWindowActive,now=Date.now();",
      """window.diannowSetCameraView=active=>{
  window.diannowCameraActive=active;
@@ -734,7 +767,9 @@ function recoverVideo(){
  lastVideoRecovery=now;
  let stage='video-playback-recover';
  const tracks=video.srcObject?.getVideoTracks?.();
- if(!videoRebound&&age>=7000&&tracks?.length){
+ // Replacing a live player clears its last decoded picture. A stalled network
+ // cannot be fixed by reattaching the same track. Rebind only a stuck renderer.
+ if(!videoRebound&&age>=7000&&tracks?.length&&(decoderWorking||paused)){
   if(lastPresentedFrame)window.diannowRecovery.holdStill(video);
   resetFrameObserver();
   // Give WebKit and Chromium a new player source while retaining the exact
@@ -840,7 +875,7 @@ once("if(active.connectionState==='connected'){active.onconnectionstatechange();
 begin=page.index('  answerRecoveryTimer=setTimeout(()=>{if(current()&&!attemptConnected)')
 end=page.index('\n',begin)
 page=page[:begin]+page[end:]
-once("attemptConnected=true;relayNext=false;", "attemptConnected=true;attemptUntil=0;window.diannowRecovery.cancelReconnect?.(active);relayNext=false;")
+once("attemptConnected=true;relayNext=false;", "attemptConnected=true;attemptUntil=0;delete active.diannowLinkGap;window.diannowRecovery.cancelReconnect?.(active);relayNext=false;")
 once("if(connecting)return;if(outageAt===null)", "if(connecting||document.hidden||navigator.onLine===false)return;window.diannowInputHealth?.recovery?.begin(control,!!pc&&primed&&!intentional);if(outageAt===null)")
 once("const routeLost=transportLost()", "attemptUntil=0;const routeLost=transportLost()")
 once("Number.isInteger(info.build)&&info.build>VIEWER_BUILD", "Number.isSafeInteger(Number(info.build))&&Number(info.build)>VIEWER_BUILD")
@@ -896,11 +931,12 @@ once(" const stale=Date.now()-Math.max(lastPong||0,lastPresentedFrame||0)>5500;\
  if(direct)window.diannowRecovery.prepareReconnect?.(peer);
  // A brief Wi-Fi interruption can stop media and input together while ICE is
  // viable. A Windows receipt can end this wait as soon as the path returns.
- const wait=direct?2300:Math.min(1300,Math.max(500,(pingRtt||120)*2+260));
+ const viable=ch?.readyState==='open'&&['connected','completed'].includes(peer.iceConnectionState);
+ const wait=direct?3700:viable?3200:Math.min(1300,Math.max(500,(pingRtt||120)*2+260));
  inputHealth.confirm(ch,wait).then(ok=>{
   if(silenceProbe===peer)silenceProbe=null;
   if(pc===peer&&!connecting&&(ok||!silent()))window.diannowRecovery.cancelReconnect?.(peer);
-  if(!ok&&pc===peer&&control===ch&&connected&&!connecting&&!document.hidden&&silent())queueReconnect();
+  if(!ok&&pc===peer&&control===ch&&connected&&!connecting&&!document.hidden&&silent())queueReconnect(()=>control===ch&&silent());
  });''')
 once("}previousStats=inbound;", """if(!document.hidden&&Number.isFinite(firstFrameMs)&&Number.isFinite(sessionConnectMs)){
     const seconds=ms=>(ms/1000).toFixed(2)+' 秒';
@@ -1013,12 +1049,12 @@ typing.addEventListener('input',event=>{
  if(composing||event.isComposing)return;
  if(typing.value){liveComposingText=typing.value;sendLiveTyping(typing.value);}
 });""")
-once('</head>','<meta name="apple-mobile-web-app-capable" content="yes"><meta name="mobile-web-app-capable" content="yes"><link rel="stylesheet" href="./glass.css?v=80"><script defer src="./glass.js?v=80"></script><script defer src="./window-scene.js?v=80"></script><script src="./accessory-lock.js" defer></script><script src="./files.js" defer></script><script src="./camera.js" defer></script><script src="./speaker.js" defer></script></head>')
-page=re.sub(r'(<script src="\./[a-z-]+\.js)"',r'\1?v=80"',page)
+once('</head>','<meta name="apple-mobile-web-app-capable" content="yes"><meta name="mobile-web-app-capable" content="yes"><link rel="stylesheet" href="./glass.css?v=81"><script defer src="./glass.js?v=81"></script><script defer src="./window-scene.js?v=81"></script><script src="./accessory-lock.js" defer></script><script src="./files.js" defer></script><script src="./camera.js" defer></script><script src="./speaker.js" defer></script></head>')
+page=re.sub(r'(<script src="\./[a-z-]+\.js)"',r'\1?v=81"',page)
 for folder in (root/'wifi',root/'docs'/'wifi'):
     folder.mkdir(parents=True,exist_ok=True)
     (folder/'index.html').write_text(page,encoding='utf8',newline='\n')
-    (folder/'version.json').write_text('{"build":80}\n',encoding='utf8',newline='\n')
+    (folder/'version.json').write_text('{"build":81}\n',encoding='utf8',newline='\n')
     if folder != root/'wifi':
         for asset in ('signal.js','access.js','input-health.js','recovery.js','mode.js','pad.js','pad-gestures.js','host-directory.json','glass.js','glass.css','window-scene.js'):
             (folder/asset).write_bytes((root/'wifi'/asset).read_bytes())

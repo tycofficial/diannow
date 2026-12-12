@@ -15,8 +15,105 @@
       return until>now&&until<=now+directPathLifetime;
     }catch{return false;}
   }
-  function newPeer(iceServers,separate,relayOnly=false){
-    return new RTCPeerConnection({iceServers,iceTransportPolicy:relayOnly?'relay':'all',bundlePolicy:separate?'balanced':'max-bundle'});
+  const gathered=new WeakMap();
+  let iceStage='start',iceCount=0;
+  function iceDiagnostic(){return {iceStage,iceCount};}
+  function compactIceServers(servers,relayOnly,tcp){
+    let stun;
+    const relays=[],seen=new Set();
+    for(const server of servers){
+      for(const url of Array.isArray(server.urls)?server.urls:[server.urls]){
+        if(typeof url!=='string'||seen.has(url))continue;
+        const parts=/^(stun|turn|turns):(?:\[[a-f\d:.]+\]|[a-z\d._~-]+)(?::(\d+))?(?:\?transport=(udp|tcp))?$/i.exec(url);
+        if(!parts||parts[2]&&(+parts[2]<1||+parts[2]>65535))continue;
+        const kind=parts[1].toLowerCase();
+        if(kind==='stun'){
+          if(!relayOnly&&!parts[3])stun??={urls:url};
+          continue;
+        }
+        if(tcp&&kind!=='turns'&&parts[3]?.toLowerCase()!=='tcp')continue;
+        if(!server.username||!server.credential)continue;
+        seen.add(url);
+        // Keep the URL attached to its issuing server and credentials.
+        relays.push({...server,urls:url});
+        if(relays.length===4)break;
+      }
+      if(relays.length===4)break;
+    }
+    const direct=stun?[stun]:[];
+    return relays.length?relays.map(turn=>[...direct,turn]):!relayOnly&&!tcp&&stun?[direct]:[];
+  }
+  function newPeer(iceServers,separate=false,relayOnly=false,tcp=relayOnly){
+    const config={iceServers,iceTransportPolicy:relayOnly?'relay':'all',bundlePolicy:separate?'balanced':'max-bundle'};
+    let peer;
+    try{
+      peer=new RTCPeerConnection(config);
+    }catch(error){
+      // Retry rejected URL lists without changing browser transport policy.
+      // Never retry a permission denial as a configuration error.
+      if(['SyntaxError','TypeError','RangeError','InvalidAccessError','NotSupportedError','OperationError'].includes(error.name)){
+        for(const reduced of compactIceServers(iceServers,relayOnly,tcp)){
+          try{peer=new RTCPeerConnection({...config,iceServers:reduced});break;}
+          catch(next){if(next.name==='NotAllowedError'||next.name==='SecurityError')throw next;}
+        }
+      }
+      if(!peer){iceStage='peer-error';iceCount=0;throw error;}
+    }
+    const record={events:[],tcp,relayOnly};
+    gathered.set(peer,record);
+    // Attach before setLocalDescription. Some engines deliver the candidate
+    // event before reflecting it in localDescription, including the last one.
+    peer.addEventListener('icecandidate',event=>{
+      const value=event.candidate;
+      if(!value||record.events.length>=128||typeof value.candidate!=='string'||value.candidate.length>1024)return;
+      const line=value.candidate;
+      if(/[\r\n]/.test(line)||!/^candidate:\S+ 1 (udp|tcp) \d+ \S+ \d+ typ (host|srflx|prflx|relay)\b/i.test(line))return;
+      if(relayOnly&&!/ typ relay\b/i.test(line))return;
+      record.events.push({line:'a='+line,mid:value.sdpMid,index:value.sdpMLineIndex,ufrag:value.usernameFragment});
+    });
+    return peer;
+  }
+  function candidateSdp(peer){
+    const sdp=peer.localDescription?.sdp||'',events=gathered.get(peer)?.events;
+    if(!events?.length)return sdp;
+    const sections=sdp.split(/(?=^m=)/m);
+    const start=sections[0].startsWith('m=')?0:1;
+    const sessionUfrag=start?/^a=ice-ufrag:(\S+)/m.exec(sections[0])?.[1]:null;
+    for(let i=start;i<sections.length;i++){
+      const section=sections[i],mid=/^a=mid:(\S+)/m.exec(section)?.[1];
+      const ufrag=/^a=ice-ufrag:(\S+)/m.exec(section)?.[1]||sessionUfrag;
+      const additions=[];
+      const key=line=>line.split(/[ \t]+/,8).join(' ').toLowerCase();
+      const existing=new Set((section.match(/^a=candidate:[^\r\n]+/gm)||[]).map(key));
+      for(const event of events){
+        if(event.mid!=null?event.mid!==mid:event.index!==i-start)continue;
+        const id=key(event.line);
+        if(event.ufrag&&event.ufrag!==ufrag||existing.has(id))continue;
+        existing.add(id);additions.push(event.line);
+      }
+      if(!additions.length)continue;
+      const extra=additions.join('\r\n')+'\r\n';
+      sections[i]=/^a=end-of-candidates\b/m.test(section)
+        ?section.replace(/^a=end-of-candidates\b/m,()=>extra+'a=end-of-candidates')
+        :section.replace(/(?:\r?\n)?$/,()=>'\r\n'+extra);
+    }
+    return sections.join('');
+  }
+  function localOffer(peer,allowReverse=false){
+    let sdp=candidateSdp(peer);
+    const {mapped,nativeIPv6,relay}=candidatePaths(sdp),direct=mapped||nativeIPv6;
+    iceCount=Math.min(128,(sdp.match(/^a=candidate:/gm)||[]).length);
+    iceStage=relay?(direct?'mixed':'relay'):direct?'routed':iceCount?'local':'empty';
+    const route=window.diannowRoute;
+    // Only after the automatic relay attempt: a browser can still send ICE
+    // checks to the host's answer. Let the host learn a peer-reflexive pair
+    // instead of immediately ending a check list containing no usable address.
+    if(allowReverse&&!route.relayOnly&&!route.directOnly&&!direct&&!relay&&
+       /^m=/m.test(sdp)&&/^a=ice-ufrag:\S+/m.test(sdp)&&/^a=ice-pwd:\S+/m.test(sdp)){
+      sdp=sdp.replace(/^a=end-of-candidates[ \t]*(?:\r?\n|$)/gm,'');
+      iceStage='reverse';
+    }
+    return {type:peer.localDescription.type,sdp,reverse:iceStage==='reverse'};
   }
   function create(iceServers,separate=false,peer=newPeer(iceServers,separate)){
     const input=peer.createDataChannel('input',{ordered:true});
@@ -88,7 +185,7 @@
       !['failed','closed','disconnected'].includes(spare.peer.connectionState));
   }
   function take(servers,routeLost=false,separate=false,previous=null,relayMode=null){
-    if(relayMode){discard();return create(servers,false,newPeer(servers,false,relayMode==='only'));}
+    if(relayMode){discard();return create(servers,separate,newPeer(servers,separate,relayMode==='only',true));}
     if(directPreparation){
       const urls=servers.flatMap(s=>s.urls);
       const entry=directPreparation;
@@ -135,7 +232,7 @@
   function waitForCandidates(pc,{relay,separate=false,retry=false,pad=false}){
     if(pc.iceGatheringState==='complete')return Promise.resolve();
     return new Promise(resolve=>{
-      const started=performance.now();
+      const started=performance.now(),tcp=gathered.get(pc)?.tcp;
       let timer,settle,settlingForDirect=false;
       const finish=()=>{
         clearTimeout(timer);clearTimeout(settle);
@@ -146,7 +243,7 @@
       };
       const check=()=>{
         if(pc.iceGatheringState==='complete'||pc.signalingState==='closed'){finish();return;}
-        const sdp=pc.localDescription?.sdp||'';
+        const sdp=candidateSdp(pc);
         const media=sdp.split(/^m=/m).slice(1);
         const used=separate?media.filter((m,i)=>i===0||m.startsWith('application ')):
           media.length?media.slice(0,1):pad?[sdp]:[];
@@ -163,11 +260,13 @@
         }else if(relayReady&&!settle){
           // Keep the fallback ready, but let public candidates arrive before
           // framing a non-trickle SDP. This is bounded even on a blocked path.
-          const grace=window.diannowRoute?.relayOnly?85:Math.max(85,900-(performance.now()-started));
+          const grace=tcp||window.diannowRoute?.relayOnly?85:Math.max(85,900-(performance.now()-started));
           settle=setTimeout(finish,relay?grace:85);
         }
       };
-      timer=setTimeout(finish,relay||retry?(pad?2600:3400):(pad?1250:1350));
+      // A TCP allocation may need DNS, a TCP handshake, TLS and two TURN
+      // requests. Do not cut this last fallback off at the UDP deadline.
+      timer=setTimeout(finish,tcp?5800:relay||retry?(pad?2600:3400):(pad?1250:1350));
       pc.addEventListener('icecandidate',check);
       pc.addEventListener('icegatheringstatechange',check);
       pc.addEventListener('signalingstatechange',check);
@@ -175,10 +274,12 @@
     });
   }
   async function gather(slot,relay,retry=false){
-    await slot.local;
+    iceStage='gathering';iceCount=0;
+    try{await slot.local;}catch(error){iceStage='local-error';throw error;}
     return waitForCandidates(slot.peer,{relay,separate:slot.separate,retry});
   }
   function gatherPad(pc,relay){
+    iceStage='gathering';iceCount=0;
     return waitForCandidates(pc,{relay,pad:true});
   }
   const jitterTargets=new WeakMap();
@@ -265,18 +366,38 @@
   // Offer/answer exchange here is non-trickle. Do not abandon a candidate
   // merely because a mobile browser is still checking it.
   function watchHandshake(peer,answer,relay,arm,alive,retry,mobile=false){
-    const start=performance.now(),budget=mobile?(relay?6500:4200):relay?8500:6500;
+    iceStage='answer';
+    const sdp=answer?.sdp||'';
+    // Allow a discovered TCP relay pair to finish ICE, DTLS and SCTP over
+    // a long path. A missing allocation or silent offer earns no extra time.
+    const verifiedTcp=relay&&gathered.get(peer)?.tcp&&candidatePaths(sdp).relay&&candidatePaths(candidateSdp(peer)).relay;
+    const start=performance.now(),budget=verifiedTcp?8500:mobile?(relay?6500:4200):relay?8500:6500;
     arm(budget);
-    let selected=false;
+    let selected=false,until=budget;
+    function allowProgress(extra,max){
+      const elapsed=performance.now()-start,deadline=Math.min(elapsed+extra,max);
+      if(deadline>until&&deadline>elapsed){until=deadline;arm(deadline-elapsed);}
+    }
     function onIce(){
       if(selected||!alive()||!['connected','completed'].includes(peer.iceConnectionState))return;
-      selected=true;
-      const elapsed=performance.now()-start,extra=Math.min(2200,9000-elapsed);
-      if(extra>budget-elapsed&&extra>0)arm(extra);
+      selected=true;iceStage='opened';
+      if(verifiedTcp)allowProgress(7200,14500);
+      else allowProgress(2200,9000);
     }
     peer.addEventListener('iceconnectionstatechange',onIce);
     onIce();
-    const sdp=answer?.sdp||'';
+    // On a split TCP fallback one transport can already be exchanging checks
+    // while the aggregate browser ICE state is still "checking". Only extend
+    // this attempt on actual progress. A silent pair keeps the old deadline.
+    if(verifiedTcp&&!selected)setTimeout(async()=>{
+      if(!alive()||selected||!peer.remoteDescription)return;
+      try{
+        const stats=await peer.getStats();
+        if(!alive()||selected)return;
+        if([...stats.values()].some(s=>s.type==='candidate-pair'&&s.state==='succeeded'))
+          allowProgress(5300,12000);
+      }catch{}
+    },6500);
     if(!/^a=end-of-candidates\s*$/m.test(sdp))return;
     const empty=!/^a=candidate:/m.test(sdp);
     setTimeout(async()=>{
@@ -286,11 +407,11 @@
       try{
         const report=await peer.getStats(),pairs=[...report.values()].filter(s=>s.type==='candidate-pair');
         if(!checking())return;
-        if(peer.iceGatheringState==='complete'&&((empty&&!pairs.length)||(pairs.length&&pairs.every(p=>p.state==='failed'))))retry();
+        if(peer.iceGatheringState==='complete'&&((empty&&!pairs.length)||(pairs.length&&pairs.every(p=>p.state==='failed')))){iceStage='failed';retry();}
       }catch{/* A browser without pair statistics uses the normal ICE deadline. */}
     },empty?1200:2200);
   }
-  window.diannowRecovery={take,canTake,prime,gather,gatherPad,rememberDirectPath,hasRecentDirectPath,desktopInbound,tuneReceiver,tuneAudioReceiver,resetReceiverDelay,discard,healthy,holdStill,clearStill,watchHandshake,afterProof,prepareReconnect,preparedFor,cancelReconnect};
+  window.diannowRecovery={take,canTake,prime,gather,gatherPad,newPeer,localOffer,iceDiagnostic,rememberDirectPath,hasRecentDirectPath,desktopInbound,tuneReceiver,tuneAudioReceiver,resetReceiverDelay,discard,healthy,holdStill,clearStill,watchHandshake,afterProof,prepareReconnect,preparedFor,cancelReconnect};
   window.addEventListener('pagehide',()=>{discard();clearStill();});
   window.addEventListener('offline',()=>{rememberDirectPath(false);discard();});
   window.addEventListener('diannow-network-change',event=>{

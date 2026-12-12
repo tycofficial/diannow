@@ -30,7 +30,7 @@ function fixture(historyState=null,navType='navigate'){
  };
  doc.hidden=false;doc.getElementById=()=>button;win.diannowRecovery={discard:noop};win.diannowWifi={warmForReconnect:noop};win.desktopBoot={stage:noop};
  vm.createContext(env);
- vm.runInContext(section('function queueReconnect(){','let attemptUntil=')+early+late+
+ vm.runInContext(section('function queueReconnect(stillNeeded){','let attemptUntil=')+early+late+
     section('let updateRequested=false;',"window.desktopBoot.stage('ready');"),env);
  const stop=html.match(/document\.getElementById\('stop'\)\.onclick=async\(\)=>\{[^\n]+?\};/)[0];
  vm.runInContext(stop,env);

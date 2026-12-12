@@ -29,7 +29,7 @@ from browser_access import BrowserAccess
 SCRIPTS = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(SCRIPTS))
 BROKER = 'wss://0.peerjs.com/peerjs'
-MEDIA_BUILD = 80
+MEDIA_BUILD = 81
 PAGE = 'https://tycofficial.github.io/diannow/'
 STUN = {'urls': 'stun:stun.hitv.com:3478'}
 EXTRA_STUNS = {'urls': [
@@ -43,6 +43,38 @@ CONNECTION = re.compile(r'mc_[0-9a-f]{32}\Z')
 ANSWER_INBOX = re.compile(r'dn-answer-[0-9a-f]{32}\Z')
 REGISTRATION_EPOCH = re.compile(r'[0-9a-f]{32}\Z')
 MAX_SDP = 100000
+
+
+def interactive_priority():
+    """A logon task inherits BelowNormal. Compete fairly with foreground apps."""
+    kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+    kernel.GetCurrentProcess.restype = wintypes.HANDLE
+    kernel.GetPriorityClass.argtypes = (wintypes.HANDLE,)
+    kernel.SetPriorityClass.argtypes = (wintypes.HANDLE, wintypes.DWORD)
+    process = kernel.GetCurrentProcess()
+    if kernel.GetPriorityClass(process) == 0x4000:  # BELOW_NORMAL_PRIORITY_CLASS
+        kernel.SetPriorityClass(process, 0x20)  # NORMAL_PRIORITY_CLASS
+    return kernel.GetPriorityClass(process)
+
+
+def candidate_types(sdp):
+    return sorted(set(re.findall(r'^a=candidate:[^\r\n]+\btyp (host|srflx|prflx|relay)\b', sdp, re.M)))
+
+
+def transport_summary(desc):
+    """Only fixed categories and counts, never ICE addresses or the SDP."""
+    result = {}
+    if desc.get('clientKind') in ('phone','iPad','desktop'):
+        result['client'] = desc['clientKind']
+    if desc.get('iceStage') in ('start','peer-error','local-error','gathering','empty','local','routed',
+                               'relay','mixed','reverse','answer','opened','failed'):
+        result['iceStage'] = desc['iceStage']
+    count = desc.get('iceCount')
+    if type(count) is int and 0 <= count <= 128:
+        result['iceCount'] = count
+    if desc.get('type') == 'offer':
+        result['candidates'] = candidate_types(desc['sdp'])
+    return result
 
 
 @contextlib.asynccontextmanager
@@ -337,7 +369,7 @@ class Service:
         item={'at':now,'connectMs':round(connect_ms),'heartbeatMs':round(heartbeat_ms,1),'windowsAckMs':round(applied_ms,1)}
         if type(rendered) in (int,float) and 0<=rendered<=240:item['displayFps']=round(rendered,1)
         if isinstance(action,dict):
-            for name in ('firstFrameMs','recoveryGapMs','actionPeakMs','actionLocalQueueMs','actionHostApplyMs','actionHostReplyMs','actionSamples','bufferMs','decodeMs','receivedFps','mbps','controlIceRttMs','videoIceRttMs','videoRttMs','encodeMs','controlProbeSamples','controlProbeP50Ms','controlProbeP95Ms','actionPercentileSamples','actionP50Ms','actionP95Ms'):
+            for name in ('firstFrameMs','recoveryGapMs','actionPeakMs','actionLocalQueueMs','actionHostApplyMs','actionHostReplyMs','actionSamples','bufferMs','decodeMs','receivedFps','mbps','controlIceRttMs','videoIceRttMs','videoRttMs','encodeMs','hostLoopMaxMs','controlProbeSamples','controlProbeP50Ms','controlProbeP95Ms','actionPercentileSamples','actionP50Ms','actionP95Ms'):
                 value=action.get(name)
                 if type(value) in (int,float) and 0<=value<=180000:item[name]=round(value,1)
         timings[key]=item
@@ -440,12 +472,19 @@ class Service:
             if reservation and (not epoch_offer or reservation[0]!=desc.get('_copyBinding')):return None
             copies.missing.pop(req,None)
         self.seen[(src, req)] = now + 245
-        self.diag('unpack_ok', kind=desc['type'], mode=desc.get('mode'), src=src[:14], req=req[:12], handle=(handle[:10] if isinstance(handle, str) else None))
+        self.diag('unpack_ok', kind=desc['type'], mode='pad' if desc.get('mode')=='pad' else None,
+                  src=src[:14], req=req[:12], handle=(handle[:10] if isinstance(handle, str) else None),
+                  **transport_summary(desc))
         return src, req, desc, handle, answer_key,packet.get('pub')
 
-    async def relay_configuration(self):
+    async def relay_configuration(self, *, refresh=False):
+        # A background refresh can involve a proxy retry. It must not delay
+        # an authenticated viewer while the previous credentials are valid.
+        margin=60 if refresh else 0
+        if self.ice is not None and time.monotonic()+margin<self.ice_until:
+            return self.ice
         async with self.ice_lock:
-            if self.ice is not None and time.monotonic()<self.ice_until:
+            if self.ice is not None and time.monotonic()+margin<self.ice_until:
                 return self.ice
             from desktop_host import load_configuration
             cfg=load_configuration()
@@ -488,7 +527,9 @@ class Service:
         try:
             native=await self.warming
             native.install_turn_proxy(native.signaling_proxy())
-            return await native.select_udp_turn_route(config)
+            # WarmTransport measures the actual sockets for each peer. A
+            # previous UDP probe is not proof a later allocation will work.
+            return {**config,'selectedTurnTransport':'auto'}
         except Exception:
             return config
 
@@ -503,12 +544,14 @@ class Service:
                 return selected.result()
         return config if isinstance(config,dict) else getattr(self,'ice',{'iceServers':[STUN]})
 
-    def warm_relay_soon(self):
+    def warm_relay_soon(self, *, refresh=False):
         if self.rolling or not getattr(self,'state',None) or getattr(self,'ice_lock',None) is None:return
         task=getattr(self,'relay_warm_task',None)
         if task is not None and not task.done():return
         async def warm():
             with contextlib.suppress(Exception):
+                if refresh:
+                    await self.relay_configuration(refresh=True)
                 await self.resolved_relay_configuration(wait_selected=5.0)
         self.relay_warm_task=asyncio.create_task(warm())
 
@@ -552,7 +595,7 @@ class Service:
             self.prime_direct_soon()
             return peer
         if self.warm is None:return new_peer(servers)
-        peer=await self.warm.take(servers)
+        peer=await self.warm.take(servers,claim_gather=True)
         self.prime_soon()
         return peer
 
@@ -570,6 +613,11 @@ class Service:
     async def close_desktop(self):
         # The caller holds self.gate until native cleanup has returned.
         try:
+            watcher=getattr(self,'desktop_watcher',None)
+            if watcher is not None:
+                watcher.cancel()
+                await asyncio.gather(watcher,return_exceptions=True)
+                self.desktop_watcher=None
             await self.agent.close()
         finally:
             self.agent = None
@@ -612,7 +660,8 @@ class Service:
             if self.agent is not None and self.agent.closed:
                 await self.close_desktop()
             if self.agent is None:
-                self.agent=await asyncio.to_thread(self.native.DesktopAgent)
+                from lid_capture import create_desktop_agent, watch_desktop
+                self.agent=await asyncio.to_thread(create_desktop_agent,self.native,self.state)
                 from shared_microphone import SharedMicrophone
                 self.agent.audio_router.shared_microphone=SharedMicrophone(self.state,self.rolling)
                 self.agent.wifi_peer_factory=self.take_peer
@@ -628,12 +677,11 @@ class Service:
                 self.agent.accessory_password=self.accessory_password
                 self.clock=self.native.WindowsTimerResolution()
                 self.clock.__enter__()
+                self.desktop_watcher=asyncio.create_task(watch_desktop(self.agent,self.state))
             self.agent.selected_turn_transport=config.get('selectedTurnTransport','unchanged')
             self.agent.ice_config=config
             self.agent.ice_servers=self.native.desktop_ice_servers(config)
             ans=await asyncio.wait_for(self.agent.answer(desc,session_id=req,accessory_device=accessory_device),21)
-            def candidate_types(sdp):
-                return sorted(set(re.findall(r'^a=candidate:[^\r\n]+\btyp (host|srflx|prflx|relay)\b', sdp, re.M)))
             self.status(lastRouteAttempt='relay' if use_relay else 'direct',
                         lastOfferCandidates=candidate_types(desc['sdp']),lastAnswerCandidates=candidate_types(ans['sdp']))
             return {'sdp':ans['sdp'],'type':ans['type']}
@@ -641,10 +689,45 @@ class Service:
             self.gate.release()
 
     def live_media_peer(self,req):
-        peer=getattr(self.pad,'sessions',{}).get(req)
+        peer=getattr(getattr(self,'pad',None),'sessions',{}).get(req)
         if peer is None:
-            peer=next((s.pc for s in getattr(self.agent,'sessions',()) if s.session_id==req and not s.closed),None)
+            peer=next((s.pc for s in getattr(getattr(self,'agent',None),'sessions',()) if s.session_id==req and not s.closed),None)
         return peer if peer and peer.connectionState not in ('closed','failed','disconnected') else None
+
+    def observe_handshake(self, req, desc, answer, reverse_timeout=15):
+        peer=self.live_media_peer(req)
+        if peer is None or not hasattr(peer,'on'):return
+        summary=transport_summary(desc)
+        summary['mode']='pad' if desc.get('mode')=='pad' else 'desktop'
+        summary['answer']=candidate_types(answer['sdp'])
+        began=time.monotonic()
+        expiry=None
+        def state():
+            connection=peer.connectionState
+            if expiry and connection in ('connected','failed','closed'):
+                expiry.cancel()
+            pair_types=[]
+            transport=getattr(getattr(peer,'sctp',None),'transport',None)
+            conn=getattr(getattr(transport,'transport',None),'_connection',None)
+            for pair in getattr(conn,'_nominated',{}).values():
+                pair_types.append([pair.local_candidate.type,pair.remote_candidate.type])
+            self.diag('media_state', **summary, req=req[:12], state=connection,
+                      elapsedMs=round(1000*(time.monotonic()-began)), pairs=pair_types)
+        def expire_unrouted():
+            # Do not hold a negotiation slot for the full desktop idle timeout
+            # if a browser offered no addresses and never sent an ICE check.
+            if peer.connectionState not in ('new','connecting') or self.live_media_peer(req) is not peer:return
+            if getattr(peer,'iceConnectionState',None) in ('connected','completed'):return
+            self.diag('reverse_expired',req=req[:12],**summary)
+            if summary['mode']=='pad':
+                asyncio.create_task(self.pad.close(req))
+            else:
+                session=next((s for s in self.agent.sessions if s.pc is peer and not s.closed),None)
+                if session:asyncio.create_task(session.close('reverse-ice-timeout'))
+        if not summary.get('candidates'):
+            expiry=asyncio.get_running_loop().call_later(reverse_timeout,expire_unrouted)
+        peer.on('connectionstatechange',state)
+        state()
 
     def record_answer_write(self,kind):
         counts=self.stats.setdefault('answerSignal',{})
@@ -735,7 +818,9 @@ class Service:
                 if desc.get('directOnly') is True:
                     config={'iceServers':DIRECT_ICE,'relayAvailable':False}
                 else:
-                    config=await self.resolved_relay_configuration(wait_selected=1.2)
+                    # Send the usable server list promptly. Picking the fastest
+                    # local allocation can continue while the browser gathers.
+                    config=await self.resolved_relay_configuration(wait_selected=0)
                 if desc['type']=='ice-config' and not desc.get('directOnly'):
                     self.relay_last_used=self.last_used
                     self.prime_soon()
@@ -745,6 +830,8 @@ class Service:
                 self.status(offers=self.stats['offers']+1)
                 device=handle if isinstance(handle,str) and handle.startswith('d-') else None
                 outcome['value']=await self.create_answer(req,desc,accessory_device=device)
+                # Observability cannot be allowed to turn a valid answer into a failure.
+                with contextlib.suppress(Exception):self.observe_handshake(req,desc,outcome['value'])
                 self.status(answers=self.stats['answers']+1,lastNativeError=None,lastAnswer=int(time.time()))
         except Exception as error:
             if not enrollment_only:
@@ -819,6 +906,10 @@ class Service:
                 return
             if self.rolling_can_retire():
                 self.drained=True;await ws.close();return
+            if (not self.rolling and getattr(self,'ice',None) is not None
+                    and now+60>=self.ice_until and now>=getattr(self,'relay_refresh_at',0)):
+                self.relay_refresh_at=now+25
+                self.warm_relay_soon(refresh=True)
             if (not self.rolling and isinstance(self.stats.get('workspaceStartup'),dict)
                     and self.stats['workspaceStartup'].get('state')=='unavailable'
                     and getattr(self,'workspace_retry_count',0)<8
@@ -988,6 +1079,7 @@ if __name__ == '__main__':
             if not opt.rolling:
                 os.environ['DIANNOW_STATE_DIR']=str(opt.state)
             service=Service(opt.state);service.rolling=opt.rolling;service.rolling_slot=opt.rolling_slot
+            service.stats['processPriority']=interactive_priority()
             from realtime_clock import run_realtime
             from shared_microphone import primary_capability
             with primary_capability(opt.state,opt.rolling):

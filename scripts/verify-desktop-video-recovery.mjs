@@ -73,6 +73,9 @@ const tick=(time,decoded=false)=>{
   scope.recoverVideo();
 };
 tick(4100,true);assert.equal(sent.length,0,'Active decoder with stalled presentation only needs a player retry');
+tick(8750,false);assert.equal(video.srcObject,originalStream,'Do not erase the last picture while packets stall');
+assert.equal(held,0);assert.equal(sent.pop().type,'video-recover');
+scope.lastVideoRecovery=0;scope.decoderRecoveryAttempts=0;plays=1;
 const originalCallback=callback;
 tick(9000,true);assert.equal(held,1);assert.notEqual(video.srcObject,originalStream);
 assert.equal(video.srcObject.getVideoTracks()[0],desktop);

@@ -41,12 +41,13 @@ async function desktop(mode,delay=15,resume=Infinity){
 }
 for(const [name,options] of [
  ['complete silence',['blackhole']],['brief direct interruption',['blackhole',15,3400]],
+ ['load spike, 4.8 s',['blackhole',15,4800]],
  ['only reliable input silent',['control']],['both control streams silent, video live',['video']],
  ['both control streams silent, window live',['window']],['high baseline RTT window',['window',1300]]
 ]){
  const result=await desktop(...options);console.log(name,result);
  if(process.argv.includes('--observe'))continue;
  if(name==='complete silence')assert(result.reconnect>0&&result.reconnect<10000);
- else if(name==='brief direct interruption')assert.equal(result.reconnect,null);
+ else if(name==='brief direct interruption'||name==='load spike, 4.8 s')assert.equal(result.reconnect,null);
  else {assert.equal(result.reconnect,null);assert(result.restored>0&&result.restored<10000);}
 }

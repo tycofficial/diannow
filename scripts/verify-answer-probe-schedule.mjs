@@ -5,7 +5,8 @@ import vm from 'node:vm';
 const signal=readFileSync(new URL('../wifi/signal.js',import.meta.url),'utf8');
 const html=readFileSync(process.argv[2]||'wifi/index.html','utf8');
 const probes=signal.slice(signal.indexOf('if(canCopy){'),signal.indexOf('}catch(e){finish(reject,e);'));
-const grace=html.slice(html.indexOf('function onAnswerPreparing(){'),html.indexOf("const response=await api('/api/offer',{method:'POST',onAnswerPreparing"));
+const start=html.indexOf('function onAnswerPreparing(){');
+const grace=html.slice(start,html.indexOf('\n  }',start)+4);
 assert(probes.includes('openInbox'));assert(grace.includes('armDeadline'));
 
 // Run the real viewer scheduler and deadline callback against the host's
@@ -17,9 +18,9 @@ function run({rtt=300,budget=9000,dropFirst=true,complete=Infinity,stop=Infinity
  const later=(fn,ms)=>timers.push({time:now+ms,fn});
  const finish=(from)=>{if(!pending.delete(key))return;gotAnswer=from;finished=true;};
  const context={
-  current:()=>!finished,connecting:true,attemptConnected:false,active:{},offerDeadline:budget,attemptUntil:budget,
+  current:()=>!finished,connecting:true,attemptConnected:false,fullGather:false,active:{},offerDeadline:budget,attemptUntil:budget,
   Date:{now:()=>now},armDeadline(ms){until=now+ms;context.attemptUntil=until;},
-  state:{pending,setupRtt:rtt,registrationMs:100},canCopy:true,inbox:'answer-inbox',offer:{sdp:'v=0'},sentAt:0,
+  entry,state:{pending,setupRtt:rtt,registrationMs:100},canCopy:true,inbox:'answer-inbox',offer:{sdp:'v=0'},sentAt:0,
   id:key,fingerprint:'test',destination:'host',checks:[],hooks:{},registeredInbox:false,receiver:null,latePrimarySent:false,
   answerSignals:{inboxOpened:0},setTimeout:later,performance:{now:()=>now},wsUrl:()=>'',WebSocket:class{
    constructor(){inboxes++;later(()=>this.onmessage({data:'{"type":"OPEN"}'}),register);}
@@ -54,7 +55,9 @@ function run({rtt=300,budget=9000,dropFirst=true,complete=Infinity,stop=Infinity
  return {until,reads,progress,inboxes,gotAnswer};
 }
 
-const regular=run({dropFirst:false});assert.equal(regular.inboxes,0);
+// The viewer can open a rescue inbox after all progress replies go silent.
+// A timely final answer still needs no extra websocket.
+const regular=run({dropFirst:false,complete:7600});assert.equal(regular.inboxes,0);
 assert.equal(regular.until,10500);assert.deepEqual(regular.progress,[1300,2900,5200,7100]);
 assert(!regular.reads.some(([t])=>t===6550));
 

@@ -5,6 +5,8 @@ source=(Path(sys.argv[1]) if len(sys.argv)>1 else Path(__file__).with_name('rtc_
 start=source.index('        from weakref import WeakSet\n',source.index('def on_track(') if 'def on_track(' in source else 0)
 end=source.index("        @pc.on('connectionstatechange')",start)
 snippet=source[start:end]
+submit=source.index('    def submit_input(')
+method=textwrap.dedent(source[submit:source.index('    def recent_fps(',submit)])
 class Emitter:
     def __init__(self):self.callbacks={}
     def on(self,name):
@@ -19,14 +21,17 @@ class Channel(Emitter):
     def msg(self,kind,**args):self.callbacks['message'](json.dumps({'type':kind,**args}))
     def send(self,raw):self.sent.append(json.loads(raw))
 class Input:
-    def __init__(self):self.held={};self.calls=[];self.releases=[]
+    def __init__(self):self.held={};self.calls=[];self.releases=[];self.discarded=[]
+    def discard_owner_input(self,owner):self.discarded.append(owner)
     def submit(self,e,callback):
         owner=e['_owner'];self.calls.append((owner,e['type']))
         if e['type']=='button':self.held[owner]=e['down']
         if e['type']=='release':self.release_owner(owner)
     def release_owner(self,owner):self.held[owner]=False;self.releases.append(owner)
 class Session:
+    exec(method)
     def __init__(self,owner,inp):
+        self.closed=self.input_retired=False
         self.session_id=owner;self.input=inp;self.owner=SimpleNamespace(audio_router=SimpleNamespace(set_microphone=lambda *args:None));self.state_gate=SimpleNamespace(allows_legacy=lambda _:True)
         self.pc=Emitter();self.last_activity=0;self.move_sequence=0
         env=dict(pc=self.pc,self=self,asyncio=asyncio,json=json,time=time,SessionStateGate=SimpleNamespace(TYPES=set()),MOTION_SUPERSEDED=object())
@@ -45,9 +50,11 @@ async def main():
     n=len(inp.calls);old.msg('button',down=False);old.msg('release');old.msg('retireInputStream',previousId=3)
     old.closed()
     assert len(inp.calls)==n and inp.held=={'one':True,'two':True} and candidate.readyState=='open'
+    assert inp.discarded==[]
     candidate.msg('retireInputStream',previousId=1)
     candidate.closed()
     assert inp.held=={'one':False,'two':True}
+    assert inp.discarded==['one'] and inp.calls[-1]==('one','release')
     print('PASS: covered held, fence, duplicate, late old messages and close, invalid/self/foreign id, non-ordered and two owners')
     old,candidate=Channel(a.pc,7),Channel(a.pc,9)
     old.msg('button',down=True);candidate.msg('relative',dx=0,dy=0,id='probe');candidate.closed()

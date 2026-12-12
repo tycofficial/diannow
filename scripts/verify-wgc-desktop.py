@@ -81,6 +81,13 @@ def verify():
             assert display_target.open_capture(selected) is marker
         with patch.object(display_target, '_open_capture', side_effect=dxgi_error(0x80070005)):
             rejects(COMError, lambda: display_target.open_capture(selected))
+        with patch.object(display_target, 'interactive_desktop', return_value=True):
+            headless = dict(selected, headless=True)
+            with patch.object(display_target, '_open_capture', side_effect=dxgi_error(0x887A0004)):
+                rejects(COMError, lambda: display_target.open_capture(selected))
+                assert display_target.open_capture(headless).backend == 'wgc'
+            with patch.object(display_target, '_open_capture', side_effect=dxgi_error(0x80070005)):
+                rejects(COMError, lambda: display_target.open_capture(headless))
         with patch.object(display_target, '_open_capture', side_effect=dxgi_error(0x887A0022)):
             capture = display_target.open_capture(selected)
 

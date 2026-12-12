@@ -172,9 +172,12 @@
           return start('direct');
         }
         servers=fallback;
+        // Configuration lookup and the final TCP allocation use separate
+        // clocks, just as the desktop does for offer and answer negotiation.
+        armDeadline(budget);
       }
       // ICE can still nominate a direct pair during the automatic TCP try.
-      const pc=new RTCPeerConnection({iceServers:servers,iceTransportPolicy:manualRelay?'relay':'all',bundlePolicy:'max-bundle'});peer=pc;
+      const pc=window.diannowRecovery.newPeer(servers,false,manualRelay,attempt==='tcp');peer=pc;
       negotiated=!legacyOnly&&window.diannowWifi.padVersion(credential)===2;
       let ch;
       if(negotiated){
@@ -266,9 +269,10 @@
         }
       };
       await pc.setLocalDescription(await pc.createOffer());await window.diannowRecovery.gatherPad(pc,needsRelay);if(!current())return;
-      const offer=pc.localDescription;
+      const allowReverse=needsRelay&&(attempt==='tcp'||!window.diannowRoute.compatibleRelays?.(servers)?.length);
+      const offer=window.diannowRecovery.localOffer(pc,allowReverse);
       const offerHasRelay=/^a=candidate:[^\r\n]+ typ relay\b/im.test(offer.sdp);
-      if(!/^a=candidate:/m.test(offer.sdp)||manualRelay&&!offerHasRelay){
+      if(!offer.reverse&&(!/^a=candidate:/m.test(offer.sdp)||manualRelay&&!offerHasRelay)){
         if(strict||manualRelay)throw Error(strict?'当前网络尚未找到直连路径':'TCP/TLS 中继未提供可用地址');
         retryStage();return;
       }

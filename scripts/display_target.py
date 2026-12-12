@@ -106,6 +106,28 @@ def select_capture_display(items,preference='original'):
     if physical:return physical[0]
     raise RuntimeError('Windows does not expose an attached physical desktop. Select virtual display explicitly to capture a virtual monitor.')
 
+def interactive_desktop():
+    """Do not open an alternate capture path on the lock or UAC desktop."""
+    api = c.WinDLL('user32')
+    api.OpenInputDesktop.argtypes = [w.DWORD, w.BOOL, w.DWORD]
+    api.OpenInputDesktop.restype = w.HANDLE
+    api.CloseDesktop.argtypes = [w.HANDLE]
+    api.GetUserObjectInformationW.argtypes = [w.HANDLE, c.c_int, c.c_void_p, w.DWORD, c.POINTER(w.DWORD)]
+    desktop = api.OpenInputDesktop(0, False, 1)  # DESKTOP_READOBJECTS
+    if not desktop:
+        return False
+    try:
+        name, needed = c.create_unicode_buffer(64), w.DWORD()
+        return bool(api.GetUserObjectInformationW(desktop, 2, name, c.sizeof(name), c.byref(needed))
+                    and name.value.casefold() == 'default')
+    finally:
+        api.CloseDesktop(desktop)
+
+
+class OutputMissing(RuntimeError):
+    """A valid Windows monitor can temporarily have no DXGI output."""
+
+
 def live_output(target):
     from dxcam.util.io import enum_dxgi_adapters,enum_dxgi_outputs
     from dxcam._libs.dxgi import DXGI_OUTPUT_DESC
@@ -114,7 +136,7 @@ def live_output(target):
             description=DXGI_OUTPUT_DESC();output.GetDesc(c.byref(description))
             if description.DeviceName==target.get('captureName',target['name']) and description.AttachedToDesktop:
                 return device_index,output_index,adapter,output
-    raise RuntimeError('The selected monitor is not available to DXGI capture.')
+    raise OutputMissing('The selected monitor is not available to DXGI capture.')
 
 @contextmanager
 def physical_pixels():
@@ -135,17 +157,22 @@ def capture_target(preference=None):
     return target,device_index,output_index
 
 def open_capture(target):
-    from comtypes import COMError
-    from dxcam.core.dxgi_errors import com_error_hresult_u32
-
     with physical_pixels():
+        if (target.get('headless') or target.get('captureBackend') == 'wgc') and not interactive_desktop():
+            raise PermissionError('The Windows user desktop is unavailable')
+        if target.get('captureBackend') == 'wgc':
+            from wgc_desktop import GraphicsDesktopCapture
+            return GraphicsDesktopCapture(target)
+        from comtypes import COMError
+        from dxcam.core.dxgi_errors import com_error_hresult_u32
         try:
             return _open_capture(target)
         except COMError as error:
-            # The system has reached its desktop duplication process limit.
-            # Do not retry access denied or any protected-desktop failure.
+            # A confirmed headless VDD can lack desktop duplication support.
+            # Otherwise only the DXGI process limit permits a WGC retry.
             hresult = com_error_hresult_u32(error)
-            if hresult != 0x887A0022:
+            unsupported_vdd = target.get('headless') and hresult == 0x887A0004
+            if not unsupported_vdd and hresult != 0x887A0022:
                 raise
             from wgc_desktop import GraphicsDesktopCapture
             print(json.dumps({'desktopCaptureBackend':'wgc','dxgiHresult':f'0x{hresult:08X}'}),flush=True)

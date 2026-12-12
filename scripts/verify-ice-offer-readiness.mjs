@@ -9,7 +9,7 @@ const relay='a=candidate:3 1 UDP 3 198.51.100.4 1999 typ relay raddr 0.0.0.0 rpo
 const video=(...candidates)=>['m=video 9 UDP/TLS/RTP/SAVPF 96',...candidates].join('\r\n')+'\r\n';
 const control=(...candidates)=>['m=application 9 UDP/DTLS/SCTP webrtc-datachannel',...candidates].join('\r\n')+'\r\n';
 
-function fixture(relayOnly=false){
+function fixture(relayOnly=false,Peer=EventTarget){
   let now=0,id=0;
   const pending=new Map(),storage=new Map();
   const window=new EventTarget(),pc=new EventTarget();
@@ -17,7 +17,7 @@ function fixture(relayOnly=false){
   pc.iceGatheringState='gathering';pc.signalingState='have-local-offer';
   const setTimeout=(action,delay)=>{pending.set(++id,{at:now+delay,action});return id;};
   const clearTimeout=timer=>pending.delete(timer);
-  vm.runInNewContext(recovery,{window,Date:{now:()=>100000+now},performance:{now:()=>now},
+  vm.runInNewContext(recovery,{window,RTCPeerConnection:Peer,Date:{now:()=>100000+now},performance:{now:()=>now},
     setTimeout,clearTimeout,localStorage:{
       getItem:key=>storage.get(key),setItem:(key,value)=>storage.set(key,value),removeItem:key=>storage.delete(key)
     }});
@@ -124,3 +124,107 @@ for(const address of ['fe80::1','fd00::2','redacted.local','192.168.1.3']){
 }
 
 console.log('Verified public IPv6, delayed mapped IPv4, bounded relay, separate control and route-hint lifecycle for desktop and touchpad.');
+
+{
+  const servers=[
+    {urls:['stun:primary.invalid','stun:spare.invalid']},
+    {urls:['turn:bad.invalid:0','turn:first.invalid:3478?transport=tcp'],username:'one',credential:'A'},
+    {urls:['turns:second.invalid:443','turn:second.invalid:3478?transport=udp'],username:'two',credential:'B'}
+  ];
+  const configs=[];
+  class LimitedPeer extends EventTarget{
+    constructor(options){
+      super();configs.push(options);
+      if(options.iceServers.length>2||options.iceServers.some(s=>String(s.urls).includes('first.invalid')))throw new TypeError('Rejected URL list');
+    }
+  }
+  const {api}=fixture(false,LimitedPeer);
+  api.newPeer(servers,true);
+  assert.equal(configs.length,3);
+  assert.deepEqual(Array.from(configs.at(-1).iceServers,s=>[s.urls,s.username,s.credential]),
+    [['stun:primary.invalid',undefined,undefined],['turns:second.invalid:443','two','B']]);
+  assert(configs.every(config=>config.iceTransportPolicy==='all'&&config.bundlePolicy==='balanced'));
+  configs.length=0;
+  api.newPeer(servers,false,true);
+  assert(configs.every(config=>config.iceTransportPolicy==='relay'&&config.bundlePolicy==='max-bundle'));
+  assert.deepEqual(Array.from(configs.at(-1).iceServers,s=>s.urls),['turns:second.invalid:443']);
+  let denied=0;
+  const noPermission=fixture(false,class{constructor(){denied++;throw Object.assign(Error('denied'),{name:'NotAllowedError'});}});
+  assert.throws(()=>noPermission.api.newPeer(servers),/denied/);
+  assert.equal(denied,1);
+}
+
+const credentials='a=ice-ufrag:current\r\na=ice-pwd:fixtureonlyfixtureonlyfixture\r\n';
+const local='v=0\r\n'+video('a=mid:video',credentials.trim(),'a=end-of-candidates')+
+  control('a=mid:input',credentials.trim(),'a=end-of-candidates');
+const emit=(pc,line,mid='input',ufrag='current')=>pc.dispatchEvent(Object.assign(new Event('icecandidate'),
+  {candidate:{candidate:line.slice(2),sdpMid:mid,sdpMLineIndex:1,usernameFragment:ufrag}}));
+{
+  const {api}=fixture();
+  const peer=api.newPeer([]);
+  peer.localDescription={type:'offer',sdp:local};
+  emit(peer,relay,'video','old');emit(peer,relay,'unknown');
+  emit(peer,relay+'\r\na=unexpected');emit(peer,ipv4);
+  emit(peer,ipv4+' generation 0 network-id 1');
+  emit(peer,relay,'video');
+  const offer=api.localOffer(peer);
+  assert.equal(offer.sdp.split('a=candidate:').length,3);
+  assert(!offer.sdp.includes('unexpected'));
+  assert(offer.sdp.includes(relay+'\r\na=end-of-candidates\r\nm=application'));
+  assert(offer.sdp.endsWith(ipv4+'\r\na=end-of-candidates\r\n'));
+  assert.equal(offer.reverse,false);
+  assert.equal(api.iceDiagnostic().iceStage,'mixed');
+  assert.equal(peer.localDescription.sdp,local);
+}
+{
+  const {api,window}=fixture();
+  const peer=api.newPeer([],false,false,true);
+  peer.localDescription={type:'offer',sdp:local};
+  assert.equal(api.localOffer(peer).reverse,false,'Ordinary gathering waits for the TCP attempt before reverse ICE');
+  const offer=api.localOffer(peer,true);
+  assert.equal(offer.reverse,true);
+  assert(!offer.sdp.includes('a=end-of-candidates'));
+  assert.equal(api.iceDiagnostic().iceCount,0);
+  for(const policy of ['relayOnly','directOnly']){
+    window.diannowRoute[policy]=true;
+    assert.equal(api.localOffer(peer,true).reverse,false);
+    window.diannowRoute[policy]=false;
+  }
+  peer.localDescription={type:'offer',sdp:'v=0\r\n'};
+  assert.equal(api.localOffer(peer,true).reverse,false,'Invalid offers must not escape the address gate');
+}
+{
+  const {api,advance}=fixture();
+  const peer=api.newPeer([],false,false,true);
+  peer.localDescription={type:'offer',sdp:'v=0\r\n'+control('a=mid:input',credentials.trim())};
+  peer.iceGatheringState='gathering';peer.signalingState='have-local-offer';
+  let done=false;
+  api.gatherPad(peer,true).then(()=>done=true);
+  await advance(4200);assert.equal(done,false);
+  emit(peer,relay);
+  await advance(4285);assert.equal(done,true);
+  assert.equal(api.localOffer(peer,true).reverse,false);
+  assert.equal(api.iceDiagnostic().iceStage,'relay');
+  const deadlines=[];
+  api.watchHandshake(peer,{sdp:control(relay)},true,ms=>deadlines.push(ms),()=>true,()=>{},true);
+  assert.deepEqual(deadlines,[8500]);
+  await advance(9700);
+  peer.iceConnectionState='connected';peer.dispatchEvent(new Event('iceconnectionstatechange'));
+  assert.deepEqual(deadlines,[8500,7200]);
+  const missing=[];
+  api.watchHandshake(peer,{sdp:control(ipv4)},true,ms=>missing.push(ms),()=>true,()=>{},true);
+  assert.deepEqual(missing,[6500],'The longer TCP budget is reserved for two observed relay candidates');
+}
+for(const state of ['in-progress','succeeded']){
+  const {api,advance}=fixture();
+  const peer=api.newPeer([],true,false,true);
+  peer.localDescription={type:'offer',sdp:video(relay)+control(relay)};
+  peer.remoteDescription={type:'answer',sdp:video(relay)+control(relay)};
+  peer.iceConnectionState='checking';
+  peer.getStats=async()=>new Map([['pair',{type:'candidate-pair',state}]]);
+  const delays=[];
+  api.watchHandshake(peer,peer.remoteDescription,true,ms=>delays.push(ms),()=>true,()=>{},true);
+  await advance(6501);
+  assert.deepEqual(delays,state==='succeeded'?[8500,5300]:[8500]);
+}
+console.log('Verified event-only ICE, delayed TCP allocations, empty offer recovery, policy gates and reduced URL lists.');
