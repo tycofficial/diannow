@@ -1,6 +1,6 @@
 """A disposable Windows camera driver process. No image files or network IO."""
 import asyncio
-from contextlib import suppress
+from contextlib import ExitStack, suppress
 import json
 import mmap
 import os
@@ -70,6 +70,7 @@ def run_device():
     import cv2
     import numpy as np
     from camera_lens import widest_lens
+    from camera_low_light import LowLight
     cv2.setNumThreads(2)
     threading.Thread(target=monitor_host, daemon=True).start()
     phase = 'open'
@@ -83,7 +84,9 @@ def run_device():
                 return 0
             camera, fps = open_windows_camera(sys.argv[1])
             phase = 'first'
-            with widest_lens(camera):
+            with ExitStack() as settings:
+                enhance = LowLight(settings.enter_context(widest_lens(camera)))
+                settings.callback(enhance.restore)
                 missing_since = None
                 while not stopped.is_set():
                     ok, pixels = camera.read()
@@ -106,7 +109,7 @@ def run_device():
                         raise OSError('format')
                     # Do not reuse the single slot until the host owns its copy.
                     target = np.ndarray((h,w,4), dtype=np.uint8, buffer=memory)
-                    cv2.cvtColor(pixels,cv2.COLOR_BGR2BGRA,dst=target)
+                    cv2.cvtColor(enhance.enhance(pixels,now),cv2.COLOR_BGR2BGRA,dst=target)
                     del target
                     emit(w=w,h=h,fps=fps,at=now)
                     phase = 'stream'

@@ -65,7 +65,7 @@ def widest_lens(camera):
             # A fixed lens or backend without hardware zoom keeps its full
             # native frame. A missing control never blocks camera sharing.
             pass
-        yield
+        yield control if control else None
     finally:
         if restore:
             minimum,original,flags = restore

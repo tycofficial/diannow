@@ -20,7 +20,23 @@ assert camera_bitrate(1280,720,30)>2_000_000
 from types import SimpleNamespace
 import json
 import camera_device
+from camera_low_light import LowLight
 from rtc_agent import DesktopSession
+
+
+def verify_low_light():
+    enhance=LowLight()
+    frame=np.full((48,64,3),18,dtype=np.uint8)
+    frame[:2,:2]=0
+    frame[-2:,-2:]=255
+    adjusted=enhance.enhance(frame,1.)
+    assert int(adjusted[10,10,0])>=55
+    assert (adjusted[0,0]==0).all() and (adjusted[-1,-1]==255).all()
+    bright=np.full_like(frame,145)
+    assert LowLight().enhance(bright,1.) is bright
+    for i in range(1,20):
+        adjusted=enhance.enhance(bright,1.+i*.25)
+    assert adjusted is bright
 
 
 async def verify_driver():
@@ -155,6 +171,7 @@ async def verify_fanout():
     assert device.released
 
 
+verify_low_light()
 asyncio.run(verify_driver())
 asyncio.run(verify_reopen())
 asyncio.run(verify_fanout())
