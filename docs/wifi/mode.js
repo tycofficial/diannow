@@ -9,6 +9,13 @@
     const root=new URL('../',location.href);
     root.search=location.search;root.hash=location.hash;
     location.replace(root.href);
+  }else if(document.currentScript?.src&&typeof fetch==='function'){
+    // Start only the public directory lookup. Authentication still waits
+    // for the fresh directory, its epoch check and the local device key.
+    const source=new URL(document.currentScript.src),url=new URL('./host-directory.json',source);
+    if(source.searchParams.has('v'))url.searchParams.set('v',source.searchParams.get('v'));
+    if(url.origin===location.origin)window.diannowDirectoryRead={url:url.href,started:performance.now(),
+      response:fetch(url,{cache:'no-store',credentials:'omit',referrerPolicy:'no-referrer'}).catch(()=>null)};
   }
   const directKey='diannow.direct-only';
   let policy='auto';

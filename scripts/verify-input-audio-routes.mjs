@@ -133,13 +133,35 @@ const audioTrack={kind:'audio'},videoTrack={kind:'video'};
 const audioReceiver={track:audioTrack,jitterBufferTarget:0},videoReceiver={track:videoTrack,jitterBufferTarget:0};
 const cameraPeer={getReceivers:()=>[audioReceiver,videoReceiver]};
 tuneAudioReceiver(cameraPeer,audioTrack,{id:'camera',jitter:.006,concealedSamples:0,totalSamplesReceived:48000},true,true);
-assert.equal(audioReceiver.jitterBufferTarget,40);
+assert.equal(audioReceiver.jitterBufferTarget,22);
 tuneAudioReceiver(cameraPeer,audioTrack,{id:'camera',jitter:.030,concealedSamples:1200,totalSamplesReceived:96000},true,true);
-assert.equal(audioReceiver.jitterBufferTarget,104);
+assert.equal(audioReceiver.jitterBufferTarget,80);
 tuneAudioReceiver(cameraPeer,audioTrack,{id:'camera',jitter:.006,concealedSamples:1200,totalSamplesReceived:144000},true,true);
-assert.equal(audioReceiver.jitterBufferTarget,100,'The buffer drains gradually after late packets stop');
+assert.equal(audioReceiver.jitterBufferTarget,62,'The buffer drains gradually after late packets stop');
+for(let i=4;i<=6;i++)tuneAudioReceiver(cameraPeer,audioTrack,{id:'camera',jitter:.006,concealedSamples:1200,totalSamplesReceived:48000*i},true,true);
+assert.equal(audioReceiver.jitterBufferTarget,22,'Healthy voice does not retain a past burst for tens of seconds');
+tuneAudioReceiver(cameraPeer,audioTrack,null,true,false);
+assert.equal(audioReceiver.jitterBufferTarget,8);
+tuneAudioReceiver(cameraPeer,audioTrack,{id:'camera',jitter:.002,concealedSamples:6000,totalSamplesReceived:400000},true,false);
+assert.equal(audioReceiver.jitterBufferTarget,8,'The preceding audio source cannot inflate a new session');
 assert.equal(videoReceiver.jitterBufferTarget,0);
 const alternative={track:audioTrack,playoutDelayHint:0};
 tuneAudioReceiver({getReceivers:()=>[alternative]},audioTrack,null,true,false);
-assert.equal(alternative.playoutDelayHint,.024);
+assert.equal(alternative.playoutDelayHint,.008);
 console.log('Verified camera audio buffering, late-packet recovery, and isolation from video playout.');
+
+// The ordered cameraState message already enables the host voice source.
+// There must be no desktop audioState racing it via the reliable state lane.
+const built=await readFile(new URL('../wifi/index.html',import.meta.url),'utf8');
+const commands=[];
+const playback=vm.createContext({connected:true,audioEnabled:false,audioGeneration:0,remoteAudioStream:{},
+  pc:{},observedRoute:false,window:{diannowRecovery:{}},desktopAudio:{play:async()=>{}},
+  document:{getElementById:()=>({value:'compatible'})},send:event=>commands.push(event),
+  speakerState(){},notice(){},disconnectAudioGraph(){},resetAudioOutput(){},audioTracksReady:()=>true});
+vm.runInContext(built.slice(built.indexOf('async function enableAudio('),built.indexOf('let observedRoute='))+
+  built.slice(built.indexOf('let previousCameraSound='),built.indexOf('let windowRenderPeer=')),playback);
+playback.window.diannowCameraSound(true);
+assert.equal(commands.length,0);
+playback.window.diannowCameraSound(false);
+assert.equal(commands.length,1);
+assert.equal(commands[0].enabled,false);

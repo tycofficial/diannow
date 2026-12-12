@@ -1,5 +1,5 @@
-"""Low-latency Windows speaker loopback. No microphone is opened."""
-import asyncio, fractions, queue,time,threading,ctypes
+"""Windows speaker loopback and explicitly requested camera microphone audio."""
+import asyncio, fractions, math, queue,time,threading,ctypes
 from concurrent.futures import ThreadPoolExecutor
 import av, numpy as np
 import pyaudiowpatch as pyaudio
@@ -36,6 +36,7 @@ class TimelineOpusEncoder(OpusEncoder):
     """Keep a capture gap or a source change on the same RTP timeline."""
     def __init__(self):
         super().__init__();self.configure(False);self.expected_time=None;self.rtp_origin=None;self.lookahead=None
+        self.voice_format=None
     def configure(self,camera_voice):
         self.camera_voice=camera_voice
         if camera_voice:
@@ -49,7 +50,8 @@ class TimelineOpusEncoder(OpusEncoder):
         if self.rtp_origin is None and frame_time is not None:self.rtp_origin=round(frame_time*48000)
         discontinuous=(frame_time is not None and self.expected_time is not None
                        and abs(frame_time-self.expected_time)>fractions.Fraction(1,frame.sample_rate))
-        if camera_voice!=self.camera_voice or discontinuous:
+        voice_format=(frame.sample_rate,frame.layout.name) if camera_voice else None
+        if camera_voice!=self.camera_voice or discontinuous or voice_format!=self.voice_format:
             # libopus retains its lookahead across an input-PTS jump. Without
             # a reset it stamps the first fresh packet with the old expected
             # PTS and only jumps on the next packet, adding two large jitter
@@ -57,6 +59,7 @@ class TimelineOpusEncoder(OpusEncoder):
             origin=self.first_packet_pts
             OpusEncoder.__init__(self)
             self.configure(camera_voice)
+            self.voice_format=voice_format
             self.lookahead=None
             self.first_packet_pts=origin
         self.expected_time=frame_time+fractions.Fraction(frame.samples,frame.sample_rate) if frame_time is not None else None
@@ -69,6 +72,83 @@ class TimelineOpusEncoder(OpusEncoder):
         stamp=packets[0].pts+(self.lookahead or 0)-(self.rtp_origin or 0)
         return [bytes(packet) for packet in packets],stamp
 
+
+class CameraVoicePackets:
+    """Frame WASAPI callbacks into exactly one 10 ms Opus input at a time."""
+    max_age=.040
+
+    def __init__(self,rate,channels,started,position):
+        self.rate=rate
+        self.samples=rate//100
+        self.stride=2*channels
+        self.started=started
+        self.position=position
+        self.tail=b''
+        self.adc_end=None
+        self.previous=None
+        self.device_latency=None
+        self.late_since=None
+        self.gaps=0
+
+    def backlog(self,adc,current,count,now):
+        # PortAudio clocks need not share the system epoch. Compare the two
+        # timestamps from this callback, excluding the device's normal delay.
+        if (adc is None or not isinstance(current,(int,float)) or not math.isfinite(current)
+                or current<adc or current-adc>5):
+            return 0
+        latency=max(0,current-adc-count/self.rate)
+        if self.device_latency is None or latency<self.device_latency:self.device_latency=latency
+        extra=latency-self.device_latency
+        if extra<=self.max_age:self.late_since=None
+        elif self.late_since is None:self.late_since=now
+        elif now-self.late_since>=self.max_age:
+            # A driver that permanently changes its timing reference must
+            # not silence the microphone while waiting for a burst to end.
+            self.device_latency=latency
+            self.late_since=None
+            return 0
+        return extra
+
+    def packets(self,data,count,info,status,now):
+        adc=(info or {}).get('input_buffer_adc_time')
+        if not isinstance(adc,(int,float)) or not math.isfinite(adc) or adc<=0:adc=None
+        backlog=self.backlog(adc,(info or {}).get('current_time'),count,now)
+        # Device open can block after the position was reserved. Align the
+        # first captured block with the existing stream on a source change.
+        if self.previous is None:
+            self.position=max(self.position,round((now-self.started)*self.rate)-count)
+        else:
+            # A delayed worker can receive a burst of consecutive ADC blocks.
+            # Never make a timestamp hole from scheduler delay alone. Only a
+            # device-clock gap or a reported overflow can advance this clock.
+            elapsed=now-self.previous
+            missing=0
+            if adc is not None and self.adc_end is not None:
+                gap=adc-self.adc_end
+                if .020<=gap<=elapsed+.020:missing=round(gap*self.rate)
+            if not missing and status & pyaudio.paInputOverflow:
+                missing=max(0,round(elapsed*self.rate)-count)
+            if missing>=self.samples:
+                self.position+=missing
+                self.gaps+=1
+                self.tail=b''
+        self.previous=now
+        self.adc_end=adc+count/self.rate if adc is not None else None
+        # Oversized driver callbacks must not produce several Opus packets
+        # carrying one aiortc RTP timestamp. Keep a partial block for the next
+        # callback and never pad a missing microphone sample with silence.
+        start=self.position-len(self.tail)//self.stride
+        self.position+=count
+        pcm=self.tail+data
+        size=self.stride*self.samples
+        end=len(pcm)//size*size
+        self.tail=pcm[end:]
+        for offset in range(0,end,size):
+            stamp=start+offset//self.stride
+            completed=now-backlog-(self.position-stamp-self.samples)/self.rate
+            yield pcm[offset:offset+size],stamp,completed
+
+
 class DesktopAudioTrack(MediaStreamTrack):
     kind='audio'
     def __init__(self,camera_source=False):
@@ -78,6 +158,7 @@ class DesktopAudioTrack(MediaStreamTrack):
         # WASAPI callbacks can arrive in bursts when the camera is active.
         # Retain up to 40 ms of sampled audio while the sender catches up.
         self.frames=queue.Queue(maxsize=4);self.capture_dropped=0
+        self.camera_queue_ms=self.camera_peak_queue_ms=self.camera_capture_gaps=0
         self.timestamp=0;self.started=time.monotonic();self.capture_position=0;self.generation=0
         self.lifecycle_lock=threading.Lock();self.last_capture=self.started;self.next_recovery=0
         self.device_thread=None;self.apartment=None
@@ -133,17 +214,27 @@ class DesktopAudioTrack(MediaStreamTrack):
         self.capture_position=max(round((time.monotonic()-self.started)*self.rate),round(self.timestamp*self.rate/getattr(self,'timestamp_rate',self.rate)))
         self.last_capture=time.monotonic()
         rate=self.rate;channels=self.channels
-        def callback(data,frame_count,time_info,status):
-            if self.closed or generation!=self.generation:return (None,pyaudio.paComplete)
-            self.last_capture=time.monotonic()
+        voice=CameraVoicePackets(rate,channels,self.started,self.capture_position) if self.camera_source else None
+        def enqueue(item):
             while self.frames.full():
                 try:
                     self.frames.get_nowait()
                     self.capture_dropped+=1
                 except queue.Empty:break
-            try:self.frames.put_nowait((data,self.capture_position,rate,channels))
+            try:self.frames.put_nowait(item)
             except queue.Full:self.capture_dropped+=1
-            self.capture_position+=frame_count
+        def callback(data,frame_count,time_info,status):
+            if self.closed or generation!=self.generation:return (None,pyaudio.paComplete)
+            self.last_capture=time.monotonic()
+            if voice is not None:
+                gaps=voice.gaps
+                for pcm,stamp,completed in voice.packets(data,frame_count,time_info,status,self.last_capture):
+                    enqueue((pcm,stamp,rate,channels,completed,generation))
+                self.capture_position=voice.position
+                self.camera_capture_gaps+=voice.gaps-gaps
+            else:
+                enqueue((data,self.capture_position,rate,channels))
+                self.capture_position+=frame_count
             return (None,pyaudio.paContinue)
         self.stream=self.audio.open(format=pyaudio.paInt16,channels=self.channels,rate=self.rate,input=True,input_device_index=int(self.device['index']),frames_per_buffer=self.samples,stream_callback=callback)
     def _close_capture(self):
@@ -176,16 +267,37 @@ class DesktopAudioTrack(MediaStreamTrack):
         # pacer used to generate silence between bursts and repeatedly reset
         # the 44.1kHz resampler under load. Wait for actual captured samples.
         reader=getattr(self,'reader',None)
-        item=await asyncio.get_running_loop().run_in_executor(reader,self.read) if reader else await asyncio.to_thread(self.read)
-        data,timestamp=item[:2];rate,channels=item[2:] if len(item)>2 else (self.rate,self.channels)
+        while True:
+            item=await asyncio.get_running_loop().run_in_executor(reader,self.read) if reader else await asyncio.to_thread(self.read)
+            if getattr(self,'camera_requested',False)!=getattr(self,'camera_source',False):continue
+            if len(item)>4:
+                # The worker may already have dequeued this packet before a
+                # busy event loop went to sleep. Bound its age at handoff too.
+                age=max(0,time.monotonic()-item[4])
+                self.camera_peak_queue_ms=max(self.camera_peak_queue_ms,round(age*1000,1))
+                if age>CameraVoicePackets.max_age or item[5]!=self.generation:
+                    self.capture_dropped+=1
+                    continue
+                self.camera_queue_ms=round(age*1000,1)
+                if self.camera_feedback:
+                    feedback,self.camera_feedback=self.camera_feedback,None
+                    feedback('on')
+            break
+        data,timestamp=item[:2];rate,channels=item[2:4] if len(item)>2 else (self.rate,self.channels)
         samples=np.frombuffer(data,dtype=np.int16).reshape(1,-1)
         frame=av.AudioFrame.from_ndarray(samples,format='s16',layout='stereo' if channels==2 else 'mono')
         frame.sample_rate=rate;frame.pts=timestamp;frame.time_base=fractions.Fraction(1,rate);self.timestamp=timestamp+frame.samples;self.timestamp_rate=rate
         if getattr(self,'camera_source',False):frame.opaque='camera-voice'
         return frame
     def use_camera_input(self,active,feedback=None):
+        changed=self.camera_requested!=active
         self.camera_requested=active
         self.camera_feedback=feedback if active else None
+        if changed:
+            # Silent loopback can leave the device worker blocked on get().
+            # Wake it immediately without emitting an audio frame.
+            try:self.frames.put_nowait(None)
+            except queue.Full:pass
     def read(self):
         while not self.closed:
             if getattr(self,'camera_requested',False)!=getattr(self,'camera_source',False):
@@ -194,10 +306,7 @@ class DesktopAudioTrack(MediaStreamTrack):
                 self._recover_capture()
             try:
                 item=self.frames.get(timeout=.1)
-                if getattr(self,'camera_requested',False)!=getattr(self,'camera_source',False):continue
-                if getattr(self,'camera_source',False) and self.camera_feedback:
-                    feedback,self.camera_feedback=self.camera_feedback,None
-                    feedback('on')
+                if item is None or getattr(self,'camera_requested',False)!=getattr(self,'camera_source',False):continue
                 return item
             except queue.Empty:
                 # Lost endpoint / stopped WASAPI callbacks used to leave the

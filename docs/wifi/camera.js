@@ -22,6 +22,8 @@
 
   let connection=null,request=0,capture=null,hostOn=false,viewerOn=false,watching=null;
   let frameCallback=null,firstFrameTimer=0,statsTimer=0;
+  let cameraSample=null;
+  window.diannowCameraMetrics=()=>hostOn&&cameraSample?cameraSample:{};
   function buttons(){
     host.textContent=hostOn?'关闭电脑摄像头':'开启电脑摄像头';
     viewer.textContent=viewerOn?'停止共享此设备':'共享此设备摄像头';
@@ -73,7 +75,7 @@
   function onClose(){stopAll();status.textContent='连接断开，摄像头已停止。';}
   function stopHost(message){
     if(!hostOn)return;
-    send('host',false);hostOn=false;
+    send('host',false);hostOn=false;cameraSample=null;
     clearTimeout(firstFrameTimer);
     clearInterval(statsTimer);
     if(frameCallback!==null)video.cancelVideoFrameCallback?.(frameCallback);
@@ -87,7 +89,8 @@
   window.diannowStopHostCamera=()=>stopHost();
   function watchFrames(stream,receiver){
     let presentedCount=0,lastFrameAt=0,sampled=performance.now(),sampledFrames=0;
-    let delay=40,readingStats=false;
+    const relayed=()=>connection?.relayed?.()===true;
+    let delay=relayed()?30:8,readingStats=false,previous=null,lastRepair=0;
     const active=()=>hostOn&&video.srcObject===stream;
     function setDelay(ms){
       try{
@@ -108,7 +111,7 @@
     if(video.requestVideoFrameCallback){
       function presented(now,frame){
         if(!active())return;
-        first();lastFrameAt=now;presentedCount=frame.presentedFrames;
+        first();lastFrameAt=now;presentedCount++;
         frameCallback=video.requestVideoFrameCallback(presented);
       }
       frameCallback=video.requestVideoFrameCallback(presented);
@@ -132,12 +135,31 @@
       try{
         const stats=await receiver.getStats();
         if(!active())return;
-        const inbound=Array.from(stats.values()).find(row=>row.type==='inbound-rtp'&&(row.kind||row.mediaType)==='video');
-        if(!Number.isFinite(inbound?.jitter))return;
-        // Camera video benefits from enough time for retransmits, while
-        // keeping the live view close to the newest decoded frames.
-        const target=Math.round(Math.min(96,Math.max(34,12+inbound.jitter*2000)));
-        delay=target>=delay?target:Math.max(target,delay-5);
+        const inbound=Array.from(stats.values()).find(row=>row.type==='inbound-rtp'&&(row.kind||row.mediaType)==='video'&&
+          (!row.trackIdentifier||row.trackIdentifier===receiver.track.id)&&
+          !/\/(rtx|red|ulpfec|flexfec-03)$/i.test(stats.get(row.codecId)?.mimeType||''));
+        if(!inbound)return;
+        const delta=key=>previous&&previous.id===inbound.id&&Number.isFinite(previous[key])&&Number.isFinite(inbound[key])?
+          Math.max(0,inbound[key]-previous[key]):null;
+        const elapsed=delta('timestamp'),bytes=delta('bytesReceived'),loss=delta('packetsLost'),
+          emitted=delta('jitterBufferEmittedCount'),held=delta('jitterBufferDelay');
+        const mbps=elapsed>0&&bytes!==null?Math.round(bytes*8/elapsed/10)/100:null;
+        const buffer=emitted>0&&held!==null?Math.round(1000*held/emitted):null;
+        cameraSample={cameraWidth:video.videoWidth,cameraHeight:video.videoHeight,cameraFps:rate,
+          cameraBufferMs:buffer,cameraMbps:mbps,cameraLoss:loss};
+        if(lastFrameAt&&now-lastFrameAt<2000&&mbps!==null)live.textContent+=' · '+mbps.toFixed(1)+' Mbps';
+        // Only request an IDR for a stream still receiving compressed video
+        // but no longer decoding pictures. Never reopen a stopped camera.
+        if(bytes>0&&delta('framesDecoded')===0&&lastFrameAt&&now-lastFrameAt>1500&&now-lastRepair>4500){
+          lastRepair=now;
+          if(connection?.channel.readyState==='open')connection.channel.send(JSON.stringify({type:'cameraRefresh'}));
+        }
+        const late=loss>1||delta('framesDropped')>1;
+        previous=inbound;
+        if(!Number.isFinite(inbound.jitter))return;
+        const floor=relayed()?26:8,ceil=relayed()?96:64;
+        const target=Math.round(Math.min(ceil,Math.max(floor,4+inbound.jitter*1600)+(late?18:0)));
+        delay=target>=delay?target:Math.max(target,delay-14);
         setDelay(delay);
       }catch{}finally{readingStats=false;}
     },1000);
@@ -176,6 +198,27 @@
     video.play().catch(()=>{if(video.srcObject===stream)stopHost('浏览器未能播放摄像头画面，已返回桌面。');});
   };
   close.onclick=()=>{stopHost();tab.focus({preventScroll:true});};
+  async function configureUpload(sender,track){
+    // Keep the captured dimensions. Leave congestion control and the actual
+    // bitrate to WebRTC; Safari may reject unsupported optional parameters.
+    if(!sender.getParameters||!sender.setParameters)return;
+    try{
+      const settings=sender.getParameters();
+      if(settings.encodings?.length!==1)return;
+      settings.encodings[0].scaleResolutionDownBy=1;
+      settings.degradationPreference='maintain-resolution';
+      await sender.setParameters(settings);
+    }catch{
+      if(sender.track!==track)return;
+      try{
+        const current=sender.getParameters();
+        if(current.encodings?.length===1&&current.encodings[0].scaleResolutionDownBy>1){
+          current.encodings[0].scaleResolutionDownBy=1;
+          await sender.setParameters(current);
+        }
+      }catch{}
+    }
+  }
   viewer.onclick=async()=>{
     if(viewerOn){stopViewer();status.textContent='此设备摄像头已关闭。';return;}
     if(!await unlockCamera())return;
@@ -184,14 +227,34 @@
     viewerOn=true;buttons();status.textContent='等待此设备的摄像头权限…';
     let stream;
     try{
-      stream=await navigator.mediaDevices.getUserMedia({video:{facingMode:{ideal:'environment'},width:{ideal:1920},height:{ideal:1080},frameRate:{ideal:30,max:60}},audio:false});
-      if(request!==serial||connection!==to||!panel.open){stopTrack(stream);return;}
+      stream=await navigator.mediaDevices.getUserMedia({video:{facingMode:{ideal:'environment'},width:{ideal:3840},height:{ideal:2160},resizeMode:{ideal:'none'},frameRate:{ideal:30,max:60}},audio:false});
+      if(request!==serial||connection!==to||!panel.open){
+        stopTrack(stream);if(request===serial)stopViewer();return;
+      }
       capture=stream;const track=stream.getVideoTracks()[0];
-      await to.camera.sender.replaceTrack(track);
-      if(request!==serial||connection!==to||!panel.open)return;
+      try{
+        await to.camera.sender.replaceTrack(track);
+      }catch(error){
+        // Some negotiated encoders reject the native 4K dimensions. Reuse
+        // the already-authorized track and retry once within HD bounds.
+        if(error.name!=='InvalidModificationError'||!track.applyConstraints||
+          request!==serial||connection!==to||!panel.open)throw error;
+        const {width,height}=track.getSettings?.()||{};
+        const portrait=height>width;
+        if(Math.max(width,height)<=1920&&Math.min(width,height)<=1080)throw error;
+        await track.applyConstraints({width:{max:portrait?1080:1920},height:{max:portrait?1920:1080},
+          frameRate:{ideal:30,max:60}});
+        if(request!==serial||connection!==to||!panel.open)throw error;
+        await to.camera.sender.replaceTrack(track);
+      }
+      if(request!==serial||connection!==to||!panel.open){
+        stopTrack(stream);if(request===serial)stopViewer();return;
+      }
+      void configureUpload(to.camera.sender,track);
       track.addEventListener('ended',()=>{if(capture===stream){stopViewer();status.textContent='设备摄像头已停止。';}},{once:true});
-      send('viewer',true);
-      status.textContent='正在向电脑共享摄像头…';
+      if(!send('viewer',true))throw Error('连接已关闭');
+      const {width,height}=track.getSettings?.()||{};
+      status.textContent='正在向电脑共享摄像头'+(width&&height?' · 采集 '+width+' × '+height:'')+'…';
     }catch(error){
       stopTrack(stream);
       if(request!==serial)return;

@@ -10,6 +10,12 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / 'paired-wifi'))
 import camera_share
+from stream_profile import camera_bitrate
+
+assert camera_bitrate(1920,1080,30)==6_220_800
+assert camera_bitrate(1920,1080,60)>camera_bitrate(1920,1080,30)
+assert camera_bitrate(1920,1080,60,True)==3_200_000
+assert camera_bitrate(1280,720,30)>2_000_000
 
 
 def verify_probe():

@@ -41,8 +41,8 @@ def open_windows_camera(stopped=lambda: False):
     import cv2
     # Try full-height modes first. Request 60 so a 60 fps driver can use
     # its faster mode, but accept a full 30 if that is what arrives.
-    profiles = ((1600, 1200, 60), (1280, 960, 60), (1280, 960, 30),
-                (1920, 1080, 60), (1920, 1080, 30), (1280, 720, 60), (640, 480, 30))
+    profiles = ((1600, 1200, 60), (1920, 1080, 60), (1920, 1080, 30),
+                (1280, 960, 60), (1280, 960, 30), (1280, 720, 60), (640, 480, 30))
     best = None
     deadline = time.perf_counter() + 6
     for api in (cv2.CAP_DSHOW, cv2.CAP_MSMF):
@@ -167,7 +167,7 @@ class CameraSource:
         ready = 0
         while not finished.is_set():
             ok, pixels = camera.read()
-            captured = time.monotonic()
+            captured = time.perf_counter()
             if not ok or pixels is None or min(pixels.shape[:2]) < 2:
                 missed += 1
                 if missed >= 8:
@@ -178,7 +178,7 @@ class CameraSource:
             if captured < ready:
                 # A blocking hardware read supplies the frame clock itself.
                 # Reject duplicate-rate callbacks from an early driver buffer.
-                finished.wait(max(0,ready-time.monotonic()))
+                finished.wait(max(0,ready-time.perf_counter()))
                 continue
             ready = captured + period*.8
             height, width = pixels.shape[:2]
@@ -224,7 +224,7 @@ class WindowsCameraTrack(MediaStreamTrack):
         self.signal=asyncio.Event()
         self.feedback=None
         self.announced=False
-        self.origin=time.monotonic()
+        self.origin=time.perf_counter()
         self.relayed=False
         self.width=self.height=0
         self.fps=CAMERA_FPS
@@ -293,21 +293,27 @@ class CameraPreview:
         self.frame=None
         self.lock=threading.Lock()
         self.finish=threading.Event()
+        self.ready=threading.Event()
         threading.Thread(target=self.run,name='ViewerCameraPreview',daemon=True).start()
 
     def publish(self,frame):
         with self.lock:
+            if self.finish.is_set():
+                return
             self.frame=frame
+            self.ready.set()
 
     def stop(self):
         self.finish.set()
+        self.ready.set()
 
     def run(self):
         import subprocess
         import sys
         from pathlib import Path
+        from camera_preview import write_frame
 
-        child=None
+        child=reader=None
         try:
             # Tk interpreters remain on their own process's UI thread. A
             # closed preview cannot interrupt another viewer or the desktop.
@@ -316,36 +322,42 @@ class CameraPreview:
                                    creationflags=subprocess.CREATE_NO_WINDOW)
 
             def status():
-                if child.stdout.readline()==b'visible\n' and not self.finish.is_set():
-                    self.shown()
-                child.stdout.read()
-                self.finish.set()
+                try:
+                    if child.stdout.readline()==b'visible\n' and not self.finish.is_set():
+                        self.shown()
+                    child.stdout.read()
+                finally:
+                    self.stop()
 
             reader=threading.Thread(target=status,name='CameraPreviewStatus',daemon=True)
             reader.start()
-            while not self.finish.wait(.04):
+            # Wake on a decoded frame. While the preview is drawing or its
+            # pipe is busy, only retain the viewer's newest camera frame.
+            while not self.finish.is_set():
+                self.ready.wait()
+                if self.finish.is_set():
+                    break
                 with self.lock:
                     frame,self.frame=self.frame,None
+                    self.ready.clear()
                 if frame is None:
                     continue
-                scale=min(500/frame.width,305/frame.height,1)
-                width,height=max(2,int(frame.width*scale)),max(2,int(frame.height*scale))
-                pixels=frame.reformat(width=width,height=height,format='rgb24').to_ndarray()
-                image=f'P6\n{width} {height}\n255\n'.encode('ascii')+pixels.tobytes()
-                child.stdin.write(len(image).to_bytes(4,'little'))
-                child.stdin.write(image)
-                child.stdin.flush()
-        except (OSError,RuntimeError):
+                write_frame(child.stdin,frame)
+                del frame
+        except (OSError,RuntimeError,ValueError):
             pass
         finally:
             self.finish.set()
+            with self.lock:
+                self.frame=None
             if child:
                 try:child.stdin.close()
                 except OSError:pass
                 try:child.wait(timeout=1)
                 except subprocess.TimeoutExpired:
                     child.terminate();child.wait()
-                reader.join(timeout=1)
+                if reader and reader.is_alive():
+                    reader.join(timeout=1)
                 child.stdout.close()
             self.closed()
 

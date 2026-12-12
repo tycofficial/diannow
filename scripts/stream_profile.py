@@ -33,3 +33,12 @@ def stream_bitrate(width, height, fps):
     pixels = width * height
     budget = next((value[2] for value in PROFILES.values() if pixels <= value[0] * value[1]), 24_000_000)
     return round(budget * max(0.5, min(2, fps / 60)))
+
+
+def camera_bitrate(width, height, fps, relayed=False):
+    """Start from the actual sensor mode. REMB and the voice pacer remain authoritative."""
+    pixels = width * height
+    # H.264 camera noise and motion cost more than a static desktop. At
+    # 1080p30 this starts around 6.2 Mb/s, with no upscaling of the sensor.
+    nominal = max(1_200_000, round(pixels * 3 * (max(15, min(60, fps)) / 30) ** .70))
+    return min(nominal, 3_200_000) if relayed else nominal

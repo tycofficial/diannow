@@ -324,18 +324,22 @@
     const previous=audioSamples.get(receiver);
     const concealed=inbound?.concealedSamples;
     const received=inbound?.totalSamplesReceived;
-    const sameStream=previous?.id===inbound?.id;
+    const sameStream=!!previous&&previous.id===inbound?.id&&previous.camera===!!camera;
     const lost=sameStream&&Number.isFinite(concealed)&&Number.isFinite(previous?.concealed)?concealed-previous.concealed:0;
     const total=sameStream&&Number.isFinite(received)&&Number.isFinite(previous?.received)?received-previous.received:0;
     const jitter=Number.isFinite(inbound?.jitter)?Math.max(0,inbound.jitter*1000):0;
     const late=lost>=480&&total>=4800&&lost/total>.01;
-    const floor=camera?(relay===false?24:40):relay?28:12;
-    const ceiling=camera?120:80;
-    const desired=Math.round(Math.min(ceiling,Math.max(floor,floor/2+jitter*2)+(late?24:0)));
+    // No extra playout delay just for selecting the camera. Keep protection
+    // against actual concealed samples and drain it within a few good reports.
+    const floor=camera?(relay===true?22:8):relay?28:12;
+    const ceiling=camera?(relay===true?100:72):80;
+    const desired=Math.round(Math.min(ceiling,Math.max(floor,floor/2+jitter*(camera?1.5:2))+(late?24:0)));
     const current=jitterTargets.get(receiver);
-    const target=current===undefined||desired>=current?desired:Math.max(desired,current-4);
+    const step=camera&&!late?18:4;
+    const target=!sameStream||current===undefined||desired>=current?desired:Math.max(desired,current-step);
     if(target!==current)setReceiverDelay(receiver,target);
-    if(inbound)audioSamples.set(receiver,{id:inbound.id,concealed,received});
+    if(inbound)audioSamples.set(receiver,{id:inbound.id,concealed,received,camera:!!camera});
+    else audioSamples.delete(receiver);
   }
   function desktopInbound(peer,track,report){
     if(!track)return null;

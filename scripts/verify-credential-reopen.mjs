@@ -4,6 +4,31 @@ import vm from 'node:vm';
 
 const source=readFileSync(new URL('../wifi/access.js',import.meta.url),'utf8');
 const host='dn24-'+ 'a'.repeat(32),device={host,handle:'fixture-device',key:{}};
+const mode=readFileSync(new URL('../wifi/mode.js',import.meta.url),'utf8');
+for(const failure of [false,true]){
+  const window=new EventTarget(),document=new EventTarget(),location=new URL('https://example.test/diannow/');
+  document.currentScript={src:new URL('./wifi/mode.js?v=84',location).href};
+  let reads=0;
+  const context=vm.createContext({window,document,location,URL,URLSearchParams,DOMException,TextEncoder,performance,
+    navigator:{},localStorage:{getItem(){}},sessionStorage:{getItem(){}},
+    indexedDB:{open(){const req={};queueMicrotask(()=>{req.result={transaction(){
+      const tx={objectStore:()=>({get:()=>({result:device})})};
+      queueMicrotask(()=>tx.oncomplete());return tx;
+    }};req.onsuccess();});return req;}},
+    fetch:async(url,options)=>{
+      assert.equal(url.href,'https://example.test/diannow/wifi/host-directory.json?v=84');
+      assert.equal(options.credentials,'omit');assert.equal(options.cache,'no-store');
+      if(++reads===1&&failure)throw Error('temporary failure');
+      return {ok:true,json:async()=>({host,publicKey:'fixture'})};
+    }});
+  vm.runInContext(mode,context);
+  assert.equal(reads,1);
+  document.currentScript.src=new URL('./wifi/access.js?v=84',location).href;
+  window.diannowWifi={waitForRelay:async()=>null};
+  vm.runInContext(source,context);
+  assert.equal(await window.diannowAccess.get(),device);
+  assert.equal(reads,failure?2:1);
+}
 
 for(const fault of ['closed','abort','unavailable']){
   let available=false,opens=0,transactions=0,enrollments=0;

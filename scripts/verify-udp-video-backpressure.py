@@ -63,6 +63,15 @@ async def camera_voice_priority():
     assert written==[voice,video]
     assert state['pacingBitsPerSecond']==1_320_000
     assert camera_encoder.capacity_bitrate==1_200_000 and desktop_encoder.capacity_bitrate==8_000_000
+    del camera_encoder.requested_bitrate
+    camera_encoder.profile_bitrate=10_000_000
+    # Both senders use the same BUNDLE transport but have distinct tasks.
+    sending=asyncio.create_task(dtls._send_rtp(video))
+    camera._RTCRtpSender__rtp_task=sending
+    await asyncio.wait_for(sending,.1)
+    assert state['pacingBitsPerSecond']==11_000_000
+    assert camera_encoder.capacity_bitrate==10_000_000
+    assert desktop_encoder.capacity_bitrate==8_000_000
 
 
 async def direct_keyframe_pacing():

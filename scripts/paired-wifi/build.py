@@ -50,7 +50,7 @@ once('  const offer=active.localDescription;', r'''  const allowReverse=forceRel
 once("let reply;\n try{reply=await api('/api/ice',{cache:'no-store'})}catch{return}","const reply=await api('/api/ice',{cache:'no-store'});")
 once("viewerRelayTransport:tcpFallback?'tcp':undefined", 'wifiRelay:fullGather')
 once('12.02 · 23</small>','v45 · 远程桌面</small>')
-once('const VIEWER_BUILD=24;','const VIEWER_BUILD=83;')
+once('const VIEWER_BUILD=24;','const VIEWER_BUILD=84;')
 once("const mode=document.getElementById('deviceMode').value;pad.hidden=mode!=='trackpad';",
      """const mode=document.getElementById('deviceMode').value;
  if(mode==='trackpad'){window.diannowRecovery.discard();window.diannowMode.select('pad');return;}
@@ -233,6 +233,7 @@ end=page.index('async function closeConnection()',begin)
 page=page[:begin]+"""const inputHealth=window.diannowInputHealth;
 let inputConnectedAt=0,inputOpenedAt=0,repairStarted=0,repairChannel=null,primed=false,lastMotionSample=-Infinity;
 let outageAt=0,sessionConnectMs=null,frameTimingStart=0,firstFrameMs=null;
+let connectStages={};
 window.addEventListener('diannow-password-submit',()=>{
  if(connecting&&!pairingKey){outageAt=performance.now();frameTimingStart=outageAt;}
 });
@@ -553,14 +554,14 @@ window.diannowCanRememberAccessory=()=>backendFeatures.includes('accessoryRememb
 window.diannowCameraConnection=()=>{
  const peer=window.diannowAccessoryPeer('cameraShare'),channel=window.diannowAppChannel();
  if(!peer||!channel||cameraSlot?.peer!==peer||!cameraSlot.camera?.receiver.track)return null;
- return {peer,channel,camera:cameraSlot.camera,withAudio:backendFeatures.includes('cameraAudio')};
+ return {peer,channel,camera:cameraSlot.camera,withAudio:backendFeatures.includes('cameraAudio'),relayed:()=>observedRoute===true};
 };
 let previousCameraSound=null;
 window.diannowCameraSound=active=>{
  window.diannowRecovery.tuneAudioReceiver?.(pc,remoteAudioStream?.getAudioTracks?.()[0],null,active,observedRoute);
  if(active){
   previousCameraSound=audioEnabled;
-  if(!audioEnabled){audioEnabled=true;if(audioTracksReady())void enableAudio(true);}
+  if(!audioEnabled){audioEnabled=true;if(audioTracksReady())void enableAudio(true,true);}
  }else if(previousCameraSound===false&&audioEnabled){
   audioEnabled=false;send({type:'audioState',enabled:false});resetAudioOutput();
  }
@@ -846,10 +847,17 @@ once("if(!inbound){recoverVideo();return}const videoTransport=inbound.transportI
      "const videoTransport=inbound?.transportId?")
 once("for(const hint of ['jitterBufferTarget','playoutDelayHint'])",
      "if(event.track.kind==='video')for(const hint of ['jitterBufferTarget','playoutDelayHint'])")
+# The ordered cameraState already starts the Windows microphone source.
+# A second, independent audioState can arrive ahead of it and open loopback.
+once('async function enableAudio(fromGesture){','async function enableAudio(fromGesture,cameraOnly=false){')
+once("if(current())send({type:'audioState',enabled:true});",
+     "if(current()&&!cameraOnly)send({type:'audioState',enabled:true});")
+once("if(audioEnabled)enableAudio(false)}};",
+     "if(audioEnabled)enableAudio(false,previousCameraSound===false)}};")
 once("  if(previousStats){", """  window.diannowRecovery.tuneAudioReceiver?.(statsPeer,remoteAudioStream?.getAudioTracks?.()[0],audioInbound,window.diannowCameraActive,observedRoute);
   const presentation=presentationMetrics(playbackQuality);
-  if(!inbound){previousStats=null;recoverVideo();return;}
-  if(previousStats){""")
+  if(!inbound&&!window.diannowCameraActive){previousStats=null;recoverVideo();return;}
+  if(previousStats||window.diannowCameraActive){""")
 once("const videoReceived=validInterval?delta(inbound,previousStats,'framesReceived'):null,presentation=presentationMetrics(playbackQuality);",
      "const videoReceived=validInterval?delta(inbound,previousStats,'framesReceived'):null;")
 once("if(videoReceived>0)lastReceivedFrame=Date.now();if(frames>0){lastFrame=Date.now();decoderRecoveryAttempts=0;if(!presentationKnown||presentation.fps>0)overlay.textContent=''}if(lastFrame&&Date.now()-lastFrame>7000){overlay.textContent='视频暂时中断，正在恢复…'}",
@@ -871,8 +879,10 @@ function usedRelayRecently(){""")
 begin=page.index('active=pc;connectionDeadline=setTimeout(')
 end=page.index('\n',begin)
 page=page[:begin]+'active=pc;'+page[end:]
-once("if(usedRelayRecently())fullGatherNext=true;observedRoute=null;", """if(!pairingKey)pairingKey=await window.diannowAccess.get();
+once("if(usedRelayRecently())fullGatherNext=true;observedRoute=null;", """const accessStart=performance.now();
+  if(!pairingKey)pairingKey=await window.diannowAccess.get();
   if(!current())return;
+  connectStages={pageReadyMs:Math.max(0,accessStart-frameTimingStart),accessMs:Math.max(0,performance.now()-accessStart)};
   const separateOnRetry=attemptedMedia&&!retryDirect;
   const mobile=window.diannowRoute.mobileLink();
   const budget=mobile?6800:attemptedMedia?7500:9000;attemptedMedia=true;
@@ -884,6 +894,7 @@ once("if(usedRelayRecently())fullGatherNext=true;observedRoute=null;", """if(!pa
   }
   function startHandshake(answer){
    if(!current()||attemptConnected)return;
+   if(connectStages.offerAtMs!=null&&connectStages.answerMs==null)connectStages.answerMs=Math.max(0,performance.now()-frameTimingStart-connectStages.offerAtMs);
    window.diannowRecovery.watchHandshake(active,answer,fullGather,ms=>armDeadline(ms,false),
      ()=>current()&&!attemptConnected&&connecting,()=>restartPending(false),mobile&&!window.diannowRoute.directOnly);
   }
@@ -920,6 +931,7 @@ once("  const response=await api('/api/offer',{method:'POST',", """  armDeadline
   }
   const offerAbort=typeof AbortController==='function'?new AbortController():null;
   window.diannowMediaOfferAbort=offerAbort;
+  connectStages.offerAtMs=Math.max(0,performance.now()-frameTimingStart);
   const response=await api('/api/offer',{method:'POST',signal:offerAbort?.signal,onAnswerPreparing,""")
 once("if(result.sdp){await active.setRemoteDescription(result);", "if(result.sdp){startHandshake(result);await active.setRemoteDescription(result);")
 once("if(!current())return;await active.setRemoteDescription(answer);", "if(!current())return;startHandshake(answer);await active.setRemoteDescription(answer);")
@@ -960,7 +972,7 @@ once("else if(value.type==='inputAck'){", """else if(value.type==='inputSupersed
   touchTiming.ack(value);actionFeedback.ack(channel,value);pendingInputTimes.delete(value.id);
  }else if(value.type==='inputAck'){""")
 once('pendingInputTimes.clear();inputAckMs=null;', 'pendingInputTimes.clear();touchTiming.reset();inputAckMs=null;')
-once('receiverReport={connectMs:sessionConnectMs','receiverReport={...touchTiming.report(),...inputHealth.probeStats(control),controlIceRttMs:rounded(controlIceRtt),videoIceRttMs:rounded(rtt),videoIceResponses:rounded(pair?.responsesReceived),heartbeatSample:Date.now()-lastPong<=5000?lastPong:null,videoAvailableBps:rounded(pair?.availableIncomingBitrate),firstFrameMs,recoveryGapMs:document.hidden?null:inputHealth.recovery.duration,connectMs:sessionConnectMs')
+once('receiverReport={connectMs:sessionConnectMs','receiverReport={...connectStages,...(window.diannowCameraMetrics?.()||{}),...touchTiming.report(),...inputHealth.probeStats(control),controlIceRttMs:rounded(controlIceRtt),videoIceRttMs:rounded(rtt),videoIceResponses:rounded(pair?.responsesReceived),heartbeatSample:Date.now()-lastPong<=5000?lastPong:null,videoAvailableBps:rounded(pair?.availableIncomingBitrate),firstFrameMs,recoveryGapMs:document.hidden?null:inputHealth.recovery.duration,connectMs:sessionConnectMs')
 once("document.getElementById('diagnostics').textContent=statsEl.textContent+", "document.getElementById('diagnostics').textContent=statsEl.textContent+(receiverReport.controlProbeSamples>=5?' · 控制探测 P50/P95 '+formatMs(receiverReport.controlProbeP50Ms)+'/'+formatMs(receiverReport.controlProbeP95Ms)+' ms（'+receiverReport.controlProbeSamples+' 次）':'')+(receiverReport.actionPercentileSamples>=5?' · 实际操作 P50/P95 '+formatMs(receiverReport.actionP50Ms)+'/'+formatMs(receiverReport.actionP95Ms)+' ms（'+receiverReport.actionPercentileSamples+' 次）':'')+(Number.isFinite(receiverReport.actionPeakMs)?' · 最近 15 秒操作峰值 '+formatMs(receiverReport.actionPeakMs)+' ms（'+receiverReport.actionSamples+' 次采样），其中本地排队 '+formatMs(receiverReport.actionLocalQueueMs)+' ms、主机执行 '+formatMs(receiverReport.actionHostApplyMs)+' ms':'')+")
 once("rememberRoute(pair,report);let playbackQuality=", "rememberRoute(pair,report);const inputAudioRoutes=window.diannowRoute.channelRoutes(statsPeer,report,pair,Boolean(micCapture));const controlIceRtt=window.diannowRoute.controlIceRtt(statsPeer,report,pair);let playbackQuality=")
 once("document.getElementById('diagnostics').textContent=statsEl.textContent+", "document.getElementById('diagnostics').textContent=statsEl.textContent+' · '+inputAudioRoutes+")
@@ -1084,9 +1096,9 @@ once("displayPong(value);if(value.inputError)", "displayPong(value);updateMirror
 once("function fitViewport(){if(window.visualViewport&&document.documentElement?.style)document.documentElement.style.setProperty('--app-height',window.visualViewport.height+'px')}",
      """function fitViewport(){
  const el=document.documentElement;if(!el?.style)return;
- const vv=window.visualViewport,editing=document.activeElement?.matches?.('input,textarea,[contenteditable]');
- if(vv&&(editing||vv.scale>1.01||window.innerHeight-vv.height>100)&&vv.height>0){
-  el.style.setProperty('--app-height',Math.round(vv.height)+'px');
+ const vv=window.visualViewport;
+ if(vv?.height>0){
+  el.style.setProperty('--app-height',Math.floor(vv.height)+'px');
  }else el.style.removeProperty('--app-height');
 }""")
 once("typing.addEventListener('compositionstart',()=>composing=true);typing.addEventListener('compositionend',event=>{composing=false;if(typingMode.value==='draft'){manualDraft=typing.value;return}sendLiveTyping(typing.value||event.data)});\ntyping.addEventListener('input',event=>{if(typingMode.value==='draft'){manualDraft=typing.value;return}if(composing||event.isComposing)return;sendLiveTyping(typing.value)});",
@@ -1104,12 +1116,12 @@ typing.addEventListener('input',event=>{
  if(composing||event.isComposing)return;
  if(typing.value){liveComposingText=typing.value;sendLiveTyping(typing.value);}
 });""")
-once('</head>','<meta name="apple-mobile-web-app-capable" content="yes"><meta name="mobile-web-app-capable" content="yes"><link rel="stylesheet" href="./glass.css?v=83"><script defer src="./glass.js?v=83"></script><script defer src="./window-scene.js?v=83"></script><script src="./accessory-lock.js" defer></script><script src="./files.js" defer></script><script src="./camera.js" defer></script><script src="./speaker.js" defer></script></head>')
-page=re.sub(r'(<script src="\./[a-z-]+\.js)"',r'\1?v=83"',page)
+once('</head>','<meta name="apple-mobile-web-app-capable" content="yes"><meta name="mobile-web-app-capable" content="yes"><link rel="stylesheet" href="./glass.css?v=84"><script defer src="./glass.js?v=84"></script><script defer src="./window-scene.js?v=84"></script><script src="./accessory-lock.js" defer></script><script src="./files.js" defer></script><script src="./camera.js" defer></script><script src="./speaker.js" defer></script></head>')
+page=re.sub(r'(<script src="\./[a-z-]+\.js)"',r'\1?v=84"',page)
 for folder in (root/'wifi',root/'docs'/'wifi'):
     folder.mkdir(parents=True,exist_ok=True)
     (folder/'index.html').write_text(page,encoding='utf8',newline='\n')
-    (folder/'version.json').write_text('{"build":83}\n',encoding='utf8',newline='\n')
+    (folder/'version.json').write_text('{"build":84}\n',encoding='utf8',newline='\n')
     if folder != root/'wifi':
         for asset in ('signal.js','access.js','input-health.js','recovery.js','mode.js','pad.js','pad-gestures.js','host-directory.json','glass.js','glass.css','window-scene.js'):
             (folder/asset).write_bytes((root/'wifi'/asset).read_bytes())

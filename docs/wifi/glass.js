@@ -43,6 +43,7 @@
     const workspace=$('glassWorkspace');
     workspace?.classList.toggle('with-panel',value);
     workspace?.classList.toggle('with-accessories',value&&activePanel?.id==='accessoryPanel');
+    window.diannowMediaLayout?.setInputPanel(value&&['accessoryPanel','keyboardbox'].includes(activePanel?.id));
   }
   function closePanel(){
     const active=activePanel;if(!active)return;
@@ -140,8 +141,10 @@
       }
       try{choice.value=localStorage.getItem(key)==='contain'?'contain':'cover';}catch{choice.value='cover';}
       label.append(choice);settings.insertBefore(label,$('stats'));
-      let x=.5,y=.5,windowView=false;
-      const cover=()=>choice.value==='cover'&&(phone||windowView);
+      let x=.5,y=.5,windowView=false,inputPanel=false;
+      // Desktop video, the window overlay and pointer hit testing all use
+      // this rectangle. A docked keyboard must not crop a previously full view.
+      const cover=()=>!inputPanel&&choice.value==='cover'&&(phone||windowView);
       function rect(box,width,height){
         const fill=cover(),scale=(fill?Math.max:Math.min)(box.width/width,box.height/height);
         const w=width*scale,h=height*scale;
@@ -171,7 +174,12 @@
         main.dataset.mediaFit=cover()?'cover':'contain';
         position(.5,.5);
       }
-      window.diannowMediaLayout={cover,rect,follow,setWindowView(active){
+      window.diannowMediaLayout={cover,rect,follow,setInputPanel(open){
+        if(inputPanel===open)return;
+        inputPanel=open;
+        main.dataset.mediaFit=cover()?'cover':'contain';
+        window.dispatchEvent(new Event('diannow-media-fit'));
+      },setWindowView(active){
         windowView=active;
         apply();
       }};

@@ -1,0 +1,240 @@
+// Exercise the real viewer module in a deterministic offline browser fixture.
+// No browser permissions, camera devices, peers or network calls are used.
+import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
+import vm from 'node:vm';
+
+const code=readFileSync(process.argv[2]||new URL('../wifi/camera.js',import.meta.url),'utf8');
+const clone=value=>JSON.parse(JSON.stringify(value));
+const deferred=()=>{
+  let resolve;
+  const promise=new Promise(done=>{resolve=done;});
+  return {promise,resolve};
+};
+
+function fixture({relay=false,legacyDelay=false,portrait=false,errors=[],safari=false,hd=false}={}){
+  let now=6000,id=0,callback,stats;
+  const elements=[],intervals=new Map(),timeouts=new Map();
+  const messages=[],views=[],sound=[],grants=[],requests=[],constraints=[],replacements=[],parameters=[];
+  function createElement(tag){
+    const item={tag,children:[],dataset:{},textContent:'',append(...items){this.children.push(...items);},
+      setAttribute(name,value){this[name]=value;},focus(){},close(){this.open=false;}};
+    if(tag==='video')Object.assign(item,{
+      videoWidth:1920,videoHeight:1080,play:async()=>{},pause(){},
+      requestVideoFrameCallback(fn){callback=fn;return ++id;},
+      cancelVideoFrameCallback(){callback=null;},
+    });
+    elements.push(item);
+    return item;
+  }
+  const panel=createElement('dialog');
+  const ids={glassScreen:createElement('main'),workspaceTools:createElement('div'),notice:createElement('p')};
+  const document=Object.assign(new EventTarget(),{createElement,getElementById:key=>ids[key],hidden:false});
+  const channel=Object.assign(new EventTarget(),{readyState:'open',send:data=>messages.push(JSON.parse(data))});
+  const receiver={track:{id:'camera-track'},getStats:async()=>stats,
+    [legacyDelay?'playoutDelayHint':'jitterBufferTarget']:0};
+  const sender={
+    track:null,
+    async replaceTrack(track){
+      replacements.push(track);
+      if(track&&errors.length)throw Object.assign(new Error('replaceTrack'),{name:errors.shift()});
+      this.track=track;
+    },
+    getParameters:()=>({encodings:[{active:true,scaleResolutionDownBy:2}]}),
+    async setParameters(value){
+      parameters.push(clone(value));
+      if(safari&&value.degradationPreference)throw Error('Unsupported preference');
+    },
+  };
+  const connection={channel,camera:{receiver,sender},withAudio:true,relayed:()=>relay};
+  const window=Object.assign(new EventTarget(),{
+    diannowWindowTools:{modal:()=>panel,openDialog(node){node.open=true;return true;},decorate(){}},
+    diannowCameraConnection:()=>connection,diannowAppChannel:()=>channel,
+    diannowUnlockAccessory:async kind=>{grants.push(kind);return true;},
+    diannowSetCameraView:value=>views.push(value),diannowCameraSound:value=>sound.push(value),
+  });
+  class MediaStream{
+    constructor(tracks){this.tracks=tracks;}
+    getVideoTracks(){return this.tracks;}
+    getTracks(){return this.tracks;}
+  }
+  const tracks=[];
+  const mediaDevices={async getUserMedia(options){
+    requests.push(clone(options));
+    let settings=hd?{width:1920,height:1080}:portrait?{width:2160,height:3840}:{width:3840,height:2160};
+    const track=Object.assign(new EventTarget(),{
+      kind:'video',readyState:'live',getSettings:()=>({...settings}),
+      async applyConstraints(value){
+        constraints.push(clone(value));
+        settings={width:value.width.max,height:value.height.max};
+      },
+      stop(){this.readyState='ended';},
+    });
+    tracks.push(track);
+    return new MediaStream([track]);
+  }};
+  const schedule=entries=>(fn,delay)=>{entries.set(++id,{fn,delay});return id;};
+  vm.runInNewContext(code,{window,document,navigator:{mediaDevices},MediaStream,performance:{now:()=>now},
+    setInterval:schedule(intervals),clearInterval:key=>intervals.delete(key),
+    setTimeout:schedule(timeouts),clearTimeout:key=>timeouts.delete(key)},{filename:'wifi/camera.js'});
+  const find=text=>elements.find(item=>item.textContent===text);
+  const stage=ids.glassScreen.children[0],video=stage.children[0],tab=ids.workspaceTools.children[0];
+  const host=find('开启电脑摄像头'),viewer=find('共享此设备摄像头'),close=find('关闭摄像头');
+  const status=panel.children.find(item=>item.role==='status'),live=elements.find(item=>item.tag==='span');
+  const row={id:'camera',type:'inbound-rtp',kind:'video',trackIdentifier:'camera-track',
+    bytesReceived:0,framesDecoded:0,packetsLost:0,framesDropped:0,jitterBufferDelay:0,jitterBufferEmittedCount:0};
+  async function tick({bytes=0,decoded=0,presented=0,lost=0,dropped=0,jitter=0,ssrc='camera'}={}){
+    now+=1000;
+    for(let n=0;n<presented;n++)callback(now,{});
+    row.bytesReceived+=bytes;row.framesDecoded+=decoded;row.packetsLost+=lost;row.framesDropped+=dropped;
+    row.jitterBufferDelay+=decoded*.02;row.jitterBufferEmittedCount+=decoded;
+    // Deliberately put unrelated and repair streams ahead of the camera.
+    const rows=[{...row,id:'desk',trackIdentifier:'desktop',bytesReceived:50000000},
+      {...row,id:'mic',kind:'audio',bytesReceived:0},{...row,id:'rtx',codecId:'repair',bytesReceived:0},
+      {id:'repair',type:'codec',mimeType:'video/rtx'},{...row,id:ssrc,jitter,timestamp:now}];
+    stats=new Map(rows.map(item=>[item.id,item]));
+    assert.equal(intervals.size,1);
+    const [{fn,delay}]=intervals.values();
+    assert.equal(delay,1000);
+    await fn();
+  }
+  const notify=(direction,state)=>channel.dispatchEvent(new MessageEvent('message',{
+    data:JSON.stringify({type:'cameraStatus',direction,state})}));
+  const enabled=direction=>messages.filter(item=>item.type==='cameraState'&&item.direction===direction).map(item=>item.enabled);
+  return {window,document,channel,receiver,sender,mediaDevices,tracks,requests,constraints,replacements,parameters,
+    host,viewer,close,stage,panel,video,live,status,views,sound,grants,notify,tick,enabled,intervals,timeouts,
+    open:()=>tab.onclick(),refreshes:()=>messages.filter(item=>item.type==='cameraRefresh').length,
+    metrics:()=>clone(window.diannowCameraMetrics())};
+}
+
+async function checkUnlock(){
+  const f=fixture();
+  f.open();
+  f.window.diannowUnlockAccessory=async key=>{f.grants.push(key);return false;};
+  await f.host.onclick();await f.viewer.onclick();
+  assert.deepEqual(f.grants,['camera','camera']);
+  assert.equal(f.requests.length,0);assert.equal(f.replacements.length,0);
+  assert.deepEqual(f.enabled('host'),[]);assert.deepEqual(f.enabled('viewer'),[]);
+  assert.ok(f.stage.hidden);assert.deepEqual(f.sound,[]);
+  const gate=deferred();
+  f.window.diannowUnlockAccessory=()=>gate.promise;
+  const pending=f.viewer.onclick();
+  f.window.diannowAppChannel=()=>new EventTarget();
+  gate.resolve(true);await pending;
+  assert.equal(f.requests.length,0,'A password result cannot authorize a replacement session');
+}
+
+async function checkHost(){
+  const f=fixture();
+  f.open();await f.host.onclick();
+  assert.equal(f.video.srcObject.getVideoTracks()[0],f.receiver.track);
+  assert.equal(f.receiver.jitterBufferTarget,8);assert.equal(f.timeouts.size,1);
+  await f.tick({presented:30,bytes:100000,decoded:30});
+  assert.equal(f.timeouts.size,0);assert.equal(f.metrics().cameraMbps,null);
+  await f.tick({presented:24,bytes:625000,decoded:30,lost:2,jitter:.020});
+  assert.deepEqual(f.metrics(),{cameraWidth:1920,cameraHeight:1080,cameraFps:24,cameraBufferMs:20,cameraMbps:5,cameraLoss:2});
+  assert.match(f.live.textContent,/1920 × 1080.*24 fps.*5\.0 Mbps/);
+  assert.equal(f.receiver.jitterBufferTarget,54);
+  await f.tick();assert.equal(f.receiver.jitterBufferTarget,40);
+  await f.tick();assert.equal(f.refreshes(),0,'Silence is not a decoder stall');
+  await f.tick({bytes:125000,decoded:1});
+  assert.equal(f.refreshes(),0,'Presentation alone must not request a keyframe');
+  assert.match(f.live.textContent,/画面暂未更新/);
+  await f.tick({bytes:125000});assert.equal(f.refreshes(),1);
+  for(let n=0;n<4;n++)await f.tick({bytes:125000});
+  assert.equal(f.refreshes(),1,'Refresh requests must be rate limited');
+  await f.tick({bytes:125000,ssrc:'replacement'});
+  assert.equal(f.refreshes(),1,'A new stats identity has no valid delta');
+  await f.tick({bytes:125000,ssrc:'replacement',presented:1});
+  assert.equal(f.refreshes(),1,'A recent presentation must prevent unnecessary refresh');
+  f.close.onclick();
+  assert.deepEqual(f.enabled('host'),[true,false]);assert.deepEqual(f.views,[true,false]);
+  assert.deepEqual(f.sound,[true,false]);assert.deepEqual(f.metrics(),{});
+  assert.equal(f.video.srcObject,null);assert.ok(f.stage.hidden);assert.equal(f.intervals.size,0);
+
+  const relay=fixture({relay:true,legacyDelay:true});
+  relay.open();await relay.host.onclick();
+  assert.equal(relay.receiver.playoutDelayHint,.030);
+  await relay.tick({presented:1,jitter:.5});
+  assert.equal(relay.receiver.playoutDelayHint,.096);
+  const late=deferred();
+  relay.receiver.getStats=()=>late.promise;
+  const reading=relay.tick();
+  relay.channel.dispatchEvent(new Event('close'));
+  late.resolve(new Map([['camera',{id:'camera',type:'inbound-rtp',kind:'video',trackIdentifier:'camera-track'}]]));
+  await reading;
+  assert.equal(relay.intervals.size,0);assert.deepEqual(relay.metrics(),{});
+  assert.deepEqual(relay.views,[true,false]);
+
+  const timeout=fixture();
+  timeout.open();await timeout.host.onclick();
+  const [firstFrame]=timeout.timeouts.values();
+  firstFrame.fn();
+  assert.deepEqual(timeout.enabled('host'),[true,false]);
+  assert.equal(timeout.intervals.size,0);assert.equal(timeout.refreshes(),0);
+}
+
+async function checkUpload(){
+  const f=fixture();
+  f.open();await f.viewer.onclick();
+  const [{video,audio}]=f.requests;
+  assert.equal(audio,false);
+  assert.deepEqual([video.facingMode.ideal,video.width.ideal,video.height.ideal,video.resizeMode.ideal],['environment',3840,2160,'none']);
+  assert.deepEqual(video.frameRate,{ideal:30,max:60});
+  assert.deepEqual(f.enabled('viewer'),[true]);assert.equal(f.sender.track,f.tracks[0]);
+  assert.match(f.status.textContent,/3840 × 2160/);
+  assert.equal(f.parameters[0].degradationPreference,'maintain-resolution');
+  assert.equal(f.parameters[0].encodings[0].scaleResolutionDownBy,1);
+  assert.equal(f.constraints.length,0);
+  f.notify('viewer','off');
+  assert.equal(f.tracks[0].readyState,'ended');assert.equal(f.sender.track,null);
+  await f.viewer.onclick();f.tracks[0].dispatchEvent(new Event('ended'));
+  assert.equal(f.sender.track,f.tracks[1],'Late events must not stop the new camera');
+  f.document.hidden=true;f.document.dispatchEvent(new Event('visibilitychange'));
+  assert.equal(f.tracks[1].readyState,'ended');assert.equal(f.sender.track,null);
+  assert.deepEqual(f.enabled('viewer'),[true,false,true,false]);
+
+  const slow=fixture(),pending=deferred(),entered=deferred();
+  const capture=slow.mediaDevices.getUserMedia;
+  slow.mediaDevices.getUserMedia=async options=>{entered.resolve();await pending.promise;return capture(options);};
+  slow.open();const sharing=slow.viewer.onclick();await entered.promise;
+  slow.panel.close();pending.resolve();await sharing;
+  assert.equal(slow.tracks[0].readyState,'ended');
+  assert.ok(!slow.enabled('viewer').includes(true),'Closing during permission must prevent a late upload');
+
+  const safari=fixture({safari:true});
+  safari.open();await safari.viewer.onclick();
+  // Upload configuration is intentionally detached from the UI click.
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(safari.parameters.length,2);assert.equal(safari.parameters[1].encodings[0].scaleResolutionDownBy,1);
+  assert.equal(safari.parameters[1].degradationPreference,undefined);
+  await safari.viewer.onclick();assert.equal(safari.sender.track,null);
+}
+
+async function checkSenderRetry(){
+  const incompatible='InvalidModificationError';
+  for(const portrait of [false,true]){
+    const f=fixture({portrait,errors:[incompatible]});
+    f.open();await f.viewer.onclick();
+    const [width,height]=portrait?[1080,1920]:[1920,1080];
+    assert.equal(f.requests.length,1);assert.equal(f.constraints.length,1);
+    assert.deepEqual([f.constraints[0].width.max,f.constraints[0].height.max],[width,height]);
+    assert.deepEqual(f.replacements,[f.tracks[0],f.tracks[0]]);
+    assert.deepEqual(f.enabled('viewer'),[true]);
+    assert.ok(f.status.textContent.includes(width+' × '+height));
+    f.window.dispatchEvent(new Event('pagehide'));
+    assert.equal(f.tracks[0].readyState,'ended');
+  }
+  for(const options of [{errors:[incompatible,incompatible]},{errors:['NotAllowedError']},{errors:[incompatible],hd:true}]){
+    const retries=options.errors.length-1,f=fixture(options);
+    f.open();await f.viewer.onclick();
+    assert.equal(f.constraints.length,retries);assert.equal(f.replacements.filter(Boolean).length,1+retries);
+    assert.equal(f.tracks[0].readyState,'ended');assert.ok(!f.enabled('viewer').includes(true));
+  }
+}
+
+await checkUnlock();
+await checkHost();
+await checkUpload();
+await checkSenderRetry();
+console.log('Verified camera unlock, teardown, stats, jitter, bounded decoder recovery, full-resolution iPad upload and one orientation-aware retry.');

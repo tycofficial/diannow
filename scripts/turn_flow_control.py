@@ -233,7 +233,8 @@ def install_turn_flow_control(dtls,video_payload_types,high_water=8192,video_sen
                 # Respect receiver bandwidth feedback as well as local drain.
                 encoder=getattr(sender,'_RTCRtpSender__encoder',None)
                 fixed=getattr(encoder,'fixed_profile',False)
-                estimate=getattr(encoder,'profile_bitrate',8000000) if fixed else getattr(encoder,'requested_bitrate',2500000)
+                fallback=getattr(encoder,'profile_bitrate',2500000) if camera_video else 2500000
+                estimate=getattr(encoder,'profile_bitrate',8000000) if fixed else getattr(encoder,'requested_bitrate',fallback)
                 estimate=min(estimate,getattr(encoder,'profile_bitrate',100000000))
                 rtt=getattr(sender,'_RTCRtpSender__rtt',None)
                 path=camera_path if camera_video else state
@@ -264,7 +265,7 @@ def install_turn_flow_control(dtls,video_payload_types,high_water=8192,video_sen
                 if audio_priority:
                     # A low receiver estimate is a real cap for the camera.
                     # Keep the video queue small and leave room for audio.
-                    budget=max(385000,min(budget,estimate*1.1))
+                    budget=max(385000,estimate*1.1 if not state['relayed'] else min(budget,estimate*1.1))
                 if encoder is not None:encoder.capacity_bitrate=max(350000,round(budget/1.1))
                 state['pacingBitsPerSecond']=round(budget)
                 await pacer.wait(len(data)+64,budget)

@@ -11,8 +11,8 @@ const gain={value:0};
 let now=100,nextTimer=0,permission,attach;
 const timers=new Set();
 const input={readyState:'live',muted:false,addEventListener(){}};
-const output={contentHint:''};
-const inputStream={getAudioTracks:()=>[input]},outputStream={getAudioTracks:()=>[output]};
+const output={contentHint:'',stop(){}};
+const inputStream={getAudioTracks:()=>[input]},outputStream={getAudioTracks:()=>[output],getTracks:()=>[output]};
 const node=()=>({connect(target){return target;}});
 const audioClass=class{
  constructor(){this.state='running';constructors.push(this);}
@@ -70,21 +70,26 @@ console.log('Verified microphone permission, early Windows open, gain, first PCM
 
 async function browserMic({ready=false,modeValue='speech',audioCapture,Audio,attach,disconnected=false}={}){
  const attributes=new Map(),button={dataset:{},setAttribute:(k,v)=>attributes.set(k,v)},info={},mode={value:modeValue};
- const tracks=[],actions=[],timers=new Set(),hooks=new Map();
+ const tracks=[],actions=[],timers=new Set(),hooks=new Map(),notices=[];
+ let time=100;
  const input={readyState:'live',muted:false,addEventListener:(k,f)=>hooks.set(k,f),stop(){this.readyState='ended';}};
  const media={getAudioTracks:()=>[input],getTracks:()=>[input]};
  const local=vm.createContext({document:{getElementById:id=>({microphone:button,micMode:mode,micInfo:info})[id]},localStorage:{getItem(){return null;}},
-  window:{AudioContext:Audio},navigator:{mediaDevices:{getUserMedia:options=>{
+  window:{AudioContext:Audio,diannowNotice:message=>notices.push(message)},navigator:{mediaDevices:{getUserMedia:options=>{
    tracks.push(options.audio);return audioCapture?audioCapture(media,tracks.length):Promise.resolve(media);
-  }}},performance:{now:()=>100},connected:!disconnected,pc:{addEventListener(){},removeEventListener(){}},
+  }}},performance:{now:()=>time},connected:!disconnected,pc:{addEventListener(){},removeEventListener(){}},
   microphoneGeneration:0,microphoneStream:null,microphoneBusy:false,microphoneReady:ready,
   microphoneSender:{replaceTrack(track){actions.push(track);return attach?attach(track,input):Promise.resolve();}},
   stopMicrophoneTracks(stream){for(const track of stream?.getTracks()||[])track.stop();},
   send(e){actions.push(e.type==='ping'?'probe':e.enabled?'enable':'disable');return true;},
-  setTimeout(){const t={};timers.add(t);return t;},clearTimeout:x=>timers.delete(x)
+  setTimeout(fn,delay){const t={fn,delay};timers.add(t);return t;},clearTimeout:x=>timers.delete(x)
  });
  vm.runInContext(source,local);button.onclick();await flush();
- return {local,button,info,mode,input,tracks,actions,attributes,hooks};
+ function fire(delay,elapsed=delay){
+  const t=[...timers].find(t=>t.delay===delay);assert(t,'Missing timer '+delay);
+  time+=elapsed;timers.delete(t);t.fn();
+ }
+ return {local,button,info,mode,input,tracks,actions,attributes,hooks,notices,fire};
 }
 const early=await browserMic();
 assert.equal(early.tracks.length,1,'a real tap invokes browser capture before the first Windows route report');
@@ -114,4 +119,31 @@ assert.equal(replaced.button.dataset.state,'sending');assert.equal(replaced.inpu
 const raw=await browserMic({modeValue:'original',Audio:class{constructor(){throw Error('must not use a graph');}}});
 assert.equal(raw.tracks[0].echoCancellation,false);assert.equal(raw.tracks[0].noiseSuppression,false);assert(raw.actions.includes(raw.input));
 const offline=await browserMic({disconnected:true});assert.equal(offline.tracks.length,0);
+assert.match(offline.notices[0],/连接.*重试/);
+assert.match(denied.notices[0],/允许麦克风.*重试/);
+let late;
+const ignored=await browserMic({audioCapture:media=>new Promise(resolve=>{late=()=>resolve(media);})});
+ignored.fire(30000);late();await flush();
+assert.equal(ignored.input.readyState,'ended');assert(!ignored.actions.includes('enable'));
+assert.equal(ignored.button.dataset.state,'failed');assert.match(ignored.notices[0],/授权超时/);
+const stalled=await browserMic({attach:track=>track?new Promise(()=>{}):Promise.resolve()});
+stalled.fire(8000);assert.equal(stalled.input.readyState,'ended');assert.match(stalled.notices[0],/连接麦克风超时/);
+const unconfirmed=await browserMic();
+unconfirmed.local.micFeedback({time:110,microphoneReady:false,microphoneReceiving:false});
+unconfirmed.fire(12000);assert.equal(unconfirmed.input.readyState,'ended');
+assert.match(unconfirmed.notices[0],/Windows.*重试/);assert.equal(unconfirmed.actions.at(-1),'disable');
+const silentGraph=await browserMic({Audio:audioClass});
+silentGraph.local.micFeedback({time:110,microphoneArmed:true,microphoneReceiving:false});
+silentGraph.fire(180,3000);await flush();
+assert(silentGraph.actions.includes(silentGraph.input));assert.equal(silentGraph.tracks.length,1);
+assert.equal(silentGraph.local.microphoneStream.getAudioTracks()[0],silentGraph.input);
+silentGraph.local.micFeedback({time:3100,microphoneReceiving:true});assert.equal(silentGraph.button.dataset.state,'on');
+const order=[];
+const retry=await browserMic({Audio:class extends audioClass{constructor(){super();order.push('context');}},
+ audioCapture:(stream,n)=>{order.push('capture');return n===1?Promise.reject(Object.assign(Error(),{name:'NotAllowedError'})):Promise.resolve(stream);}});
+assert.deepEqual(order,['capture','context']);assert.equal(retry.button.dataset.state,'denied');
+retry.button.onclick();await flush();assert.equal(retry.button.dataset.state,'sending');
+assert.equal(retry.tracks.length,2);retry.button.onclick();
+const basic=await browserMic({audioCapture:(stream,n)=>n===1?Promise.reject(new TypeError('constraint')):Promise.resolve(stream)});
+assert.equal(basic.tracks[1],true);assert.equal(basic.button.dataset.state,'sending');
 console.log('Verified first-tap startup before Windows readiness, distinct permission refusal, native and basic-constraints fallback, raw recording, closed-session privacy and PCM-only confirmation.');

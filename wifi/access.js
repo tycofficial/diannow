@@ -174,7 +174,10 @@
     }));
   }
   async function getDirectory(){
-    const response=await fetch(directoryUrl,{cache:'no-store',credentials:'omit',referrerPolicy:'no-referrer'});
+    const early=window.diannowDirectoryRead;
+    delete window.diannowDirectoryRead;
+    const prefetched=early?.url===directoryUrl.href&&performance.now()-early.started<10000?await early.response:null;
+    const response=prefetched?.ok?prefetched:await fetch(directoryUrl,{cache:'no-store',credentials:'omit',referrerPolicy:'no-referrer'});
     if(!response.ok)throw Error('主入口暂时无法取得电脑地址');
     const {host,publicKey,passwordUpgrade,authEpoch,captchaRequired}=await response.json();
     if(!/^dn24-[0-9a-f]{32}$/.test(host)||typeof publicKey!=='string')throw Error('主入口配置无效');

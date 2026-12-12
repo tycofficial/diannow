@@ -23,6 +23,30 @@ try:
     output=io.StringIO()
     with contextlib.redirect_stdout(output):session.report_receiver({'receiverReport':report_values},now=20)
     assert json.loads(output.getvalue())['receiverReport']==report_values,'Decoded, received and actually presented frames must remain distinguishable in logs'
+    # A stalled decoder can refresh the active camera, never activate a new
+    # one or refresh a session that no longer has accessory authorization.
+    repairs=[]
+    session.closed=session.input_retired=False
+    session.camera_send=SimpleNamespace(enabled=False,request_keyframe=lambda:repairs.append(1))
+    session.accessory_access=SimpleNamespace(allows=lambda scope:False)
+    session.refresh_camera()
+    session.camera_send.enabled=True
+    session.refresh_camera()
+    assert not repairs
+    session.accessory_access=SimpleNamespace(allows=lambda scope:scope=='camera')
+    session.camera_send.enabled=False
+    session.refresh_camera()
+    assert not repairs
+    session.camera_send.enabled=True
+    session.refresh_camera();session.refresh_camera()
+    assert len(repairs)==1
+    session.last_camera_repair-=4
+    session.input_retired=True
+    session.refresh_camera()
+    assert len(repairs)==1
+    session.input_retired=False
+    session.refresh_camera()
+    assert len(repairs)==2
     # 120 submissions include 60 real window updates and 60 idle refreshes.
     for i in range(121):
         track.record_present(SimpleNamespace(opaque={'windowVideo':True,'windowFresh':i%2==0}),i/120)

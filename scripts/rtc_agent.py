@@ -36,7 +36,7 @@ from media_encoder import install_media_encoder
 from shared_video import SharedVideoProfiles,install_shared_catchup
 from video_retransmission import install_video_retransmission
 from bitrate_stability import BitrateStability
-from stream_profile import stream_dimensions, stream_bitrate, monitor_profile
+from stream_profile import stream_dimensions, stream_bitrate, monitor_profile, camera_bitrate
 from session_state import SessionStateGate
 
 import ipaddress
@@ -355,7 +355,7 @@ class FastH264Encoder(H264Encoder):
         profile=getattr(self,'profile_bitrate',100000000)
         default_rate=profile if profile<100000000 else 8000000
         capacity=getattr(self,'capacity_bitrate',getattr(self,'requested_bitrate',default_rate))
-        if getattr(self,'camera_video',False):capacity=min(capacity,getattr(self,'requested_bitrate',2000000))
+        if getattr(self,'camera_video',False):capacity=min(capacity,getattr(self,'requested_bitrate',profile))
         return min(profile,capacity)
     @target_bitrate.setter
     def target_bitrate(self,value):
@@ -405,7 +405,7 @@ class FastH264Encoder(H264Encoder):
             self.active_relay_rescue=rescue
             self.codec=None;force_keyframe=True;self.last_keyframe_seconds=None
         if self.camera_video:
-            self.profile_bitrate=min(self.profile_bitrate,2400000 if relayed else 5000000)
+            self.profile_bitrate=camera_bitrate(frame.width,frame.height,metadata['fps'],relayed)
         if relay_window and not getattr(self,'relay_window_video',False):
             # A silent previous source can leave an obsolete low REMB/capacity
             # estimate. Seed the relayed window within the existing route cap,
@@ -889,6 +889,15 @@ class DesktopSession:
     def accessory_allowed(self,scope):
         return not self.closed and not self.input_retired and (self.accessory_access is None or self.accessory_access.allows(scope))
 
+    def refresh_camera(self):
+        camera=getattr(self,'camera_send',None)
+        if not camera or not camera.enabled or not camera.request_keyframe or not self.accessory_allowed('camera'):
+            return
+        now=time.perf_counter()
+        if now-getattr(self,'last_camera_repair',-math.inf)<3:return
+        self.last_camera_repair=now
+        camera.request_keyframe()
+
     def unlock_accessory(self,event,channel):
         request_id=event.get('id')
         if type(request_id) is not str or not 1<=len(request_id)<=64:return
@@ -1031,6 +1040,15 @@ class DesktopSession:
             if timing and values.get('viewerVisible')==1:
                 extra=dict(report)
                 extra['hostLoopMaxMs']=self.loop_peak_ms()
+                if getattr(getattr(self,'camera_send',None),'enabled',False):
+                    extra['cameraActive']=1
+                    audio=getattr(self,'audio_track',None)
+                    extra['cameraQueueMs']=getattr(audio,'camera_queue_ms',None)
+                    extra['cameraPeakQueueMs']=getattr(audio,'camera_peak_queue_ms',None)
+                    extra['cameraCaptureGaps']=getattr(audio,'camera_capture_gaps',None)
+                    camera_encoder=getattr(getattr(self,'camera_sender',None),'_RTCRtpSender__encoder',None)
+                    target=getattr(camera_encoder,'target_bitrate',None)
+                    if type(target) in (float,int):extra['cameraTargetKbps']=target/1000
                 if hasattr(self.track,'fresh_fps'):
                     extra['newFrameFps']=self.track.fresh_fps()
                     src=getattr(getattr(self.track,'window_frames',None),'source',None)
@@ -1310,6 +1328,7 @@ class DesktopSession:
             self.camera_receive=IncomingCamera()
             self.camera_send=WindowsCameraTrack(self.owner.wifi_camera,session_id=self.session_id)
             camera_transceiver=pc.addTransceiver(self.camera_send,direction='sendrecv')
+            self.camera_sender=camera_transceiver.sender
             cnames['camera']=self.session_id+'-camera'
             independent_media_sender(camera_transceiver.sender,cnames['camera'])
             install_media_encoder(camera_transceiver.sender)
@@ -1378,6 +1397,9 @@ class DesktopSession:
                         self.input_retired=True
                         self.input.discard_owner_input(self.session_id)
                         asyncio.create_task(self.close('viewer-reload'))
+                        return
+                    if event.get('type')=='cameraRefresh' and channel.label=='input':
+                        self.refresh_camera()
                         return
                     if event.get('type')=='cameraState' and getattr(self,'camera_send',None) and channel.label=='input':
                         direction=event.get('direction')
@@ -1526,6 +1548,7 @@ class DesktopSession:
         enable_deferred_mdns(pc)
         await pc.setRemoteDescription(remote_description)
         install_rtp_send_time(self.video_sender)
+        if camera_transceiver:install_rtp_send_time(camera_transceiver.sender)
         for transceiver in pc.getTransceivers():
             install_cooperative_rtp_send(transceiver.sender.transport,packet_limit=8 if offer.get('wifiFast') else 16,burst_seconds=.001 if offer.get('wifiFast') else .002)
         for transceiver in pc.getTransceivers():

@@ -5,8 +5,8 @@
   const decoder = new TextDecoder();
   const endpoint = 'wss://0.peerjs.com/peerjs';
   const rotatedHostBuild = 65;
-  const currentHostBuild = 82;
-  const viewerBuild = 83;
+  const currentHostBuild = 84;
+  const viewerBuild = 84;
   const ice = {iceServers:window.diannowRoute.stun,relayAvailable:true};
   const clockOffsetKey = 'diannow.host-clock-offset';
   let clockOffsetMs = 0;
@@ -520,11 +520,10 @@
       .finally(()=>{settled=true;clearTimeout(timer);});
   }
   function rotatedHost(host,ask){
-    // A viewer-only release has no new rolling host. Start with the active
-    // primary instead of paying the offline staging slot's grace on every
-    // reconnect. A coordinated host rollout keeps its staging preference.
+    // The primary outlives the handover slot. Do not add the slot's grace
+    // period to every first connection after a rollout is complete.
     const staging=host+'-media'+currentHostBuild;
-    const [first,second]=viewerBuild>currentHostBuild?[host,staging]:[staging,host];
+    const [first,second]=[host,staging];
     return withBackup(ask(first),
       ()=>withBackup(ask(second),()=>ask(host+'-media'+rotatedHostBuild),350),250);
   }
