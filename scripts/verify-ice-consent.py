@@ -9,7 +9,7 @@ class Protocol:
     def send_stun(self,request,addr):
         transaction=self.transactions[request.transaction_id]
         reply=stun.Message(message_method=stun.Method.BINDING,message_class=stun.Class.RESPONSE,transaction_id=request.transaction_id)
-        asyncio.get_running_loop().call_later(.65,transaction.response_received,reply,addr)
+        asyncio.get_running_loop().call_later(getattr(self,'delay',.65),transaction.response_received,reply,addr)
 class Connection:
     def __init__(self):self._protocols=[Protocol()];self._closed=False;self.closed=asyncio.Event()
     async def query_consent(self):await self.closed.wait()
@@ -32,5 +32,20 @@ async def main():
     running=asyncio.create_task(silent.query_consent())
     await asyncio.wait_for(silent.closed.wait(),1.5);await running
     assert silent._closed,'Missing consent must still close the link'
+    long_path=Connection()
+    nominated=long_path._protocols[0]
+    nominated.delay=2.1
+    pair=SimpleNamespace(protocol=nominated,local_candidate=SimpleNamespace(type='host'),
+                         remote_candidate=SimpleNamespace(type='relay'))
+    long_path._nominated={1:pair}
+    stats=install_consent_window(peer(long_path))[0]
+    fresh=stun.Message(message_method=stun.Method.BINDING,message_class=stun.Class.REQUEST)
+    await nominated.request(fresh,('127.0.0.1',9),integrity_key=b'test-only',retransmissions=0)
+    assert stats['responseSeconds']==4.5 and stats['replies']==1 and stats['expirySeconds']==30
+    pair.remote_candidate.type='srflx'
+    nominated.delay=.01
+    fresh=stun.Message(message_method=stun.Method.BINDING,message_class=stun.Class.REQUEST)
+    await nominated.request(fresh,('127.0.0.1',9),integrity_key=b'test-only',retransmissions=0)
+    assert stats['responseSeconds']==2 and not nominated.transactions
     print('Verified 650ms authenticated-transaction response window, unchanged regular STUN requests, idempotence and expiry without network traffic.')
 asyncio.run(main())

@@ -10,6 +10,12 @@ def isolate_control(description,enabled=True):
     application=applications[0]
     # max-bundle / bundle-only offers do not have an independent data port.
     if application.port==0:return description,False
+    # Port 9 is also a placeholder. Some mobile offers finish gathering
+    # without any independent application candidates. Accept their BUNDLE
+    # instead of opening an empty checklist for SCTP. A local answer here
+    # is intentionally pre-gather, so this check applies only to offers.
+    if description.type=='offer' and not application.ice_candidates:
+        return description,False
     # A partially gathered TCP fallback can have a relay for video only.
     # Accept BUNDLE in that case rather than stranding the control stream.
     if (any(c.type=='relay' for c in media[0].ice_candidates)

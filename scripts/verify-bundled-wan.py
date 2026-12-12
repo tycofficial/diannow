@@ -12,7 +12,7 @@ from realtime_clock import run_realtime
 from control_transport import isolate_control
 
 
-async def offer_with_camera(separate, prewarmed):
+async def offer_with_camera(separate, prewarmed, missing_input=False):
     browser=RTCPeerConnection(RTCConfiguration(iceServers=[],bundlePolicy=(
         RTCBundlePolicy.BALANCED if separate else RTCBundlePolicy.MAX_BUNDLE)))
     for kind in ('video','audio','video'):browser.addTransceiver(kind)
@@ -23,7 +23,11 @@ async def offer_with_camera(separate, prewarmed):
     assert first.kind=='video' and first.ice_candidates
     expected={(c.ip,c.port) for c in first.ice_candidates}
     for media in offer.media[1:]:
-        if not separate or media.kind!='application':
+        if missing_input and media.kind=='application':
+            media.port=9
+            media.ice_candidates.clear()
+            media.ice_candidates_complete=True
+        elif not separate or media.kind!='application':
             media.ice_candidates.clear()
             media.ice_candidates_complete=False
     if prewarmed:
@@ -43,14 +47,14 @@ async def offer_with_camera(separate, prewarmed):
         pc.addTransceiver('audio',direction='sendonly')
         pc.addTransceiver('video',direction='sendonly')
         desc,split=isolate_control(RTCSessionDescription(sdp=str(offer),type='offer'),separate)
-        assert split==separate
+        assert split==(separate and not missing_input)
         await pc.setRemoteDescription(desc)
         video=pc.getTransceivers()[0].receiver.transport
         assert all(t.receiver.transport is video for t in pc.getTransceivers())
-        assert (pc.sctp.transport is not video)==separate
+        assert (pc.sctp.transport is not video)==split
         actual={(c.host,c.port) for c in video.transport._connection.remote_candidates}
         assert actual==expected,(len(actual),len(expected))
-        answer,_=isolate_control(await pc.createAnswer(),separate)
+        answer,_=isolate_control(await pc.createAnswer(),split)
         await pc.setLocalDescription(answer)
         await browser.setRemoteDescription(pc.localDescription)
         await asyncio.wait_for(opened.wait(),4)
@@ -95,6 +99,7 @@ async def main():
     for split in (False,True):
         for ready in (False,True):
             await offer_with_camera(split,ready)
+            if split:await offer_with_camera(split,ready,missing_input=True)
     print('PASS blocked UDP, TURN credentials, cancellation, camera BUNDLE and split control on cold and warm peers')
 
 

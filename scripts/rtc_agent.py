@@ -170,16 +170,25 @@ class DeliveryPolicy:
         decoded=values.get('videoDecodedDelta',values.get('fps'))
         if decoded is None:return
         waiting=values.get('videoPresentationAgeMs',0)>1200 or decoded<=2
-        broken=waiting and (loss>=10 or loss>=2 and values.get('videoPliDelta',0)>=1)
+        # The receiver can reject incomplete frames and ask for new
+        # keyframes before the interval's packetsLost delta catches up.
+        # A single PLI on startup or a quiet desktop is not a loss signal.
+        pli=values.get('videoPliDelta',0)
+        broken=waiting and (loss>=10 or loss>=2 and pli>=1 or decoded==0 and pli>=2)
         self.relay_bad=self.relay_bad+1 if broken else 0
         self.relay_good=self.relay_good+1 if loss<=1 and decoded>2 and not waiting else 0
         if self.relay_rescue_bps is None and (self.relay_bad>=2 or broken and loss>=50):
             mbps=values.get('mbps',0)
             if 0<=mbps<self.bandwidth/1e6:
-                self.relay_rescue_bps=max(350000,round(mbps*850000))
+                self.relay_rescue_bps=max(160000,round(mbps*850000))
+                if self.relay_rescue_bps<600000:
+                    self.fps=min(self.max_fps,15)
+                self.reason='relay-decoder-starvation'
                 self.relay_good=0
         elif self.relay_rescue_bps is not None and self.relay_good>=4:
             self.relay_rescue_bps=None
+            self.fps=self.max_fps
+            self.reason='fixed-profile' if self.fixed else 'healthy-receiver-target'
             self.relay_good=self.relay_bad=0
 
     def __init__(self,max_fps,fixed=False):
@@ -291,7 +300,13 @@ class FastH264Encoder(H264Encoder):
         if rescue and meta.get('wifiRelayVideo') and not meta.get('windowVideo') and not meta.get('cameraVideo'):
             # Snapshot before entering the pool. Feedback changes concurrently.
             pool=None
-            frame.opaque={**meta,'relayRescueBps':rescue}
+            frame.opaque={**meta,'relayRescueBps':rescue,'fps':meta['delivery'].fps}
+            # A fresh IDR every quarter second can occupy the whole path
+            # while the prior IDR is still in flight. A deliberate source
+            # change still calls require_keyframe() and clears the timer.
+            self.minimum_idr_interval=1.5
+        else:
+            self.minimum_idr_interval=type(self).minimum_idr_interval
         profile=(frame.width,frame.height,meta.get('fps'),bool(meta.get('wifiRelayVideo')),frame.format.name)
         if pool is not None:
             if getattr(self,'shared_key',None)!=profile or getattr(self,'shared_pool',None) is not pool:
@@ -416,6 +431,8 @@ class FastH264Encoder(H264Encoder):
             self.ready_pictures.clear()
             self.submitted_stamps.clear()
             encoders=['h264_amf','libx264'] if frame.format.name=='bgra' and not getattr(self,'hardware_failed',False) else ['libx264']
+            if rescue and rescue<600000 and frame.width*frame.height<=1920*1080:
+                encoders=['libx264']
             for encoder in encoders:
                 try:
                     codec=av.CodecContext.create(encoder,'w');codec.width=frame.width;codec.height=frame.height;codec.pix_fmt='bgra' if encoder=='h264_amf' else 'yuv420p';codec.bit_rate=self.target_bitrate
@@ -424,6 +441,10 @@ class FastH264Encoder(H264Encoder):
                     if encoder=='libx264':codec.profile='Baseline'
                     level='6.0' if frame.width*frame.height*target_fps>3840*2160*60 else ('5.2' if frame.width*frame.height>1920*1080 else '4.2')
                     codec.options=({'usage':'ultralowlatency','quality':'speed','rc':'cbr','profile':'constrained_baseline','forced_idr':'1','async_depth':'1','enforce_hrd':'0','filler_data':'0','latency':'true','preencode':'0','preanalysis':'0','vbaq':'0','me_quarter_pel':'0','high_motion_quality_boost_enable':'0'} if encoder=='h264_amf' else {'preset':'ultrafast','tune':'zerolatency','level':level,'x264-params':'bframes=0:rc-lookahead=0:sync-lookahead=0:scenecut=0'})
+                    if rescue and encoder=='libx264':
+                        kbps=max(1,self.target_bitrate//1000)
+                        opts=codec.options
+                        codec.options={**opts,'x264-params':opts['x264-params']+f':vbv-maxrate={kbps}:vbv-bufsize={max(64,kbps//2)}:vbv-init=0.85'}
                     codec.thread_count=4;codec.open();self.codec=codec;self.created=time.monotonic();self.applied_bitrate=self.target_bitrate;self.applied_profile=profile;self.parameter_sets={};self.codec_generations=getattr(self,'codec_generations',0)+1
                     details={'encoder':encoder,'targetFps':target_fps,'fixedProfile':self.fixed_profile,'bitrate':self.applied_bitrate,'sessionId':metadata.get('sessionId')}
                     if window_video:
@@ -941,7 +962,10 @@ class DesktopSession:
         if requested in (0,1) and (gate is None or gate.allows_legacy({'type':'videoState'})):self.set_video_enabled(bool(requested))
         if getattr(self,'track',None):
             self.track.delivery.receiver_feedback(values,now=now)
-            if getattr(self.track,'wifi_relay_video',False) and not getattr(self.track,'window_frames',None):
+            # All viewers supporting app mode have a window adapter, even
+            # while receiving the desktop. Only an attached source owns video.
+            window_source=getattr(getattr(self.track,'window_frames',None),'source',None)
+            if getattr(self.track,'wifi_relay_video',False) and window_source is None:
                 self.track.delivery.relay_feedback(values,now)
         flow=getattr(self,'turn_flow',None)
         feedback=flow.get('directFeedback') if flow else None

@@ -8,23 +8,33 @@ peer and retain a 30-second limit since the last successful consent reply.
 import asyncio,time,json
 from aioice import stun
 
-def install_consent_window(pc,response_seconds=2.0,expiry_seconds=30.0):
+def install_consent_window(pc,response_seconds=None,expiry_seconds=30.0):
     connections={item.receiver.transport.transport._connection for item in pc.getTransceivers()}
     if pc.sctp:connections.add(pc.sctp.transport.transport._connection)
     results=[]
     for connection in connections:
         installed=getattr(connection,'_remote_consent_window',None)
         if installed is not None:results.append(installed);continue
-        state={'responseSeconds':response_seconds,'expirySeconds':expiry_seconds,'replies':0,'failures':0,'maxRttMs':0.0,'lastSuccess':None}
+        state={'responseSeconds':response_seconds if response_seconds is not None else 2.0,'expirySeconds':expiry_seconds,'replies':0,'failures':0,'maxRttMs':0.0,'lastSuccess':None}
         connection._remote_consent_window=state;results.append(state)
         for protocol in connection._protocols:
             original=protocol.request
-            async def request(message,addr,integrity_key=None,retransmissions=None,*,_protocol=protocol,_original=original,_state=state):
+            async def request(message,addr,integrity_key=None,retransmissions=None,*,_protocol=protocol,_original=original,_state=state,_connection=connection):
                 if retransmissions!=0:return await _original(message,addr,integrity_key=integrity_key,retransmissions=retransmissions)
                 if integrity_key is not None:message.add_message_integrity(integrity_key)
                 transaction=stun.Transaction(message,addr,_protocol,retransmissions=0)
                 if not hasattr(transaction,'_Transaction__timeout_delay'):raise RuntimeError('Unsupported aioice STUN transaction layout')
-                transaction._Transaction__timeout_delay=response_seconds
+                # The chosen pair is known only after nomination. A congested
+                # relay can return valid checks after the ordinary 2s window.
+                # Keep the independent 30s watchdog and single transmission.
+                wait=response_seconds
+                if wait is None:
+                    relayed=any(pair.protocol is _protocol and 'relay' in
+                                (pair.local_candidate.type,pair.remote_candidate.type)
+                                for pair in getattr(_connection,'_nominated',{}).values())
+                    wait=4.5 if relayed else 2.0
+                _state['responseSeconds']=wait
+                transaction._Transaction__timeout_delay=wait
                 _protocol.transactions[message.transaction_id]=transaction;started=time.monotonic()
                 try:
                     result=await transaction.run();_state['lastSuccess']=time.monotonic();_state['replies']+=1

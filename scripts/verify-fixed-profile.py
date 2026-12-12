@@ -17,9 +17,22 @@ route.relay_feedback(dict(report,lossDelta=20),7)
 route.relay_feedback(dict(report,lossDelta=20),7.1)
 assert route.relay_rescue_bps is None
 route.relay_feedback(dict(report,lossDelta=20),9)
-assert route.relay_rescue_bps==350000 and route.fps==60
+assert route.relay_rescue_bps==160000 and route.fps==15 and route.max_fps==60
 for t in (11,13,15,17):route.relay_feedback(dict(report,videoDecodedDelta=50),t)
+assert route.relay_rescue_bps is None and route.fps==60
+# Exercise the actual session dispatch, including the *idle* app-mode
+# adapter that every modern phone and tablet creates on the default desktop.
+for is_relay,source,expected in [(True,None,160000),(False,None,None),(True,object(),None)]:
+    track=SimpleNamespace(delivery=module.DeliveryPolicy(60,fixed=True),
+                          wifi_relay_video=is_relay,window_frames=SimpleNamespace(source=source))
+    session=SimpleNamespace(track=track,last_report_log=11,set_video_enabled=lambda enabled:None)
+    module.DesktopSession.report_receiver(session,{'receiverReport':dict(report,lossDelta=100)},now=12)
+    assert track.delivery.relay_rescue_bps==expected
+route=module.DeliveryPolicy(60,fixed=True)
+route.relay_feedback(dict(report,videoPliDelta=3),1)
 assert route.relay_rescue_bps is None
+route.relay_feedback(dict(report,videoPliDelta=2),3)
+assert route.relay_rescue_bps==160000
 for second in range(1,180):
     policy.bandwidth=350000
     policy.observe(64000,now=second)
@@ -110,5 +123,31 @@ def requested_native_snapshots_are_independent():
 
 
 requested_native_snapshots_are_independent()
+
+def test_relay_decoder_recovery():
+    delivery=module.DeliveryPolicy(60,fixed=True)
+    delivery.relay_feedback(dict(report,lossDelta=100),1)
+    encoder=module.FastH264Encoder()
+    decoder=av.CodecContext.create('h264','r')
+    decoder.thread_count=1
+    actual=[]
+    for i in range(32):
+        if i==28:
+            for moment in [3,5,7,9]:
+                delivery.relay_feedback(dict(report,videoDecodedDelta=15),moment)
+        picture=av.VideoFrame(640,360,'yuv420p')
+        for plane in picture.planes:plane.update(bytes([90])*plane.buffer_size)
+        picture.pts=i*6000
+        picture.time_base=fractions.Fraction(1,90000)
+        picture.opaque={'fps':60,'fixedProfile':True,'delivery':delivery,'wifiRelayVideo':True}
+        payloads,_=encoder.encode(picture,force_keyframe=True)
+        decoded=decoder.decode(av.Packet(b''.join(h264_depayload(p) for p in payloads)))
+        assert len(decoded)==1 and not decoded[0].is_corrupt
+        if decoded[0].key_frame:actual.append(i)
+        assert encoder.applied_profile[:3]==(640,360,15 if i<28 else 60)
+    assert actual[:2]==[0,23] and 28 in actual,actual
+    assert encoder.codec_generations==2
+
+test_relay_decoder_recovery()
 
 print(json.dumps({'fixed1080Bitrate':8_000_000,'fixed60Fps':True,'relay1080Bitrate':3_000_000,'feedbackChanges':90,'feedbackEncoderRecreates':0,'explicitProfileChangesRecreateOnce':True,'hardwareCallsMocked':True,'desktopCaptured':False,'networkTraffic':False}))
