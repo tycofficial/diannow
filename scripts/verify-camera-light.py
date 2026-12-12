@@ -10,6 +10,18 @@ sys.path.insert(0, str(Path(__file__).resolve().parent / 'paired-wifi'))
 import camera_light as light
 
 
+def verify_coordinates():
+    for previous, current, expected in ((-3, 2, True), (None, 2, True), (None, 1, False)):
+        user = Mock()
+        user.SetThreadDpiAwarenessContext.return_value = previous
+        user.GetAwarenessFromDpiAwarenessContext.return_value = current
+        with ExitStack() as stack:
+            assert light._physical_coordinates(user, stack) is expected
+        user.SetProcessDpiAwarenessContext.assert_not_called()
+        if previous:
+            user.SetThreadDpiAwarenessContext.assert_called_with(previous)
+
+
 def verify_panel():
     laptop = NS(target=NS(technology=0x80000000), source='panel')
     clone = NS(target=NS(technology=5), source='clone')
@@ -130,6 +142,7 @@ async def verify_host():
         assert messages[-2:] == ['starting', 'error'] and not lightbox.active
 
 
+verify_coordinates()
 verify_panel()
 verify_brightness()
 verify_window()

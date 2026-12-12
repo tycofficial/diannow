@@ -231,8 +231,14 @@ def _start_guard(instance):
     helper = subprocess.Popen([sys.executable, '-B', SCRIPT, '--backlight'],
                               stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                               stderr=subprocess.DEVNULL, creationflags=NO_WINDOW)
-    helper.stdin.write((instance + '\n').encode('ascii'))
-    helper.stdin.flush()
+    try:
+        helper.stdin.write((instance + '\n').encode('ascii'))
+        helper.stdin.flush()
+    except (OSError, UnicodeError):
+        with suppress(OSError):
+            helper.stdin.close()
+        helper.stdout.close()
+        raise
     ready = threading.Event()
     maximum = threading.Event()
 
@@ -375,8 +381,14 @@ def _frame_loop(user, panel, end, stack):
         return
     user.ShowWindow(hwnd, 4)  # SW_SHOWNOACTIVATE
     draw(0.)
-    helper, ready, maximum = _start_guard(panel[0])
-    stack.callback(_close_guard, helper)
+    # A driver that cannot change the backlight can still show a white panel.
+    try:
+        helper, ready, maximum = _start_guard(panel[0])
+    except (OSError, UnicodeError, RuntimeError):
+        ready, maximum = threading.Event(), threading.Event()
+        ready.set()
+    else:
+        stack.callback(_close_guard, helper)
     stack.callback(user.ShowWindow, hwnd, 0)
     stack.callback(user.ShowWindow, hint, 0)
     msg = w.MSG()
@@ -435,16 +447,38 @@ def _close_guard(helper):
     helper.stdout.close()
 
 
+def _physical_coordinates(user, stack):
+    # pythonw can already be per-monitor aware. Resetting its process-wide
+    # default fails with ERROR_ACCESS_DENIED even on an unlocked desktop.
+    set_thread = user.SetThreadDpiAwarenessContext
+    set_thread.argtypes = [c.c_void_p]
+    set_thread.restype = c.c_void_p
+    previous = set_thread(c.c_void_p(-4))  # PER_MONITOR_AWARE_V2
+    if previous:
+        stack.callback(set_thread, previous)
+        return True
+    user.GetThreadDpiAwarenessContext.restype = c.c_void_p
+    user.GetAwarenessFromDpiAwarenessContext.argtypes = [c.c_void_p]
+    return user.GetAwarenessFromDpiAwarenessContext(user.GetThreadDpiAwarenessContext()) == 2
+
+
 def _window():
     user = c.WinDLL('user32')
-    if not user.SetProcessDpiAwarenessContext(c.c_void_p(-4)):
-        raise OSError('Physical coordinates unavailable')
     end = _pipe_end()
-    panel = _current_panel()
-    if end.is_set():
-        _report('off')
-        return
     with ExitStack() as stack:
+        if not _physical_coordinates(user, stack):
+            _report('error', '无法确定屏幕缩放比例，未开启补光。')
+            return
+        try:
+            panel = _current_panel()
+        except RuntimeError as error:
+            message = ('Windows 交互桌面暂不可用。' if str(error) == 'Desktop unavailable'
+                       else '无法单独定位笔记本内置屏，请检查显示器连接。')
+            _report('error', message)
+            return
+        if end.is_set():
+            _report('off')
+            return
         _frame_loop(user, panel, end, stack)
 
 
@@ -455,9 +489,10 @@ if __name__ == '__main__':
         if sys.argv[1] == '--window' and command == b'light':
             try:
                 _window()
-            except Exception:
+            except Exception as error:
                 with suppress(OSError):
-                    _report('error', '无法在内置屏幕上补光，请确认屏幕已展开且 Windows 已解锁。')
+                    code = getattr(error, 'winerror', None) or type(error).__name__
+                    _report('error', f'电脑补光窗口启动失败（{code}），请关闭补光后重试。')
                 sys.exit(1)
         elif sys.argv[1] == '--backlight' and command:
             _guard(command.decode('ascii'))
