@@ -5,7 +5,6 @@ import sys
 import time
 from unittest.mock import patch
 
-import cv2
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / 'paired-wifi'))
@@ -18,73 +17,110 @@ assert camera_bitrate(1920,1080,60,True)==3_200_000
 assert camera_bitrate(1280,720,30)>2_000_000
 
 
-def verify_probe():
-    start = 0
+from types import SimpleNamespace
+import json
+import camera_device
+from rtc_agent import DesktopSession
 
-    class SlowCamera:
-        def read(self):
-            nonlocal start
-            start += 1/30
-            return True, np.zeros((48,64,3), dtype=np.uint8)
 
-    size, fps = camera_share.measure_camera(SlowCamera(), lambda: start)
-    assert size == (64,48) and 29.9 < fps < 30.1
+async def verify_driver():
+    # Use the actual Python worker, shared frame, stop pipe and startup timer,
+    # replacing only the native device. The first valid frame takes > 550 ms.
+    spawn=asyncio.create_subprocess_exec
+    stub="""
+import sys,time
+sys.path.insert(0,sys.argv[1])
+sys.argv=sys.argv[1:]
+import camera_device as dev
+class Synthetic:
+    def read(self):
+        import numpy as np
+        time.sleep(.70)
+        return True,np.full((49,65,3),251,dtype=np.uint8)
+    def release(self):pass
+dev.open_windows_camera=lambda _: (Synthetic(),30)
+raise SystemExit(dev.run_device())
+"""
+    async def fake(exe,flag,u,script,backend,**options):
+        pythonw=Path(exe).with_name('pythonw.exe')
+        return await spawn(str(pythonw) if pythonw.exists() else exe,flag,u,'-c',stub,str(Path(script).parent),backend,**options)
+    with patch.object(asyncio,'create_subprocess_exec',fake):
+        stopped=asyncio.get_running_loop().create_future()
+        frames=[]
+        def accept(pixels,*args):
+            frames.append(pixels)
+            stopped.set_result(None)
+        assert await camera_device.read_stream('dshow',5.9,stopped,accept,lambda *_a,**_k:None)=='closed'
+        assert len(frames)==1 and frames[0].shape==(50,66,4) and frames[0][48,64,0]==251
+        assert await camera_device.read_stream('dshow',.1,asyncio.get_running_loop().create_future(),accept,lambda *_a,**_k:None)=='first_timeout'
 
-    class Camera:
-        def __init__(self):
-            self.settings = {}
 
-        def isOpened(self):
-            return True
-
-        def set(self, key, value):
-            self.settings[key] = value
-
-        def release(self):
-            pass
-
-    # A camera accepts the requested property values but produces 15 fps in
-    # the tall mode. Selection uses the measured 1080p30 mode instead.
-    def measured(camera, **_):
-        size = tuple(camera.settings[key] for key in (cv2.CAP_PROP_FRAME_WIDTH,cv2.CAP_PROP_FRAME_HEIGHT))
-        return size, 15 if size[1] in (960, 1200) else 29.8
-
-    with patch.object(cv2,'VideoCapture',side_effect=lambda *args:Camera()), patch.object(camera_share,'measure_camera',side_effect=measured):
-        camera, fps = camera_share.open_windows_camera()
-    assert fps == 30 and camera.settings[cv2.CAP_PROP_FRAME_HEIGHT] == 1080
-
-    for full_height in (1200, 960):
-        def native_60(camera, **_):
-            width, height, requested = (camera.settings[key] for key in
-                (cv2.CAP_PROP_FRAME_WIDTH, cv2.CAP_PROP_FRAME_HEIGHT, cv2.CAP_PROP_FPS))
-            return ((width, height), 59.7) if height == full_height and requested == 60 else (None, 0)
-
-        with patch.object(cv2,'VideoCapture',side_effect=lambda *args:Camera()), patch.object(camera_share,'measure_camera',side_effect=native_60):
-            camera, fps = camera_share.open_windows_camera()
-        assert fps == 60 and camera.settings[cv2.CAP_PROP_FRAME_HEIGHT] == full_height
+async def verify_reopen():
+    calls=[]
+    class Light:
+        active=False
+        def start(self,notify):
+            self.notify=notify;self.active=True;notify('on')
+        def stop(self):
+            self.active=False;self.notify('off')
+    async def read(backend,limit,stopped,publish,event):
+        calls.append(backend)
+        if len(calls)==1:return 'first_timeout'
+        publish(np.zeros((48,64,4),dtype=np.uint8),30,time.perf_counter())
+        await stopped
+        await asyncio.sleep(.01)
+        return 'closed'
+    source=camera_share.CameraSource(read,light=Light())
+    track=camera_share.WindowsCameraTrack(source)
+    peer=DesktopSession.__new__(DesktopSession)
+    peer.closed=peer.input_retired=False
+    peer.accessory_access=SimpleNamespace(allows=lambda _:False)
+    peer.camera_send=track
+    replies=[]
+    channel=SimpleNamespace(label='input',ordered=True,readyState='open',send=lambda msg:replies.append(json.loads(msg)))
+    def command(number,enabled,light=False):
+        peer.camera_control(dict(type='cameraLight' if light else 'cameraState',direction='host',
+                                enabled=enabled,cameraRequestId=number),channel)
+    command(1,True)
+    assert not track.enabled and replies[-1]['state']=='error'
+    peer.accessory_access=SimpleNamespace(allows=lambda _:True)
+    for n in range(2,6):
+        command(n,True)
+        command(n,True,True)
+        assert not source.light.active
+        await asyncio.wait_for(track.recv(),1)
+        command(n-1,False)
+        command(n-1,True,True)
+        assert track.enabled and not source.light.active
+        command(n,True,True)
+        assert source.light.active and replies[-1]['cameraRequestId']==n and replies[-1]['direction']=='light'
+        command(n,False)
+        assert not source.light.active
+    await asyncio.wait_for(source.worker,1)
+    track.stop()
+    assert calls==['dshow','msmf','msmf','msmf','msmf']
 
 
 class SimulatedCamera:
-    def __init__(self, fps):
-        self.start = time.monotonic()
-        self.sequence = 0
-        self.released = False
-        self.period = 1/fps
-
-    def read(self):
-        self.sequence += 1
-        time.sleep(max(0,self.start + self.sequence*self.period - time.monotonic()))
-        pixels = np.full((49,65,3), self.sequence % 255, dtype=np.uint8)
-        pixels[:,-1,:] = 251  # The original outside edge is visible after padding.
-        return True, pixels
-
-    def release(self):
-        self.released = True
+    def __init__(self,fps):
+        self.released=False
+        self.fps=fps
+    async def stream(self,backend,limit,stopped,publish,event):
+        start=time.perf_counter()
+        sequence=0
+        while not stopped.done():
+            sequence+=1
+            await asyncio.sleep(max(0,start+sequence/self.fps-time.perf_counter()))
+            pixels=np.full((50,66,4),sequence%255,dtype=np.uint8)
+            pixels[:,-2:,:]=251  # Original edge (64) and the replicated column (65).
+            publish(pixels,self.fps,time.perf_counter())
+        self.released=True
+        return 'closed'
 
 
 async def verify_fanout():
     device = SimulatedCamera(60)
-    source = camera_share.CameraSource(lambda:(device,60))
+    source = camera_share.CameraSource(device.stream)
     first = camera_share.WindowsCameraTrack(source,session_id='fast-viewer')
     second = camera_share.WindowsCameraTrack(source,session_id='slow-viewer')
     acknowledgements = []
@@ -119,6 +155,7 @@ async def verify_fanout():
     assert device.released
 
 
-verify_probe()
+asyncio.run(verify_driver())
+asyncio.run(verify_reopen())
 asyncio.run(verify_fanout())
-print('Measured camera mode, uncropped borders, hardware-ready BGRA, two-viewer latest frames, and capture release verified.')
+print('Delayed first frame, worker timeout, reopens, light ownership, uncropped BGRA, two-viewer capture and release verified.')

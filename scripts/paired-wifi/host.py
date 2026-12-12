@@ -29,7 +29,7 @@ from browser_access import BrowserAccess
 SCRIPTS = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(SCRIPTS))
 BROKER = 'wss://0.peerjs.com/peerjs'
-MEDIA_BUILD = 84
+MEDIA_BUILD = 85
 PAGE = 'https://tycofficial.github.io/diannow/'
 STUN = {'urls': 'stun:stun.hitv.com:3478'}
 EXTRA_STUNS = {'urls': [
@@ -686,7 +686,8 @@ class Service:
                 self.agent.wifi_audio_setup=lambda session,pc,offer,cnames: configure(session,pc,offer,cnames,self.native)
                 from camera_share import CameraSource
                 from file_transfer import DesktopFiles
-                self.agent.wifi_camera=CameraSource()
+                from camera_light import CameraLight
+                self.agent.wifi_camera=CameraSource(diag=self.diag,light=CameraLight())
                 self.agent.wifi_files=DesktopFiles
                 self.agent.accessory_password=self.accessory_password
                 self.clock=self.native.WindowsTimerResolution()
@@ -1076,7 +1077,7 @@ if __name__ == '__main__':
     args.add_argument('--approve-browser',metavar='REQUEST_ID')
     args.add_argument('--password-upgrade',type=int,metavar='PREVIOUS_PID',help='Serve password enrollment while a previous running host drains')
     args.add_argument('--rolling',action='store_true',help='Accept new sessions while the previous host drains')
-    args.add_argument('--rolling-slot',type=int,choices=(41,51,52,54,55,56,57,58,59,60,61,62,63,64,65,67,68,69,70,71,72,73,74,75,76,77,78,79,80,81,82,MEDIA_BUILD),default=41)
+    args.add_argument('--rolling-slot',type=int,choices=(41,51,52,54,55,56,57,58,59,60,61,62,63,64,65,67,68,69,70,71,72,73,74,75,76,77,78,79,80,81,82,84,MEDIA_BUILD),default=41)
     opt = args.parse_args()
     if opt.password_upgrade:
         from password_upgrade import serve

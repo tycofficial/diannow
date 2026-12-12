@@ -324,12 +324,20 @@ body.glass-pad{display:flex!important;flex-direction:column;gap:8px;height:100dv
 .camera-view #glassScreen>:is(#desktopInput,#remoteCursor,#screen,#overlay,#actionReceipt){visibility:hidden!important;pointer-events:none!important}
 #hostCameraView{position:absolute;inset:0;z-index:6;display:grid;grid-template-rows:minmax(0,1fr) auto;min-width:0;min-height:0;background:#0a121b}
 #hostCameraView video{width:100%;height:100%;object-fit:contain;border-radius:0;background:#080d13}
-.camera-toolbar{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:6px 10px;min-height:44px;color:var(--ink);border-top:1px solid rgba(255,255,255,.24);background:linear-gradient(152deg,rgba(255,255,255,.12),rgba(14,26,46,.36) 58%,rgba(195,232,255,.10));-webkit-backdrop-filter:blur(4px) saturate(200%);backdrop-filter:blur(4px) saturate(200%);box-shadow:inset 0 1px 0 rgba(255,255,255,.55)}
+.camera-toolbar{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:6px 12px;padding:6px 10px;min-height:44px;color:var(--ink);border-top:1px solid rgba(255,255,255,.24);background:linear-gradient(152deg,rgba(255,255,255,.12),rgba(14,26,46,.36) 58%,rgba(195,232,255,.10));-webkit-backdrop-filter:blur(4px) saturate(200%);backdrop-filter:blur(4px) saturate(200%);box-shadow:inset 0 1px 0 rgba(255,255,255,.55)}
+.camera-toolbar>div:first-child{flex:1 1 14rem;min-width:0;overflow-wrap:anywhere}
 .camera-toolbar span{font-variant-numeric:tabular-nums;font-size:.83rem}
 .camera-toolbar small{display:block;color:#ffe1a8;font-size:.72rem;margin-top:2px}
 .camera-toolbar small[data-state=on]{color:#a9f6cc}
 .camera-toolbar small:empty{display:none}
-.camera-toolbar button{width:auto;margin:0!important;white-space:nowrap}
+.camera-actions{display:flex;flex-wrap:wrap;gap:6px;margin-left:auto}
+.camera-actions button{width:auto;margin:0!important;white-space:nowrap;min-height:44px;border-radius:12px!important}
+.camera-actions button[aria-pressed=true]{background:#ffe6aa;border-color:#fff8e5;color:#382813}
+@media(max-width:480px){
+  .camera-toolbar{padding:6px}
+  .camera-actions{width:100%}
+  .camera-actions button{flex:auto;padding-inline:6px;font-size:13px}
+}
 .window-paper{position:absolute;transform-origin:top left;overflow:hidden;background:#1d2831}
 .window-paper>canvas,.window-widgets{position:absolute;inset:0;width:100%;height:100%}
 .window-widgets{pointer-events:none}

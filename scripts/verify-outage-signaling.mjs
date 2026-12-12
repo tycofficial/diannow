@@ -191,7 +191,7 @@ async function newestHostKeepsPriority(){
 }
 async function rotatedHostDiscovery(){
   for(const path of ['current','primary','previous']){
-    const f=await fixture(),current=f.host+'-media84',previous=f.host+'-media65';
+    const f=await fixture(),current=f.host+'-media85',previous=f.host+'-media65';
     f.secret.authEpoch='a'.repeat(32);
     f.route.target={current,primary:f.host,previous}[path];
     f.route.receive=async ({value,socket,id,dst})=>{
@@ -219,7 +219,7 @@ async function rotatedHostDiscovery(){
 }
 async function cellularStartup(){
   for(const scenario of ['current','primary','legacy','pad','redial']){
-    const f=await fixture(),current=f.host+'-media84',pad=scenario==='pad';
+    const f=await fixture(),current=f.host+'-media85',pad=scenario==='pad';
     f.secret.authEpoch='a'.repeat(32);
     f.env.window.diannowRoute.directOnly=false;
     f.route.target=scenario==='current'?current:f.host;
@@ -227,7 +227,7 @@ async function cellularStartup(){
       f.route.failStartup=1;
       f.env.setTimeout=(fn,ms)=>{if(ms===200)setImmediate(fn);return {};};
     }
-    const registration={build:84,answerCopy:1,answerInbox:1,offerReplayEpoch:'c'.repeat(32)};
+    const registration={build:85,answerCopy:1,answerInbox:1,offerReplayEpoch:'c'.repeat(32)};
     const settings={type:'ice-config',iceServers:[],relayAvailable:false,padProtocol:2};
     f.route.receive=async ({value,socket,id,dst})=>{
       const reply=value.type==='runtime-query'?{type:'runtime',...registration}:
@@ -258,8 +258,8 @@ async function cellularStartup(){
     f.env.setTimeout=(fn,ms)=>{if(ms===750)timer.resolve(fn);return {};};
     f.route.receive=async ({value,socket,id,dst})=>{
       if(value.type==='ice-config'){waiting.resolve();await release.promise;}
-      const reply=value.type==='runtime-query'?{type:'runtime',build:84}:
-        value.type==='ice-config'?{type:'ice-config',build:84,iceServers:[],relayAvailable:true}:
+      const reply=value.type==='runtime-query'?{type:'runtime',build:85}:
+        value.type==='ice-config'?{type:'ice-config',build:85,iceServers:[],relayAvailable:true}:
         {type:'answer',sdp:'v=0'};
       await socket.deliver(await socket.sealAnswer(id,dst,reply));return true;
     };
@@ -280,7 +280,7 @@ async function cellularStartup(){
     f.env.setTimeout=(fn,ms,...args)=>{if(ms===900)timer.resolve(()=>fn(...args));return {};};
     f.route.receive=async ({value,socket,id,dst})=>{
       assert.equal(value.type,'ice-config');waiting.resolve();await release.promise;
-      await socket.deliver(await socket.sealAnswer(id,dst,{type:'ice-config',build:84,iceServers:[],relayAvailable:true}));
+      await socket.deliver(await socket.sealAnswer(id,dst,{type:'ice-config',build:85,iceServers:[],relayAvailable:true}));
       return true;
     };
     const initial=f.api.api('/api/ice',{relayAttempt:true},f.secret);
@@ -307,7 +307,7 @@ async function approvedBeforeStatus(){
   (await timer.promise)();
   const read=await status.promise;
   const reply=(m,value)=>m.socket.sealAnswer(m.id,m.dst,{type:'access',...value}).then(packet=>m.socket.deliver(packet));
-  await reply(sent,{approved:true,mediaBuild:84});
+  await reply(sent,{approved:true,mediaBuild:85});
   assert((await approval).approved);
   await reply(read,{approved:false,challenge:{nonce:'test'}});
   await f.api.padAnswer(f.secret,{type:'offer',sdp:'v=0'});

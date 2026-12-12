@@ -898,6 +898,47 @@ class DesktopSession:
         self.last_camera_repair=now
         camera.request_keyframe()
 
+    def camera_control(self,event,channel):
+        camera=getattr(self,'camera_send',None)
+        if not camera or channel.label!='input' or not channel.ordered:return
+        enabled=event.get('enabled')
+        request=event.get('cameraRequestId')
+        if type(enabled) is not bool:return
+        if request is not None and (type(request) is not int or not 0<=request<2**53):return
+        light=event.get('type')=='cameraLight'
+        direction='light' if light else event.get('direction')
+        if not light and direction not in ('host','viewer'):return
+        def reply(which,state,detail=None):
+            if channel.readyState!='open':return
+            data={'type':'cameraStatus','direction':which,'state':state,'detail':detail}
+            if request is not None:data['cameraRequestId']=request
+            try:channel.send(json.dumps(data,separators=(',',':')))
+            except Exception:pass
+        if enabled and not self.accessory_allowed('camera'):
+            reply(direction,'error','请先验证摄像头密码。')
+            return
+        if light:
+            if request is None or request!=getattr(self,'camera_request',None):return
+            camera.source.set_light(camera,enabled,lambda *args:reply('light',*args))
+            return
+        if direction=='viewer':
+            self.camera_receive.configure(enabled,lambda *args:reply('viewer',*args))
+            return
+        if not enabled and request is not None and request!=getattr(self,'camera_request',None):return
+        if enabled and request!=getattr(self,'camera_request',None):
+            camera.source.stop_light(camera)
+        self.camera_request=request if enabled else None
+        audio=getattr(self,'wifi_audio',None)
+        def camera_status(state,detail=None):
+            if state=='error' and audio:
+                audio.set_camera_output(False,None)
+                self.update_audio_priority()
+            reply('host',state,detail)
+        camera.configure(enabled,camera_status)
+        if audio:
+            audio.set_camera_output(enabled,lambda *args:reply('hostAudio',*args))
+            self.update_audio_priority()
+
     def unlock_accessory(self,event,channel):
         request_id=event.get('id')
         if type(request_id) is not str or not 1<=len(request_id)<=64:return
@@ -963,6 +1004,7 @@ class DesktopSession:
             if self.accessory_access.device and self.accessory_access.access.browser_key:
                 features.append('accessoryRemember')
         if getattr(self,'camera_send',None):features.append('cameraShare')
+        if getattr(getattr(getattr(self,'camera_send',None),'source',None),'light',None):features.append('cameraLight')
         if getattr(self,'camera_send',None) and getattr(self,'wifi_audio',None):features.append('cameraAudio')
         if getattr(track,'window_frames',None):features.append('sharedWindowVideo')
         encoder=getattr(getattr(self,'video_sender',None),'_RTCRtpSender__encoder',None)
@@ -1401,23 +1443,8 @@ class DesktopSession:
                     if event.get('type')=='cameraRefresh' and channel.label=='input':
                         self.refresh_camera()
                         return
-                    if event.get('type')=='cameraState' and getattr(self,'camera_send',None) and channel.label=='input':
-                        direction=event.get('direction')
-                        enabled=event.get('enabled')
-                        if type(enabled) is not bool or direction not in ('host','viewer'):return
-                        def camera_status(state,detail=None):
-                            if channel.readyState=='open':
-                                channel.send(json.dumps({'type':'cameraStatus','direction':direction,'state':state,'detail':detail},separators=(',',':')))
-                        if enabled and not self.accessory_allowed('camera'):
-                            camera_status('error','请先验证摄像头密码。');return
-                        target=self.camera_send if direction=='host' else self.camera_receive
-                        target.configure(enabled,camera_status)
-                        if direction=='host' and getattr(self,'wifi_audio',None):
-                            def sound_status(state,detail=None):
-                                if channel.readyState=='open':
-                                    channel.send(json.dumps({'type':'cameraStatus','direction':'hostAudio','state':state,'detail':detail},separators=(',',':')))
-                            self.wifi_audio.set_camera_output(enabled,sound_status)
-                            self.update_audio_priority()
+                    if event.get('type') in ('cameraState','cameraLight'):
+                        self.camera_control(event,channel)
                         return
                     if event.get('type')=='retireInputStream':
                         if channel.label!='input' or not channel.ordered:return
@@ -1511,6 +1538,8 @@ class DesktopSession:
                     if getattr(self,'camera_send',None):self.camera_send.relayed=self.track.wifi_relay_video
                 self.owner.update_capture_demand()
             if pc.connectionState=='connected':self.last_activity=time.monotonic()
+            elif pc.connectionState in ('disconnected','failed','closed') and getattr(self,'camera_send',None):
+                self.camera_send.source.stop_light(self.camera_send)
             self.owner.update_input_state()
             if pc.connectionState in ['failed','closed']:asyncio.create_task(self.close('transport-'+pc.connectionState))
         async def expire_idle():

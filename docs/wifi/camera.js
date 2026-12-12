@@ -14,13 +14,18 @@
   const video=make('video');video.muted=true;video.playsInline=true;video.autoplay=true;
   video.className='camera-preview';video.setAttribute('aria-label','电脑摄像头画面');
   const bar=make('div'), details=make('div'),live=make('span'),sound=make('small'),close=make('button','关闭摄像头');
+  const actions=make('div'),light=make('button','屏幕补光'),lightStatus=make('small');
+  actions.className='camera-actions';light.type='button';light.hidden=true;lightStatus.setAttribute('role','status');
   bar.className='camera-toolbar';live.setAttribute('role','status');close.type='button';
-  details.append(live,sound);bar.append(details,close);stage.append(video,bar);document.getElementById('glassScreen').append(stage);
+  details.append(live,sound,lightStatus);actions.append(light,close);bar.append(details,actions);
+  stage.append(video,bar);document.getElementById('glassScreen').append(stage);
   controls.append(host,viewer);panel.append(controls,status);
   const tab=make('button');tools.decorate(tab,'camera','摄像头',true);
   document.getElementById('workspaceTools').append(tab);
 
   let connection=null,request=0,capture=null,hostOn=false,viewerOn=false,watching=null;
+  let cameraRequestId=0,openingHost=null,lightRequested=false;
+  const usedTracks=new WeakSet();
   let frameCallback=null,firstFrameTimer=0,statsTimer=0;
   let cameraSample=null;
   window.diannowCameraMetrics=()=>hostOn&&cameraSample?cameraSample:{};
@@ -32,8 +37,30 @@
   }
   function send(direction,enabled){
     if(connection?.channel.readyState!=='open')return false;
-    try{connection.channel.send(JSON.stringify({type:'cameraState',direction,enabled}));return true;}catch{return false;}
+    const message={type:'cameraState',direction,enabled};
+    if(direction==='host')message.cameraRequestId=cameraRequestId;
+    try{connection.channel.send(JSON.stringify(message));return true;}catch{return false;}
   }
+  function showLight(state,detail){
+    lightRequested=state==='starting'||state==='on';
+    light.disabled=state==='stopping';
+    light.textContent=lightRequested?'关闭补光':'屏幕补光';
+    light.setAttribute('aria-pressed',String(lightRequested));
+    lightStatus.dataset.state=state;
+    lightStatus.textContent=detail||({starting:'正在开启屏幕补光…',on:'屏幕补光已开启',
+      stopping:'正在关闭屏幕补光…',off:'屏幕补光已关闭',error:'屏幕补光暂不可用。'})[state]||'';
+  }
+  light.onclick=()=>{
+    if(light.hidden||light.disabled||!hostOn||!connection?.withLight||document.hidden)return;
+    const enabled=!lightRequested,id=cameraRequestId;
+    if(enabled&&!window.confirm('开启屏幕补光？电脑屏幕将逐渐全屏亮白。\n在电脑上按 Esc 键、点击屏幕或关闭摄像头即可退出。'))return;
+    if(!hostOn||id!==cameraRequestId||document.hidden)return;
+    try{
+      if(connection.channel.readyState!=='open')throw Error();
+      connection.channel.send(JSON.stringify({type:'cameraLight',enabled,cameraRequestId}));
+      showLight(enabled?'starting':'stopping');
+    }catch{lightStatus.textContent='补光指令未发送，请检查连接。';}
+  };
   function stopTrack(stream){stream?.getTracks().forEach(track=>track.stop());}
   function stopViewer(){
     request++;
@@ -55,11 +82,18 @@
   function onMessage(event){
     let reply;
     try{reply=JSON.parse(event.data);}catch{return;}
-    if(reply.type!=='cameraStatus')return;
+    if(reply?.type!=='cameraStatus')return;
+    if(reply.direction!=='viewer'&&reply.cameraRequestId!==undefined&&reply.cameraRequestId!==cameraRequestId)return;
     if(reply.direction==='host'){
       if(!hostOn)return;
+      // Legacy hosts can still be acknowledging a previous close.
+      if(reply.state==='off'&&reply.cameraRequestId===cameraRequestId){stopHost();return;}
       if(reply.state==='error'){
         stopHost(reply.detail||'电脑摄像头暂不可用。');
+      }
+    }else if(reply.direction==='light'&&hostOn&&!light.hidden&&reply.cameraRequestId===cameraRequestId){
+      if(reply.state==='off'||reply.state==='error'||lightRequested&&(reply.state==='on'||reply.state==='starting')){
+        showLight(reply.state,reply.detail);
       }
     }else if(reply.direction==='hostAudio'&&hostOn){
       sound.textContent=reply.state==='on'?'电脑麦克风已连接':reply.detail||'等待电脑麦克风';
@@ -74,12 +108,14 @@
   }
   function onClose(){stopAll();status.textContent='连接断开，摄像头已停止。';}
   function stopHost(message){
+    openingHost=null;
     if(!hostOn)return;
     send('host',false);hostOn=false;cameraSample=null;
+    light.hidden=true;showLight('');
     clearTimeout(firstFrameTimer);
     clearInterval(statsTimer);
     if(frameCallback!==null)video.cancelVideoFrameCallback?.(frameCallback);
-    frameCallback=null;video.onloadeddata=null;video.pause();video.srcObject=null;
+    frameCallback=null;video.onloadeddata=video.ontimeupdate=null;video.pause();video.srcObject=null;
     stage.hidden=true;window.diannowSetCameraView?.(false);
     if(connection?.withAudio)window.diannowCameraSound?.(false);
     buttons();
@@ -88,10 +124,14 @@
   }
   window.diannowStopHostCamera=()=>stopHost();
   function watchFrames(stream,receiver){
-    let presentedCount=0,lastFrameAt=0,sampled=performance.now(),sampledFrames=0;
+    const started=performance.now();
+    let presentedCount=0,lastFrameAt=null,sampled=started,sampledFrames=0;
     const relayed=()=>connection?.relayed?.()===true;
-    let delay=relayed()?30:8,readingStats=false,previous=null,lastRepair=0;
+    let delay=relayed()?30:8,readingStats=false,previous=null,lastRepair=-Infinity;
     const active=()=>hostOn&&video.srcObject===stream;
+    firstFrameTimer=setTimeout(()=>{
+      if(active()&&lastFrameAt===null)stopHost('电脑摄像头首帧超时，已返回桌面。');
+    },12000);
     function setDelay(ms){
       try{
         if(receiver&&'jitterBufferTarget' in receiver)receiver.jitterBufferTarget=ms;
@@ -99,34 +139,54 @@
       }catch{}
     }
     setDelay(delay);
-    function first(){
-      if(!active()||!video.videoWidth)return;
-      if(!lastFrameAt){
+    // Reattaching a receiver can present its cached last picture once.
+    // Require another presentation on reopen before declaring the stream live.
+    const firstCount=usedTracks.has(receiver.track)?2:1;
+    usedTracks.add(receiver.track);
+    function picture(now,count=1){
+      if(!active()||!video.videoWidth||!video.videoHeight)return;
+      presentedCount+=count;
+      if(lastFrameAt===null){
+        if(presentedCount<firstCount)return;
         clearTimeout(firstFrameTimer);
         live.textContent='电脑摄像头 · '+video.videoWidth+' × '+video.videoHeight;
+        light.hidden=connection.withLight!==true;
       }
-      lastFrameAt=performance.now();
+      lastFrameAt=now;
     }
-    video.onloadeddata=first;
+    function playbackFrames(){
+      const quality=video.getVideoPlaybackQuality?.();
+      return quality&&quality.totalVideoFrames-quality.droppedVideoFrames;
+    }
+    let playbackCount;
     if(video.requestVideoFrameCallback){
-      function presented(now,frame){
+      function presented(now){
         if(!active())return;
-        first();lastFrameAt=now;presentedCount++;
+        picture(now);
         frameCallback=video.requestVideoFrameCallback(presented);
       }
       frameCallback=video.requestVideoFrameCallback(presented);
+    }else{
+      playbackCount=playbackFrames();
+      if(!Number.isFinite(playbackCount)){
+        let time=-1;
+        video.onloadeddata=video.ontimeupdate=()=>{
+          if(video.currentTime>time){time=video.currentTime;picture(performance.now());}
+        };
+      }
     }
     statsTimer=setInterval(async()=>{
       if(!active()||readingStats)return;
       const now=performance.now();
-      if(!video.requestVideoFrameCallback){
-        const quality=video.getVideoPlaybackQuality?.();
-        const count=quality&&quality.totalVideoFrames-quality.droppedVideoFrames;
-        if(Number.isFinite(count)&&count>presentedCount){presentedCount=count;first();}
+      if(Number.isFinite(playbackCount)){
+        const count=playbackFrames();
+        const added=count<playbackCount?count:count-playbackCount;
+        if(added>0)picture(now,added);
+        playbackCount=count;
       }
       const rate=Math.max(0,Math.round((presentedCount-sampledFrames)*1000/Math.max(1,now-sampled)));
       sampledFrames=presentedCount;sampled=now;
-      if(lastFrameAt){
+      if(lastFrameAt!==null){
         live.textContent='电脑摄像头 · '+video.videoWidth+' × '+video.videoHeight+
           (now-lastFrameAt>2000?' · 画面暂未更新':' · '+rate+' fps');
       }
@@ -147,10 +207,10 @@
         const buffer=emitted>0&&held!==null?Math.round(1000*held/emitted):null;
         cameraSample={cameraWidth:video.videoWidth,cameraHeight:video.videoHeight,cameraFps:rate,
           cameraBufferMs:buffer,cameraMbps:mbps,cameraLoss:loss};
-        if(lastFrameAt&&now-lastFrameAt<2000&&mbps!==null)live.textContent+=' · '+mbps.toFixed(1)+' Mbps';
-        // Only request an IDR for a stream still receiving compressed video
-        // but no longer decoding pictures. Never reopen a stopped camera.
-        if(bytes>0&&delta('framesDecoded')===0&&lastFrameAt&&now-lastFrameAt>1500&&now-lastRepair>4500){
+        if(lastFrameAt!==null&&now-lastFrameAt<2000&&mbps!==null)live.textContent+=' · '+mbps.toFixed(1)+' Mbps';
+        // A lost first keyframe can stall decoding before any picture appears.
+        // Ask for an IDR only while compressed video is actually arriving.
+        if(bytes>0&&delta('framesDecoded')===0&&now-(lastFrameAt??started)>1500&&now-lastRepair>4500){
           lastRepair=now;
           if(connection?.channel.readyState==='open')connection.channel.send(JSON.stringify({type:'cameraRefresh'}));
         }
@@ -180,20 +240,22 @@
     if(!load())return false;
     const active=connection.channel;
     if(window.diannowUnlockAccessory&&!await window.diannowUnlockAccessory('camera'))return false;
-    return panel.open&&window.diannowAppChannel?.()===active;
+    return panel.open&&!document.hidden&&watching===active&&window.diannowAppChannel?.()===active;
   }
   host.onclick=async()=>{
     if(hostOn){stopHost();return;}
-    if(!await unlockCamera())return;
-    if(hostOn)return;
+    const pending=unlockCamera();
+    openingHost=pending;
+    if(!await pending||openingHost!==pending||hostOn)return;
+    openingHost=null;
     const receiver=connection.camera.receiver,track=receiver.track;
+    cameraRequestId++;
     if(!send('host',true)){status.textContent='电脑操作通道还未就绪。';return;}
     hostOn=true;buttons();
     sound.dataset.state='starting';sound.textContent=connection.withAudio?'正在开启电脑麦克风…':'';
     if(connection.withAudio)window.diannowCameraSound?.(true);
     panel.close();stage.hidden=false;window.diannowSetCameraView?.(true);
     close.focus({preventScroll:true});live.textContent='正在打开电脑摄像头…';
-    firstFrameTimer=setTimeout(()=>stopHost('电脑摄像头首帧超时，已返回桌面。'),12000);
     const stream=new MediaStream([track]);video.srcObject=stream;watchFrames(stream,receiver);
     video.play().catch(()=>{if(video.srcObject===stream)stopHost('浏览器未能播放摄像头画面，已返回桌面。');});
   };
@@ -261,8 +323,8 @@
       stopViewer();status.textContent=error.name==='NotAllowedError'?'摄像头权限未开启。':'暂时无法打开此设备的摄像头。';
     }
   };
-  tab.onclick=()=>{if(tools.openDialog(panel)&&load())status.textContent='请选择摄像头。';};
+  tab.onclick=()=>{if(tools.openDialog(panel)&&load()){openingHost=null;status.textContent='请选择摄像头。';}};
   document.addEventListener('visibilitychange',()=>{if(document.hidden)stopAll();});
   window.addEventListener('pagehide',stopAll);
-  buttons();
+  buttons();showLight('');
 })();

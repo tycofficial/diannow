@@ -1,6 +1,5 @@
 """Optional two-way camera stream, independent of desktop capture."""
 import asyncio
-from contextlib import suppress
 from fractions import Fraction
 import json
 import threading
@@ -13,105 +12,55 @@ from aiortc.mediastreams import MediaStreamError
 CAMERA_FPS = 30
 
 
-def measure_camera(camera, clock=time.perf_counter, stopped=lambda: False):
-    """Use delivered frames and elapsed time, rather than CAP_PROP_FPS."""
-    seen = []
-    size = None
-    deadline = clock() + .55
-    for _ in range(12):
-        if stopped():
-            break
-        ok, pixels = camera.read()
-        if ok and pixels is not None:
-            height, width = pixels.shape[:2]
-            if size != (width, height):
-                seen.clear()
-                size = width, height
-            seen.append(clock())
-            if len(seen) >= 7 and seen[-1] - seen[0] >= .09:
-                break
-        if clock() >= deadline:
-            break
-    if len(seen) < 3 or seen[-1] <= seen[0]:
-        return size, 0
-    return size, (len(seen)-1) / (seen[-1]-seen[0])
-
-
-def open_windows_camera(stopped=lambda: False):
-    import cv2
-    # Try full-height modes first. Request 60 so a 60 fps driver can use
-    # its faster mode, but accept a full 30 if that is what arrives.
-    profiles = ((1600, 1200, 60), (1920, 1080, 60), (1920, 1080, 30),
-                (1280, 960, 60), (1280, 960, 30), (1280, 720, 60), (640, 480, 30))
-    best = None
-    deadline = time.perf_counter() + 6
-    for api in (cv2.CAP_DSHOW, cv2.CAP_MSMF):
-        if stopped():
-            return None
-        camera = cv2.VideoCapture(0, api)
-        if not camera.isOpened():
-            camera.release()
-            continue
-        keep = False
-        try:
-            camera.set(cv2.CAP_PROP_BUFFERSIZE, 1)
-            camera.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*'MJPG'))
-            for width, height, wanted in profiles:
-                _set_camera_mode(camera, cv2, width, height, wanted)
-                size, measured = measure_camera(camera, stopped=stopped)
-                if stopped():
-                    return None
-                if size and measured:
-                    fps = min(wanted, 60 if measured >= 54 else 30 if measured >= 24 else max(5, round(measured)))
-                    # Give cadence priority, then prefer a real high-resolution
-                    # capture. An unsupported mode can silently return 640×480.
-                    rank = (measured >= 24, min(30, round(measured)), size[0]*size[1])
-                    if best is None or rank > best[0]:
-                        best = (rank, api, width, height, wanted, fps)
-                    if size == (width, height) and measured >= 24:
-                        keep = True
-                        return camera, fps
-                if time.perf_counter() >= deadline:
-                    break
-        except cv2.error:
-            pass
-        finally:
-            if not keep:
-                camera.release()
-        if time.perf_counter() >= deadline:
-            break
-    if stopped():
-        return None
-    if best:
-        _, api, width, height, wanted, fps = best
-        camera = cv2.VideoCapture(0, api)
-        if camera.isOpened():
-            try:
-                camera.set(cv2.CAP_PROP_BUFFERSIZE, 1)
-                camera.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*'MJPG'))
-                _set_camera_mode(camera, cv2, width, height, wanted)
-                return camera, fps
-            except cv2.error:
-                pass
-        camera.release()
-    raise OSError('电脑摄像头不可用，请检查设备和 Windows 权限。')
-
-
-def _set_camera_mode(camera, cv2, width, height, fps):
-    camera.set(cv2.CAP_PROP_FRAME_WIDTH, width)
-    camera.set(cv2.CAP_PROP_FRAME_HEIGHT, height)
-    camera.set(cv2.CAP_PROP_FPS, fps)
-
-
 class CameraSource:
-    """Keep one hardware capture open while any viewer has enabled it."""
-    def __init__(self, open_camera=open_windows_camera):
-        self.open_camera = open_camera
+    """One disposable driver for all authorized camera viewers on this host."""
+    def __init__(self, reader=None, diag=None, light=None):
+        from camera_device import read_stream
+        self.reader = reader or read_stream
+        self.diag = diag
         self.tracks = set()
         self.worker = None
         self.finished = None
-        self.lock = threading.Lock()
-        self.pending = None
+        self.preferred = 'dshow'
+        self.light = light
+        self.light_owner = None
+        self.light_feedback = None
+
+    def report(self, phase, **fields):
+        if self.diag:
+            self.diag('camera_capture', phase=phase, **fields)
+
+    def set_light(self, track, enabled, callback):
+        if not enabled:
+            if self.light_owner is track:
+                self.light_owner = self.light_feedback = None
+                self.light.stop()
+            callback('off')
+            return
+        if not self.light or track not in self.tracks or not track.enabled or not track.announced:
+            callback('error','请先等待电脑摄像头出画。')
+            return
+        if self.light_owner is not None:
+            callback('on' if self.light_owner is track else 'error',
+                     None if self.light_owner is track else '另一台设备正在使用屏幕补光。')
+            return
+        def status(state, detail=None):
+            if self.light_feedback is not status:
+                return
+            if state in ('off','error'):
+                self.light_owner = self.light_feedback = None
+            callback(state,detail)
+        self.light_owner, self.light_feedback = track, status
+        try:
+            self.light.start(status)
+        except (OSError, RuntimeError):
+            status('error','电脑屏幕补光启动失败。')
+
+    def stop_light(self, track):
+        if self.light_owner is track:
+            feedback = self.light_feedback
+            self.light.stop()
+            feedback('off')
 
     def subscribe(self, track):
         self.tracks.add(track)
@@ -119,94 +68,81 @@ class CameraSource:
 
     def unsubscribe(self, track):
         self.tracks.discard(track)
-        if not self.tracks and self.finished is not None:
-            self.finished.set()
+        self.stop_light(track)
+        if not self.tracks and self.finished is not None and not self.finished.done():
+            self.finished.set_result(None)
 
     def ensure_worker(self):
         if self.tracks and self.worker is None:
-            self.finished = threading.Event()
+            self.finished = asyncio.get_running_loop().create_future()
             self.worker = asyncio.create_task(self.run(self.finished))
 
-    def deliver(self):
-        with self.lock:
-            pending, self.pending = self.pending, None
-        if pending is None:
-            return
-        finished, pixels, fps, captured = pending
-        if finished.is_set() or finished is not self.finished:
-            return
-        for track in tuple(self.tracks):
-            track.publish(pixels, fps, captured)
-
-    def capture(self, loop, finished):
-        import cv2
-        from camera_lens import widest_lens
-        if finished.is_set():
-            return
-        try:
-            opened = (open_windows_camera(finished.is_set)
-                      if self.open_camera is open_windows_camera else self.open_camera())
-        except cv2.error as error:
-            raise OSError('电脑摄像头无法打开。') from error
-        if opened is None:
-            return
-        camera, fps = opened if isinstance(opened, tuple) else (opened, CAMERA_FPS)
-        try:
-            if not finished.is_set():
-                with widest_lens(camera):
-                    self.capture_frames(camera, fps, cv2, loop, finished)
-        except cv2.error as error:
-            raise OSError('电脑摄像头停止提供画面。') from error
-        finally:
-            with suppress(cv2.error):
-                camera.release()
-
-    def capture_frames(self, camera, fps, cv2, loop, finished):
-        period = 1 / fps
-        missed = 0
-        ready = 0
-        while not finished.is_set():
-            ok, pixels = camera.read()
-            captured = time.perf_counter()
-            if not ok or pixels is None or min(pixels.shape[:2]) < 2:
-                missed += 1
-                if missed >= 8:
-                    raise OSError('电脑摄像头暂时无法出画面。')
-                finished.wait(period)
-                continue
-            missed = 0
-            if captured < ready:
-                # A blocking hardware read supplies the frame clock itself.
-                # Reject duplicate-rate callbacks from an early driver buffer.
-                finished.wait(max(0,ready-time.perf_counter()))
-                continue
-            ready = captured + period*.8
-            height, width = pixels.shape[:2]
-            if width%2 or height%2:
-                pixels = cv2.copyMakeBorder(pixels,0,height%2,0,width%2,cv2.BORDER_REPLICATE)
-            # One packed buffer feeds the hardware encoder and is shared
-            # by the viewers, each of which wraps it in its own AVFrame.
-            packed = cv2.cvtColor(pixels, cv2.COLOR_BGR2BGRA)
-            with self.lock:
-                schedule = self.pending is None
-                self.pending = finished, packed, fps, captured
-            if schedule:
-                loop.call_soon_threadsafe(self.deliver)
-
     async def run(self, finished):
+        from camera_device import STARTUP_LIMIT
         cancelled = False
         try:
-            await asyncio.to_thread(self.capture, asyncio.get_running_loop(), finished)
+            start = time.perf_counter()
+            deadline = start + STARTUP_LIMIT
+            last_good = None
+            recoveries = 0
+            attempts = 0
+            backend = self.preferred
+            while not finished.done() and self.tracks:
+                remaining = deadline-time.perf_counter()
+                if remaining < .5 or attempts >= 3:
+                    break
+                attempts += 1
+                self.report('opening',backend=backend,attempt=attempts)
+                def publish(pixels,fps,stamp):
+                    nonlocal last_good
+                    if finished.done() or finished is not self.finished:
+                        return
+                    last_good = time.perf_counter()
+                    self.preferred = backend
+                    for track in tuple(self.tracks):
+                        track.publish(pixels,fps,stamp)
+                try:
+                    reason = await self.reader(backend,min(5.9,remaining),finished,publish,self.report)
+                except (OSError, RuntimeError, MemoryError) as exc:
+                    reason = type(exc).__name__
+                if finished.done():
+                    return
+                self.report('retry',backend=backend,reason=reason,elapsedMs=round((time.perf_counter()-start)*1000))
+                if last_good is not None:
+                    for track in tuple(self.tracks):
+                        self.stop_light(track)
+                        track.announced = False
+                        if track.request_keyframe:
+                            track.request_keyframe()
+                    if last_good-start>30:
+                        recoveries = 0
+                    recoveries += 1
+                    if recoveries>2:
+                        break
+                    start = time.perf_counter()
+                    deadline = start+STARTUP_LIMIT
+                    attempts, last_good = 0, None
+                    backend = self.preferred
+                else:
+                    backend = 'msmf' if backend=='dshow' else 'dshow'
+                await asyncio.wait((finished,),timeout=.16)
+            if not finished.done():
+                self.report('failed',elapsedMs=round((time.perf_counter()-start)*1000))
+                for track in tuple(self.tracks):
+                    track.failed()
         except asyncio.CancelledError:
             cancelled = True
             raise
-        except (OSError,RuntimeError):
-            if not finished.is_set():
+        except Exception as error:
+            self.report('exception',reason=type(error).__name__)
+            if not finished.done():
                 for track in tuple(self.tracks):
                     track.failed()
         finally:
-            finished.set()
+            if not finished.done():
+                finished.set_result(None)
             self.finished = self.worker = None
+            self.report('closed')
             if not cancelled:
                 self.ensure_worker()
 
@@ -260,7 +196,7 @@ class WindowsCameraTrack(MediaStreamTrack):
         self.enabled=False
         self.frame=None
         self.source.unsubscribe(self)
-        if self.feedback:self.feedback('error','电脑摄像头未提供画面，请检查设备和 Windows 权限。')
+        if self.feedback:self.feedback('error','摄像头重新打开后仍未出画。请检查镜头遮挡、设备占用和 Windows 相机权限后重试。')
 
     async def recv(self):
         while self.readyState=='live':

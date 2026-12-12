@@ -30,6 +30,19 @@ assert.deepEqual([detail.reason,detail.authenticatedAfterOffline],['online',true
 assert(Object.isFrozen(detail));
 assert.notEqual(current,before);
 changed('online');assert.equal(env.active,null); // The previous offline transition was consumed.
+// Wi-Fi -> cellular may report one or more interface changes before the
+// browser delivers online. Each change retires the then current socket.
+offline();
+env.active=active();changed('change');assert.equal(env.active,null);
+env.active=active(false);changed('change');assert.equal(env.active,null);
+const cellular=env.active=active();
+changed('online');
+assert.equal(env.active,cellular);
+assert.equal(detail.authenticatedAfterOffline,true);
+changed('online');assert.equal(env.active,null);
+// An interface change alone is not proof of an offline/online transition.
+env.active=active();changed('change');env.active=active();changed('online');
+assert.equal(env.active,null);
 for(const [type,authenticated,state] of [['change',true,1],['online',false,1],['online',true,3]]){
   offline();env.active=active(authenticated,state);changed(type);
   assert.equal(detail.authenticatedAfterOffline,false);

@@ -5,8 +5,8 @@
   const decoder = new TextDecoder();
   const endpoint = 'wss://0.peerjs.com/peerjs';
   const rotatedHostBuild = 65;
-  const currentHostBuild = 84;
-  const viewerBuild = 84;
+  const currentHostBuild = 85;
+  const viewerBuild = 85;
   const ice = {iceServers:window.diannowRoute.stun,relayAvailable:true};
   const clockOffsetKey = 'diannow.host-clock-offset';
   let clockOffsetMs = 0;
@@ -560,7 +560,9 @@
   }
   window.addEventListener('diannow-network-change',event=>{
     const keep=event.detail?.authenticatedAfterOffline===true&&authenticatedAfterOffline(event.detail.reason);
-    sawOffline=false;
+    // A link change still retires the old transport, but it can precede
+    // online. Only online consumes the previous offline notification.
+    if(event.detail?.reason==='online')sawOffline=false;
     // Offline already retired the previous socket. The restored page may have
     // proved the new route with an authenticated reply before online fires.
     if(!keep)retireTransport();

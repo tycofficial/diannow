@@ -12,7 +12,7 @@ const deferred=()=>{
   return {promise,resolve};
 };
 
-function fixture({relay=false,legacyDelay=false,portrait=false,errors=[],safari=false,hd=false}={}){
+function fixture({relay=false,legacyDelay=false,portrait=false,errors=[],safari=false,hd=false,withLight=false}={}){
   let now=6000,id=0,callback,stats;
   const elements=[],intervals=new Map(),timeouts=new Map();
   const messages=[],views=[],sound=[],grants=[],requests=[],constraints=[],replacements=[],parameters=[];
@@ -46,7 +46,7 @@ function fixture({relay=false,legacyDelay=false,portrait=false,errors=[],safari=
       if(safari&&value.degradationPreference)throw Error('Unsupported preference');
     },
   };
-  const connection={channel,camera:{receiver,sender},withAudio:true,relayed:()=>relay};
+  const connection={channel,camera:{receiver,sender},withAudio:true,withLight,relayed:()=>relay};
   const window=Object.assign(new EventTarget(),{
     diannowWindowTools:{modal:()=>panel,openDialog(node){node.open=true;return true;},decorate(){}},
     diannowCameraConnection:()=>connection,diannowAppChannel:()=>channel,
@@ -80,6 +80,7 @@ function fixture({relay=false,legacyDelay=false,portrait=false,errors=[],safari=
   const find=text=>elements.find(item=>item.textContent===text);
   const stage=ids.glassScreen.children[0],video=stage.children[0],tab=ids.workspaceTools.children[0];
   const host=find('开启电脑摄像头'),viewer=find('共享此设备摄像头'),close=find('关闭摄像头');
+  const light=find('屏幕补光'),[soundStatus,lightStatus]=elements.filter(item=>item.tag==='small');
   const status=panel.children.find(item=>item.role==='status'),live=elements.find(item=>item.tag==='span');
   const row={id:'camera',type:'inbound-rtp',kind:'video',trackIdentifier:'camera-track',
     bytesReceived:0,framesDecoded:0,packetsLost:0,framesDropped:0,jitterBufferDelay:0,jitterBufferEmittedCount:0};
@@ -98,11 +99,13 @@ function fixture({relay=false,legacyDelay=false,portrait=false,errors=[],safari=
     assert.equal(delay,1000);
     await fn();
   }
-  const notify=(direction,state)=>channel.dispatchEvent(new MessageEvent('message',{
-    data:JSON.stringify({type:'cameraStatus',direction,state})}));
+  const notify=(direction,state,cameraRequestId,detail)=>channel.dispatchEvent(new MessageEvent('message',{
+    data:JSON.stringify({type:'cameraStatus',direction,state,cameraRequestId,detail})}));
   const enabled=direction=>messages.filter(item=>item.type==='cameraState'&&item.direction===direction).map(item=>item.enabled);
   return {window,document,channel,receiver,sender,mediaDevices,tracks,requests,constraints,replacements,parameters,
     host,viewer,close,stage,panel,video,live,status,views,sound,grants,notify,tick,enabled,intervals,timeouts,
+    light,lightStatus,soundStatus,frame:()=>callback,lights:()=>messages.filter(item=>item.type==='cameraLight'),
+    hostIds:()=>messages.filter(item=>item.type==='cameraState'&&item.direction==='host').map(item=>item.cameraRequestId),
     open:()=>tab.onclick(),refreshes:()=>messages.filter(item=>item.type==='cameraRefresh').length,
     metrics:()=>clone(window.diannowCameraMetrics())};
 }
@@ -122,6 +125,14 @@ async function checkUnlock(){
   f.window.diannowAppChannel=()=>new EventTarget();
   gate.resolve(true);await pending;
   assert.equal(f.requests.length,0,'A password result cannot authorize a replacement session');
+  for(const stop of [f=>f.window.diannowStopHostCamera(),f=>f.window.dispatchEvent(new Event('pagehide')),
+      f=>{f.panel.close();f.open();}]){
+    const session=fixture(),password=deferred();
+    session.window.diannowUnlockAccessory=()=>password.promise;
+    session.open();const opening=session.host.onclick();
+    stop(session);password.resolve(true);await opening;
+    assert.deepEqual(session.enabled('host'),[],'A cancelled activation cannot outlive its password prompt');
+  }
 }
 
 async function checkHost(){
@@ -130,6 +141,7 @@ async function checkHost(){
   assert.equal(f.video.srcObject.getVideoTracks()[0],f.receiver.track);
   assert.equal(f.receiver.jitterBufferTarget,8);assert.equal(f.timeouts.size,1);
   await f.tick({presented:30,bytes:100000,decoded:30});
+  assert.equal(f.light.hidden,true,'Older hosts do not expose screen lighting');
   assert.equal(f.timeouts.size,0);assert.equal(f.metrics().cameraMbps,null);
   await f.tick({presented:24,bytes:625000,decoded:30,lost:2,jitter:.020});
   assert.deepEqual(f.metrics(),{cameraWidth:1920,cameraHeight:1080,cameraFps:24,cameraBufferMs:20,cameraMbps:5,cameraLoss:2});
@@ -169,9 +181,101 @@ async function checkHost(){
   const timeout=fixture();
   timeout.open();await timeout.host.onclick();
   const [firstFrame]=timeout.timeouts.values();
+  assert.equal(firstFrame.delay,12000);
   firstFrame.fn();
   assert.deepEqual(timeout.enabled('host'),[true,false]);
   assert.equal(timeout.intervals.size,0);assert.equal(timeout.refreshes(),0);
+}
+
+async function checkReopen(){
+  const f=fixture({withLight:true}),stalePlay=deferred();
+  f.video.play=()=>stalePlay.promise.then(()=>{throw Error('Previous play interrupted');});
+  f.open();await f.host.onclick();
+  const oldStream=f.video.srcObject,oldFrame=f.frame(),[oldTimer]=f.timeouts.values();
+  await f.tick({presented:3,bytes:125000,decoded:3});
+  f.close.onclick();
+  f.video.play=async()=>{};
+  f.open();await f.host.onclick();
+  const [initial,stopped,current]=f.hostIds();
+  assert.ok(Number.isSafeInteger(initial)&&initial>=0&&Number.isSafeInteger(current)&&current>initial);
+  assert.equal(stopped,initial);
+  assert.notEqual(f.video.srcObject,oldStream);assert.equal(f.video.srcObject.getVideoTracks()[0],f.receiver.track);
+  assert.deepEqual(f.grants,['camera','camera']);
+  stalePlay.resolve();oldTimer.fn();oldFrame(7100,{});
+  f.notify('host','error',initial);f.notify('hostAudio','error',initial);
+  f.notify('host','off',initial);f.notify('host','off');
+  f.video.onloadeddata?.();
+  await f.tick({presented:1,bytes:125000});
+  assert.equal(f.stage.hidden,false);assert.equal(f.soundStatus.dataset.state,'starting');
+  assert.equal(f.timeouts.size,1,'One cached frame must not satisfy a reopened stream');
+  assert.ok(f.light.hidden);
+  await f.tick({bytes:125000});
+  assert.equal(f.refreshes(),1,'Compressed video without a first decode needs a keyframe');
+  await f.tick({bytes:125000});assert.equal(f.refreshes(),1);
+  await f.tick({presented:2,decoded:2,bytes:125000});
+  assert.equal(f.timeouts.size,0);assert.equal(f.light.hidden,false);
+  f.notify('host','error',current);
+  assert.equal(f.stage.hidden,true);assert.equal(f.intervals.size,0);
+  assert.deepEqual(f.enabled('host'),[true,false,true,false]);
+  f.open();await f.host.onclick();
+  await f.tick();await f.tick();
+  assert.equal(f.refreshes(),1,'An idle camera must not be restarted by recovery');
+  f.notify('host','error');
+  assert.ok(f.stage.hidden,'An untagged error from an older host still stops the camera');
+
+  const legacy=fixture({withLight:true});
+  let frames=0;
+  legacy.video.requestVideoFrameCallback=undefined;
+  legacy.video.getVideoPlaybackQuality=()=>({totalVideoFrames:frames,droppedVideoFrames:0});
+  legacy.open();await legacy.host.onclick();
+  frames=30;await legacy.tick();assert.equal(legacy.light.hidden,false);
+  legacy.close.onclick();legacy.open();await legacy.host.onclick();
+  await legacy.tick();assert.ok(legacy.light.hidden,'Old playback totals are not fresh frames');
+  frames=1;await legacy.tick();assert.equal(legacy.timeouts.size,1);
+  frames=3;await legacy.tick();assert.equal(legacy.timeouts.size,0);assert.equal(legacy.light.hidden,false);
+  legacy.close.onclick();
+}
+
+async function checkLight(){
+  const f=fixture({withLight:true}),prompts=[];
+  let allow=false;
+  f.window.confirm=prompt=>{prompts.push(prompt);return allow;};
+  f.open();await f.host.onclick();
+  const [id]=f.hostIds();
+  f.notify('host','on',id);f.light.onclick();
+  assert.ok(f.light.hidden);assert.deepEqual(prompts,[]);assert.deepEqual(f.lights(),[]);
+  await f.tick({presented:1,decoded:1});
+  assert.equal(f.light.hidden,false);assert.deepEqual(f.lights(),[]);
+  f.light.onclick();assert.match(prompts[0],/逐渐全屏亮白.*\n.*Esc.*点击.*关闭摄像头/);
+  assert.deepEqual(f.lights(),[],'Dismissing the warning must not turn on a screen');
+  allow=true;f.light.onclick();
+  assert.deepEqual(f.lights(),[{type:'cameraLight',enabled:true,cameraRequestId:id}]);
+  assert.equal(f.lightStatus.dataset.state,'starting');
+  f.notify('light','on');f.notify('light','on',id+1);
+  assert.equal(f.lightStatus.dataset.state,'starting');
+  f.notify('light','on',id);
+  assert.equal(f.light['aria-pressed'],'true');assert.match(f.lightStatus.textContent,/已开启/);
+  f.light.onclick();assert.equal(prompts.length,2);
+  assert.deepEqual(f.lights().at(-1),{type:'cameraLight',enabled:false,cameraRequestId:id});
+  f.notify('light','on',id);assert.equal(f.lightStatus.dataset.state,'stopping');
+  f.notify('light','off',id);assert.equal(f.light['aria-pressed'],'false');
+  f.light.onclick();f.notify('light','error',id,'补光不可用');
+  assert.equal(f.lightStatus.textContent,'补光不可用');assert.equal(f.light['aria-pressed'],'false');
+  f.light.onclick();f.notify('light','on',id);f.notify('light','off',id,'电脑已退出补光');
+  assert.equal(f.lightStatus.textContent,'电脑已退出补光');assert.equal(f.light['aria-pressed'],'false');
+  f.light.onclick();f.notify('light','on',id);
+  f.window.diannowStopHostCamera();
+  assert.ok(f.light.hidden);assert.equal(f.lightStatus.textContent,'');assert.equal(f.light['aria-pressed'],'false');
+  f.open();await f.host.onclick();await f.tick({presented:2,decoded:2});
+  assert.equal(f.lights().length,5,'Reopening the camera never implicitly turns lighting on');
+  f.light.onclick();f.notify('light','off',id);
+  assert.equal(f.lightStatus.dataset.state,'starting','Old light replies cannot alter a new activation');
+  f.notify('host','off',f.hostIds().at(-1));
+  assert.ok(f.stage.hidden);assert.ok(f.light.hidden);assert.equal(f.lightStatus.textContent,'');
+  f.open();await f.host.onclick();await f.tick({presented:2,decoded:2});
+  f.light.onclick();
+  f.channel.readyState='closed';f.channel.dispatchEvent(new Event('close'));
+  assert.ok(f.light.hidden);assert.equal(f.lightStatus.textContent,'');assert.equal(f.light['aria-pressed'],'false');
 }
 
 async function checkUpload(){
@@ -235,6 +339,8 @@ async function checkSenderRetry(){
 
 await checkUnlock();
 await checkHost();
+await checkReopen();
+await checkLight();
 await checkUpload();
 await checkSenderRetry();
-console.log('Verified camera unlock, teardown, stats, jitter, bounded decoder recovery, full-resolution iPad upload and one orientation-aware retry.');
+console.log('Verified camera unlock, reopen, explicit screen lighting, teardown, stats, jitter, bounded decoder recovery, full-resolution iPad upload and one orientation-aware retry.');
