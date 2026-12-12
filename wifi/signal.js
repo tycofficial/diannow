@@ -6,7 +6,7 @@
   const endpoint = 'wss://0.peerjs.com/peerjs';
   const rotatedHostBuild = 65;
   const currentHostBuild = 82;
-  const viewerBuild = 82;
+  const viewerBuild = 83;
   const ice = {iceServers:window.diannowRoute.stun,relayAvailable:true};
   const clockOffsetKey = 'diannow.host-clock-offset';
   let clockOffsetMs = 0;
@@ -174,6 +174,14 @@
     state.idleTimer=setTimeout(()=>{if(!state.pending.size)state.close();},90000);
   }
   function open(secret) {
+    if(secret&&active&&!active.closed&&active.secret===null&&
+       (active.socket?.readyState<=WebSocket.OPEN||active.recovering())){
+      // Only the anonymous signaling registration ran in parallel with
+      // directory validation. Bind the fresh key after the access check.
+      clearTimeout(active.idleTimer);
+      active.secret=secret;active.keyset=keys(secret);active.keyset.catch(()=>{});
+      return active;
+    }
     if(active&&active.secret===secret&&(active.socket?.readyState<=WebSocket.OPEN||active.recovering())){
       clearTimeout(active.idleTimer);return active;
     }
@@ -189,7 +197,7 @@
     const pending=new Map();
     let resolveOpen,rejectOpen,registered=false,heartbeat,timeout,dialStarted=0;
     let socket,retryTimer,recoverUntil=0,retriedStartup=false;
-    const keyset=keys(secret);keyset.catch(()=>{});
+    const keyset=secret?keys(secret):null;keyset?.catch(()=>{});
     function settleClose(){
       if(state.closed)return;
       state.closed=true;
@@ -270,7 +278,7 @@
       if(!entry||m.src!==entry.host)return;
       if(entry.expect==='answer')answerSignals[viaInbox?'inboxFrames':'primaryFrames']++;
       try{
-        const packet=m.payload.metadata, k=await keyset;
+        const packet=m.payload.metadata, k=await state.keyset;
         if(packet?.v!==1||typeof packet.box!=='string')return;
         const plain=await crypto.subtle.decrypt({name:'AES-GCM',iv:decode(packet.iv),additionalData:aad('ANSWER',entry.identity,id,req)},k.answer,decode(packet.box));
         const value=await answerContents(plain);if(state.closed||state.pending.get(req)!==entry)return;
@@ -512,10 +520,13 @@
       .finally(()=>{settled=true;clearTimeout(timer);});
   }
   function rotatedHost(host,ask){
-    // Prefer the updated host during a staged release. The current primary
-    // remains reachable when the temporary slot has retired or is offline.
-    return withBackup(ask(host+'-media'+currentHostBuild),
-      ()=>withBackup(ask(host),()=>ask(host+'-media'+rotatedHostBuild),350),250);
+    // A viewer-only release has no new rolling host. Start with the active
+    // primary instead of paying the offline staging slot's grace on every
+    // reconnect. A coordinated host rollout keeps its staging preference.
+    const staging=host+'-media'+currentHostBuild;
+    const [first,second]=viewerBuild>currentHostBuild?[host,staging]:[staging,host];
+    return withBackup(ask(first),
+      ()=>withBackup(ask(second),()=>ask(host+'-media'+rotatedHostBuild),350),250);
   }
   async function browserStatus(state,request,device){
     const canonical=request.host,rolling=canonical+'-media41';
@@ -567,6 +578,11 @@
     return entry;
   }
   window.diannowWifi={
+    preconnect(){
+      if(active||document.hidden||navigator.onLine===false||window.diannowMode?.alias)return;
+      const state=open(null);
+      if(!state.closed)idleClose(state);
+    },
     signalStats:()=>({...answerSignals}),
     async lateRelay(secret){
       const entry=prepared;

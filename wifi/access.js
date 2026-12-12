@@ -225,6 +225,7 @@
     }
   }
   async function establish(){
+    window.diannowWifi?.preconnect?.();
     const directory=await getDirectory();
     const existing=directory.authEpoch?await accessFor(directory):await entry('access');
     if(directory.authEpoch){

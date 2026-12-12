@@ -51,8 +51,14 @@ for(let i=0;i<120;i++){advance(8);touch('move',126+i);}
 assert.equal(reads,1,'Only the initial touch needs a live geometry lookup');
 assert.equal(fast.length,120,'Healthy direct scroll does not wait for a timer or an ACK');
 assert.equal(fast[0].total,18);assert.equal(fast.at(-1).total,375);
-touch('up',245);
-assert.equal(reliable[0].total,375);await acknowledge();
+// Simulate a silent pointer blackhole while "send" still succeeds. With a
+// delayed control reply there must still be a checkpoint well before lift.
+assert.equal(reliable.length,1);
+assert.equal(reliable[0].total,fast[15].total);
+assert(reliable[0].seq>fast[15].seq);
+touch('up',245);await acknowledge();
+assert.equal(reliable.at(-1).total,375);await acknowledge();
+reliable.shift();
 
 healthy=false;env.relativeMode=true;
 touch('down',120);touch('down',120,2);touch('move',128);
@@ -76,4 +82,14 @@ assert.equal(reliable.at(-1).total,400,'A congested pointer lane retains fractio
 await acknowledge();advance(100);
 assert.equal(reliable.length,5,'The fallback already covered the tail');
 assert.equal(timers.size,0);
+motion.bufferedAmount=0;
+const base=reliable.length;
+for(let i=0;i<120;i++){
+  advance(8);
+  listeners.wheel({clientX:240,clientY:120,deltaY:1,deltaMode:0,preventDefault(){}});
+  if(confirm.length)await acknowledge();
+}
+assert.equal(reliable.length-base,7,'Healthy writes checkpoint every 120 ms without waiting for lift');
+advance(36);assert.equal(reliable.at(-1).total,280);await acknowledge();
+assert.equal(confirm.length,0);assert.equal(timers.size,0);
 console.log('Verified direct window touch, trackpad fallback, recovery and fractional wheel backpressure.');

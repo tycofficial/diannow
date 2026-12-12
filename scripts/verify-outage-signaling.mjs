@@ -203,26 +203,26 @@ async function rotatedHostDiscovery(){
     const response=await offer();
     assert(response.ok);
     assert.deepEqual(f.events.filter(event=>event.type==='runtime-query').map(event=>event.dst),
-      {current:[current],primary:[current,f.host],previous:[current,f.host,previous]}[path]);
+      {current:[f.host,current],primary:[f.host],previous:[f.host,current,previous]}[path]);
     assert.deepEqual(f.events.filter(event=>event.type==='offer').map(event=>event.dst),[f.route.target]);
     if(path==='current'){
       f.route.target=f.host;f.events.length=0;
       await assert.rejects(offer(),/线路未注册/);
       assert((await offer()).ok);
       assert.deepEqual(f.events.map(event=>[event.type,event.dst]),[
-        ['offer',current],['runtime-query',current],['runtime-query',f.host],['offer',f.host],
+        ['offer',current],['runtime-query',f.host],['offer',f.host],
       ]);
     }
     f.api.resetTransport(f.secret);
   }
-  console.log('Rotated credentials prefer the updated host, fall back to the main host and forget a retired route.');
+  console.log('Viewer update prefers the active primary, retains rolling fallbacks and forgets a retired route.');
 }
 async function cellularStartup(){
   for(const scenario of ['current','primary','legacy','pad','redial']){
     const f=await fixture(),current=f.host+'-media82',pad=scenario==='pad';
     f.secret.authEpoch='a'.repeat(32);
     f.env.window.diannowRoute.directOnly=false;
-    f.route.target=scenario==='primary'?f.host:current;
+    f.route.target=scenario==='current'?current:f.host;
     if(scenario==='redial'){
       f.route.failStartup=1;
       f.env.setTimeout=(fn,ms)=>{if(ms===200)setImmediate(fn);return {};};
@@ -236,12 +236,16 @@ async function cellularStartup(){
       await socket.deliver(await socket.sealAnswer(id,dst,reply));
       return true;
     };
+    f.api.preconnect();f.api.preconnect();
+    if(scenario==='primary')await new Promise(setImmediate);
+    assert.equal(f.sockets.length,1,'Only one anonymous socket before validating the directory');
+    assert.equal(f.events.length,0,'No credential or offer sent before validation');
     const config=pad?f.api.padServers(f.secret):f.api.waitForRelay(f.secret);
     const offer=f.api.padAnswer(f.secret,{type:'offer',sdp:'v=0'});
     assert(await config);assert.equal((await offer).sdp,'v=0');
     const request=pad?'pad-config':'ice-config';
     assert.deepEqual(f.events.map(item=>item.type),[
-      ...(scenario==='primary'?[request]:[]),request,...(scenario==='legacy'?['runtime-query']:[]),'epoch-offer'
+      ...(scenario==='current'?[request]:[]),request,...(scenario==='legacy'?['runtime-query']:[]),'epoch-offer'
     ],scenario);
     assert.equal(f.events.at(-1).dst,f.route.target);
     assert.equal(f.sockets.length,scenario==='redial'?2:1);
@@ -250,7 +254,7 @@ async function cellularStartup(){
   {
     const f=await fixture(),waiting=deferred(),release=deferred(),timer=deferred();
     f.secret.authEpoch='a'.repeat(32);f.env.window.diannowRoute.directOnly=false;
-    f.route.target=f.host+'-media82';
+    f.route.target=f.host;
     f.env.setTimeout=(fn,ms)=>{if(ms===750)timer.resolve(fn);return {};};
     f.route.receive=async ({value,socket,id,dst})=>{
       if(value.type==='ice-config'){waiting.resolve();await release.promise;}
@@ -272,7 +276,7 @@ async function cellularStartup(){
     const f=await fixture(),waiting=deferred(),release=deferred(),timer=deferred();
     f.secret.authEpoch='a'.repeat(32);
     Object.assign(f.env.window.diannowRoute,{directOnly:false,mobileLink:()=>true});
-    f.route.target=f.host+'-media82';
+    f.route.target=f.host;
     f.env.setTimeout=(fn,ms,...args)=>{if(ms===900)timer.resolve(()=>fn(...args));return {};};
     f.route.receive=async ({value,socket,id,dst})=>{
       assert.equal(value.type,'ice-config');waiting.resolve();await release.promise;

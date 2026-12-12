@@ -50,7 +50,7 @@
   window.diannowWindowAlive=(ch,age)=>ch===connection&&!!token&&performance.now()-lastSceneAt<age;
   let targetPoint=null,firstFrameTimer=0,firstFrameRetry=0,selecting=false;
   let pendingScroll=null,scrollBusy=false,scrollTimer=null,scrollEndTimer=0,lastScrollSent=-Infinity;
-  let scrollCommit=null,scrollTail=null;
+  let scrollCommit=null,scrollTail=null,scrollCheckpointAt=0;
   let scrollTotal=0,scrollSequence=0,suppressTapUntil=0;
   let native=false,resizeTimer=0,frameCallback=null,layoutSignature='';
   let lastFullViewportPixels=null,fitFlight=null,fitOwner=false,correctionTimer=0,correctedFit=null;
@@ -228,7 +228,7 @@
     clearTimeout(firstFrameRetry);firstFrameRetry=0;
     targetPoint=null;
     clearTimeout(scrollEndTimer);scrollEndTimer=0;scrollTotal=0;scrollSequence=0;
-    scrollCommit=null;scrollTail=null;pendingScroll=null;
+    scrollCommit=null;scrollTail=null;pendingScroll=null;scrollCheckpointAt=0;
     clearTimeout(scrollTimer);scrollTimer=null;lastScrollSent=-Infinity;
     window.diannowReleaseWindowPad?.(viewport);
     pendingHover=null;clearTimeout(hoverTimer);hoverTimer=0;
@@ -587,6 +587,7 @@
       // A stalled pointer channel can commit the current total immediately.
       // Set the tail first so the fallback also includes this sample.
       clearTimeout(scrollEndTimer);
+      if(!scrollTail)scrollCheckpointAt=pendingScroll.at+120;
       scrollTail={p,window:token,at:pendingScroll.at};
       scrollEndTimer=setTimeout(finishScroll,35);
       // On fast direct routes dispatch every scroll sample immediately with
@@ -625,6 +626,13 @@
           finishScroll();return;
         }
         pendingScroll=next;scrollTimer=setTimeout(flushScroll,12);
+      }else if(!scrollCommit&&lastScrollSent>=scrollCheckpointAt){
+        // A successful unordered SCTP write does not prove delivery. During
+        // a long gesture the 35 ms tail keeps moving, and probe health can
+        // lag by several seconds. Send a bounded cumulative snapshot on
+        // control. The host applies only the delta from its highest sequence.
+        const ch=window.diannowAppChannel?.();
+        if(ch?.readyState==='open'&&ch.bufferedAmount<512)finishScroll();
       }
       return;
     }
