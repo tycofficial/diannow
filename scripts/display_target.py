@@ -61,10 +61,10 @@ def mirror_targets(items):
                      refresh=round(remote['refresh']))
     return items
 
-def activate_virtual(width=1920,height=1080,refresh=120):
+def activate_virtual(width=2560,height=1440,refresh=120):
     # Driver setup may call this to prepare a monitor. Selecting that monitor
     # for remote capture is a separate, explicit set_preference('virtual').
-    if (width,height) not in [(1280,720),(1920,1080),(3840,2160)] or refresh not in [60,120]:raise ValueError('Unsupported virtual display mode')
+    if (width,height) not in [(2560,1440),(3840,2160)] or refresh not in [60,120]:raise ValueError('Unsupported virtual display mode')
     from display_clone import ensure_clone
     ensure_clone(refresh)
     return displays()
@@ -90,10 +90,15 @@ def get_preference():
     with PREFERENCE_LOCK:
         try:value=json.loads((STATE/'display-preference.json').read_text(encoding='utf-8'))
         except (OSError,ValueError):return 'original'
-    return 'virtual' if isinstance(value,dict) and value.get('mode')=='virtual' else 'original'
+    if not isinstance(value,dict) or value.get('mode')!='virtual':return 'original'
+    return 'adaptive' if value.get('layout')=='adaptive' else 'virtual'
 
 def select_capture_display(items,preference='original'):
     active=[item for item in items if item['attached'] and item['bounds'][2]>0 and item['bounds'][3]>0]
+    if preference=='adaptive':
+        independent=[item for item in active if item['virtual'] and item.get('independent') and not item.get('mirrored')]
+        if len(independent)!=1:raise RuntimeError('Windows 未提供唯一的独立虚拟屏幕')
+        return independent[0]
     if preference=='virtual':
         virtual = [item for item in active if item['virtual']]
         if virtual:

@@ -54,6 +54,12 @@ for(const reason of ['recovered','switched','expired','other-peer','relay-config
 for(const opts of [{pad:true},{hidden:true}]){
  const x=setup(opts);x.api.afterProof(x.life.signal);x.paint();assert.equal(x.peers.length,0);
 }
+for(const policy of [{relayOnly:true},{mobileLink:()=>true},{mobileLink:()=>true,directOnly:true}]){
+ const x=setup();Object.assign(x.win.diannowRoute,policy);
+ x.api.afterProof(x.life.signal);x.paint();
+ assert.equal(x.peers.length,policy.directOnly?1:0,'Skip a direct preflight that would be discarded by mixed or relay-only setup');
+ x.life.abort();
+}
 {
  const x=setup();x.api.afterProof(x.life.signal);x.life.abort();x.paint();assert.equal(x.peers.length,0);
 }

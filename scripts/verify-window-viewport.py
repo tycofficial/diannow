@@ -96,14 +96,42 @@ def verify_tablet_uses_real_4k_workspace():
     attached = [
         {'primary': True, 'attached': True, 'bounds': (0, 0, 1920, 1080), 'refresh': 60},
         {'primary': False, 'attached': True, 'independent': True, 'name': 'workspace',
-         'bounds': (1920, 0, 3840, 2160), 'refresh': 60},
+         'bounds': (1920, 0, 3840, 2160), 'refresh': 120},
     ]
     win = Windows(work_area=(1920, 0, 5760, 2160))
     with patch.object(viewport, 'user', win), patch.object(viewport, 'identity', return_value='tablet'), \
          patch.object(viewport, 'physical_pixels', nullcontext), patch.object(viewport, 'displays', return_value=attached):
-        # Smooth default 2k/hd avoids unnecessary 4K capture/downscale overhead.
+        from window_scene import WindowSession
         smooth = viewport.WindowPlacement(25, 'tablet')
         try:
+            event = {'width': 1280, 'height': 720, 'matchAspect': True}
+            WindowSession.fit_window(smooth, event)
+            assert smooth.fitted_window_size == (2560, 1440) and smooth.quality == '2k'
+            assert WindowSession.workspace(smooth)['targetFps'] == 120
+            placed = len(win.placed)
+            WindowSession.fit_window(smooth, {**event, 'fps': 60})
+            assert smooth.target_fps == 60 and len(win.placed) == placed
+            shared = viewport.WindowPlacement(25, 'tablet')
+            try:
+                WindowSession.fit_window(shared, {**event, 'fps': 120})
+                assert shared.target_fps == 120 and smooth.target_fps == 60
+                assert not shared.fit_owner and len(win.placed) == placed
+            finally:
+                shared.close()
+            WindowSession.fit_window(smooth, {**event, 'quality': '4k'})
+            assert smooth.fitted_window_size == (3840, 2160)
+            WindowSession.fit_window(smooth, {**event, 'quality': '2k'})
+            assert smooth.fitted_window_size == (2560, 1440)
+            attached[1]['refresh'] = 60
+            WindowSession.fit_window(smooth, {**event, 'fps': 120})
+            assert smooth.target_fps == 60, 'Never claim 120 Hz from a 60 Hz source'
+            for invalid in ({'fps': True}, {'fps': 30}, {'quality': '8k'}):
+                try:
+                    WindowSession.fit_window(smooth, {**event, **invalid})
+                except ValueError:
+                    pass
+                else:
+                    raise AssertionError('Invalid window settings should be rejected')
             smooth.resize(1980, 1520, '2k', match_aspect=True)
             assert smooth.output == 'virtual' and smooth.fitted_window_size == (1874, 1440)
             placed_2k = len(win.placed)
@@ -111,12 +139,13 @@ def verify_tablet_uses_real_4k_workspace():
             assert smooth.fitted_window_size == (1874, 1440) and len(win.placed) == placed_2k
         finally:
             smooth.close()
-        hd_only = viewport.WindowPlacement(27, 'tablet')
+        legacy = viewport.WindowPlacement(27, 'tablet')
         try:
-            hd_only.resize(1980, 1520, 'hd', match_aspect=True)
-            assert hd_only.output == 'virtual' and hd_only.fitted_window_size == (1406, 1080)
+            for quality in ('hd', 'auto'):
+                legacy.resize(1980, 1520, quality, match_aspect=True)
+                assert legacy.quality == '2k' and legacy.fitted_window_size == (1874, 1440)
         finally:
-            hd_only.close()
+            legacy.close()
         window = viewport.WindowPlacement(26, 'tablet')
         try:
             for width, height in [(1080, 768), (817, 836)]:
@@ -125,10 +154,10 @@ def verify_tablet_uses_real_4k_workspace():
                 assert window.output == 'virtual' and window.monitor_size == (3840, 2160)
                 assert actual[1] == 2160 and abs(actual[0] - actual[1] * width / height) <= 2
                 assert viewport.rendition_size(*actual, '4k') == actual
-                placed = len(win.placed)
-                window.resize(width, height, 'hd', match_aspect=True)
-                assert window.fitted_window_size == actual and len(win.placed) == placed
-                assert min(viewport.rendition_size(*actual, 'hd')) <= 1080
+                window.resize(width, height, '2k', match_aspect=True)
+                reduced = window.fitted_window_size
+                assert min(reduced) == 1440 and abs(reduced[0] - reduced[1] * width / height) <= 2
+                assert min(viewport.rendition_size(*actual, 'hd')) == 1440
         finally:
             window.close()
 
@@ -238,11 +267,12 @@ async def verify_still():
     frames.attach(first)
     delivered=await asyncio.wait_for(frames.next_frame(first), 1)
     assert delivered.opaque['windowVideo'] and delivered.opaque['sessionId']=='test'
+    assert delivered.opaque['windowFresh']
     assert not delivered.opaque['windowRefresh']
     # The source never publishes again, but the same pixels are transmitted
     # as a fresh IDR even when neither the mouse nor the window moves.
     refreshed=await asyncio.wait_for(frames.next_frame(first), 1)
-    assert refreshed.opaque['windowRefresh'] and refreshed.width==12
+    assert refreshed.opaque['windowRefresh'] and refreshed.width==12 and not refreshed.opaque['windowFresh']
     assert (refreshed.to_ndarray() == delivered.to_ndarray()).all()
     frames.attach(second)
     assert not frames.request_refresh(first) and frames.request_refresh(second)
@@ -262,6 +292,7 @@ async def verify_idle_cadence():
     for _ in range(3):
         repeat=await asyncio.wait_for(frames.next_frame(source),.3)
         assert not repeat.opaque['windowRefresh'] and repeat.planes[0].buffer_ptr==pixels.ctypes.data
+        assert not repeat.opaque['windowFresh']
     assert (frames.fresh_frames,frames.repeated_frames)==(1,3)
     source.latest=np.zeros_like(pixels)
     source.serial+=1
@@ -285,25 +316,140 @@ async def verify_idle_cadence():
     assert not (await relay.next_frame(source)).opaque['windowRefresh']
 
 async def verify_window_quality():
-    source=SimpleNamespace(latest=np.zeros((2400,1200,4),np.uint8),serial=1,captured=.1,lock=Lock(),
+    source=SimpleNamespace(latest=np.zeros((2880,1440,4),np.uint8),serial=1,captured=.1,lock=Lock(),
                            placement=SimpleNamespace(target_fps=60,quality='4k'),closed=False)
     frames=viewport.NativeWindowFrames(settle_refresh=5)
     frames.attach(source)
     high=await frames.next_frame(source)
-    assert (high.width,high.height)==(1200,2400)
+    assert (high.width,high.height)==(1440,2880)
     source.placement.quality='hd'
     frames.wake()
     standard=await asyncio.wait_for(frames.next_frame(source),1)
-    assert (standard.width,standard.height)==(960,1920) and standard.opaque['windowRefresh']
+    assert (standard.width,standard.height)==(1280,2560) and standard.opaque['windowRefresh']
+    assert not standard.opaque['windowFresh']
     repeated=await asyncio.wait_for(frames.next_frame(source),1)
     assert repeated.planes[0].buffer_ptr==standard.planes[0].buffer_ptr
     source.placement.quality='4k'
     restored=await asyncio.wait_for(frames.next_frame(source),1)
-    assert (restored.width,restored.height)==(1200,2400) and restored.opaque['windowRefresh']
-    assert source.latest.shape==(2400,1200,4)
+    assert (restored.width,restored.height)==(1440,2880) and restored.opaque['windowRefresh']
+    assert source.latest.shape==(2880,1440,4)
+
+
+async def verify_scroll_cadence():
+    # Consume as fast as the encoder can ask. Advance a synthetic clock to
+    # the next WGC callback or timeout, whichever comes first.
+    for rate, target, quality in ((30, 120, '2k'), (60, 60, '2k'), (120, 120, '2k'), (120, 60, '2k'),
+                                  (60, 60, '4k'), (120, 120, '4k'), (120, 60, '4k')):
+        width, height = viewport.WINDOW_QUALITY[quality]
+        source = SimpleNamespace(latest=np.zeros((height, width, 4), np.uint8), serial=0, captured=0.,
+                                 lock=Lock(), placement=SimpleNamespace(target_fps=target, source_fps=120, quality=quality), closed=False)
+        clock = SimpleNamespace(now=0.)
+        frames = viewport.NativeWindowFrames(clock=lambda: clock.now)
+        frames.attach(source)
+
+        async def next_event(waiter, timeout):
+            waiter.close()
+            arrival = (source.serial + 1) / rate if source.serial < rate else float('inf')
+            if arrival > clock.now + timeout:
+                clock.now += timeout
+                raise TimeoutError
+            source.serial += 1
+            clock.now = source.captured = arrival
+
+        with patch.object(asyncio, 'wait_for', next_event):
+            expected = min(rate, target)
+            for index in range(expected + 1):
+                frame = await frames.next_frame(source)
+                assert frame.opaque['capturedAt'] == index / expected, 'A repeat displaced an active capture'
+                assert frame.opaque['fps'] == target and frame.opaque['windowFresh']
+                assert (frame.width, frame.height) == (width, height)
+                assert frame.planes[0].buffer_ptr == source.latest.ctypes.data
+            assert (frames.fresh_frames, frames.repeated_frames) == (expected + 1, 0)
+            # A stopped scroll still drains the encoder, then returns to idle.
+            for remaining in (1, 0):
+                assert not (await frames.next_frame(source)).opaque['windowFresh']
+                assert frames.flush_remaining == remaining
+            assert 1 < clock.now < 1.12
+            frames.attach(source)
+            await frames.next_frame(source)
+            assert frames.flush_remaining == 0, 'A replacement inherited the old motion tail'
+
+
+async def verify_final_capture():
+    clock = SimpleNamespace(now=0.)
+    source = SimpleNamespace(latest=np.zeros((8, 12, 4), np.uint8), serial=0, captured=0.,
+                             lock=Lock(), placement=SimpleNamespace(target_fps=60, source_fps=120), closed=False)
+    frames = viewport.NativeWindowFrames(clock=lambda: clock.now)
+    frames.attach(source)
+    await frames.next_frame(source)
+    # The gesture stops halfway through the next 60 fps slot. There will
+    # never be another callback to deliver its final position.
+    source.serial += 1
+    source.captured = clock.now = 1 / 120
+    source.latest = np.ones_like(source.latest)
+
+    async def no_more_captures(waiter, timeout):
+        waiter.close()
+        clock.now += timeout
+        raise TimeoutError
+
+    with patch.object(asyncio, 'wait_for', no_more_captures):
+        final = await frames.next_frame(source)
+        assert final.opaque['windowFresh'] and final.to_ndarray().all()
+        assert 1 / 60 <= clock.now < .020
+        source.placement.target_fps = 120
+        switched = await frames.next_frame(source)
+        assert switched.opaque['fps'] == 120 and switched.opaque['windowRefresh']
+        assert not switched.opaque['windowFresh'] and (frames.fresh_frames, frames.repeated_frames) == (2, 1)
+
+
+async def verify_mapped_capture():
+    import weakref
+    import windows_capture
+    import window_scene
+
+    # Exercise the installed wrapper's real padded-row conversion, without
+    # constructing a native session, touching a window or reading a display.
+    placement = SimpleNamespace(target_fps=60, quality='4k', close=lambda: None)
+    with patch.object(windows_capture, 'NativeWindowsCapture'), \
+         patch.object(windows_capture.WindowsCapture, 'start_free_threaded'):
+        source = window_scene.WindowSource(1, (2, 3), placement)
+    frames = viewport.NativeWindowFrames()
+    frames.attach(source)
+    try:
+        backing = np.arange(7 * 64, dtype=np.uint8)
+        owner = weakref.ref(backing)
+        native = SimpleNamespace(bytes_per_row=64, buffer_view=backing.data.toreadonly)
+        source.capture.on_frame_arrived(native, backing.nbytes, 13, 7, [], 1)
+        source.capture.on_frame_arrived(native, backing.nbytes, 13, 7, [], 1)
+        assert source.serial == 1 and source.duplicate_frames == 1
+        frame = await frames.next_frame(source)
+        assert frame.planes[0].buffer_ptr == backing.ctypes.data
+        assert frame.planes[0].line_size == 64 and not source.latest.flags.writeable
+        expected = backing.reshape(7, 16, 4)[:6, :12].copy()
+        del backing, native
+        # A callback-only backend must still snapshot its borrowed storage.
+        borrowed = np.full((7, 13, 4), 11, np.uint8)
+        source.capture.frame_handler(SimpleNamespace(frame_buffer=borrowed), None)
+        assert source.serial == 2
+        borrowed.fill(0)
+        assert (source.latest == 11).all() and not source.latest.flags.writeable
+        source.capture.frame_handler(SimpleNamespace(frame_buffer=borrowed, timespan=0), None)
+        borrowed[0, 0, 0] = 5
+        source.capture.frame_handler(SimpleNamespace(frame_buffer=borrowed, timespan=0), None)
+        assert source.serial == 4 and source.latest[0, 0, 0] == 5, 'Missing timestamps must not hide a small change'
+    finally:
+        frames.attach(None)
+        source.close()
+    assert owner() is not None and np.array_equal(frame.to_ndarray(), expected)
+    del frame
+    assert owner() is None, 'A retired mapped texture remained pinned'
 
 
 asyncio.run(verify_still())
 asyncio.run(verify_idle_cadence())
 asyncio.run(verify_window_quality())
-print('Verified shared window placement, zero-copy BGRA, steady direct idle cadence, immediate fresh-frame priority and relay isolation.')
+asyncio.run(verify_scroll_cadence())
+asyncio.run(verify_final_capture())
+asyncio.run(verify_mapped_capture())
+print('Verified 2K/4K window placement, mapped BGRA lifetime, 60/120 fps pacing, duplicate timestamps, final updates and relay isolation.')

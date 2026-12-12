@@ -56,6 +56,11 @@ with patch('display_clone.describe', return_value=mixed_paths):
     mixed = display.mirror_targets([workspace, main, workspace_alias, mirror_alias])
     assert display.select_capture_display(mixed) is main
     assert display.select_capture_display(mixed, 'virtual') is mirror_alias
+    assert display.select_capture_display(mixed, 'adaptive') is workspace
+    for invalid in ([main,mirror_alias], [workspace,{**workspace,'name':'other'}]):
+        try:display.select_capture_display(invalid,'adaptive')
+        except RuntimeError:pass
+        else:raise AssertionError('An adaptive request needs one identified independent output')
     assert mirror_alias['mirrored'] and mirror_alias['captureName'] == 'display1'
     assert main['mirrored'] and main['sourceHz'] == 60 and main['mirrorHz'] == 120
     assert [item for item in mixed if item.get('independent')] == [workspace]
@@ -96,6 +101,8 @@ with TemporaryDirectory(prefix='display-target-test-') as directory,patch.object
     for value in ['{broken','null','[]','42','"virtual"','{}','{"mode":"nonsense"}']:
         path.write_text(value,encoding='utf-8');assert display.get_preference()=='original'
     display.set_preference('original');assert display.get_preference()=='original'
+    display.set_preference('virtual','adaptive');assert display.get_preference()=='adaptive'
+    display.set_preference('original')
     with patch.object(display,'displays',lambda:[virtual,physical]),patch.dict('sys.modules',{'dxcam.util.io':io,'dxcam._libs.dxgi':dxgi}):
         selected,adapter,output=display.capture_target()
         assert selected is physical and (adapter,output)==(1,0),'Skip detached duplicate DXGI outputs'

@@ -29,7 +29,7 @@ from browser_access import BrowserAccess
 SCRIPTS = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(SCRIPTS))
 BROKER = 'wss://0.peerjs.com/peerjs'
-MEDIA_BUILD = 81
+MEDIA_BUILD = 82
 PAGE = 'https://tycofficial.github.io/diannow/'
 STUN = {'urls': 'stun:stun.hitv.com:3478'}
 EXTRA_STUNS = {'urls': [
@@ -320,8 +320,10 @@ class Service:
         if not getattr(self, 'state', None):
             return
         try:
-            path = self.state / ('rolling-diag.log' if getattr(self, 'rolling', False) else 'host-diag.log')
-            if path.exists() and path.stat().st_size > 131072:
+            prefix='rolling' if getattr(self, 'rolling', False) else 'host'
+            samples=event=='video_sample'
+            path = self.state / (prefix+('-video.log' if samples else '-diag.log'))
+            if path.exists() and path.stat().st_size > (1048576 if samples else 131072):
                 prev = path.with_suffix('.prev.log')
                 with contextlib.suppress(OSError):
                     path.replace(prev)
@@ -365,14 +367,20 @@ class Service:
         if any(type(v) not in (int,float) or not 0<=v<=180000 for v in values):return
         timings=self.stats.setdefault('inputTiming',{})
         key=client+'-'+mode;now=int(time.time())
-        if now-timings.get(key,{}).get('at',0)<8:return
+        if now-timings.get(key,{}).get('at',0)<(4 if mode=='desktop' else 8):return
         item={'at':now,'connectMs':round(connect_ms),'heartbeatMs':round(heartbeat_ms,1),'windowsAckMs':round(applied_ms,1)}
         if type(rendered) in (int,float) and 0<=rendered<=240:item['displayFps']=round(rendered,1)
         if isinstance(action,dict):
-            for name in ('firstFrameMs','recoveryGapMs','actionPeakMs','actionLocalQueueMs','actionHostApplyMs','actionHostReplyMs','actionSamples','bufferMs','decodeMs','receivedFps','mbps','controlIceRttMs','videoIceRttMs','videoRttMs','encodeMs','hostLoopMaxMs','controlProbeSamples','controlProbeP50Ms','controlProbeP95Ms','actionPercentileSamples','actionP50Ms','actionP95Ms'):
+            for name in ('firstFrameMs','recoveryGapMs','actionPeakMs','actionLocalQueueMs','actionHostApplyMs','actionHostReplyMs','actionSamples','bufferMs','decodeMs','receivedFps','mbps','controlIceRttMs','videoIceRttMs','videoRttMs','encodeMs','hostLoopMaxMs','controlProbeSamples','controlProbeP50Ms','controlProbeP95Ms','actionPercentileSamples','actionP50Ms','actionP95Ms',
+                         'windowActive','qualityTier','targetFps','newFrameFps','frameWidth','frameHeight',
+                         'videoGapP95Ms','videoFreezeDelta','videoDroppedDelta','videoPliDelta','lossDelta'):
                 value=action.get(name)
                 if type(value) in (int,float) and 0<=value<=180000:item[name]=round(value,1)
         timings[key]=item
+        if mode=='desktop' and 'targetFps' in item:
+            # Bounded, local rotation in diag(). No window titles, URLs,
+            # pointer coordinates, keystrokes or contents in these samples.
+            self.diag('video_sample',client=client,**item)
         with contextlib.suppress(OSError):self.status()
 
     def _reject_unpack(self, reason, src=None, req=None, handle=None, **extra):
@@ -642,7 +650,9 @@ class Service:
             if desc.get('padProtocol')==2 and desc.get('preferences',{}).get('wifiRelay'):
                 self.prepare_pad()
             return answer
-        strict=desc.get('preferences',{}).get('directOnly') is True
+        from stream_profile import monitor_profile
+        desc={**desc,'preferences':monitor_profile(desc.get('preferences'))}
+        strict=desc['preferences'].get('directOnly') is True
         use_relay=bool(desc.get('preferences',{}).get('wifiRelay')) and not strict
         config={'iceServers':DIRECT_ICE}
         if use_relay:
@@ -825,6 +835,13 @@ class Service:
                     self.relay_last_used=self.last_used
                     self.prime_soon()
                 outcome['value']={'type':'ice-config',**config,'padProtocol':2}
+                # An authenticated config reply is already a proof that this
+                # address can answer, so a fresh mobile tab need not do a
+                # separate round trip for the current offer capabilities.
+                if not enrollment_only and handle and handle.startswith('d-'):
+                    outcome['value'].update(build=MEDIA_BUILD,answerCopy=1,answerInbox=1,answerAcrossRegistration=1)
+                    if copies and copies.ws is ws and not ws.closed:
+                        outcome['value']['offerReplayEpoch']=copies.epoch
                 if desc['type']=='pad-config' and not desc.get('directOnly'):self.prepare_pad()
             else:
                 self.status(offers=self.stats['offers']+1)
@@ -934,7 +951,7 @@ class Service:
         self.workspace_task=asyncio.create_task(self.prepare_workspace())
 
     async def prepare_workspace(self):
-        from display_workspace import restore_configured_workspace
+        from display_workspace import ensure_workspace_refresh, restore_configured_workspace
         for attempt in range(3):
             try:
                 result=await asyncio.to_thread(restore_configured_workspace,self.state)
@@ -944,6 +961,14 @@ class Service:
                 else:
                     await asyncio.sleep((.6,1.5)[attempt])
             else:
+                # Keep a restored 60 Hz workspace usable if the driver refuses
+                # its optional 120 Hz mode. Never retry after a capture starts.
+                if result.get('refresh',120)<119 and self.agent is None and not self.gate.locked():
+                    try:
+                        async with self.gate:
+                            result=await asyncio.to_thread(ensure_workspace_refresh,self.state,apply=True)
+                    except (OSError,RuntimeError,ValueError) as error:
+                        result={**result,'refreshError':type(error).__name__}
                 self.status(workspaceStartup=result)
                 return
 
@@ -1047,7 +1072,7 @@ if __name__ == '__main__':
     args.add_argument('--approve-browser',metavar='REQUEST_ID')
     args.add_argument('--password-upgrade',type=int,metavar='PREVIOUS_PID',help='Serve password enrollment while a previous running host drains')
     args.add_argument('--rolling',action='store_true',help='Accept new sessions while the previous host drains')
-    args.add_argument('--rolling-slot',type=int,choices=(41,51,52,54,55,56,57,58,59,60,61,62,63,64,65,67,68,69,70,71,72,73,74,75,76,77,78,79,MEDIA_BUILD),default=41)
+    args.add_argument('--rolling-slot',type=int,choices=(41,51,52,54,55,56,57,58,59,60,61,62,63,64,65,67,68,69,70,71,72,73,74,75,76,77,78,79,80,81,MEDIA_BUILD),default=41)
     opt = args.parse_args()
     if opt.password_upgrade:
         from password_upgrade import serve

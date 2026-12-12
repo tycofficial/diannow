@@ -159,6 +159,28 @@ def verify_foreground_click():
 verify_foreground_click()
 
 
+def verify_wheel_coordinates():
+    import window_controls
+    from unittest.mock import Mock
+
+    # A covered or moved window still needs hit testing. A stationary gesture
+    # posts wheel messages in screen space, including on a negative monitor.
+    windows=SimpleNamespace(WindowFromPoint=Mock(return_value=81),GetAncestor=Mock(return_value=1),
+                            PostMessageW=Mock(return_value=1))
+    box=(-1000,-500,801,601)
+    with patch.object(window_controls,'user',windows),patch.object(window_controls.time,'monotonic',return_value=100), \
+         patch.object(window_controls,'_SCROLL_TARGET_CACHE',(0,0,0,0,False,0)):
+        for delta in (1,-2,6,-7,120,-120):
+            window_controls.pixel_action(1,box,dict(kind='scroll',x=.5,y=.5,delta=delta))
+            assert windows.PostMessageW.call_args.args==(81,0x20a,(delta&65535)<<16,(-600&65535)|((-200&65535)<<16))
+        assert windows.PostMessageW.call_count==6 and windows.WindowFromPoint.call_count==1
+        window_controls.pixel_action(1,box,dict(kind='scroll',x=.8,y=.5,delta=8))
+        assert windows.WindowFromPoint.call_count==2
+
+
+verify_wheel_coordinates()
+
+
 class FirstFrame:
     def __init__(self, results, placement):
         self.closed=False

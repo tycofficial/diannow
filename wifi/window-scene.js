@@ -12,21 +12,30 @@
   const refresh=make('button','window-return','刷新窗口画面');
   const rendering=make('select'),renderLabel=make('label','window-render-label','窗口画面');
   const quality=make('select'),qualityLabel=make('label','window-render-label','窗口清晰度');
-  const qualityKey='diannow.window-quality';
+  const rate=make('select'),rateLabel=make('label','window-render-label','窗口目标帧率');
+  const qualityKey='diannow.window-quality',rateKey='diannow.window-fps';
   for(const [value,label] of [['video','连续画面'],['tiles','控件和图块']]){
     const option=make('option','',label);option.value=value;rendering.append(option);
   }
-  for(const [value,label] of [['auto','自动（流畅优先）'],['hd','高清（1080P · 极速）'],['2k','超清（2K · 视网膜）'],['4k','4K（原画）']]){
+  for(const [value,label] of [['2k','2K · 2560 × 1440'],['4k','4K · 3840 × 2160']]){
     const option=make('option','',label);option.value=value;quality.append(option);
   }
+  for(const value of ['120','60']){
+    const option=make('option','',value+' fps');option.value=value;rate.append(option);
+  }
+  quality.value='2k';rate.value='120';
   try{
-    const saved=sessionStorage.getItem(qualityKey);
-    quality.value=saved==='hd'||saved==='2k'||saved==='4k'?saved:'auto';
+    const saved=sessionStorage.getItem(qualityKey),fps=sessionStorage.getItem(rateKey);
+    if(saved==='4k')quality.value='4k';
+    if(fps==='60')rate.value='60';
+    if(saved&&saved!==quality.value)sessionStorage.setItem(qualityKey,quality.value);
+    if(fps&&fps!==rate.value)sessionStorage.setItem(rateKey,rate.value);
   }catch{}
-  qualityLabel.append(quality);
-  rendering.onchange=()=>{qualityLabel.hidden=rendering.value!=='video';};
+  qualityLabel.append(quality);rateLabel.append(rate);
+  const profileHint=make('p','glass-hint','按窗口比例适配，实际帧率受源屏刷新率和浏览器限制。');
+  rendering.onchange=()=>{qualityLabel.hidden=rateLabel.hidden=profileHint.hidden=rendering.value!=='video';};
   renderLabel.append(rendering);back.type=zoom.type=refresh.type='button';back.hidden=zoom.hidden=refresh.hidden=true;
-  dialog.append(back,refresh,zoom,renderLabel,qualityLabel,workspaceHint,hint,list);
+  dialog.append(back,refresh,zoom,renderLabel,qualityLabel,rateLabel,profileHint,workspaceHint,hint,list);
   zoom.onclick=()=>{fill=!fill;zoom.textContent=fill?'使用原窗口尺寸':'放大到可用空间';fit();ui.closePanel();};
   const viewport=make('div','window-viewport'),paper=make('div','window-paper'),canvas=make('canvas'),widgets=make('div','window-widgets');
   viewport.id='windowSurface';viewport.hidden=true;viewport.tabIndex=0;viewport.setAttribute('aria-label','Windows 应用窗口');
@@ -45,9 +54,7 @@
   let scrollTotal=0,scrollSequence=0,suppressTapUntil=0;
   let native=false,resizeTimer=0,frameCallback=null,layoutSignature='';
   let lastFullViewportPixels=null,fitFlight=null,fitOwner=false,correctionTimer=0,correctedFit=null;
-  let workspace='';
-  let autoQuality='2k',congestedSamples=0,healthySince=null,lastQualitySample=null,qualityNotice=null,encodeOverloaded2k=false;
-  let qualitySamplesAfter=0;
+  let workspace='',workspaceDetails='';
   let cachedMainRect=null,cachedPaperRect=null;
   let refreshAvailable=false,refreshPending=null;
   let cursorPoint={x:.5,y:.5},padAnchor=null,drag=null,gestureSequence=0;
@@ -68,14 +75,19 @@
   function windowStatus(){
     return (selected?.name||'应用窗口')+(size?' · '+size.join(' × '):'')+(workspace?' · '+workspace:'');
   }
+  window.diannowWindowTargetFps=()=>Number(rate.value);
+  window.diannowWindowPresentation=value=>{
+    workspaceHint.textContent=[workspaceDetails,value].filter(Boolean).join(' · ');
+  };
   function updateWorkspace(reply){
     const label=reply?.monitor==='virtual'?'独立屏':reply?.monitor==='desktop'?'主屏':'';
     const pixels=reply?.monitorSize,fps=reply?.targetFps;
     const dimensions=Array.isArray(pixels)&&pixels.length===2&&pixels.every(n=>Number.isSafeInteger(n)&&n>0)?pixels.join(' × '):'';
-    const rate=Number.isFinite(fps)&&fps>0?'目标 '+Math.round(fps)+' fps':'';
+    const limit=Number.isFinite(fps)&&fps>0&&Math.round(fps)<Number(rate.value)?'源端上限 '+Math.round(fps)+' fps':'';
     const changed=workspace!==label;workspace=label;
     workspaceHint.hidden=!workspace;
-    workspaceHint.textContent=workspace?[label,dimensions,rate].filter(Boolean).join(' · '):'';
+    workspaceDetails=workspace?[label,dimensions,limit].filter(Boolean).join(' · '):'';
+    window.diannowWindowPresentation('');
     if(changed&&size&&!selecting&&!refreshPending)status(windowStatus());
   }
   function clearRefresh(){
@@ -134,9 +146,9 @@
     if(r.width>0&&r.height>0&&!main.closest('.with-panel'))lastFullViewportPixels=dimensions;
     const client=window.diannowMode?.clientKind;
     return {...(lastFullViewportPixels??dimensions),phone:client==='phone',matchAspect:client==='phone'||client==='iPad',
-      quality:quality.value==='hd'||quality.value==='2k'||quality.value==='4k'?quality.value:autoQuality};
+      quality:quality.value==='4k'?'4k':'2k',fps:rate.value==='60'?60:120};
   }
-  function fitSignature({width,height,quality}){return quality+' '+width+'×'+height;}
+  function fitSignature({width,height,quality,fps}){return quality+' '+fps+' '+width+'×'+height;}
   function canFit(){
     return native&&!selecting&&token&&!document.hidden&&!main.closest('.with-panel');
   }
@@ -176,10 +188,6 @@
         fitOwner=reply.fitOwner===true;
         if(fitSignature(targetPixels())!==signature)return;
         updateWorkspace(reply);
-        if(qualityNotice?.quality===pixels.quality&&qualityNotice.token===active){
-          qualityNotice.acknowledged=true;
-          confirmWindowQuality();
-        }
       }catch{
         if(fitFlight===flight)layoutSignature='';
       }finally{
@@ -191,50 +199,8 @@
       }
     },correction?0:300);
   }
-  function isHdSize(dimensions){
-    return Math.max(...dimensions)<=1920&&Math.min(...dimensions)<=1080;
-  }
-  function confirmWindowQuality(){
-    if(!qualityNotice?.acknowledged||qualityNotice.token!==token||!size)return;
-    const hd=qualityNotice.quality==='hd';
-    if(isHdSize(size)!==hd)return;
-    qualityNotice=null;
-    const pixels=' · '+size.join(' × ');
-    window.diannowNotice?.((hd?'网络或显卡负载偏高，已自动切到 1080P 流畅档':'已恢复 2K 视网膜流畅档')+pixels);
-  }
-  function resetQualitySamples(){
-    congestedSamples=0;healthySince=lastQualitySample=null;
-  }
-  window.diannowWindowQualitySample=report=>{
-    const now=performance.now();
-    if(quality.value!=='auto'||!native||selecting||!token||document.hidden||now<qualitySamplesAfter){
-      resetQualitySamples();return;
-    }
-    if(lastQualitySample!==null&&now-lastQualitySample>2500)resetQualitySamples();
-    lastQualitySample=now;
-    const buffered=report.videoReceivedDelta>0&&Number.isFinite(report.bufferMs);
-    const lost=report.lossDelta>0,frozen=report.videoFreezeDelta>0;
-    const lowFps=buffered&&report.videoReceivedDelta>=6&&report.videoReceivedDelta<24&&report.videoDroppedDelta>0;
-    const slowEncode=Number.isFinite(report.hostEncodeMs)&&report.hostEncodeMs>14.5;
-    if(autoQuality!=='hd'){
-      const overtaxed=buffered&&report.bufferMs>90||lost&&frozen||lowFps||slowEncode;
-      congestedSamples=overtaxed?congestedSamples+1:0;
-      if(congestedSamples<(slowEncode?2:3)||!size||isHdSize(size))return;
-      if(slowEncode)encodeOverloaded2k=true;
-      autoQuality='hd';
-    }else{
-      if(encodeOverloaded2k)return;
-      const healthy=buffered&&report.bufferMs<=65&&!lost&&!frozen&&!(report.videoDroppedDelta>0);
-      healthySince=healthy?(healthySince??now):null;
-      if(healthySince===null||now-healthySince<12000)return;
-      autoQuality='2k';
-    }
-    qualityNotice={quality:autoQuality,token,acknowledged:false};
-    resetQualitySamples();requestFit();
-  };
-  quality.onchange=()=>{
-    try{sessionStorage.setItem(qualityKey,quality.value);}catch{}
-    autoQuality='2k';encodeOverloaded2k=false;qualityNotice=null;resetQualitySamples();
+  quality.onchange=rate.onchange=()=>{
+    try{sessionStorage.setItem(qualityKey,quality.value);sessionStorage.setItem(rateKey,rate.value);}catch{}
     if(native&&!selecting&&token){
       ui.closePanel();requestFit();
     }
@@ -274,7 +240,6 @@
     fitFlight=null;fitOwner=false;correctedFit=null;
     if(frameCallback!==null)video.cancelVideoFrameCallback?.(frameCallback);
     frameCallback=null;native=false;layoutSignature='';drag=null;touches.clear();cursor.hidden=true;
-    qualityNotice=null;qualitySamplesAfter=0;resetQualitySamples();
     clearRefresh();refreshAvailable=false;refresh.hidden=true;hideCandidate();
     canvas.hidden=false;widgets.hidden=false;
     size=null;nodes.clear();buttons.clear();widgets.replaceChildren();ctx.clearRect(0,0,canvas.width,canvas.height);serial=0;processing=Promise.resolve();
@@ -414,8 +379,7 @@
   }
   function setNativeSize(width,height){
     if(!(width>0&&height>0)||(size?.[0]===width&&size?.[1]===height))return;
-    if(size)qualitySamplesAfter=performance.now()+1800;
-    size=[width,height];fit();status(windowStatus());confirmWindowQuality();
+    size=[width,height];fit();status(windowStatus());
   }
   function showNative(reply,id,previous){
     native=true;canvas.hidden=true;widgets.hidden=true;
@@ -519,8 +483,8 @@
       }
     }catch(e){hint.textContent=e.message;}
   };
-  function point(e,clipped=false){
-    const r=paper.getBoundingClientRect();if(!r.width||!r.height)return null;
+  function point(e,clipped=false,rect=null){
+    const r=rect||paper.getBoundingClientRect();if(!r.width||!r.height)return null;
     const x=(e.clientX-r.left)/r.width,y=(e.clientY-r.top)/r.height;
     if(clipped)return {x:Math.min(1,Math.max(0,x)),y:Math.min(1,Math.max(0,y))};
     return x>=0&&x<=1&&y>=0&&y<=1?{x,y}:null;
@@ -620,6 +584,11 @@
     if(streaming)scrollTotal+=delta;
     pendingScroll={p,delta:Math.max(-960,Math.min(960,(pendingScroll?.delta||0)+delta)),window:token,at:performance.now()};
     if(streaming){
+      // A stalled pointer channel can commit the current total immediately.
+      // Set the tail first so the fallback also includes this sample.
+      clearTimeout(scrollEndTimer);
+      scrollTail={p,window:token,at:pendingScroll.at};
+      scrollEndTimer=setTimeout(finishScroll,35);
       // On fast direct routes dispatch every scroll sample immediately with
       // zero artificial timer hold; keep 12 ms coalescing only on distant routes.
       if(scrollTimer===null){
@@ -627,9 +596,6 @@
         const delay=cadence-(performance.now()-lastScrollSent);
         if(delay<=0)void flushScroll();else scrollTimer=setTimeout(flushScroll,delay);
       }
-      clearTimeout(scrollEndTimer);
-      scrollTail={p,window:token,at:performance.now()};
-      scrollEndTimer=setTimeout(finishScroll,35);
     }else if(!scrollBusy&&scrollTimer===null)scrollTimer=setTimeout(flushScroll,0);
   }
   function finishScroll(){
@@ -637,6 +603,7 @@
     if(scrollCommit||!scrollTail)return;
     const tail=scrollTail;scrollTail=null;
     if(tail.window!==token||performance.now()-tail.at>250)return;
+    clearTimeout(scrollTimer);scrollTimer=null;pendingScroll=null;
     const flight={window:token};scrollCommit=flight;
     void act({kind:'scrollBy',seq:++scrollSequence,total:Math.round(scrollTotal),...tail.p},true).finally(()=>{
       if(scrollCommit!==flight)return;
@@ -650,6 +617,13 @@
     if(window.diannowWindowScrollV2?.()){
       lastScrollSent=performance.now();
       if(!window.diannowWindowMotion?.({type:'winMotion',kind:'scrollBy',window:token,seq:++scrollSequence,total:Math.round(scrollTotal),...next.p})){
+        // Keep scrolling during a gesture when pointer probes stop returning
+        // or the unordered buffer fills. Only one reliable total may be in
+        // flight. Newer samples can still use pointer as soon as it recovers.
+        const ch=window.diannowAppChannel?.();
+        if(!scrollCommit&&ch?.readyState==='open'&&ch.bufferedAmount<512){
+          finishScroll();return;
+        }
         pendingScroll=next;scrollTimer=setTimeout(flushScroll,12);
       }
       return;
@@ -689,7 +663,6 @@
       const previous=touches.get(e.pointerId);touches.set(e.pointerId,e.clientY);
       if(touches.size>1){e.preventDefault();scheduleScroll(cursorPoint,(e.clientY-previous)*1.5);return;}
     }
-    const p=point(e,true);
     const start=targetPoint;if(!start||start.id!==e.pointerId)return;
     if(!start.moved){
       // Safari can batch moves while decoding video. Use the time the
@@ -706,7 +679,9 @@
       // without an intervening pointermove that initiated dragging.
       if(e.type!=='pointermove')return;
     }
-    if(!p)return;
+    // fit() and followWindowPicture() maintain the transformed rectangle.
+    // Avoid a synchronous layout read after each cursor style update.
+    const p=point(e,true,cachedPaperRect);if(!p)return;
     if(!start.moved&&native&&start.button===0&&e.type==='pointermove'&&
         (e.pointerType==='mouse'||(start.firstMotion??e.timeStamp)-start.started>=240)){
       start.dragging=true;beginDrag(start.p);
@@ -719,8 +694,9 @@
   }
   viewport.addEventListener('pointermove',e=>{
     if(padGesture('move',e)){e.preventDefault();return;}
-    const p=point(e);
-    if(!targetPoint&&e.pointerType!=='touch'&&p){paintCursor(p);queueHover(p);}
+    if(!targetPoint&&e.pointerType!=='touch'){
+      const p=point(e,false,cachedPaperRect);if(p){paintCursor(p);queueHover(p);}
+    }
     travel(e);
   });
   function finishPointer(e){
@@ -765,7 +741,7 @@
     });
   }
   viewport.oncontextmenu=e=>e.preventDefault();
-  viewport.addEventListener('wheel',e=>{const p=point(e);if(!p)return;e.preventDefault();scheduleScroll(p,-e.deltaY*(e.deltaMode===1?16:e.deltaMode===2?viewport.clientHeight:1));},{passive:false});
+  viewport.addEventListener('wheel',e=>{const p=point(e,false,cachedPaperRect);if(!p)return;e.preventDefault();scheduleScroll(p,-e.deltaY*(e.deltaMode===1?16:e.deltaMode===2?viewport.clientHeight:1));},{passive:false});
   function applyRelative(event){
     let dx=event.dx,dy=event.dy;
     if(event.seq&&padAnchor){

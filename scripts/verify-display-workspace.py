@@ -282,6 +282,57 @@ def verify_virtual_aware_paths():
         rotated.width, rotated.height, rotated.orientation, rotated.frequency, rotated.bits = 2160, 3840, 1, 60, 32
         return [rotated]
 
+    changes = []
+
+    def fast_output(device):
+        wide = DEVMODE()
+        wide.width, wide.height, wide.orientation, wide.frequency, wide.bits = 3840, 2160, 0, 120, 32
+        return [wide]
+
+    def change_rate(device, pointer, window, flags, reserved):
+        nonlocal active
+        mode = pointer._obj
+        assert device == '\\\\.\\DISPLAY3' and flags in (0, 2)
+        assert (mode.x, mode.y, mode.width, mode.height, mode.orientation, mode.frequency) == (
+            1920, 0, 3840, 2160, 0, 120)
+        changes.append(flags)
+        if flags == 0:
+            active = desktop.snapshot_from(active[1][:active[0]], active[3][:active[2]])
+            active[3][6] = target_mode(1, virtual_adapter, 3840, 2160, 120)
+            desktop.active_paths(active)[new_key].target.refresh = Rate(120, 1)
+        return 0
+
+    saved = active
+    with TemporaryDirectory() as state, patch.object(desktop, 'name', side_effect=names), \
+         patch.object(desktop, 'paths', side_effect=snapshot), \
+         patch.object(desktop, 'api', SimpleNamespace(EnumDisplaySettingsW=current_mode,
+                                                      ChangeDisplaySettingsExW=change_rate)):
+        marker = Path(state, 'workspace-monitor-id.txt')
+        assert desktop.ensure_workspace_refresh(state, apply=True) == {'state': 'not-configured'}
+        for unrelated in (r'DISPLAY\LCD032\PANEL', r'DISPLAY\MTT1337\OLD'):
+            marker.write_text(unrelated, encoding='ascii')
+            try:
+                desktop.ensure_workspace_refresh(state, apply=True)
+            except RuntimeError:
+                pass
+            else:
+                raise AssertionError('A physical or mirror monitor was accepted for refresh promotion')
+        marker.write_text(r'DISPLAY\MTT1337\NEW', encoding='ascii')
+        with patch('display_adaptive.supported_modes', side_effect=supports_output):
+            assert desktop.ensure_workspace_refresh(state, apply=True)['state'] == 'unsupported'
+            assert not changes
+        with patch('display_adaptive.supported_modes', side_effect=fast_output):
+            assert desktop.ensure_workspace_refresh(state)['state'] == 'validated'
+            assert active is saved and changes == [2]
+            result = desktop.ensure_workspace_refresh(state, apply=True)
+            assert result == {'state':'upgraded','bounds':(1920,0,3840,2160),'refresh':120}
+            assert changes == [2, 2, 2, 0]
+            assert desktop.ensure_workspace_refresh(state, apply=True)['state'] == 'ready'
+            assert changes == [2, 2, 2, 0]
+            for key in (physical_key, original_vdd_key):
+                assert desktop.state_signature(saved)[key] == desktop.state_signature(active)[key]
+    active = saved
+
     with patch.object(desktop, 'name', side_effect=names), patch.object(desktop, 'paths', side_effect=snapshot), \
          patch('display_adaptive.supported_modes', side_effect=supports_output), \
          patch.object(desktop, 'api', SimpleNamespace(SetDisplayConfig=submit, EnumDisplaySettingsW=current_mode,

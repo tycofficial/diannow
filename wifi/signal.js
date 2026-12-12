@@ -5,8 +5,8 @@
   const decoder = new TextDecoder();
   const endpoint = 'wss://0.peerjs.com/peerjs';
   const rotatedHostBuild = 65;
-  const currentHostBuild = 81;
-  const viewerBuild = 81;
+  const currentHostBuild = 82;
+  const viewerBuild = 82;
   const ice = {iceServers:window.diannowRoute.stun,relayAvailable:true};
   const clockOffsetKey = 'diannow.host-clock-offset';
   let clockOffsetMs = 0;
@@ -128,9 +128,43 @@
     sessionStorage.setItem(relayCache,envelope);
     localStorage.setItem(relayCache,envelope);
   }
+  function discoverConfig(state,offer){
+    const {secret,mediaRoute}=state;
+    if(!secret.authEpoch||!secret.handle?.startsWith('d-')||state.routeLookup||state.configLookup||
+       mediaRoute&&state.routeExpiry>performance.now())return exchange(state,offer,'ice-config');
+    // The signed configuration also identifies the media registration.
+    // Share this lookup with a concurrent offer, including a cached ICE start.
+    const discover=(async()=>{
+      await state.ready;
+      const {host}=await state.keyset;
+      const controller=typeof AbortController==='function'?new AbortController():null;
+      const hooks={signal:controller?.signal};
+      async function ask(address){
+        const config=await exchange(state,offer,'ice-config',address,12000,hooks);
+        if(!Number.isInteger(config.build)){
+          // Older hosts authenticate the active build and answer-copy
+          // registration separately. Keep their original runtime check.
+          await exchange(state,{type:'runtime-query'},'runtime',address,2500,hooks);
+        }else{
+          if(config.build<rotatedHostBuild)throw Error('电脑尚未加载当前设备授权');
+          rememberMediaHost(state,address,config);
+        }
+        return {address,config};
+      }
+      try{return await rotatedHost(host,ask);}
+      finally{controller?.abort();}
+    })();
+    const lookup=discover.then(({address})=>{
+      if(!state.closed&&state.mediaRoute===mediaRoute)cacheRoute(state,address);
+      return address;
+    }).finally(()=>{if(state.configLookup===lookup)state.configLookup=null;});
+    lookup.catch(()=>{});
+    state.configLookup=lookup;
+    return discover.then(result=>result.config);
+  }
   function iceConfig(state,kind,onFresh){
     // Start signaling immediately. A recent config lets ICE gather during the WebSocket handshake.
-    const fresh=exchange(state,{type:kind,directOnly:window.diannowRoute.directOnly},'ice-config');
+    const fresh=discoverConfig(state,{type:kind,directOnly:window.diannowRoute.directOnly});
     fresh.then(config=>{onFresh(config);return saveRelay(state.secret,config);}).catch(()=>{});
     return savedRelay(state.secret).catch(()=>null).then(local=>local||fresh);
   }
@@ -154,19 +188,19 @@
     const token=hex(random(24));
     const pending=new Map();
     let resolveOpen,rejectOpen,registered=false,heartbeat,timeout,dialStarted=0;
-    let socket,retryTimer,recoverUntil=0;
+    let socket,retryTimer,recoverUntil=0,retriedStartup=false;
     const keyset=keys(secret);keyset.catch(()=>{});
     function settleClose(){
       if(state.closed)return;
       state.closed=true;
       clearTimeout(timeout);clearTimeout(retryTimer);clearInterval(heartbeat);clearTimeout(state.idleTimer);
-      const error=Error(registered?'配对信令已断开，请重新连接':'无法连接配对信令，请检查 Wi-Fi');
+      const error=Error(registered?'配对信令已断开，请重新连接':'无法连接配对信令，请检查网络');
       rejectOpen(error);for(const entry of pending.values())entry.reject(error);pending.clear();
       if(active===state)active=null;
     }
     function close(){settleClose();try{socket?.close();}catch{}}
     const state={id,get socket(){return socket;},secret,ready:null,keyset,pending,close,closed:false,
-      recovering:()=>recoverUntil!==0,copyHosts:new Set(),inboxHosts:new Set(),offerEpochs:new Map()};
+      recovering:()=>recoverUntil!==0||retriedStartup&&!registered,copyHosts:new Set(),inboxHosts:new Set(),offerEpochs:new Map()};
     function awaitRegistration(){
       state.ready=new Promise((resolve,reject)=>{resolveOpen=resolve;rejectOpen=reject;});
       state.ready.catch(()=>{});
@@ -174,6 +208,11 @@
     function resume(current){
       if(state.closed||socket!==current)return;
       clearTimeout(timeout);clearInterval(heartbeat);
+      // A transient close before OPEN has no pending exchange to replay.
+      // Retain the original registration promise for one bounded redial.
+      if(!registered&&!retriedStartup&&navigator.onLine!==false){
+        retriedStartup=true;retryTimer=setTimeout(dial,200);return;
+      }
       const useful=Array.from(pending.values()).some(entry=>entry.retryReply);
       if(!registered||!useful||navigator.onLine===false){close();return;}
       if(!recoverUntil){
@@ -426,20 +465,24 @@
       }catch(e){finish(reject,e);}
     });
   }
+  function cacheRoute(state,address){
+    state.routeAddress=address;
+    state.mediaRoute=Promise.resolve(address);
+    state.routeExpiry=performance.now()+12000;
+  }
   function runtimeDestination(state,host,minValidity=0){
     const now=performance.now(),cached=state.mediaRoute;
     if(cached&&state.routeExpiry-now>minValidity)return cached;
     if(state.routeLookup)return state.routeLookup;
     const ask=address=>exchange(state,{type:'runtime-query'},'runtime',address,2500);
-    const query=state.secret.authEpoch?rotatedHost(host,ask):legacyMediaHost(host,ask);
+    const probe=()=>state.secret.authEpoch?rotatedHost(host,ask):legacyMediaHost(host,ask);
+    // A ready direct or cached offer must not queue behind a slow credential
+    // issuer. Let a runtime probe win while keeping the late TURN reply.
+    const query=state.configLookup?withBackup(state.configLookup,probe,750):probe();
     // Keep the current route usable during a speculative refresh. Repeat
     // only the read-only lookup. A media offer is submitted exactly once.
     const lookup=query.then(address=>{
-      if(!state.closed&&state.mediaRoute===cached){
-        state.routeAddress=address;
-        state.mediaRoute=Promise.resolve(address);
-        state.routeExpiry=performance.now()+12000;
-      }
+      if(!state.closed&&state.mediaRoute===cached)cacheRoute(state,address);
       return state.mediaRoute&&state.routeExpiry>performance.now()?state.mediaRoute:address;
     },()=>host).finally(()=>{if(state.routeLookup===lookup)state.routeLookup=null;});
     state.routeLookup=lookup;
@@ -558,15 +601,17 @@
           const submit=()=>exchange(state,{type:'request-access',device,proof},'access',address,5000,{onSent:()=>{
             const sent=onSent;onSent=null;try{sent?.();}catch{}
           }});
+          let checking=true;
           const check=async()=>{
             const value=await exchange(state,{type:'request-access',device},'access',address,3500);
             // If the first proof already ran, its grant, rate limit or new nonce
             // is authoritative. Only an unchanged challenge can be retried.
-            if(value.approved||value.retryAfter||value.challenge?.nonce!==proof.nonce)return value;
+            if(!checking||value.approved||value.retryAfter||value.challenge?.nonce!==proof.nonce)return value;
             return submit();
           };
           try{reply={address,value:await withBackup(submit(),check,1100)};}
           catch(error){if(state.closed)throw error;}
+          finally{checking=false;}
         }
         if(!reply)reply=await browserStatus(state,request,device);
         request.accessTarget=reply.address;
@@ -576,11 +621,7 @@
           rememberMediaHost(state,reply.address,reply.value);
           // Enrollment on a draining process does not pin subsequent media
           // to it. Discover the current peer using the same device grant.
-          if(reply.value.mediaBuild>=rotatedHostBuild){
-            state.routeAddress=reply.address;
-            state.routeExpiry=performance.now()+12000;
-            state.mediaRoute=Promise.resolve(reply.address);
-          }
+          if(reply.value.mediaBuild>=rotatedHostBuild)cacheRoute(state,reply.address);
         }
         return reply.value;
       }
@@ -626,7 +667,11 @@
         if(options.relayAttempt){
           // A TCP-only attempt cannot start without the signed TURN config.
           // Give it the time already reserved by the TCP handshake deadline.
-          const config=entry.config||await Promise.race([entry.ready,new Promise(resolve=>setTimeout(resolve,options.tcpAttempt?5500:3500,null))]);
+          // On a cold mobile tab the registration and authenticated TURN
+          // request can take seconds. Let STUN start while they continue.
+          // Keep the same pending reply for lateRelay and the TCP retry.
+          const wait=options.tcpAttempt?5500:window.diannowRoute.mobileLink?.()?900:3500;
+          const config=entry.config||await Promise.race([entry.ready,new Promise(resolve=>setTimeout(resolve,wait,null))]);
           return response(config||{...ice,relayAvailable:false});
         }
         // Gather direct candidates immediately while the relay credentials load

@@ -36,7 +36,7 @@ from media_encoder import install_media_encoder
 from shared_video import SharedVideoProfiles,install_shared_catchup
 from video_retransmission import install_video_retransmission
 from bitrate_stability import BitrateStability
-from stream_profile import stream_dimensions, stream_bitrate
+from stream_profile import stream_dimensions, stream_bitrate, monitor_profile
 from session_state import SessionStateGate
 
 import ipaddress
@@ -528,8 +528,11 @@ class SharedFrameSource:
         self.condition=threading.Condition();self.reader=None;self.generation=0;self.reader_error=None
         self.capture_epoch = 0
         self.camera_diagnostics=None
+        self.present_stamps=OrderedDict()
     def _capture(self):
         next_sample=0
+        last_stamp=None
+        last_present=last_publish=0
         while not self.closed:
             if not self.camera.is_capturing:time.sleep(.025);continue
             try:
@@ -547,7 +550,20 @@ class SharedFrameSource:
                 image.setflags(write=False)
                 with self.condition:
                     if epoch != self.capture_epoch:continue
-                    self.raw=image;self.captured_at=self.clock();self.generation+=1;self.grabs+=1;self.reader_error=None;self.condition.notify_all()
+                    captured=self.clock()
+                    stamp=getattr(self.camera,'source_stamp',None)
+                    # Don't push DXcam's synthetic video_mode duplicates through
+                    # the GPU at display rate. Flush one delayed AMF picture
+                    # after motion, then keep a sparse idle signal for Safari.
+                    if stamp is not None and stamp==last_stamp and self.raw is not None:
+                        minimum=.026 if last_publish==last_present else .125
+                        if captured-last_publish<minimum:continue
+                    else:
+                        last_present=captured
+                    last_stamp,last_publish=stamp,captured
+                    self.present_stamps[captured]=stamp
+                    if len(self.present_stamps)>256:self.present_stamps.popitem(last=False)
+                    self.raw=image;self.captured_at=captured;self.generation+=1;self.grabs+=1;self.reader_error=None;self.condition.notify_all()
             except Exception as error:
                 with self.condition:self.reader_error=str(error);self.condition.notify_all()
                 time.sleep(.05)
@@ -618,6 +634,9 @@ class DesktopTrack(VideoStreamTrack):
         self.desktop_streaming=True
         self.window_frames=None
         self.last_output_pts=-1
+        self.present_samples=deque(maxlen=1024)
+        self.present_count=0
+        self.last_present_stamp=None
         self.capture_recovery_started=None
     def set_streaming(self,enabled):
         self.desktop_streaming=enabled
@@ -628,6 +647,10 @@ class DesktopTrack(VideoStreamTrack):
             self.invalidate_source()
     def invalidate_source(self):
         self.stream_epoch = getattr(self, 'stream_epoch', 0) + 1
+        if hasattr(self,'present_samples'):
+            self.present_samples.clear()
+            self.frame_samples.clear()
+            self.last_present_stamp=None
         self.capture_recovery_started=None
         pending, self.prefetch = getattr(self, 'prefetch', None), None
         if pending is not None:
@@ -638,6 +661,25 @@ class DesktopTrack(VideoStreamTrack):
         self.invalidate_source()
         self.window_frames.attach(source)
         self.set_streaming(self.desktop_streaming)
+    def record_present(self,frame,now):
+        meta=getattr(frame,'opaque',None)
+        if not isinstance(meta,dict):return
+        if meta.get('windowVideo'):
+            fresh=meta.get('windowFresh')
+        else:
+            stamp=getattr(self.frame_source,'present_stamps',{}).get(meta.get('capturedAt'))
+            fresh=None if stamp is None else stamp!=self.last_present_stamp
+            self.last_present_stamp=stamp
+        if fresh is None:
+            self.present_samples.clear()
+            return
+        self.present_count+=int(fresh)
+        self.present_samples.append((now,self.present_count))
+    def fresh_fps(self,now=None):
+        now=time.perf_counter() if now is None else now
+        first=next((v for v in self.present_samples if v[0]>=now-3),None)
+        if first is None or now-first[0]<.5:return None
+        return round((self.present_count-first[1])/(now-first[0]),1)
     def delivery_diagnostics(self,now=None):
         now=time.perf_counter() if now is None else now
         samples=[sample for sample in list(self.frame_samples) if sample[0]>=now-5]
@@ -695,6 +737,8 @@ class DesktopTrack(VideoStreamTrack):
                 if self.window_frames is not None:
                     frame.pts=max(frame.pts,self.last_output_pts+1)
                     self.last_output_pts=frame.pts
+                if hasattr(self,'present_samples'):
+                    self.record_present(frame,time.perf_counter())
                 return frame
 
     def _producer_paced(self):
@@ -917,7 +961,7 @@ class DesktopSession:
         if recent_encode is None and getattr(encoder,'shared_stream',None) is not None:
             recent_encode=getattr(encoder.shared_stream.encoder,'recent_encode_ms',None)
         value={'type':'pong','time':event.get('time'),'sent':track.sent,'stateProtocol':1,'displayProtocol':1,
-               'fps':self.recent_fps(track),'videoEnabled':self.video_enabled,
+               'fps':self.recent_fps(track),'newFrameFps':track.fresh_fps() if hasattr(track,'fresh_fps') else None,'videoEnabled':self.video_enabled,
                'encodeMs':round(recent_encode,1) if isinstance(recent_encode,(int,float)) and math.isfinite(recent_encode) else None,
                'inputError':self.input.error,'touchInputMode':'native' if self.input.native_touch else 'compatible',
                'cursor':self.input.cursor(),'display':{'virtual':bool(self.owner.display.get('virtual')),
@@ -954,6 +998,7 @@ class DesktopSession:
         report=event.get('receiverReport')
         if not isinstance(report,dict):return
         fields=['fps','receivedFps','presentedFps','bufferMs','lossDelta','decodeMs','mbps','inputAckMs','inputAckAgeMs','audioRms','audioEnabled','audioContextState','audioOutputMode','audioElementMuted','audioBufferMs','audioTotalSamplesDuration','audioTotalSamplesReceived','audioConcealedSamplesDelta','audioTotalPlayoutDelay','audioTotalSamplesCount','audioPlayoutMs','audioPlayoutSamplesDuration','audioBaseLatencyMs','audioOutputLatencyMs','videoDecodedDelta','videoReceivedDelta','videoPresentedDelta','videoPresentationSource','videoPresentationAgeMs','viewerVisible','videoPaused','videoRequestedEnabled','videoKeyFramesDelta','videoPliDelta','videoNackDelta','videoFreezeDelta','videoDroppedDelta','playbackFramesDelta','playbackDroppedDelta']
+        fields.extend(('frameWidth','frameHeight','videoGapP95Ms'))
         values={key:value for key in fields if isinstance(value:=report.get(key),(int,float)) and not isinstance(value,bool) and math.isfinite(value)}
         requested=values.get('videoRequestedEnabled',values.get('viewerVisible'))
         # Old heartbeats can arrive after a newer declarative playback state.
@@ -986,6 +1031,13 @@ class DesktopSession:
             if timing and values.get('viewerVisible')==1:
                 extra=dict(report)
                 extra['hostLoopMaxMs']=self.loop_peak_ms()
+                if hasattr(self.track,'fresh_fps'):
+                    extra['newFrameFps']=self.track.fresh_fps()
+                    src=getattr(getattr(self.track,'window_frames',None),'source',None)
+                    extra['windowActive']=int(src is not None)
+                    extra['targetFps']=src.placement.target_fps if src else self.track.fps
+                    extra['qualityTier']=({'2k':1440,'4k':2160}.get(src.placement.quality) if src else
+                                          {'1440':1440,'2160':2160}.get(getattr(self,'requested_quality',None)))
                 sender=getattr(self,'video_sender',None)
                 rtt=getattr(sender,'_RTCRtpSender__rtt',None)
                 if isinstance(rtt,(int,float)) and math.isfinite(rtt):extra['videoRttMs']=round(rtt*1000,1)
@@ -1067,6 +1119,7 @@ class DesktopSession:
         kind=event['type']
         if kind=='settings':
             track=self.track
+            if getattr(self,'wifi_monitor',False):event=monitor_profile(event)
             self.requested_quality=event.get('quality','480')
             self.requested_fps=int(event.get('fps',60))
             width,height=stream_dimensions(self.source_width,self.source_height,self.requested_quality)
@@ -1196,6 +1249,8 @@ class DesktopSession:
         offered=sdp.SessionDescription.parse(offer['sdp'])
         print(json.dumps({'sessionId':self.session_id,'offerVersion':str(offer.get('viewerVersion','legacy'))[:32],'separateControlRequested':bool(offer.get('separateControl')),'offeredMedia':[{'kind':media.kind,'mid':media.rtp.muxId,'port':media.port,'candidateTypes':sorted({candidate.type for candidate in media.ice_candidates})} for media in offered.media]}),flush=True)
         preferences=offer.get('preferences',{})
+        self.wifi_monitor=bool(offer.get('wifiFast'))
+        if self.wifi_monitor:preferences=monitor_profile(preferences)
         self.video_enabled=preferences.get('videoEnabled') is not False
         self.requested_fps=int(preferences.get('fps',60))
         self.requested_quality=preferences.get('quality','1080' if offer.get('wifiFast') else '480')
@@ -1563,6 +1618,16 @@ class DesktopAgent:
             from display_switch import FIT_SIZES
             from display_target import adaptive_preference
             fitting=mode=='virtual' and resolution in FIT_SIZES
+            has_windows=any(getattr(getattr(getattr(s,'track',None),'window_frames',None),'source',None)
+                            is not None for s in self.sessions if not s.closed)
+            if fitting and has_windows:
+                raise RuntimeError('独立屏正被应用窗口使用，请先退出窗口模式')
+            # When leaving the explicit 2K extension, give the dedicated
+            # workspace its native 4K surface back. Changing the requested
+            # stream quality later must not upscale a still-2K monitor.
+            previous_size=tuple(self.display.get('bounds',()))[2:]
+            reset_workspace=(not fitting and not has_windows and self.display.get('independent')
+                             and adaptive_preference() and previous_size in ((2560,1440),(1440,2560)))
             switching=fitting or mode=='virtual' or adaptive_preference()
             reconfigure=switching and (changed if fitting else not (await asyncio.to_thread(describe))['mirrored'])
             wanted_rate=self.wanted_capture_rate()
@@ -1576,7 +1641,10 @@ class DesktopAgent:
                         ensure_adaptive(*FIT_SIZES[resolution])
                     elif switching:
                         ensure_clone(120)
-                    target,adapter,output=capture_target(mode)
+                        if reset_workspace:
+                            from display_adaptive import ensure_adaptive
+                            ensure_adaptive(*((3840,2160) if previous_size[0]>previous_size[1] else (2160,3840)))
+                    target,adapter,output=capture_target('adaptive' if fitting else mode)
                     if mode=='virtual' and not target.get('virtual'):
                         raise RuntimeError('虚拟屏幕未就绪')
                     rate=min(wanted_rate,_effective_refresh(target))

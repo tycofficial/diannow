@@ -20,8 +20,10 @@ WINDOW_RESIZE_TOLERANCE = 6
 WINDOW_RESIZE_TIMEOUT = .18
 MAX_CAPTURE_DIMENSION = 3840
 MAX_CAPTURE_PIXELS = 3840 * 2160
-WINDOW_QUALITY = {'hd': (1920, 1080), '2k': (2560, 1440), '4k': (3840, 2160)}
-QUALITY_RANK = {'hd': 1, '2k': 2, '4k': 3}
+WINDOW_QUALITY = {'2k': (2560, 1440), '4k': (3840, 2160)}
+DEFAULT_WINDOW_QUALITY = '2k'
+DEFAULT_WINDOW_FPS = 120
+SAMPLE_TOLERANCE = .0015
 _WORKSPACE_RESTORE_LOCK = threading.Lock()
 _LAST_WORKSPACE_RESTORE = -math.inf
 
@@ -95,8 +97,18 @@ def monitor_work_area(bounds):
     return bounds
 
 
-def rendition_size(width, height, quality):
-    long_side, short_side = WINDOW_QUALITY[quality]
+def window_quality(quality):
+    # Old viewers still send hd on congestion. Keep their connections working
+    # without letting an old auto-quality loop take the window below 2K.
+    if quality in ('hd', 'auto'):
+        return DEFAULT_WINDOW_QUALITY
+    if not isinstance(quality, str) or quality not in WINDOW_QUALITY:
+        raise ValueError('窗口清晰度无效')
+    return quality
+
+
+def rendition_size(width, height, quality=DEFAULT_WINDOW_QUALITY):
+    long_side, short_side = WINDOW_QUALITY[window_quality(quality)]
     scale = min(1, long_side / max(width, height), short_side / min(width, height))
     return max(2, int(width * scale) & ~1), max(2, int(height * scale) & ~1)
 
@@ -145,8 +157,8 @@ class WindowPlacement:
         self.lease = None
         self.output = None
         self.monitor_size = None
-        self.quality = 'hd'
-        self.target_fps = 60
+        self.quality = DEFAULT_WINDOW_QUALITY
+        self.source_fps = self.target_fps = DEFAULT_WINDOW_FPS
         with self.lock:
             key = hwnd, ident
             existing = self.claimed.get(key)
@@ -160,11 +172,12 @@ class WindowPlacement:
                     raise ValueError('Windows 无法读取窗口位置')
             self.lease = self.claimed[key] = {'viewers': 1, 'saved': previous, 'display': None}
 
-    def resize(self, width, height, quality='hd', *, match_aspect=False):
+    def resize(self, width, height, quality=DEFAULT_WINDOW_QUALITY, *, fps=DEFAULT_WINDOW_FPS, match_aspect=False):
         if any(type(n) is not int or not 1 <= n <= 16384 for n in (width, height)):
             raise ValueError('显示区尺寸无效')
-        if not isinstance(quality,str) or quality not in WINDOW_QUALITY:
-            raise ValueError('窗口清晰度无效')
+        quality = window_quality(quality)
+        if type(fps) is not int or fps not in (60, 120):
+            raise ValueError('窗口帧率无效')
         with self.lock:
             if self.lease is None or identity(self.hwnd) != self.ident:
                 return
@@ -172,10 +185,11 @@ class WindowPlacement:
             if self.lease['viewers'] > 1:
                 mode = self.lease['display']
                 if mode:
-                    self.output, self.target_fps, self.monitor_size = mode
+                    self.output, self.source_fps, self.monitor_size = mode
+                self.target_fps = min(fps, self.source_fps)
                 return
-            self._resize(width, height, match_aspect=match_aspect)
-            self.lease['display'] = self.output, self.target_fps, self.monitor_size
+            self._resize(width, height, fps=fps, match_aspect=match_aspect)
+            self.lease['display'] = self.output, self.source_fps, self.monitor_size
 
 
     @property
@@ -189,7 +203,7 @@ class WindowPlacement:
         lease = self.lease
         return lease is not None and lease['viewers'] == 1
 
-    def _resize(self, width, height, *, match_aspect=False):
+    def _resize(self, width, height, *, fps, match_aspect=False):
         with physical_pixels():
             outputs = [display for display in displays() if display['attached'] and min(display['bounds'][2:])>0]
             candidates = [display for display in outputs if display.get('independent') and not display['primary']]
@@ -219,30 +233,25 @@ class WindowPlacement:
                 ratio_width = usable_height * width // height
                 if ratio_width >= PORTRAIT_LAYOUT_WIDTH:
                     minimum = min(minimum, ratio_width)
-            # Size the window on the 4K workspace to match the highest requested
-            # quality tier in this lease. Starting at 1080P/2K avoids capturing
-            # and CPU-downscaling 4K frames, while keeping Windows layout fixed
-            # whenever quality steps down mid-session (e.g. 4K/2K -> HD).
-            prior_tier = self.lease.get('placed_tier')
-            target_tier = self.quality
-            if prior_tier and QUALITY_RANK.get(prior_tier, 0) > QUALITY_RANK.get(target_tier, 0):
-                target_tier = prior_tier
-            use_full_workspace = virtual is not None and sorted(screen['bounds'][2:]) == [2160, 3840] and target_tier == '4k'
+            # Capture at the selected resolution on the independent display.
+            # A 4K -> 2K switch should stop paying for 4K capture and resizing.
+            # Keep the user's primary desktop at its existing fit policy.
             fit_usable_w, fit_usable_h = usable_width, usable_height
-            if virtual is not None and not use_full_workspace:
-                long_side, short_side = WINDOW_QUALITY[target_tier]
+            if virtual is not None:
+                long_side, short_side = WINDOW_QUALITY[self.quality]
                 cap_w, cap_h = (short_side, long_side) if portrait else (long_side, short_side)
                 fit_usable_w = min(usable_width, max(cap_w, minimum))
                 fit_usable_h = min(usable_height, cap_h)
             width, height = fitted_size(width, height, fit_usable_w, fit_usable_h,
-                                        minimum_width=minimum, maximize=use_full_workspace)
-            self.target_fps = max(15, min(120, screen.get('sourceHz', screen['refresh']) or 60))
+                                        minimum_width=minimum, maximize=virtual is not None)
+            self.source_fps = max(1, screen.get('sourceHz') or screen.get('refresh') or 60)
+            self.target_fps = min(fps, self.source_fps)
             self.output = 'virtual' if virtual else 'desktop'
             self.monitor_size = tuple(screen['bounds'][2:])
             x += (usable_width - width) // 2
             y += (usable_height - height) // 2
             geometry = (x, y, width, height)
-            layout = (screen.get('name'), tuple(screen['bounds']), portrait, target_tier)
+            layout = (screen.get('name'), tuple(screen['bounds']), portrait, self.quality)
             previous_layout, previous_geometry = self.lease.get('geometry', (None, None))
             before = window_geometry(self.hwnd)
             zoomed = user.IsZoomed(self.hwnd)
@@ -265,7 +274,6 @@ class WindowPlacement:
                 # resize. Reapply once after the window is on the chosen output.
                 if user.SetWindowPos(self.hwnd, None, *geometry, flags):
                     actual = wait_for_geometry(self.hwnd, geometry)
-            self.lease['placed_tier'] = target_tier
             self.lease['geometry'] = layout, geometry
             self.lease['actual'] = actual
 
@@ -287,11 +295,14 @@ class WindowPlacement:
 
 class NativeWindowFrames:
     def __init__(self, relayed=False, session_id=None, *, settle_refresh=math.inf, refresh_interval=60,
-                 idle_interval=1/12):
+                 idle_interval=1/12, clock=time.perf_counter):
         self.source = None
         self.previous = None
         self.serial = -1
         self.loop = asyncio.get_running_loop()
+        # On Windows Python 3.12 the loop clock advances in 15.625 ms ticks.
+        # Use the same high-resolution counter as the capture callback.
+        self.clock = clock
         self.changed = asyncio.Event()
         self.relayed = relayed
         self.session_id = session_id
@@ -301,10 +312,14 @@ class NativeWindowFrames:
         self.next_refresh = self.settle_at = math.inf
         self.last_refresh = -math.inf
         self.last_sent = -math.inf
+        self.last_capture = None
+        self.capture_interval = 0
         self.flush_remaining = 0
         self.fresh_frames = self.repeated_frames = 0
         self.scaled = None
         self.quality = None
+        self.fps = None
+        self.next_sample = -math.inf
         self._scale_pool = []
         self._scale_shape = None
 
@@ -315,12 +330,15 @@ class NativeWindowFrames:
     def attach(self, source):
         self.source = source
         self.previous, self.serial = None, -1
-        self.scaled = self.quality = None
+        self.scaled = self.quality = self.fps = None
+        self.next_sample = -math.inf
         self.refresh_requested = False
         self.last_refresh = self.last_sent = -math.inf
+        self.last_capture = None
+        self.capture_interval = 0
         self.flush_remaining = 0
         self.settle_at = math.inf
-        self.next_refresh = self.loop.time() + (self.settle_refresh if math.isfinite(self.settle_refresh) else self.refresh_interval)
+        self.next_refresh = self.clock() + (self.settle_refresh if math.isfinite(self.settle_refresh) else self.refresh_interval)
         self.changed.set()
 
     def request_refresh(self, source):
@@ -336,23 +354,32 @@ class NativeWindowFrames:
             if not source.closed:
                 with source.lock:
                     pixels, serial, captured = source.latest, source.serial, source.captured
-                now = self.loop.time()
+                now = self.clock()
                 changed = source is not self.previous or serial != self.serial
-                quality = getattr(source.placement,'quality','hd')
+                quality = window_quality(getattr(source.placement, 'quality', DEFAULT_WINDOW_QUALITY))
                 quality_changed = self.quality is not None and quality != self.quality
+                fps = source.placement.target_fps
+                fps_changed = self.fps is not None and fps != self.fps
+                # Only pace when a higher-refresh source feeds a lower target.
+                # Keep reading the newest WGC slot while waiting, including
+                # the final update if scrolling stops between two samples.
+                paced = getattr(source.placement, 'source_fps', fps) > fps
+                fresh_at = self.next_sample if paced else now
                 manual_at = self.last_refresh+.75 if self.refresh_requested else math.inf
                 refresh_at = min(self.next_refresh, self.settle_at, manual_at)
-                # Window Capture may emit very few frames while an app is
-                # idle. Keep the direct receiver clock fed with cheap P-frames
-                # from the last buffer, and emit a brief post-motion tail to
-                # flush AMF's 1-frame pipeline and sharpen text quickly.
+                # WGC can run slower than the display (e.g. 30 Hz on 120 Hz).
+                # Give the next capture priority over AMF's post-motion flush.
+                # A fixed 10 ms timeout inserted a duplicate between every
+                # pair of 60 Hz updates. Fresh frames never wait on this timer.
                 if self.flush_remaining > 0:
-                    flush_step = .16 if self.relayed else min(.010, self.idle_interval)
+                    period = max(1 / 60, 1 / fps, self.capture_interval)
+                    flush_step = .16 if self.relayed else min(1.5 * period, self.idle_interval)
                     idle_at = self.last_sent + flush_step
                 else:
                     idle_at = math.inf if self.relayed else self.last_sent + self.idle_interval
-                refresh = now >= refresh_at or quality_changed
-                if pixels is not None and (changed or refresh or now >= idle_at):
+                refresh = now >= refresh_at or quality_changed or fps_changed
+                ready = now + SAMPLE_TOLERANCE >= fresh_at if changed else now >= idle_at
+                if pixels is not None and (ready or refresh):
                     height, width = pixels.shape[:2]
                     if min(width, height) >= 2:
                         encode_width, encode_height = rendition_size(width,height,quality)
@@ -385,16 +412,22 @@ class NativeWindowFrames:
                             self.scaled=None
                         frame = VideoFrame.from_numpy_buffer(pixels[:encode_height], format='bgra', width=encode_width)
                         self.previous, self.serial = source, serial
-                        self.quality = quality
-                        self.last_sent = now
+                        self.quality, self.fps = quality, fps
+                        self.last_sent = self.clock()
+                        if changed and paced:
+                            # Anchor to sample starts. A late encode does not
+                            # incur another full frame delay or a catch-up burst.
+                            period = 1 / fps
+                            slot = self.next_sample
+                            if fps_changed or refresh or now - slot >= period:
+                                slot = now
+                            self.next_sample = slot + period
                         if changed:
                             self.fresh_frames += 1
-                            # Flush AMF's 1-frame pipeline after real motion without
-                            # flooding extra duplicate encodes behind active scrolls.
-                            if not self.relayed:
-                                self.flush_remaining = 2 if self.fresh_frames >= 2 else 0
-                            elif self.fresh_frames >= 2:
-                                self.flush_remaining = 1
+                            if self.last_capture is not None:
+                                self.capture_interval = captured - self.last_capture
+                                self.flush_remaining = 1 if self.relayed else 2
+                            self.last_capture = captured
                         else:
                             self.repeated_frames += 1
                             if self.flush_remaining > 0:
@@ -406,12 +439,12 @@ class NativeWindowFrames:
                             self.settle_at = math.inf
                         elif changed:
                             self.settle_at = now + self.settle_refresh if math.isfinite(self.settle_refresh) else math.inf
-                        frame.opaque = {'fps': source.placement.target_fps, 'capturedAt': captured,
+                        frame.opaque = {'fps': fps, 'capturedAt': captured,
                                         'preparedAt': time.perf_counter(), 'wifiRelayVideo': self.relayed,
                                         'windowVideo': True, 'sessionId': self.session_id,
-                                        'windowRefresh': refresh}
+                                        'windowRefresh': refresh, 'windowFresh': changed}
                         return frame
-                deadline = min(refresh_at, idle_at)
+                deadline = min(refresh_at, fresh_at + SAMPLE_TOLERANCE if changed else idle_at)
                 if pixels is not None and deadline > now:
                     try:
                         await asyncio.wait_for(self.changed.wait(), deadline - now)

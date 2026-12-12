@@ -2,8 +2,15 @@
 (() => {
   'use strict';
   let spare=null,epoch=0,preparing=null,directPreparation=null;
+  let emptyUntil=0;
+  function nextRoute(attempt){
+    // Mixed still gathers direct candidates. Avoid a redundant STUN-only
+    // attempt when that same network just produced an empty description.
+    return attempt==='mixed'?'tcp':attempt==='tcp'&&performance.now()>=emptyUntil?'direct':'mixed';
+  }
   const directPathKey='diannow.direct-path-until',directPathLifetime=90000;
   function rememberDirectPath(direct){
+    if(direct)emptyUntil=0;
     try{
       if(direct)localStorage.setItem(directPathKey,String(Date.now()+directPathLifetime));
       else localStorage.removeItem(directPathKey);
@@ -105,6 +112,11 @@
     iceCount=Math.min(128,(sdp.match(/^a=candidate:/gm)||[]).length);
     iceStage=relay?(direct?'mixed':'relay'):direct?'routed':iceCount?'local':'empty';
     const route=window.diannowRoute;
+    if(direct)emptyUntil=0;
+    else if(!iceCount&&!route.relayOnly&&!route.directOnly&&!gathered.get(peer)?.tcp&&/^m=/m.test(sdp)){
+      emptyUntil=performance.now()+30000;
+      rememberDirectPath(false);
+    }
     // Only after the automatic relay attempt: a browser can still send ICE
     // checks to the host's answer. Let the host learn a peer-reflexive pair
     // instead of immediately ending a check list containing no usable address.
@@ -172,7 +184,11 @@
       catch{peer?.close();finish();}
     },0);});
   }
-  function afterProof(signal){prepareDirect(signal,null);}
+  function afterProof(signal){
+    const route=window.diannowRoute;
+    if(route.relayOnly||!route.directOnly&&route.mobileLink?.()&&!hasRecentDirectPath())return;
+    prepareDirect(signal,null);
+  }
   function prepareReconnect(peer){if(peer)prepareDirect(null,peer);}
   function preparedFor(peer){return Boolean(peer&&directPreparation?.previous===peer);}
   function cancelReconnect(peer){if(preparedFor(peer))directPreparation.finish();}
@@ -233,9 +249,9 @@
     if(pc.iceGatheringState==='complete')return Promise.resolve();
     return new Promise(resolve=>{
       const started=performance.now(),tcp=gathered.get(pc)?.tcp;
-      let timer,settle,settlingForDirect=false;
+      let timer,settle,directGrace,settlingForDirect=false;
       const finish=()=>{
-        clearTimeout(timer);clearTimeout(settle);
+        clearTimeout(timer);clearTimeout(settle);clearTimeout(directGrace);
         pc.removeEventListener('icecandidate',check);
         pc.removeEventListener('icegatheringstatechange',check);
         pc.removeEventListener('signalingstatechange',check);
@@ -257,6 +273,11 @@
           // Give the other IP family a short chance to arrive without
           // delaying every connection until all STUN servers answer.
           settle=setTimeout(finish,paths.every(path=>path.mapped)?80:160);
+        }else if(directReady&&relay&&!tcp&&!directGrace&&window.diannowRoute?.mobileLink?.()&&!window.diannowRoute.relayOnly){
+          // A mapped mobile path and a slow TURN allocation can coexist.
+          // Let either family and a late relay join this offer, then proceed
+          // with the working public candidate. TCP remains the next attempt.
+          directGrace=setTimeout(finish,Math.max(300,1100-(performance.now()-started)));
         }else if(relayReady&&!settle){
           // Keep the fallback ready, but let public candidates arrive before
           // framing a non-trickle SDP. This is bounded even on a blocked path.
@@ -411,10 +432,10 @@
       }catch{/* A browser without pair statistics uses the normal ICE deadline. */}
     },empty?1200:2200);
   }
-  window.diannowRecovery={take,canTake,prime,gather,gatherPad,newPeer,localOffer,iceDiagnostic,rememberDirectPath,hasRecentDirectPath,desktopInbound,tuneReceiver,tuneAudioReceiver,resetReceiverDelay,discard,healthy,holdStill,clearStill,watchHandshake,afterProof,prepareReconnect,preparedFor,cancelReconnect};
+  window.diannowRecovery={take,canTake,prime,gather,gatherPad,newPeer,localOffer,nextRoute,iceDiagnostic,rememberDirectPath,hasRecentDirectPath,desktopInbound,tuneReceiver,tuneAudioReceiver,resetReceiverDelay,discard,healthy,holdStill,clearStill,watchHandshake,afterProof,prepareReconnect,preparedFor,cancelReconnect};
   window.addEventListener('pagehide',()=>{discard();clearStill();});
-  window.addEventListener('offline',()=>{rememberDirectPath(false);discard();});
+  window.addEventListener('offline',()=>{emptyUntil=0;rememberDirectPath(false);discard();});
   window.addEventListener('diannow-network-change',event=>{
-    if(event.detail?.authenticatedAfterOffline!==true)rememberDirectPath(false);
+    if(event.detail?.authenticatedAfterOffline!==true){emptyUntil=0;rememberDirectPath(false);}
   });
 })();

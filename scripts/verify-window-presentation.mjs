@@ -28,8 +28,7 @@ const env={paper,size:[1508,1080],native:true,fill:false,viewport:{getBoundingCl
   window:{devicePixelRatio:2,diannowNotice:message=>notices.push(message)},document:{hidden:false},performance:{now:()=>now},
   paintCursor(){},fitCandidate(){},selecting:false,token:'window-a',layoutSignature:'',resizeTimer:0,
   lastFullViewportPixels:null,fitFlight:null,fitOwner:false,correctionTimer:0,correctedFit:null,
-  quality:{value:'hd'},qualityKey:'diannow.window-quality',
-  autoQuality:'4k',congestedSamples:0,healthySince:null,lastQualitySample:null,qualityNotice:null,encodeOverloaded2k:false,qualitySamplesAfter:0,
+  quality:{value:'2k'},qualityKey:'diannow.window-quality',rate:{value:'120'},rateKey:'diannow.window-fps',workspaceDetails:'',
   sessionStorage:{setItem:(key,value)=>saved.set(key,value)},
   ui:{closePanel(){panel=false;closed++;},
     request:async(type,event)=>{sent.push({type,event});return {monitor:'virtual',monitorSize:[2160,3840],targetFps:60};}},
@@ -102,16 +101,18 @@ runTimers();
 assert.equal(sent.length,1);
 assert.equal(sent[0].type,'winFit');assert.equal(sent[0].event.window,'window-a');
 assert.equal(sent[0].event.width,2048);assert.equal(sent[0].event.height,950);
-assert.equal(sent[0].event.quality,'hd');
+assert.equal(sent[0].event.quality,'2k');assert.equal(sent[0].event.fps,120);
 await drain();
-assert.equal(env.workspaceHint.textContent,'独立屏 · 2160 × 3840 · 目标 60 fps');
+assert.equal(env.workspaceHint.textContent,'独立屏 · 2160 × 3840 · 源端上限 60 fps');
+env.window.diannowWindowPresentation('目标 120 fps · 实显 59.8 fps');
+assert.match(env.workspaceHint.textContent,/源端上限 60 fps · 目标 120 fps · 实显 59.8 fps/);
 assert.equal(env.workspaceHint.hidden,false);
 assert.equal(labels.at(-1),'Codex · 786 × 1080 · 独立屏');
 env.updateWorkspace({monitor:'unknown',monitorSize:[720,1280],targetFps:60});
 assert.equal(env.workspaceHint.hidden,true);
 assert.equal(labels.at(-1),'Codex · 786 × 1080');
 env.updateWorkspace({monitor:'desktop',monitorSize:[0,Infinity],targetFps:59.94});
-assert.equal(env.workspaceHint.textContent,'主屏 · 目标 60 fps');
+assert.equal(env.workspaceHint.textContent,'主屏 · 源端上限 60 fps');
 env.requestFit();
 runTimers();
 assert.equal(sent.length,1,'An unchanged layout does not resize Windows again');
@@ -123,16 +124,17 @@ runTimers();await drain();
 assert.equal(sent.length,2,'Changing quality requests a fit even at unchanged geometry');
 assert.equal(sent[1].event.quality,'4k');
 assert.equal(sent[1].event.width,2048);assert.equal(sent[1].event.height,950);
-env.quality.value='hd';env.quality.onchange();
+env.quality.value='2k';env.quality.onchange();
 runTimers();await drain();
-assert.equal(sent[2].event.quality,'hd');
-assert.equal(saved.get('diannow.window-quality'),'hd');
+assert.equal(sent[2].event.quality,'2k');
+assert.equal(saved.get('diannow.window-quality'),'2k');
 
 const optionSetup=section("const quality=make('select')","  renderLabel.append(");
-for(const [savedValue,expected] of [[null,'auto'],['unexpected','auto'],['hd','hd'],['2k','2k'],['4k','4k']]){
-  const initial={rendering:{append(){}},make:()=>({append(){}}),sessionStorage:{getItem:()=>savedValue}};
+for(const [savedValue,expected] of [[null,'2k'],['unexpected','2k'],['auto','2k'],['hd','2k'],['2k','2k'],['4k','4k']]){
+  const initial={rendering:{append(){}},make:()=>({append(){}}),sessionStorage:{getItem:()=>savedValue,setItem(){}}};
   vm.createContext(initial);vm.runInContext(optionSetup,initial);
   assert.equal(vm.runInContext('quality.value',initial),expected);
+  assert.equal(vm.runInContext('rate.value',initial),'120');
 }
 const selection=section('async function select(', '  back.onclick=');
 assert.match(selection,/const pixels=targetPixels\(\)/);
@@ -141,34 +143,13 @@ assert.match(selection,/ui\.request\('winSelect',options\)/);
 const settle=async()=>{
   runTimers();await drain();
 };
-const samples=(report,times)=>{
-  for(let i=0;i<times;i++){now+=1000;env.window.diannowWindowQualitySample(report);}
-};
-const buffered={videoReceivedDelta:24,bufferMs:300};
-const smooth={videoReceivedDelta:24,bufferMs:30};
-samples(buffered,8);await settle();
-assert.equal(sent.length,3,'Manual HD ignores adaptive samples');
-env.size=[2560,1440];
-env.quality.value='auto';env.quality.onchange();await settle();
-assert.equal(sent.at(-1).event.quality,'2k','Automatic starts at fluid 2K');
-samples(buffered,2);samples({fps:0,bufferMs:300,videoReceivedDelta:0},1);
-samples({fps:0},5);await settle();
-assert.equal(sent.length,4,'Idle or partially congested samples cannot reduce image quality');
-env.document.hidden=true;samples(buffered,5);env.document.hidden=false;
-samples(buffered,2);await settle();
-assert.equal(sent.length,4);
-samples({lossDelta:6,videoFreezeDelta:1},1);await settle();
-assert.equal(sent.at(-1).event.quality,'hd');
-assert.equal(notices.length,0,'A host acknowledgement alone cannot confirm the decoded quality');
-env.setNativeSize(1520,1080);now+=1800;await settle();
-assert.match(notices.at(-1),/1080P/);
-samples(smooth,9);samples(buffered,1);samples(smooth,12);await settle();
-assert.equal(sent.length,5,'A brief healthy spell cannot immediately restore 2K');
-samples(smooth,1);await settle();
-assert.equal(sent.at(-1).event.quality,'2k');
-assert.match(notices.at(-1),/1080P/,'Keep the previous notice until the new frame');
-env.setNativeSize(2560,1440);await settle();
-assert.match(notices.at(-1),/2K/);
+env.rate.value='60';env.rate.onchange();await settle();
+assert.equal(sent.length,4,'A frame-rate-only change must request a new fit');
+assert.equal(sent.at(-1).event.fps,60);assert.equal(sent.at(-1).event.quality,'2k');
+assert.equal(saved.get('diannow.window-fps'),'60');
+env.rate.value='120';env.rate.onchange();await settle();
+assert.equal(sent.at(-1).event.fps,120);
+assert.equal(env.window.diannowWindowTargetFps(),120);
 {
   Object.assign(bounds,{x:71,y:166,width:818,height:1092});
   env.size=[2156,2186];env.layoutSignature='';env.fitOwner=true;
@@ -243,4 +224,4 @@ env.fill=true;env.fit();near(paper.getBoundingClientRect().width,800);
   now+=12;scroll.scheduleScroll(p,12);scroll.finishScroll();now+=300;
   confirm();await drain();assert.equal(ends.length,2,'An expired scroll tail is dropped instead of replayed');
 }
-console.log('Verified coherent window fit, adaptive quality and bounded cumulative scroll.');
+console.log('Verified coherent window fit, 2K/4K targets, frame-rate changes and bounded cumulative scroll.');

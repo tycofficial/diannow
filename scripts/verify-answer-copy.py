@@ -9,7 +9,7 @@ import time
 from types import SimpleNamespace
 
 sys.path.insert(0,str(Path(__file__).parent/'paired-wifi'))
-from host import AESGCM, AnswerCopies, Service, aad, dec, derive, enc
+from host import AESGCM, AnswerCopies, Service, MEDIA_BUILD, aad, dec, derive, enc
 
 
 class Socket:
@@ -57,6 +57,13 @@ async def verify_lost_offer(s, owner, other, keys, src, other_src):
     discovery='mc_'+'f'*32
     await dispatch(pack({'type':'runtime-query'},discovery)[0])
     assert value(ws.sent.pop(),discovery)['offerReplayEpoch']==route.epoch
+    for n,kind in enumerate(('ice-config','pad-config')):
+        ident='mc_'+format(n+782,'032x')
+        await dispatch(pack({'type':kind,'directOnly':True},ident)[0])
+        config=value(ws.sent.pop(),ident)
+        assert config['type']=='ice-config' and config['build']==MEDIA_BUILD
+        assert config['offerReplayEpoch']==route.epoch and config['answerAcrossRegistration']==1
+        assert config['answerCopy']==config['answerInbox']==1 and not config['relayAvailable']
     s.stats['mediaBuild']=48
     for granted in (False,True):
         s.browsers=SimpleNamespace(request=lambda *args:{'type':'access','approved':granted})

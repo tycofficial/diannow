@@ -1,4 +1,4 @@
-"""Synthetic 480P profile and parallel conversion checks; no capture or network."""
+"""Synthetic monitor profiles and parallel conversions with no capture or network."""
 import concurrent.futures
 import threading
 from types import SimpleNamespace
@@ -7,7 +7,23 @@ from unittest.mock import patch
 import numpy as np
 
 import rtc_agent as module
-from stream_profile import stream_bitrate, stream_dimensions
+from stream_profile import monitor_profile, stream_bitrate, stream_dimensions
+
+
+for quality in ('480','720','1080','auto',None):
+    raw = {'quality':quality,'fps':30,'fixedProfile':False,'wifiRelay':True,'videoEnabled':False}
+    assert monitor_profile(raw) == {**raw,'quality':'1440','fps':120,'fixedProfile':True}
+assert monitor_profile(None) == {'quality':'1440','fps':120,'fixedProfile':True}
+for quality in ('1440','2160'):
+    for fps in (60,120):
+        settings = {'quality':quality,'fps':fps,'fixedProfile':True}
+        assert monitor_profile(settings) == settings
+    assert stream_dimensions(1920,1080,quality) == (1920,1080)
+assert stream_dimensions(3840,2160,'1440') == (2560,1440)
+assert stream_dimensions(2160,3840,'1440') == (1440,2560)
+assert stream_dimensions(2560,1440,'2160') == (2560,1440)
+assert stream_bitrate(2560,1440,120) == 24_000_000
+assert stream_bitrate(3840,2160,120) == 48_000_000
 
 
 for source_width, source_height in [(1920, 1080), (3840, 2160), (1080, 1920), (640, 360)]:
@@ -49,4 +65,4 @@ try:
 finally:
     source.close()
 
-print("Verified 480P aspect ratio, bitrate budget, parallel conversion and same-resolution sharing.")
+print("Verified paired 2K/4K monitor profiles, native source limits, bitrate budgets and shared conversions.")

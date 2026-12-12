@@ -5,6 +5,7 @@ from pathlib import Path
 import sys
 import time
 from types import SimpleNamespace
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).parent / 'paired-wifi'))
 from host import Service
@@ -62,6 +63,7 @@ async def verify_teardown_does_not_block_offer():
 
         async def answer(self, offer, session_id, accessory_device=None):
             assert session_id == 'new-viewer'
+            assert offer['preferences'] == {'quality':'1440', 'fps':120, 'fixedProfile':True}
             return {'type':'answer', 'sdp':'v=0\r\n'}
 
     service = Service.__new__(Service)
@@ -97,7 +99,34 @@ async def verify_teardown_does_not_block_offer():
     assert desktop.calls == 1 and service.agent is None and not service.gate.locked()
 
 
+async def verify_workspace_startup():
+    service = Service.__new__(Service)
+    service.agent, service.gate, service.state = None, asyncio.Lock(), object()
+    reports = []
+    service.status = lambda workspaceStartup: reports.append(workspaceStartup)
+    with patch('display_workspace.restore_configured_workspace',return_value={'state':'ready','refresh':60}) as restore, \
+         patch('display_workspace.ensure_workspace_refresh',return_value={'state':'upgraded','refresh':120}) as promote:
+        await service.prepare_workspace()
+        promote.assert_called_once_with(service.state,apply=True)
+        assert reports[-1]['refresh']==120 and not service.gate.locked()
+        promote.reset_mock()
+        service.agent=object()
+        await service.prepare_workspace()
+        service.agent=None
+        async with service.gate:
+            await service.prepare_workspace()
+        restore.return_value={'state':'ready','refresh':120}
+        await service.prepare_workspace()
+        promote.assert_not_called()
+        restore.return_value={'state':'restored','refresh':60}
+        promote.side_effect=RuntimeError('Driver rejected change')
+        await service.prepare_workspace()
+        assert reports[-1]=={'state':'restored','refresh':60,'refreshError':'RuntimeError'}
+        assert not service.gate.locked()
+
+
 async def verify():
+    await verify_workspace_startup()
     await verify_teardown_does_not_block_offer()
     service = Service.__new__(Service)
     service.rolling = False

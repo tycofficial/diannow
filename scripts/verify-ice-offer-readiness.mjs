@@ -76,6 +76,27 @@ for(const pad of [false,true]){
   const mixedIPv6=await stableIPv6.gather({mixed:true,pad});
   await stableIPv6.advance(160);
   assert.equal(mixedIPv6.at,160,'Mixed mode retains both native IPv6 and relay');
+
+  const mobile=fixture();
+  mobile.window.diannowRoute.mobileLink=()=>true;
+  mobile.update(sdp(ipv4));
+  const ready=await mobile.gather({mixed:true,pad});
+  await mobile.advance(1099);assert.equal(ready.at,null);
+  await mobile.advance(1100);assert.equal(ready.at,1100,'A mapped cellular path need not exhaust the TURN timer');
+
+  const lateRelay=fixture();
+  lateRelay.window.diannowRoute.mobileLink=()=>true;
+  lateRelay.update(sdp(ipv4));
+  const both=await lateRelay.gather({mixed:true,pad});
+  await lateRelay.advance(800);lateRelay.update(sdp(ipv4,relay));
+  await lateRelay.advance(880);assert.equal(both.at,880);
+  assert.ok(both.sdp.includes('typ relay'));
+
+  const unproven=fixture();
+  unproven.window.diannowRoute.mobileLink=()=>true;
+  unproven.update(sdp(ipv6.replace('2001:db8::1','local-only.local')));
+  const full=await unproven.gather({mixed:true,pad});
+  await unproven.advance(1500);assert.equal(full.at,null,'mDNS alone must not shorten mixed gathering');
 }
 
 for(const address of ['fe80::1','fd00::2','redacted.local','192.168.1.3']){
@@ -159,6 +180,24 @@ const local='v=0\r\n'+video('a=mid:video',credentials.trim(),'a=end-of-candidate
   control('a=mid:input',credentials.trim(),'a=end-of-candidates');
 const emit=(pc,line,mid='input',ufrag='current')=>pc.dispatchEvent(Object.assign(new Event('icecandidate'),
   {candidate:{candidate:line.slice(2),sdpMid:mid,sdpMLineIndex:1,usernameFragment:ufrag}}));
+{
+  const {api,window,advance}=fixture();
+  const peer=api.newPeer([]);
+  peer.localDescription={type:'offer',sdp:local};
+  api.rememberDirectPath(true);api.localOffer(peer);
+  assert.equal(api.hasRecentDirectPath(),false);
+  assert.equal(api.nextRoute('mixed'),'tcp');
+  assert.equal(api.nextRoute('tcp'),'mixed');
+  const tcp=api.newPeer([],false,false,true);
+  tcp.localDescription={type:'offer',sdp:control(relay)};
+  api.localOffer(tcp,true);assert.equal(api.nextRoute('tcp'),'mixed');
+  window.dispatchEvent(new Event('diannow-network-change'));
+  assert.equal(api.nextRoute('tcp'),'direct');
+  api.localOffer(peer);await advance(30000);
+  assert.equal(api.nextRoute('tcp'),'direct');
+  api.localOffer(peer);api.rememberDirectPath(true);
+  assert.equal(api.nextRoute('tcp'),'direct');
+}
 {
   const {api}=fixture();
   const peer=api.newPeer([]);

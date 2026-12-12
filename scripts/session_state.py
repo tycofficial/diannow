@@ -23,7 +23,7 @@ class SessionStateGate:
         kind = state['type']
         if kind == 'settings':
             quality, fps = state.get('quality'), state.get('fps')
-            if quality not in ('480', '720', '1080', '2160'):
+            if quality not in ('480', '720', '1080', '1440', '2160'):
                 raise ValueError('Invalid video quality')
             if type(fps) is not int or not 15 <= fps <= 120:
                 raise ValueError('Invalid video frame rate')

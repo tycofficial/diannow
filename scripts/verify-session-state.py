@@ -82,3 +82,18 @@ assert desktop.state_gate.handle(declaration(100, quality='480'), desktop.apply_
 assert desktop.track.height == 480 and desktop.track.fps == 60 and desktop.track.fixed_profile
 assert capture_requests == [60, 60]
 print({'desktopSessionStateIntegration': 'passed', 'fixed60Preserved': True, 'actualDevicesOpened': False})
+
+desktop.wifi_monitor = True
+desktop.source_width, desktop.source_height, desktop.refresh = 3840, 2160, 120
+for revision, settings, expected in [
+        (101, dict(quality='1440',fps=120), (2560,1440,120)),
+        (102, dict(quality='2160',fps=60), (3840,2160,60)),
+        (103, dict(quality='480',fps=30,fixedProfile=False), (2560,1440,120))]:
+    ack = desktop.state_gate.handle(declaration(revision,**settings), desktop.apply_state)
+    assert ack['appliedRevision'] == revision and 'error' not in ack
+    assert (desktop.track.width,desktop.track.height,desktop.track.fps) == expected
+    assert desktop.track.fixed_profile
+desktop.source_width, desktop.source_height, desktop.refresh = 1920, 1080, 60
+desktop.apply_state(declaration(104,quality='2160',fps=120)['state'])
+assert (desktop.track.width,desktop.track.height,desktop.track.fps) == (1920,1080,60)
+print('Paired monitor settings preserve real source limits and use fixed 2K/4K at 120 or 60 fps.')

@@ -15,7 +15,7 @@ async function scenario({answer=0,ice=0,dtls=0,strict=false,relay=false,gather=0
     diannowWifi:{waitForRelay:async()=>true,resetTransport:()=>trace.push(['socket-reset',now])}},document:{hidden:false,getElementById:()=>({})},navigator:{onLine:true},
    overlay:{},statusEl:{},MediaStream:class{},video:{},desktopAudio:{},VIEWER_BUILD:40,RTCPeerConnection:class{},
    connecting:false,intentional:false,connected:false,outageAt:null,frameTimingStart:0,firstFrameMs:null,pc:null,connectionGeneration:0,attemptedMedia:retry,pairingKey:{},attemptRoute:'direct',nextAutomaticRoute:null,
-   fullGatherNext:relay,relayNext:false,relayAvailable:!strict,iceServers:[],audioEnabled:false,qualitySelect:{value:'1080'},fpsSelect:{value:'60'},viewerId:'test',desiredDisplay:'original',
+   fullGatherNext:relay,relayNext:false,relayAvailable:!strict,iceServers:[],audioEnabled:false,desktopProfile:()=>({quality:'1440',fps:120,fixedProfile:true}),viewerId:'test',desiredDisplay:'original',
    autoRetry:0,recoveryTimer:0,connectionDeadline:0,answerRecoveryTimer:0,bindChannel:noop,usedRelayRecently:()=>rememberRelay,transportLost:()=>false,
    observeVideoFrames:noop,initialFrameRate:noop,loadIce:async()=>{trace.push(['ice-config',peers+1]);return true;},checkInput:noop,send:noop,applyVideoVisibility:noop,tryDesktopRecovery:noop,
    inputHealth:{ready:()=>false,confirm:async()=>true},resumeProbe:0,release:noop,addEventListener:noop,windowRenderPeer:null};

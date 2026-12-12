@@ -59,4 +59,58 @@ for reject in (False,True):
             assert result['name']=='live' and result['refresh']==60 and result['bounds']==[-2160,0,2160,3840]
             rollback.assert_not_called()
         assert os.checked==[120,60]
-print('Re-enumeration, rotated 4K at the left edge, 120/60 negotiation and rollback passed without applying Windows settings.')
+
+class Independent:
+    def __init__(self, disturb=False):
+        self.applied=False
+        self.disturb=disturb
+        self.history=[]
+    def items(self):
+        bounds = [1920,0,2560,1440] if self.applied else [1920,0,3840,2160]
+        return [
+            dict(name='panel',virtual=False,attached=True,primary=True,bounds=[0,0,1920,1080],refresh=60,
+                 mirrored=True,sourceHz=60,mirrorHz=60 if self.applied and self.disturb else 30),
+            dict(name='alias',virtual=True,attached=True,mirrored=True),
+            dict(name='workspace',virtual=True,attached=True,independent=True,primary=False,bounds=bounds,
+                 refresh=120 if self.applied else 60),
+        ]
+    def EnumDisplaySettingsW(self,name,index,ptr):
+        assert name=='workspace' and index==-1
+        entry=ptr._obj
+        entry.x,entry.y,entry.width,entry.height=self.items()[-1]['bounds']
+        entry.frequency=self.items()[-1]['refresh']
+        return True
+    def ChangeDisplaySettingsExW(self,name,ptr,window,flags,reserved):
+        entry=ptr._obj
+        assert name=='workspace' and (entry.x,entry.y,entry.width,entry.height)==(1920,0,2560,1440)
+        assert entry.frequency==120 and flags in (2,0)
+        self.history.append(flags)
+        if flags==0:self.applied=True
+        return 0
+
+
+def two_k(name):
+    assert name=='workspace'
+    for hz in (60,120):
+        record=mode(hz)
+        record.width,record.height,record.orientation=2560,1440,0
+        yield record
+
+
+for changed_mirror in (False,True):
+    windows=Independent(changed_mirror)
+    with patch.object(adaptive,'paths',return_value='before'),patch.object(adaptive,'restore') as rollback, \
+         patch.object(adaptive,'displays',windows.items),patch.object(adaptive,'api',windows), \
+         patch.object(adaptive,'supported_modes',two_k),patch.object(adaptive.time,'sleep'):
+        if changed_mirror:
+            try:adaptive.ensure_adaptive(2560,1440)
+            except RuntimeError:pass
+            else:raise AssertionError('Changed mirror timing must cause rollback')
+            rollback.assert_called_once_with('before')
+        else:
+            assert adaptive.ensure_adaptive(2560,1440)['refresh']==120
+            assert adaptive.ensure_adaptive(2560,1440)['name']=='workspace'
+            rollback.assert_not_called()
+        assert windows.history==[2,0]
+
+print('Verified rotated 4K, 2K at 120 Hz, unchanged clone timing, 60 Hz fallback and rollback on mocked Windows outputs.')

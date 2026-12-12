@@ -22,13 +22,20 @@ def physical_signature(items):
             for d in items if d['attached'] and not d['virtual']}
 
 
+def mirror_signature(items):
+    return {d['name']: (d.get('mirrorHz'), d.get('sourceHz'))
+            for d in items if d.get('mirrored') and not d['virtual']}
+
+
 def ensure_adaptive(width, height):
-    if (width, height) not in ((1920,1080),(1080,1920),(3840,2160),(2160,3840)):
+    from display_switch import FIT_SIZES
+    if (width, height) not in FIT_SIZES.values():
         raise ValueError('未支持的虚拟屏幕大小')
     saved = paths()
     before = displays()
     physical = physical_signature(before)
     independent = [item for item in before if item['virtual'] and item['attached'] and not item.get('mirrored')]
+    mirror = mirror_signature(before)
     virtual = independent or [item for item in before if item['virtual'] and item['attached']] or [item for item in before if item['virtual']]
     if len(virtual) != 1 or len(physical) != 1:
         raise RuntimeError('需要一个原屏和一个虚拟显示器')
@@ -58,6 +65,8 @@ def ensure_adaptive(width, height):
         current.dmSize = c.sizeof(current)
         if not api.EnumDisplaySettingsW(name,-1,c.byref(current)):
             raise RuntimeError('Windows 无法读取独立虚拟屏幕')
+        if (current.x,current.y,current.width,current.height)!=tuple(active[0]['bounds']):
+            raise RuntimeError('独立虚拟屏幕已发生变化，请重新选择')
         # Keep the physical desktop origin when a left/upper monitor grows.
         px,py,_,_ = next(iter(physical.values()))[0]
         for target in sorted(candidates,key=lambda m:m.frequency,reverse=True):
@@ -76,7 +85,8 @@ def ensure_adaptive(width, height):
         for attempt in range(12):
             actual = displays()
             out = next((d for d in actual if d['name']==name and d['virtual'] and d['attached']),{})
-            if (not out.get('mirrored') and tuple(out.get('bounds',()))[2:4]==(width,height)
+            retained = not independent or mirror_signature(actual)==mirror
+            if (retained and not out.get('mirrored') and tuple(out.get('bounds',()))[2:4]==(width,height)
                     and out.get('refresh')==target.frequency and physical_signature(actual)==physical):
                 return out
             if attempt < 11:

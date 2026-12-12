@@ -25,6 +25,7 @@ class RecoveringCamera:
         self._invalid = False
         self._retry_at = 0.0
         self._last_frame = None
+        self.source_stamp = None
         self._unconfirmed_recovery = False
         self._options = {}
         self._stats = {'generation': 0, 'recoveries': 0, 'failures': 0,
@@ -138,6 +139,7 @@ class RecoveringCamera:
     def get_latest_frame(self, **options):
         with self._lock:
             camera = self._ensure_started()
+            generation = self._stats['generation']
         if camera is None:
             return None
         # Pinned DXcam 0.3 exposes this Event. Wait in bounded steps before
@@ -145,6 +147,7 @@ class RecoveringCamera:
         # shared reader consumes frames, so an available event cannot be stolen
         # by another consumer. stop() remains free to wake the reader.
         available = getattr(camera, '_DXCamera__frame_available', None)
+        stamp = None
         if available is not None and not available.wait(.1):
             frame = None
         else:
@@ -152,7 +155,17 @@ class RecoveringCamera:
                 if camera is not self._camera or not self._requested:
                     return None
             try:
-                frame = camera.get_latest_frame(**options)
+                # DXcam's video_mode publishes the last present again when
+                # the desktop is idle. Read the original DXGI tick atomically
+                # with the image, never the time we happened to read a copy.
+                if not options and (hasattr(camera, 'latest_frame_time') or getattr(camera,'backend',None)=='wgc'):
+                    result = camera.get_latest_frame(with_timestamp=True)
+                    if result is None:
+                        frame = None
+                    else:
+                        frame, stamp = result
+                else:
+                    frame = camera.get_latest_frame(**options)
             except Exception as error:
                 with self._lock:
                     if camera is self._camera and self._requested:
@@ -178,6 +191,7 @@ class RecoveringCamera:
             if camera is not self._camera or not self._requested:
                 return None
             if frame is not None:
+                self.source_stamp = (generation, stamp) if stamp is not None and stamp>0 else None
                 self._last_frame = self._clock()
                 self._stats['consecutiveFailures'] = 0
                 self._stats['lastError'] = None

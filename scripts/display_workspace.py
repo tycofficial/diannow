@@ -320,19 +320,26 @@ def restore_configured_workspace(state):
         return _restore_configured_workspace(state)
 
 
-def _restore_configured_workspace(state):
+def _configured_instance(state):
     marker = Path(state) / 'workspace-monitor-id.txt'
     try:
         with marker.open('rb') as file:
             value = file.read(513)
     except FileNotFoundError:
-        return {'state': 'not-configured'}
+        return None
     if len(value) > 512:
         raise ValueError('Workspace monitor ID is too long')
     instance = value.decode('ascii').strip().casefold()
     parts = instance.split('\\')
     if len(parts) != 3 or parts[0] != 'display' or not all(parts):
         raise ValueError('Workspace monitor ID is invalid')
+    return instance
+
+
+def _restore_configured_workspace(state):
+    instance = _configured_instance(state)
+    if instance is None:
+        return {'state': 'not-configured'}
     snapshot = paths()
     active = active_paths(snapshot)
     selected = [path for path in active.values() if monitor_instance(path) == instance]
@@ -449,7 +456,7 @@ def plan_workspace(portrait=False, *, baseline=None, target=None):
     raise WorkspaceModeUnsupported(f'Windows rejected the exact 4K workspace configuration ({sorted(set(errors))})')
 
 
-def plan_workspace_mode(portrait, *, target=None):
+def plan_workspace_mode(portrait, *, target=None, required_refresh=None):
     """Test one named GDI output when CCD cannot express its rotation."""
     from display_adaptive import supported_modes
     from display_target import DEVMODE
@@ -481,7 +488,8 @@ def plan_workspace_mode(portrait, *, target=None):
     width, height, rotation = PORTRAIT if portrait else LANDSCAPE
     choices = [entry for entry in supported_modes(device)
                if (entry.width, entry.height, entry.orientation, entry.bits) == (width, height, rotation - 1, 32)
-               and entry.frequency in (60, 120)]
+               and entry.frequency in (60, 120)
+               and (required_refresh is None or entry.frequency == required_refresh)]
     for candidate in sorted(choices, key=lambda entry: entry.frequency != rate):
         candidate.x, candidate.y = x, y
         # Position, orientation, bits per pixel, width, height and frequency.
@@ -489,7 +497,48 @@ def plan_workspace_mode(portrait, *, target=None):
         if not api.ChangeDisplaySettingsExW(device, c.byref(candidate), None, 2, None):
             return WorkspacePlan(current, current, protected, record_key(workspace.source), key,
                                  (x, y, width, height), rotation, candidate.frequency, (device, candidate))
-    raise WorkspaceModeUnsupported('Windows rejected the exact rotated 4K mode on the independent VDD')
+    raise WorkspaceModeUnsupported('Windows rejected the requested 4K mode on the independent VDD')
+
+
+def ensure_workspace_refresh(state, *, apply=False):
+    """Validate or promote the configured independent 4K60 VDD, without rotating or moving it."""
+    with WORKSPACE_LOCK:
+        instance = _configured_instance(state)
+        if instance is None:
+            return {'state': 'not-configured'}
+        current = paths(2 | VIRTUAL_QUERY)
+        active = active_paths(current)
+        mirror, original_vdd, _ = virtual_mirror(current, None)
+        if len(active) != 3 or len({source_bounds(current, path) for path in mirror}) != 1:
+            raise RuntimeError('Expected a physical mirror and one independent VDD')
+        key, = active.keys() - {record_key(path.target) for path in mirror}
+        workspace = active[key]
+        if (monitor_instance(workspace) != instance or
+                target_model(workspace.target) != target_model(original_vdd.target) or
+                record_key(workspace.source) in {record_key(path.source) for path in mirror}):
+            raise RuntimeError('The configured VDD is not the independent output')
+        bounds = source_bounds(current, workspace)
+        rotation = workspace.target.rotation
+        timing = target_mode(current, workspace).signal
+        if ((*bounds[2:], rotation) not in (LANDSCAPE, PORTRAIT)
+                or not any(matches_timing(timing, rate) for rate in (60, 120))):
+            raise RuntimeError('The configured VDD is not running native progressive 4K at 60 or 120 Hz')
+        result = {'state': 'ready', 'bounds': bounds, 'refresh': timing.vertical.hz()}
+        if matches_timing(timing, 120):
+            return result
+        try:
+            plan = plan_workspace_mode(rotation == PORTRAIT[2], target=key, required_refresh=120)
+        except WorkspaceModeUnsupported:
+            return {**result, 'state': 'unsupported'}
+        if (state_signature(current) != state_signature(plan.before) or plan.bounds != bounds
+                or plan.rotation != rotation or plan.refresh != 120
+                or monitor_instance(active_paths(plan.before)[key]) != instance):
+            raise RuntimeError('The selected VDD changed while validating the refresh rate')
+        if not apply:
+            return {**result, 'state': 'validated', 'targetRefresh': 120}
+        confirmed = apply_workspace(plan)
+        timing = target_mode(confirmed, verified_workspace(plan, confirmed)).signal
+        return {**result, 'state': 'upgraded', 'refresh': timing.vertical.hz()}
 
 
 def submit_workspace(plan, *, validate=False):

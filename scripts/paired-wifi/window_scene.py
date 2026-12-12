@@ -39,9 +39,10 @@ def flat_label(region,name):
 
 class WindowSource:
     def __init__(self,hwnd,ident,placement=None,wake=None):
-        from windows_capture import WindowsCapture
+        import windows_capture
         self.hwnd=hwnd;self.ident=ident;self.latest=None;self.closed=False;self.lock=threading.Lock()
-        self.placement=placement;self.captured=0
+        self.placement=placement;self.captured=0;self.duplicate_frames=0
+        self.capture_stamp=None
         self.first=threading.Event();self.nodes={};self.sent_nodes={};self.hashes={};self.size=None
         self.scanned=0;self.serial=0;self.processed=-1;self.pending=[];self.box=None;self.model={}
         self.drag=None
@@ -49,36 +50,36 @@ class WindowSource:
         self._frame_pool=[]
         self._frame_shape=None
         self.tree=None if placement else ControlTree()
+        # windows-capture 2.0.1 keeps the mapped texture alive through the
+        # ndarray's buffer view. Older backends expose callback-only memory.
+        mapped_frame = windows_capture.Frame if placement and hasattr(windows_capture,'NativeMappedFrame') else ()
         def start_capture(include_secondary):
             kwargs={'window_hwnd':hwnd,'cursor_capture':False,'minimum_update_interval':0 if placement else 32}
             if include_secondary:
                 kwargs['secondary_window']=True
-            capture=WindowsCapture(**kwargs)
+            capture=windows_capture.WindowsCapture(**kwargs)
             @capture.event
             def on_frame_arrived(frame,control):
                 if self.closed:return
                 captured=time.perf_counter()
-                src_buf=frame.frame_buffer
-                shape=src_buf.shape
-                if self._frame_shape!=shape:
-                    self._frame_shape=shape
-                    self._frame_pool=[]
-                dst=None
-                for candidate in self._frame_pool:
-                    if candidate is not self.latest and sys.getrefcount(candidate)<=3:
-                        dst=candidate
-                        break
-                if dst is None:
-                    pixels=src_buf.copy()
-                    if len(self._frame_pool)<4:
-                        self._frame_pool.append(pixels)
-                else:
-                    dst.setflags(write=True)
-                    np.copyto(dst,src_buf)
-                    pixels=dst
+                # WGC exposes a presentation timestamp independent of Python
+                # callback timing. Reject known repeats without scanning a
+                # 4K image or guessing from samples that can miss small edits.
+                timestamp=getattr(frame,'timespan',None)
+                stamp=(timestamp,frame.frame_buffer.shape) if timestamp else None
+                if placement and stamp and stamp==self.capture_stamp:
+                    self.duplicate_frames+=1
+                    return
+                # Preserve the original row pitch for PyAV. Never put an
+                # owned mapping in the reusable pool for borrowed buffers.
+                pixels = (frame.frame_buffer.view() if isinstance(frame,mapped_frame)
+                          else self._copy_pixels(frame.frame_buffer))
                 pixels.setflags(write=False)
-                with self.lock:self.latest=pixels;self.serial+=1;self.captured=captured
-                self.first.set()
+                with self.lock:
+                    if self.closed:return
+                    self.capture_stamp=stamp
+                    self.latest=pixels;self.serial+=1;self.captured=captured
+                if self.serial==1:self.first.set()
                 if wake:wake()
             @capture.event
             def on_closed():
@@ -89,12 +90,28 @@ class WindowSource:
         except Exception:
             self.capture,self.control=start_capture(False)
 
+    def _copy_pixels(self,src_buf):
+        if self._frame_shape!=src_buf.shape:
+            self._frame_shape=src_buf.shape
+            self._frame_pool=[]
+        for candidate in self._frame_pool:
+            if candidate is not self.latest and sys.getrefcount(candidate)<=3:
+                candidate.setflags(write=True)
+                np.copyto(candidate,src_buf)
+                return candidate
+        pixels=src_buf.copy()
+        if len(self._frame_pool)<4:
+            self._frame_pool.append(pixels)
+        return pixels
+
     def close(self):
         self.release_drag()
         self.closed=True
         with contextlib.suppress(Exception):self.control.stop()
         if self.tree:self.tree.entries.clear()
-        self.latest=None
+        with self.lock:
+            self.latest=None
+            self._frame_pool.clear()
         if self.placement:self.placement.close()
 
     def changes(self):
@@ -336,6 +353,13 @@ class WindowSession:
 
     async def run(self,func,*args):
         return await asyncio.get_running_loop().run_in_executor(self.pool,func,*args)
+
+    @staticmethod
+    def fit_window(placement,event):
+        from window_viewport import DEFAULT_WINDOW_FPS, DEFAULT_WINDOW_QUALITY
+        placement.resize(event.get('width'), event.get('height'), event.get('quality', DEFAULT_WINDOW_QUALITY),
+                         fps=event.get('fps', DEFAULT_WINDOW_FPS),
+                         match_aspect=event.get('matchAspect') is True or event.get('phone') is True)
 
     @staticmethod
     def workspace(placement):
@@ -618,8 +642,7 @@ class WindowSession:
                     if not placement:raise ValueError('此窗口使用原窗口尺寸')
                     def fit_current():
                         if epoch!=self.epoch or source is not self.source:raise ValueError('应用窗口已经变化')
-                        placement.resize(event.get('width'),event.get('height'),event.get('quality','hd'),
-                                         match_aspect=event.get('matchAspect') is True or event.get('phone') is True)
+                        self.fit_window(placement,event)
                     await self.run(fit_current)
                     if epoch!=self.epoch or source is not self.source:raise ValueError('应用窗口已经变化')
                     self.stream.wake()
@@ -644,8 +667,7 @@ class WindowSession:
                         try:
                             restore_if_minimized(hwnd)
                             if placement:
-                                placement.resize(event.get('width'),event.get('height'),event.get('quality','hd'),
-                                                 match_aspect=event.get('matchAspect') is True or event.get('phone') is True)
+                                self.fit_window(placement,event)
                             src=open_selected_window(hwnd,ident,placement,self.stream.wake if placement else None,
                                                      lambda:epoch==self.epoch)
                         except BaseException:

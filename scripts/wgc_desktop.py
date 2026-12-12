@@ -68,6 +68,7 @@ class GraphicsDesktopCapture:
             return self.running and self.control is not None and not self.control.is_finished()
 
     def start(self, *, target_fps=60, video_mode=False):
+        import windows_capture
         from windows_capture import WindowsCapture
 
         if self.is_released:
@@ -81,7 +82,11 @@ class GraphicsDesktopCapture:
 
         with physical_pixels():
             binding = matching_monitor(self.name, self.bounds)
-            capture = WindowsCapture(monitor_index=binding[0], cursor_capture=False)
+            options = {'monitor_index': binding[0], 'cursor_capture': False}
+            owned = hasattr(windows_capture, 'NativeMappedFrame')
+            if owned:
+                options['minimum_update_interval'] = 0
+            capture = WindowsCapture(**options)
 
             @capture.event
             def on_frame_arrived(frame, control):
@@ -92,8 +97,10 @@ class GraphicsDesktopCapture:
                     pixels = frame.frame_buffer
                     if pixels.shape != (height, width, 4) or pixels.dtype != np.uint8:
                         raise RuntimeError('Windows capture frame does not match the selected monitor.')
-                    # The mapped buffer is released when the callback returns.
-                    pixels = pixels.copy(order='C')
+                    # The pinned backend gives ndarray a NativeMappedFrame
+                    # owner. Other callbacks only lend us their memory.
+                    pixels = (pixels.view() if owned and isinstance(frame, windows_capture.Frame)
+                              else pixels.copy(order='C'))
                     pixels.setflags(write=False)
                 except (MemoryError, RuntimeError) as error:
                     with self.condition:
@@ -105,6 +112,7 @@ class GraphicsDesktopCapture:
                 with self.condition:
                     if self.generation is generation and self.running:
                         self.frame = pixels
+                        self.present = getattr(frame,'timespan',None) or time.perf_counter_ns()
                         self.condition.notify_all()
 
             @capture.event
@@ -139,7 +147,7 @@ class GraphicsDesktopCapture:
                     control.stop()
                 raise
 
-    def get_latest_frame(self):
+    def get_latest_frame(self, *, with_timestamp=False):
         with self.condition:
             deadline = time.perf_counter() + .12
             while True:
@@ -156,7 +164,7 @@ class GraphicsDesktopCapture:
                         # Follow the requested clock through small timer slips.
                         scheduled = self.next_frame + self.period
                         self.next_frame = scheduled if scheduled > now else now + self.period
-                        return self.frame
+                        return (self.frame,self.present) if with_timestamp else self.frame
                     self.condition.wait(min(deadline, self.next_frame) - now)
                 else:
                     self.condition.wait(deadline - now)

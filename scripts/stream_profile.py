@@ -9,6 +9,14 @@ PROFILES = {
 }
 
 
+def monitor_profile(settings):
+    """Limit paired monitor sessions without altering other capture clients."""
+    settings = settings if isinstance(settings, dict) else {}
+    quality = "2160" if settings.get("quality") == "2160" else "1440"
+    fps = 60 if settings.get("fps") == 60 else 120
+    return {**settings, "quality": quality, "fps": fps, "fixedProfile": True}
+
+
 def stream_dimensions(source_width, source_height, quality):
     if str(quality).lower() in {"native", "source"}:
         return max(2, int(source_width) // 2 * 2), max(2, int(source_height) // 2 * 2)

@@ -74,7 +74,7 @@ async def main():
         agent=rtc.DesktopAgent()
         source=agent.frame_source
         sessions=[]
-        for name,quality,desired_fps in [('first','1080',60),('second','720',120)]:
+        for name,quality,desired_fps in [('first','1440',60),('second','2160',120)]:
             session=rtc.DesktopSession(agent,name)
             session.pc=SimpleNamespace(connectionState='connected')
             session.requested_fps=desired_fps
@@ -99,7 +99,7 @@ async def main():
         if agent.capture_job:await agent.capture_job
         assert original.is_released and agent.camera.get_latest_frame()=='portrait'
         assert agent.input.bounds==agent.input.touch.bounds==(1920,0,2160,3840)
-        assert [(s.track.width,s.track.height,s.track.fps) for s in sessions]==[(1080,1920,60),(720,1280,120)]
+        assert [(s.track.width,s.track.height,s.track.fps) for s in sessions]==[(1440,2560,60),(2160,3840,120)]
         assert all(s.track.streaming.is_set() for s in sessions)
         assert [identity(s) for s in sessions]==identities
         for s in sessions:s.video_sender._encoded_pipeline.invalidate.assert_called_once()
@@ -107,16 +107,16 @@ async def main():
         assert await request(1,'virtual','fit2160p')==reply
         assert len(outputs)==before
         fail_capture.append('panel')
-        denied=await request(2,'original','1080')
+        denied=await request(2,'original','1440')
         assert 'Synthetic DXGI' in denied['error'] and preference==['virtual'] and topology==[portrait]
         if agent.capture_job:await agent.capture_job
         assert agent.camera.get_latest_frame()=='portrait' and not agent.display_changing
         assert [identity(s) for s in sessions]==identities
         fail_capture.clear()
-        assert (await request(3,'original','1080'))['stage']=='applied'
+        assert (await request(3,'original','1440'))['stage']=='applied'
         if agent.capture_job:await agent.capture_job
         assert agent.camera.get_latest_frame()=='panel' and agent.input.bounds==(0,0,1920,1080)
-        assert [(s.track.width,s.track.height,s.track.fps) for s in sessions]==[(1920,1080,60),(1280,720,60)]
+        assert [(s.track.width,s.track.height,s.track.fps) for s in sessions]==[(1920,1080,60),(1920,1080,60)]
         assert [identity(s) for s in sessions]==identities
         assert all(s.track.streaming.is_set() for s in sessions)
         for s in sessions:s.track.stop()

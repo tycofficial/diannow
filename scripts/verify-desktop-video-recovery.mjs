@@ -118,8 +118,26 @@ let snapshot=scope.presentationMetrics();
 assert.equal(snapshot.age,80,'A shared window reports the age of its own compositor frame');
 assert.equal(scope.lastPresentedFrame,desktopFrameAt);
 assert.equal(scope.firstFrameMs,0);
+// A large lifetime frame counter can survive a track change. The first
+// callback sets the baseline; refresh rate is never a presentation sample.
+for(let i=1;i<=120;i++){
+ now+=1000/120;
+ callback(now,{width:2560,height:1440,presentedFrames:50000+i});
+ if(i===1)scope.presentationMetrics();
+}
+assert.ok(Math.abs(scope.presentationMetrics().fps-120)<.01);
+assert.ok(Math.abs(scope.videoGapP95Ms(now)-1000/120)<.01);
+assert.equal(vm.runInNewContext('presentedWidth+"x"+presentedHeight',scope),'2560x1440');
+now+=5001;
+assert.equal(scope.videoGapP95Ms(now),null,'An idle document has no completed interval in the trailing five seconds');
+assert.equal(scope.presentationMetrics().fps,0,'No callbacks means zero visible motion, even on a 120 Hz source');
+callback(now,{width:2560,height:1440,presentedFrames:50121});
+for(let i=0;i<20;i++){now+=i<2?30:10;callback(now,{width:2560,height:1440,presentedFrames:50122+i});}
+assert.equal(scope.videoGapP95Ms(now),30,'P95 uses observed callback gaps without target-rate clamping');
+callback(now,{width:3840,height:2160,presentedFrames:50142});
+assert.equal(scope.videoGapP95Ms(now),null,'Never mix samples from different video sizes');
 scope.document.hidden=true;now+=300;frame();
 assert.equal(scope.presentationMetrics().age,null);
 scope.document.hidden=false;scope.window.diannowSetWindowView(true,false);frame();
 assert.equal(scope.presentationMetrics().age,null,'A tile window does not report stale video age');
-console.log('Verified source-specific RTP and compositor metrics, bounded same-peer recovery, cached frames and receiver-delay reset.');
+console.log('Verified source-specific RTP and compositor metrics, five-second rVFC gaps, bounded recovery and receiver-delay reset.');

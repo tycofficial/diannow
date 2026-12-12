@@ -34,7 +34,10 @@ async function fixture(){
     constructor(url){
       const query=new URL(url).searchParams;
       this.id=query.get('id');this.token=query.get('token');this.readyState=0;sockets.push(this);
-      setImmediate(()=>{if(this.readyState===0){this.readyState=1;this.deliver({type:'OPEN'});}});
+      setImmediate(()=>{if(this.readyState===0){
+        if(route.failStartup&&sockets.length<=route.failStartup){this.close();return;}
+        this.readyState=1;this.deliver({type:'OPEN'});
+      }});
     }
     close(){this.readyState=3;this.onclose?.();}
     deliver(msg){if(this.readyState===1)return this.onmessage?.({data:JSON.stringify(msg)});}
@@ -70,7 +73,7 @@ async function fixture(){
   // The scenarios advance lease time and release the ICE grace explicitly.
   // Event-loop load must not fire independent signal retry / idle timers.
   const env=vm.createContext({TextEncoder,TextDecoder,atob,btoa,URL,URLSearchParams,console,WebSocket:WS,crypto:webcrypto,
-    Response,Date,performance:{now:()=>clock.now}, setTimeout:()=>({}),
+    Response,Date,AbortController,performance:{now:()=>clock.now}, setTimeout:()=>({}),
     setInterval:(fn,ms)=>setInterval(fn,ms).unref(),clearTimeout,clearInterval,document:{hidden:false},navigator:{onLine:true},
     window:{diannowRoute:{stun:[],directOnly:true,description:d=>d},diannowRecovery:{},addEventListener:(k,v)=>listeners.set(k,v)}});
   vm.runInContext(read('wifi/signal.js'),env);
@@ -188,7 +191,7 @@ async function newestHostKeepsPriority(){
 }
 async function rotatedHostDiscovery(){
   for(const path of ['current','primary','previous']){
-    const f=await fixture(),current=f.host+'-media81',previous=f.host+'-media65';
+    const f=await fixture(),current=f.host+'-media82',previous=f.host+'-media65';
     f.secret.authEpoch='a'.repeat(32);
     f.route.target={current,primary:f.host,previous}[path];
     f.route.receive=async ({value,socket,id,dst})=>{
@@ -213,6 +216,99 @@ async function rotatedHostDiscovery(){
     f.api.resetTransport(f.secret);
   }
   console.log('Rotated credentials prefer the updated host, fall back to the main host and forget a retired route.');
+}
+async function cellularStartup(){
+  for(const scenario of ['current','primary','legacy','pad','redial']){
+    const f=await fixture(),current=f.host+'-media82',pad=scenario==='pad';
+    f.secret.authEpoch='a'.repeat(32);
+    f.env.window.diannowRoute.directOnly=false;
+    f.route.target=scenario==='primary'?f.host:current;
+    if(scenario==='redial'){
+      f.route.failStartup=1;
+      f.env.setTimeout=(fn,ms)=>{if(ms===200)setImmediate(fn);return {};};
+    }
+    const registration={build:82,answerCopy:1,answerInbox:1,offerReplayEpoch:'c'.repeat(32)};
+    const settings={type:'ice-config',iceServers:[],relayAvailable:false,padProtocol:2};
+    f.route.receive=async ({value,socket,id,dst})=>{
+      const reply=value.type==='runtime-query'?{type:'runtime',...registration}:
+        value.type==='epoch-offer'?{type:'answer',sdp:'v=0'}:
+        scenario==='legacy'?settings:{...settings,...registration};
+      await socket.deliver(await socket.sealAnswer(id,dst,reply));
+      return true;
+    };
+    const config=pad?f.api.padServers(f.secret):f.api.waitForRelay(f.secret);
+    const offer=f.api.padAnswer(f.secret,{type:'offer',sdp:'v=0'});
+    assert(await config);assert.equal((await offer).sdp,'v=0');
+    const request=pad?'pad-config':'ice-config';
+    assert.deepEqual(f.events.map(item=>item.type),[
+      ...(scenario==='primary'?[request]:[]),request,...(scenario==='legacy'?['runtime-query']:[]),'epoch-offer'
+    ],scenario);
+    assert.equal(f.events.at(-1).dst,f.route.target);
+    assert.equal(f.sockets.length,scenario==='redial'?2:1);
+    f.api.resetTransport(f.secret);
+  }
+  {
+    const f=await fixture(),waiting=deferred(),release=deferred(),timer=deferred();
+    f.secret.authEpoch='a'.repeat(32);f.env.window.diannowRoute.directOnly=false;
+    f.route.target=f.host+'-media82';
+    f.env.setTimeout=(fn,ms)=>{if(ms===750)timer.resolve(fn);return {};};
+    f.route.receive=async ({value,socket,id,dst})=>{
+      if(value.type==='ice-config'){waiting.resolve();await release.promise;}
+      const reply=value.type==='runtime-query'?{type:'runtime',build:82}:
+        value.type==='ice-config'?{type:'ice-config',build:82,iceServers:[],relayAvailable:true}:
+        {type:'answer',sdp:'v=0'};
+      await socket.deliver(await socket.sealAnswer(id,dst,reply));return true;
+    };
+    const config=f.api.waitForRelay(f.secret);
+    await waiting.promise;
+    const direct=f.api.padAnswer(f.secret,{type:'offer',sdp:'v=0'});
+    (await timer.promise)();
+    assert.equal((await direct).sdp,'v=0');
+    assert.deepEqual(f.events.map(item=>item.type),['ice-config','runtime-query','offer']);
+    release.resolve();assert.equal((await config).relayAvailable,true);
+    f.api.resetTransport(f.secret);
+  }
+  {
+    const f=await fixture(),waiting=deferred(),release=deferred(),timer=deferred();
+    f.secret.authEpoch='a'.repeat(32);
+    Object.assign(f.env.window.diannowRoute,{directOnly:false,mobileLink:()=>true});
+    f.route.target=f.host+'-media82';
+    f.env.setTimeout=(fn,ms,...args)=>{if(ms===900)timer.resolve(()=>fn(...args));return {};};
+    f.route.receive=async ({value,socket,id,dst})=>{
+      assert.equal(value.type,'ice-config');waiting.resolve();await release.promise;
+      await socket.deliver(await socket.sealAnswer(id,dst,{type:'ice-config',build:82,iceServers:[],relayAvailable:true}));
+      return true;
+    };
+    const initial=f.api.api('/api/ice',{relayAttempt:true},f.secret);
+    await waiting.promise;(await timer.promise)();
+    assert.equal((await (await initial).json()).relayAvailable,false);
+    const retry=f.api.api('/api/ice',{relayAttempt:true,tcpAttempt:true},f.secret);
+    release.resolve();
+    assert.equal((await (await retry).json()).relayAvailable,true);
+    assert.deepEqual(f.events.map(item=>item.type),['ice-config']);
+    f.api.resetTransport(f.secret);
+  }
+  console.log('Mobile configuration and offer share discovery, retain the authenticated epoch and tolerate a pre-registration close.');
+}
+async function approvedBeforeStatus(){
+  const f=await fixture(),proof=deferred(),status=deferred(),timer=deferred();
+  const request={host:f.host,key:f.secret.key,handle:'r-fixture',accessTarget:f.rolling};
+  f.env.setTimeout=(fn,ms)=>{if(ms===1100)timer.resolve(fn);return {};};
+  f.route.receive=async m=>{
+    if(m.value.type!=='request-access')return false;
+    (m.value.proof?proof:status).resolve(m);return true;
+  };
+  const approval=f.api.requestBrowser(request,'iPhone',{nonce:'test'});
+  const sent=await proof.promise;
+  (await timer.promise)();
+  const read=await status.promise;
+  const reply=(m,value)=>m.socket.sealAnswer(m.id,m.dst,{type:'access',...value}).then(packet=>m.socket.deliver(packet));
+  await reply(sent,{approved:true,mediaBuild:82});
+  assert((await approval).approved);
+  await reply(read,{approved:false,challenge:{nonce:'test'}});
+  await f.api.padAnswer(f.secret,{type:'offer',sdp:'v=0'});
+  assert.deepEqual(f.events.map(item=>item.type),['request-access','request-access','offer']);
+  f.api.resetTransport(f.secret);
 }
 async function resumeExistingOffer(){
   const f=await fixture(),sent=deferred();
@@ -382,7 +478,7 @@ async function offerDelivery(mode){
   f.api.resetTransport(f.secret);
 }
 const returnBaseline=process.argv.includes('--return-baseline');
-const pending=returnBaseline?cachedReturn(true):Promise.all([run('desktop'),run('pad'),...(!baseline?[edges(),cachedReturn(),authenticatedPreparing(),canceledOfferKeepsRegistration(),newestHostKeepsPriority(),rotatedHostDiscovery(),resumeExistingOffer(),
+const pending=returnBaseline?cachedReturn(true):Promise.all([run('desktop'),run('pad'),...(!baseline?[edges(),cachedReturn(),authenticatedPreparing(),canceledOfferKeepsRegistration(),newestHostKeepsPriority(),rotatedHostDiscovery(),cellularStartup(),approvedBeforeStatus(),resumeExistingOffer(),
   Promise.all(['dropped','enrolled','progress','expired','canceled','legacy','bootstrap','bad-advertisement'].map(offerDelivery)).then(()=>console.log('One byte-identical redelivery after authenticated, per-registration missing proof. Verified fresh enrollment, legacy, cancellation, expiry, tampering, duplicate reports and active preparation.'))]:[])]);
 let timeout;
 const deadlock=new Promise((_,reject)=>{timeout=setTimeout(()=>reject(Error('Signaling fixture stalled before its expected protocol event')),20000);});

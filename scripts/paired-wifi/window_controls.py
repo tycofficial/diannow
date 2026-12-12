@@ -169,7 +169,7 @@ def pixel_action(hwnd,box,event,held=None,click_visible=None):
     global _SCROLL_TARGET_CACHE
     kind=event.get('kind');x=event.get('x');y=event.get('y')
     if type(x) not in (int,float) or type(y) not in (int,float) or not (math.isfinite(x) and math.isfinite(y) and 0<=x<=1 and 0<=y<=1):raise ValueError('窗口坐标无效')
-    sx=box[0]+round(x*(box[2]-1));sy=box[1]+round(y*(box[3]-1));pt=w.POINT(sx,sy)
+    sx=box[0]+round(x*(box[2]-1));sy=box[1]+round(y*(box[3]-1))
     if click_visible and click_visible(sx,sy):return
     now=time.monotonic()
     cached_hwnd,cached_sx,cached_sy,cached_target,cached_post,cached_at=_SCROLL_TARGET_CACHE
@@ -177,7 +177,7 @@ def pixel_action(hwnd,box,event,held=None,click_visible=None):
             and now-cached_at<.15 and cached_target):
         target,use_post=cached_target,cached_post
     else:
-        target=held or user.WindowFromPoint(pt)
+        target=held or user.WindowFromPoint(w.POINT(sx,sy))
         if not target or user.GetAncestor(target,2)!=hwnd:
             # WGC can show a covered window. Resolve a point only within that
             # window's own child hierarchy; never deliver to the covering app.
@@ -208,14 +208,22 @@ def pixel_action(hwnd,box,event,held=None,click_visible=None):
             use_post=True
         if kind=='scroll' and held is None:
             _SCROLL_TARGET_CACHE=(hwnd,sx,sy,target,use_post,now)
-    user.ScreenToClient(target,c.byref(pt))
-    lp=(pt.x&65535)|((pt.y&65535)<<16)
     def send(msg,wp,coord,timeout=180):
         if use_post:
             if not user.PostMessageW(target,msg,wp,coord):raise ValueError('软件尚未响应')
             return
         result=c.c_size_t()
         if not user.SendMessageTimeoutW(target,msg,wp,coord,2,timeout,c.byref(result)):raise ValueError('软件尚未响应')
+    if kind=='scroll':
+        # WM_MOUSEWHEEL takes screen coordinates. A cached target needs only
+        # one Win32 call per sample, even for a window on another monitor.
+        delta=event.get('delta')
+        if type(delta) not in (int,float) or not math.isfinite(delta):raise ValueError('滚动量无效')
+        send(0x20a,(max(-960,min(960,round(delta)))&65535)<<16,(sx&65535)|((sy&65535)<<16))
+        return
+    pt=w.POINT(sx,sy)
+    user.ScreenToClient(target,c.byref(pt))
+    lp=(pt.x&65535)|((pt.y&65535)<<16)
     if kind=='hover':
         send(0x200,0,lp,12)
     elif kind in ('click','right'):
@@ -232,10 +240,6 @@ def pixel_action(hwnd,box,event,held=None,click_visible=None):
                 if event.get('moveFinal'):send(0x200,1,lp)
             finally:
                 send(0x202,0,lp)
-    elif kind=='scroll':
-        delta=event.get('delta')
-        if type(delta) not in (int,float) or not math.isfinite(delta):raise ValueError('滚动量无效')
-        send(0x20a,(max(-960,min(960,round(delta)))&65535)<<16,(sx&65535)|((sy&65535)<<16))
     else:raise ValueError('不支持的窗口操作')
 
 class ThreadInfo(c.Structure):

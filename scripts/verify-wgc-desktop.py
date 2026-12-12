@@ -24,7 +24,8 @@ def rejects(error_type, operation):
 class Capture:
     instances = []
 
-    def __init__(self, monitor_index, cursor_capture):
+    def __init__(self, monitor_index, cursor_capture, minimum_update_interval=0):
+        assert minimum_update_interval==0
         assert monitor_index == 2 and cursor_capture is False
         self.handlers = {}
         self.stopped = False
@@ -94,12 +95,16 @@ def verify():
         capture.start(target_fps=30, video_mode=True)
         first_run = Capture.instances[-1]
         first = capture.get_latest_frame()
+        copy,stamp=capture.get_latest_frame(with_timestamp=True)
+        assert copy is first and stamp>0
+        assert capture.get_latest_frame(with_timestamp=True)[1]==stamp
         start = time.monotonic()
         first_run.frames.fill(9)
         assert capture.get_latest_frame() is first and time.monotonic()-start >= .02
         assert first.shape == (6, 8, 4) and not first.flags.writeable and not first.any()
         first_run.send(first_run.frames)
-        assert capture.get_latest_frame()[0, 0, 0] == 9
+        fresh,stamp2=capture.get_latest_frame(with_timestamp=True)
+        assert fresh[0, 0, 0]==9 and stamp2!=stamp
         capture.stop()
         assert first_run.stopped and capture.get_latest_frame() is None
 

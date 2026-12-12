@@ -142,7 +142,7 @@
       const budget=mobile?6800:attemptedMedia?7500:9000;attemptedMedia=true;
       function retryStage(){
         if(!current()||opened||document.hidden||navigator.onLine===false)return;
-        start({direct:'mixed',mixed:'tcp',tcp:'direct'}[attempt]);
+        start(window.diannowRecovery.nextRoute(attempt));
       }
       function armDeadline(ms){
         clearTimeout(attemptTimer);attemptUntil=performance.now()+ms;attemptTimer=setTimeout(retryStage,ms);
@@ -169,7 +169,7 @@
             el('status').textContent='电脑尚未提供 TCP/TLS 中继，正在重试';
             return; // The attempt timer retries after acquiring a fresh configuration.
           }
-          return start('direct');
+          return start(window.diannowRecovery.nextRoute(attempt));
         }
         servers=fallback;
         // Configuration lookup and the final TCP allocation use separate
@@ -291,7 +291,7 @@
       if(current()){
         el('status').textContent=error.message||'正在重连';
         clearTimeout(attemptTimer);attemptUntil=0;
-        retry=setTimeout(()=>start({direct:'mixed',mixed:'tcp',tcp:'direct'}[attempt]),350);
+        retry=setTimeout(()=>start(window.diannowRecovery.nextRoute(attempt)),350);
       }
     }
   }

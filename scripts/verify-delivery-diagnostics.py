@@ -3,6 +3,7 @@ import contextlib
 import io
 import json
 import time
+from types import SimpleNamespace
 from rtc_agent import DesktopTrack,DesktopSession
 
 track=DesktopTrack(None,1280,720,60,'diagnostic-test')
@@ -22,5 +23,18 @@ try:
     output=io.StringIO()
     with contextlib.redirect_stdout(output):session.report_receiver({'receiverReport':report_values},now=20)
     assert json.loads(output.getvalue())['receiverReport']==report_values,'Decoded, received and actually presented frames must remain distinguishable in logs'
+    # 120 submissions include 60 real window updates and 60 idle refreshes.
+    for i in range(121):
+        track.record_present(SimpleNamespace(opaque={'windowVideo':True,'windowFresh':i%2==0}),i/120)
+    assert track.fresh_fps(1)==60 and track.fresh_fps(2)==30
+    track.invalidate_source()
+    assert track.fresh_fps(2) is None
+    # DXGI's video_mode publishes duplicate ticks, too.
+    for i in range(121):
+        track.frame_source.present_stamps[i]=(1,i//2)
+        track.record_present(SimpleNamespace(opaque={'capturedAt':i}),i/120)
+    assert track.fresh_fps(1)==60
+    track.record_present(SimpleNamespace(opaque={}),3)
+    assert track.fresh_fps(3) is None
     print('Delivery diagnostics verified: recent actual fps, REMB estimate, frame size and pacing cap. No desktop or network IO.')
 finally:track.stop()

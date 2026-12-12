@@ -14,7 +14,7 @@ VIRTUAL = {'name': 'virtual', 'virtual': True, 'attached': True,
            'primary': False, 'bounds': [1366, 0, 1920, 1080]}
 
 
-def event(request_id, mode='original', resolution='1080'):
+def event(request_id, mode='original', resolution='1440'):
     return {'type': 'display', 'requestId': request_id, 'mode': mode, 'resolution': resolution}
 
 
@@ -65,7 +65,7 @@ async def verify_session_integration():
         assert all(value['stage']=='restarting' for kind,value in log if kind=='ack')
         await desktop.change_display(event(1,'virtual'),Channel(log))
         assert [kind for kind,_ in log].count('marker')==1
-        assert calls==[('virtual','1080',True)]
+        assert calls==[('virtual','1440',True)]
 
     for failure in (None,'simulated preference rejection'):
         manager,calls=fixture(failure=failure);log=[];desktop=session(manager,PHYSICAL)
@@ -73,7 +73,7 @@ async def verify_session_integration():
             await desktop.change_display(event(1),Channel(log))
         assert len(log)==1 and log[0][0]=='ack'
         assert bool(log[0][1].get('error'))==bool(failure)
-        assert calls==[('original','1080',False)]
+        assert calls==[('original','1440',False)]
 
     # The accepted selection must still restart capture if the viewer closes
     # before its ACK, including aiortc's specific send-time exception.
@@ -81,7 +81,7 @@ async def verify_session_integration():
         manager,calls=fixture();log=[];desktop=session(manager,PHYSICAL)
         with patch('rtc_agent.DISPLAY_STATE',Marker(log)):
             await desktop.change_display(event(1,'virtual'),Channel(log,state,fail))
-        assert log==[('marker',None)] and calls==[('virtual','1080',True)]
+        assert log==[('marker',None)] and calls==[('virtual','1440',True)]
 
     manager,calls=fixture();log=[];desktop=session(manager,PHYSICAL)
     with patch('rtc_agent.DISPLAY_STATE',Marker(log,fail=True)):
@@ -92,10 +92,24 @@ async def verify_session_integration():
 
 
 async def main():
+    clone = {**VIRTUAL, 'name':'clone', 'mirrored':True, 'refresh':60}
+    adaptive = {**VIRTUAL, 'independent':True, 'bounds':[1366, 0, 2560, 1440], 'refresh':120}
+    targets = [PHYSICAL, clone, adaptive]
+    for current, resolution, expected in [
+            (clone, '1440', False), (adaptive,'1440',True),
+            (adaptive,'fit1440l',False), (clone,'fit1440l',True),
+            (adaptive,'fit1440p',True), (adaptive,'fit2160l',True), (adaptive,'fit2160p',True)]:
+        manager, log = fixture(items=targets)
+        assert not (await manager.request('one',event(1,'virtual',resolution),current)).get('error')
+        assert log == [('virtual',resolution,expected)]
+    for resolution in ('1080','720','480','fit1080p','fit1080l'):
+        manager, log = fixture(items=targets)
+        assert (await manager.request('one',event(1,'virtual',resolution),clone)).get('error')
+        assert not log
     coordinator, calls = fixture()
     same = await coordinator.request('one', event(1), deepcopy(PHYSICAL))
     assert same['stage'] == 'applied' and not same.get('error')
-    assert calls == [('original', '1080', False)], 'Persist even unchanged physical capture'
+    assert calls == [('original', '1440', False)], 'Persist even unchanged physical capture'
     assert not coordinator.claim_restart('one', 1)
     same['stage'] = 'corrupted-by-caller'
     assert (await coordinator.request('one', event(1), PHYSICAL))['stage'] == 'applied'
@@ -120,16 +134,16 @@ async def main():
     assert (await coordinator.request('one', event(4, 'virtual', '2160'), PHYSICAL)).get('error')
     assert (await coordinator.request('one', event(5), PHYSICAL))['stage'] == 'applied'
 
-    for current, resolution, expected in [(VIRTUAL, '1080', False),
-                                          (VIRTUAL, '2160', True),
-                                          ({**VIRTUAL, 'attached': False}, '1080', True)]:
+    for current, resolution, expected in [(VIRTUAL, '1440', False),
+                                          (VIRTUAL, '2160', False),
+                                          ({**VIRTUAL, 'attached': False}, '1440', True)]:
         item, recorded = fixture()
         result = await item.request('one', event(1, 'virtual', resolution), current)
         assert recorded == [('virtual', resolution, expected)]
         assert result['stage'] == ('restarting' if expected else 'applied')
     external, recorded = fixture(items=[PHYSICAL, {**VIRTUAL, 'bounds': [1366, 0, 3840, 2160]}])
     assert (await external.request('one', event(1, 'virtual'), VIRTUAL))['stage'] == 'restarting'
-    assert recorded == [('virtual', '1080', True)], 'Stale capture metadata cannot hide a changed OS mode'
+    assert recorded == [('virtual', '1440', True)], 'Stale capture metadata cannot hide a changed OS mode'
     missing, recorded = fixture(items=[VIRTUAL])
     assert (await missing.request('one', event(1), VIRTUAL)).get('error')
     assert not recorded, 'No physical target must never silently select virtual'
@@ -154,7 +168,7 @@ async def main():
     gate.set()
     a, b = await asyncio.gather(first, duplicate)
     assert a == b and a['stage'] == 'restarting'
-    assert recorded == [('virtual', '1080', True)]
+    assert recorded == [('virtual', '1440', True)]
     # Rejected higher revisions also fence a pending request that has not
     # started its device operations yet.
     gate = asyncio.Event()

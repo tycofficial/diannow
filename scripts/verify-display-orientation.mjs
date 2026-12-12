@@ -22,7 +22,7 @@ function client(orientation) {
     connected: true, intentional: false, chosenDisplay: false, desiredDisplay: 'original', actualDisplay: null,
     displayProtocol: true, displayPending: null, displayRequestId: 0, displayError: '',
     pc: {}, stateChannel: { readyState: 'open', bufferedAmount: 0 }, control: {}, motion: {},
-    video: {}, lastPresentedFrame: Date.now() + 10000, qualitySelect: { value: '1080' },
+    video: {}, lastPresentedFrame: Date.now() + 10000, qualitySelect: { value: '1440' },
   });
   vm.runInContext(html.slice(begin, end), scope);
   function tick() {
@@ -43,7 +43,8 @@ function client(orientation) {
 }
 
 const left=client('landscape-primary'), right=client('portrait-primary');
-left.choose('adaptive');left.pong(1920,1080);
+left.choose('adaptive');left.pong(2560,1440);
+assert.equal(left.requests()[0].resolution,'fit1440l');
 right.choose('adaptive4k');right.pong(2160,3840);
 for (let i=0;i<4;i++) {left.pong(2160,3840);right.pong(2160,3840);}
 assert.deepEqual([left.requests().length,right.requests().length],[1,1],
@@ -83,12 +84,21 @@ for (const [requested,w,h] of [['adaptive',1280,720],['adaptive4k',4096,2160]]) 
   assert.ok(exact.scope.displayPending,'A different Windows size plus an old frame cannot confirm '+requested);
   assert.notEqual(exact.scope.actualDisplay,requested,'A custom virtual desktop must display its actual size.');
   assert.match(exact.scope.document.getElementById('mirrorInfo').textContent,new RegExp(w+' × '+h));
-  exact.pong(requested==='adaptive'?1920:3840,requested==='adaptive'?1080:2160,w,h);
+  exact.pong(requested==='adaptive'?2560:3840,requested==='adaptive'?1440:2160,w,h);
   assert.ok(exact.scope.displayPending,'Even with the correct source, an old decoded frame cannot confirm the switch.');
-  exact.pong(requested==='adaptive'?1920:3840,requested==='adaptive'?1080:2160);
+  exact.pong(requested==='adaptive'?2560:3840,requested==='adaptive'?1440:2160);
   assert.equal(exact.scope.displayPending,null);
 }
 const legacy=client('landscape-primary');
+for(const [mode,resolution] of [['extend2k','fit1440p'],['extend4k','fit2160p']]){
+  const view=client('portrait-primary');
+  const selector=view.scope.document.getElementById('displayMode');
+  selector.value=mode;view.scope.chooseDisplayMode();
+  assert.equal(view.requests().at(-1).resolution,resolution);
+  assert.equal(selector.value,mode);
+  selector.value='original';view.scope.chooseDisplayMode();
+  assert.equal(view.requests().at(-1).mode,'original');
+}
 legacy.scope.displayPong({display:{virtual:true},source:{width:1280,height:720}});
 assert.equal(legacy.scope.actualDisplay,'virtual','Legacy hosts without an adaptive flag keep their reported mode.');
 console.log('Verified independent follow-mode devices, passive reports, rotation during a switch, and persistent driver errors.');
