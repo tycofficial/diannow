@@ -35,9 +35,16 @@
   const usedTracks=new WeakSet();
   let frameCallback=null,firstFrameTimer=0,statsTimer=0;
   let mirrorTimer=0,mirrorToken=0,mirrorActive=false,mirrorShown=false,mirrorFailed=false,mirrorCtx=null;
-  let syncMirror=null,manualRecover=null;
+  let syncMirror=null,manualRecover=null,afterLight=null,lightTimer=0,lightSettled=false;
   let cameraSample=null;
   const stallHintText='画面暂未更新，轻点画面恢复';
+  const touchTapMaxDurationMs=300,touchDoubleTapMaxIntervalMs=360;
+  const touchTapMoveTolerancePx=24,touchDoubleTapDistancePx=40,touchSynthesisSuppressMs=500;
+  let activeTap=null,lastTap=null,lastTouchDoubleTapAt=-Infinity;
+  function resetTapHistory(clearSuppress=false){
+    activeTap=null;lastTap=null;
+    if(clearSuppress)lastTouchDoubleTapAt=-Infinity;
+  }
   function clearCanvas(){
     canvas.hidden=true;
     if(canvas.width||canvas.height){canvas.width=0;canvas.height=0;}
@@ -54,13 +61,124 @@
     if(text)stallHint.textContent=text;
     stage.dataset.stalled=visible?'true':'false';
   }
-  const triggerManualRecovery=()=>{manualRecover?.(false);};
-  const triggerLightRecovery=()=>{if(lightRequested)manualRecover?.(true);};
+  const suppressedByTouchDoubleTap=()=>performance.now()-lastTouchDoubleTapAt<touchSynthesisSuppressMs;
+  const triggerManualRecovery=()=>{
+    if(suppressedByTouchDoubleTap())return;
+    manualRecover?.(false);
+  };
+  const triggerLightRecovery=(fromTouch=false)=>{
+    if(!lightRequested)return;
+    if(!fromTouch&&suppressedByTouchDoubleTap())return;
+    manualRecover?.(true);
+  };
+  function canTrackTouchTap(event){
+    if(!hostOn||!lightRequested||document.hidden||stage.hidden)return false;
+    const target=event?.target;
+    return !target||target===video||target===canvas;
+  }
+  function findTouch(list,id){
+    if(!list||!list.length)return null;
+    if(id===undefined)return list[0];
+    for(let i=0;i<list.length;i++){
+      if(list[i]?.identifier===id)return list[i];
+    }
+    return null;
+  }
+  function finishTouchTap(x,y){
+    const tap=activeTap;
+    activeTap=null;
+    if(!tap)return;
+    const now=performance.now();
+    const duration=now-tap.startAt;
+    if(duration<0||duration>touchTapMaxDurationMs||
+      Math.hypot(x-tap.startX,y-tap.startY)>touchTapMoveTolerancePx){
+      lastTap=null;
+      return;
+    }
+    if(lastTap&&now-lastTap.at>=0&&now-lastTap.at<=touchDoubleTapMaxIntervalMs&&
+      Math.hypot(x-lastTap.x,y-lastTap.y)<=touchDoubleTapDistancePx){
+      lastTap=null;
+      lastTouchDoubleTapAt=now;
+      triggerLightRecovery(true);
+      return;
+    }
+    lastTap={at:now,x,y};
+  }
+  function onPointerDown(event){
+    if(event?.pointerType!=='touch')return;
+    if(!canTrackTouchTap(event)||event.isPrimary===false){resetTapHistory();return;}
+    if(activeTap){
+      if(activeTap.source==='pointer')resetTapHistory();
+      return;
+    }
+    if(!Number.isFinite(event.clientX)||!Number.isFinite(event.clientY))return;
+    activeTap={source:'pointer',id:event.pointerId,startX:event.clientX,startY:event.clientY,startAt:performance.now()};
+  }
+  function onPointerMove(event){
+    if(event?.pointerType!=='touch')return;
+    if(!canTrackTouchTap(event)||event.isPrimary===false){resetTapHistory();return;}
+    if(!activeTap||activeTap.source!=='pointer'||activeTap.id!==event.pointerId)return;
+    if(!Number.isFinite(event.clientX)||!Number.isFinite(event.clientY))return;
+    if(Math.hypot(event.clientX-activeTap.startX,event.clientY-activeTap.startY)>touchTapMoveTolerancePx){
+      resetTapHistory();
+    }
+  }
+  function onPointerUp(event){
+    if(event?.pointerType!=='touch')return;
+    if(!canTrackTouchTap(event)||event.isPrimary===false){resetTapHistory();return;}
+    if(!activeTap||activeTap.source!=='pointer'||activeTap.id!==event.pointerId)return;
+    if(!Number.isFinite(event.clientX)||!Number.isFinite(event.clientY)){resetTapHistory();return;}
+    finishTouchTap(event.clientX,event.clientY);
+  }
+  function onPointerCancel(event){
+    if(event?.pointerType!=='touch')return;
+    resetTapHistory();
+  }
+  function onTouchStart(event){
+    if(!canTrackTouchTap(event)){resetTapHistory();return;}
+    if(event.touches&&event.touches.length>1){resetTapHistory();return;}
+    if(activeTap){
+      if(activeTap.source==='touch')resetTapHistory();
+      return;
+    }
+    const point=event.changedTouches?.[0]||event.touches?.[0];
+    if(!point||!Number.isFinite(point.clientX)||!Number.isFinite(point.clientY))return;
+    activeTap={source:'touch',id:point.identifier,startX:point.clientX,startY:point.clientY,startAt:performance.now()};
+  }
+  function onTouchMove(event){
+    if(!canTrackTouchTap(event)||(event.touches&&event.touches.length>1)){resetTapHistory();return;}
+    if(!activeTap||activeTap.source!=='touch')return;
+    const point=findTouch(event.changedTouches,activeTap.id)||findTouch(event.touches,activeTap.id);
+    if(!point||!Number.isFinite(point.clientX)||!Number.isFinite(point.clientY))return;
+    if(Math.hypot(point.clientX-activeTap.startX,point.clientY-activeTap.startY)>touchTapMoveTolerancePx){
+      resetTapHistory();
+    }
+  }
+  function onTouchEnd(event){
+    if(!canTrackTouchTap(event)||(event.touches&&event.touches.length>0)){resetTapHistory();return;}
+    if(!activeTap||activeTap.source!=='touch')return;
+    const point=findTouch(event.changedTouches,activeTap.id);
+    if(!point||!Number.isFinite(point.clientX)||!Number.isFinite(point.clientY)){resetTapHistory();return;}
+    finishTouchTap(point.clientX,point.clientY);
+  }
+  function onTouchCancel(){
+    resetTapHistory();
+  }
   video.onclick=triggerManualRecovery;
   canvas.onclick=triggerManualRecovery;
-  stallHint.onclick=triggerManualRecovery;
-  video.ondblclick=triggerLightRecovery;
-  canvas.ondblclick=triggerLightRecovery;
+  stallHint.onclick=()=>{resetTapHistory();triggerManualRecovery();};
+  video.ondblclick=()=>triggerLightRecovery(false);
+  canvas.ondblclick=()=>triggerLightRecovery(false);
+  for(const surface of [video,canvas]){
+    surface.addEventListener?.('pointerdown',onPointerDown);
+    surface.addEventListener?.('pointermove',onPointerMove);
+    surface.addEventListener?.('pointerup',onPointerUp);
+    surface.addEventListener?.('pointercancel',onPointerCancel);
+    surface.addEventListener?.('touchstart',onTouchStart,{passive:true});
+    surface.addEventListener?.('touchmove',onTouchMove,{passive:true});
+    surface.addEventListener?.('touchend',onTouchEnd,{passive:true});
+    surface.addEventListener?.('touchcancel',onTouchCancel,{passive:true});
+  }
   window.diannowCameraMetrics=()=>hostOn&&cameraSample?cameraSample:{};
   function buttons(){
     host.textContent=hostOn?'关闭电脑摄像头':'开启电脑摄像头';
@@ -82,6 +200,7 @@
       nightMode==='night'?'高清晰黑白夜视模式（点击切换原画）':'摄像头原画输出（点击开启自动夜视）';
   }
   night.onclick=()=>{
+    resetTapHistory();
     if(night.hidden||!hostOn||!connection?.withNight||document.hidden)return;
     const next=nightOrder[(nightOrder.indexOf(nightMode)+1)%nightOrder.length];
     try{
@@ -92,6 +211,19 @@
   };
   function showLight(state,detail){
     lightRequested=state==='starting'||state==='on';
+    if(!lightRequested){
+      resetTapHistory();
+      clearTimeout(lightTimer);lightTimer=0;lightSettled=false;
+    }else if(state==='on'&&!lightSettled){
+      // A compositor can hold the old surface through the panel fade even
+      // while decoded and presented frame counters continue to advance.
+      lightSettled=true;
+      const refresh=afterLight,id=cameraRequestId;
+      lightTimer=setTimeout(()=>{
+        lightTimer=0;
+        if(hostOn&&lightRequested&&id===cameraRequestId&&!document.hidden&&refresh===afterLight)refresh?.();
+      },320);
+    }
     light.disabled=state==='stopping';
     light.textContent=lightRequested?'关闭补光':'屏幕补光';
     light.setAttribute('aria-pressed',String(lightRequested));
@@ -103,6 +235,7 @@
     else if(!lightRequested)stopMirror();
   }
   light.onclick=()=>{
+    resetTapHistory();
     if(light.hidden||light.disabled||!hostOn||!connection?.withLight||document.hidden)return;
     const enabled=!lightRequested,id=cameraRequestId;
     if(enabled&&!window.confirm('开启屏幕补光？电脑屏幕将逐渐全屏亮白。\n在电脑上按 Esc 键、点击屏幕或关闭摄像头即可退出。'))return;
@@ -172,6 +305,7 @@
   function onClose(){stopAll();status.textContent='连接断开，摄像头已停止。';}
   function stopHost(message){
     openingHost=null;
+    resetTapHistory(true);
     if(!hostOn){
       syncMirror=null;manualRecover=null;mirrorFailed=false;stopMirror();setStallHint(false,stallHintText);
       return;
@@ -206,6 +340,7 @@
     return '电脑摄像头可能正在重新初始化… 已等待 '+seconds+' 秒（最长 '+limit+' 秒），可点击取消';
   }
   function watchFrames(stream,receiver,requestId){
+    resetTapHistory(true);
     const started=performance.now();
     hostStartedAt=started;hostTimeoutMs=hostFirstFrameTimeoutMs;
     let currentStream=stream,bindToken=0;
@@ -219,7 +354,7 @@
     const relayed=()=>connection?.relayed?.()===true;
     let delay=relayed()?30:8,readingStats=false,previous=null,lastRepair=-Infinity,timerToken=0;
     const active=()=>hostOn&&cameraRequestId===requestId&&video.srcObject===currentStream;
-    function failMirror(){
+    function failMirror(){clearTimeout(lightTimer);lightTimer=0;
       mirrorFailed=true;
       stopMirror();
     }
@@ -417,6 +552,11 @@
       }
       return true;
     }
+    afterLight=()=>{
+      const now=performance.now();
+      if(!active()||lastFrameAt===null||now-lastManualRecovery<1200||now-lastDisplayRecovery<1200)return;
+      if(rebindTrack())lastDisplayRecovery=now;
+    };
     manualRecover=(force=false)=>{
       if(!active()||document.hidden||lastFrameAt===null)return;
       const now=performance.now();

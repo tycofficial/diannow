@@ -326,9 +326,16 @@
     const previous=audioSamples.get(receiver);
     const concealed=inbound?.concealedSamples;
     const received=inbound?.totalSamplesReceived;
+    const packetsLost=inbound?.packetsLost;
+    const delay=inbound?.jitterBufferDelay;
+    const emitted=inbound?.jitterBufferEmittedCount;
     const sameStream=!!previous&&previous.id===inbound?.id&&previous.camera===!!camera;
     const lost=sameStream&&Number.isFinite(concealed)&&Number.isFinite(previous?.concealed)?concealed-previous.concealed:0;
     const total=sameStream&&Number.isFinite(received)&&Number.isFinite(previous?.received)?received-previous.received:0;
+    const packetLoss=sameStream&&Number.isFinite(packetsLost)&&Number.isFinite(previous?.packetsLost)?packetsLost-previous.packetsLost:0;
+    const delayDelta=sameStream&&Number.isFinite(delay)&&Number.isFinite(previous?.delay)?delay-previous.delay:null;
+    const emittedDelta=sameStream&&Number.isFinite(emitted)&&Number.isFinite(previous?.emitted)?emitted-previous.emitted:null;
+    const bufferedMs=delayDelta!==null&&emittedDelta!==null&&delayDelta>=0&&emittedDelta>0?delayDelta/emittedDelta*1000:null;
     const jitter=Number.isFinite(inbound?.jitter)?Math.max(0,inbound.jitter*1000):0;
     const late=lost>=480&&total>=4800&&lost/total>.01;
     // No extra playout delay just for selecting the camera. Keep protection
@@ -336,11 +343,14 @@
     const floor=camera?(relay===true?22:8):relay?28:12;
     const ceiling=camera?(relay===true?100:72):80;
     const desired=Math.round(Math.min(ceiling,Math.max(floor,floor/2+jitter*(camera?1.5:2))+(late?24:0)));
+    const flowing=!Number.isFinite(received)||!Number.isFinite(previous?.received)||total>0;
+    const noLoss=sameStream&&Number.isFinite(concealed)&&Number.isFinite(previous?.concealed)&&lost===0&&packetLoss<=0;
+    const backlog=!!camera&&noLoss&&flowing&&!late&&Number.isFinite(inbound?.jitter)&&jitter<=12&&bufferedMs!==null&&bufferedMs>150;
     const current=jitterTargets.get(receiver);
     const step=camera&&!late?18:4;
-    const target=!sameStream||current===undefined||desired>=current?desired:Math.max(desired,current-step);
-    if(target!==current)setReceiverDelay(receiver,target);
-    if(inbound)audioSamples.set(receiver,{id:inbound.id,concealed,received,camera:!!camera});
+    const target=backlog?floor:!sameStream||current===undefined||desired>=current?desired:Math.max(desired,current-step);
+    if(target!==current||backlog)setReceiverDelay(receiver,target);
+    if(inbound)audioSamples.set(receiver,{id:inbound.id,concealed,received,packetsLost,delay,emitted,camera:!!camera});
     else audioSamples.delete(receiver);
   }
   function desktopInbound(peer,track,report){

@@ -148,6 +148,70 @@ assert.equal(videoReceiver.jitterBufferTarget,0);
 const alternative={track:audioTrack,playoutDelayHint:0};
 tuneAudioReceiver({getReceivers:()=>[alternative]},audioTrack,null,true,false);
 assert.equal(alternative.playoutDelayHint,.008);
+
+// Camera backlog recovery after a long pause: when jitter is low and no new loss
+// occurs, a >150 ms jitterBufferDelay/EmittedCount delta returns immediately to floor.
+const relayRx={track:audioTrack,jitterBufferTarget:0};
+const relayPeer={getReceivers:()=>[relayRx]};
+tuneAudioReceiver(relayPeer,audioTrack,{id:'cam-relay',jitter:.006,concealedSamples:0,totalSamplesReceived:48000,packetsLost:0,jitterBufferDelay:1056,jitterBufferEmittedCount:48000},true,true);
+assert.equal(relayRx.jitterBufferTarget,22);
+tuneAudioReceiver(relayPeer,audioTrack,{id:'cam-relay',jitter:.030,concealedSamples:1200,totalSamplesReceived:96000,packetsLost:2,jitterBufferDelay:10656,jitterBufferEmittedCount:96000},true,true);
+assert.equal(relayRx.jitterBufferTarget,80);
+tuneAudioReceiver(relayPeer,audioTrack,{id:'cam-relay',jitter:.006,concealedSamples:1200,totalSamplesReceived:144000,packetsLost:2,jitterBufferDelay:19296,jitterBufferEmittedCount:144000},true,true);
+assert.equal(relayRx.jitterBufferTarget,22,'Relay camera backlog >150ms returns immediately to 22ms floor once jitter and loss recover');
+
+const directRx={track:audioTrack,jitterBufferTarget:0};
+const directPeer={getReceivers:()=>[directRx]};
+tuneAudioReceiver(directPeer,audioTrack,{id:'cam-direct',jitter:.002,concealedSamples:0,totalSamplesReceived:48000,packetsLost:0,jitterBufferDelay:384,jitterBufferEmittedCount:48000},true,false);
+assert.equal(directRx.jitterBufferTarget,8);
+tuneAudioReceiver(directPeer,audioTrack,{id:'cam-direct',jitter:.030,concealedSamples:1200,totalSamplesReceived:96000,packetsLost:1,jitterBufferDelay:9984,jitterBufferEmittedCount:96000},true,false);
+assert.equal(directRx.jitterBufferTarget,72);
+tuneAudioReceiver(directPeer,audioTrack,{id:'cam-direct',jitter:.006,concealedSamples:1200,totalSamplesReceived:144000,packetsLost:1,jitterBufferDelay:18624,jitterBufferEmittedCount:144000},true,false);
+assert.equal(directRx.jitterBufferTarget,8,'Direct camera backlog >150ms returns immediately to 8ms floor without raising to 13ms');
+tuneAudioReceiver(directPeer,audioTrack,{id:'cam-direct',jitter:.006,concealedSamples:1200,totalSamplesReceived:192000,packetsLost:1,jitterBufferDelay:27264,jitterBufferEmittedCount:192000},true,false);
+assert.equal(directRx.jitterBufferTarget,8,'Ongoing direct backlog keeps 8ms floor instead of inflating target');
+
+// Boundary <=150ms, new concealed samples, new packet loss, high jitter, and invalid deltas keep protection.
+const guardedRx={track:audioTrack,jitterBufferTarget:0};
+const guardedPeer={getReceivers:()=>[guardedRx]};
+tuneAudioReceiver(guardedPeer,audioTrack,{id:'cam-guard',jitter:.006,concealedSamples:0,totalSamplesReceived:48000,packetsLost:0,jitterBufferDelay:1056,jitterBufferEmittedCount:48000},true,true);
+tuneAudioReceiver(guardedPeer,audioTrack,{id:'cam-guard',jitter:.030,concealedSamples:1200,totalSamplesReceived:96000,packetsLost:2,jitterBufferDelay:10656,jitterBufferEmittedCount:96000},true,true);
+assert.equal(guardedRx.jitterBufferTarget,80);
+// Exactly 150ms average delay does not trigger fast jump.
+tuneAudioReceiver(guardedPeer,audioTrack,{id:'cam-guard',jitter:.006,concealedSamples:1200,totalSamplesReceived:144000,packetsLost:2,jitterBufferDelay:17856,jitterBufferEmittedCount:144000},true,true);
+assert.equal(guardedRx.jitterBufferTarget,62,'150ms boundary keeps gradual drain');
+// New packet loss with >150ms backlog keeps gradual drain.
+tuneAudioReceiver(guardedPeer,audioTrack,{id:'cam-guard',jitter:.006,concealedSamples:1200,totalSamplesReceived:192000,packetsLost:3,jitterBufferDelay:26496,jitterBufferEmittedCount:192000},true,true);
+assert.equal(guardedRx.jitterBufferTarget,44,'Packet loss prevents fast drop');
+// New concealed samples with >150ms backlog keeps gradual drain.
+tuneAudioReceiver(guardedPeer,audioTrack,{id:'cam-guard',jitter:.006,concealedSamples:1300,totalSamplesReceived:240000,packetsLost:3,jitterBufferDelay:35136,jitterBufferEmittedCount:240000},true,true);
+assert.equal(guardedRx.jitterBufferTarget,26,'New concealed samples prevent fast drop');
+// High jitter with >150ms backlog keeps jitter-derived target.
+tuneAudioReceiver(guardedPeer,audioTrack,{id:'cam-guard',jitter:.025,concealedSamples:1300,totalSamplesReceived:288000,packetsLost:3,jitterBufferDelay:43776,jitterBufferEmittedCount:288000},true,true);
+assert.equal(guardedRx.jitterBufferTarget,49,'High jitter keeps protection despite >150ms backlog');
+// Zero emitted delta / non-monotonic delay does not trigger fast drop.
+tuneAudioReceiver(guardedPeer,audioTrack,{id:'cam-guard',jitter:.006,concealedSamples:1300,totalSamplesReceived:336000,packetsLost:3,jitterBufferDelay:43776,jitterBufferEmittedCount:288000},true,true);
+assert.equal(guardedRx.jitterBufferTarget,31,'Zero emitted count delta does not trigger fast drop');
+
+// Desktop mode (camera=false) is unchanged even with >150ms backlog.
+const desktopRx={track:audioTrack,jitterBufferTarget:0};
+const desktopPeer={getReceivers:()=>[desktopRx]};
+tuneAudioReceiver(desktopPeer,audioTrack,{id:'desk',jitter:.002,concealedSamples:0,totalSamplesReceived:48000,packetsLost:0,jitterBufferDelay:576,jitterBufferEmittedCount:48000},false,false);
+assert.equal(desktopRx.jitterBufferTarget,12);
+tuneAudioReceiver(desktopPeer,audioTrack,{id:'desk',jitter:.030,concealedSamples:1200,totalSamplesReceived:96000,packetsLost:1,jitterBufferDelay:10176,jitterBufferEmittedCount:96000},false,false);
+assert.equal(desktopRx.jitterBufferTarget,80);
+tuneAudioReceiver(desktopPeer,audioTrack,{id:'desk',jitter:.002,concealedSamples:1200,totalSamplesReceived:144000,packetsLost:1,jitterBufferDelay:18816,jitterBufferEmittedCount:144000},false,false);
+assert.equal(desktopRx.jitterBufferTarget,76,'Desktop mode keeps original 4ms step even when backlog >150ms');
+
+// PlayoutDelayHint fallback also recovers immediately on camera backlog.
+const hintRx={track:audioTrack,playoutDelayHint:0};
+const hintPeer={getReceivers:()=>[hintRx]};
+tuneAudioReceiver(hintPeer,audioTrack,{id:'cam-hint',jitter:.002,concealedSamples:0,totalSamplesReceived:48000,jitterBufferDelay:384,jitterBufferEmittedCount:48000},true,false);
+tuneAudioReceiver(hintPeer,audioTrack,{id:'cam-hint',jitter:.030,concealedSamples:1200,totalSamplesReceived:96000,jitterBufferDelay:9984,jitterBufferEmittedCount:96000},true,false);
+assert.equal(hintRx.playoutDelayHint,.072);
+tuneAudioReceiver(hintPeer,audioTrack,{id:'cam-hint',jitter:.004,concealedSamples:1200,totalSamplesReceived:144000,jitterBufferDelay:18624,jitterBufferEmittedCount:144000},true,false);
+assert.equal(hintRx.playoutDelayHint,.008,'playoutDelayHint fallback returns to 8ms floor on backlog');
+
 console.log('Verified camera audio buffering, late-packet recovery, and isolation from video playout.');
 
 // The ordered cameraState message already enables the host voice source.
