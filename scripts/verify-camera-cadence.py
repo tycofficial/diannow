@@ -38,6 +38,65 @@ def verify_low_light():
         adjusted=enhance.enhance(bright,1.+i*.25)
     assert adjusted is bright
 
+    # Verify multi-frame temporal denoising reduces dark sensor shot noise without ghosting motion.
+    rng=np.random.default_rng(7)
+    base=np.full((128,160,3),24,dtype=np.float32)
+    base[20:108,30:80]=58
+    night_eng=LowLight(mode='night')
+    single=night_eng.enhance(np.clip(base+rng.normal(0,3.5,base.shape),0,255).astype(np.uint8),1.0).copy()
+    for i in range(1,16):
+        noisy=np.clip(base+rng.normal(0,3.5,base.shape),0,255).astype(np.uint8)
+        settled=night_eng.enhance(noisy,1.0+i*.033).copy()
+    assert (settled[:,:,0]==settled[:,:,1]).all() and (settled[:,:,1]==settled[:,:,2]).all()
+    assert float(np.std(settled[20:100,100:150,0])) < float(np.std(single[20:100,100:150,0]))*.68
+    moved=base.copy()
+    moved[30:90,100:140]=120
+    after_move=night_eng.enhance(moved.astype(np.uint8),2.0).copy()
+    assert float(np.mean(after_move[40:80,110:130,0])) > float(np.mean(settled[40:80,110:130,0]))+40
+
+    # Off mode passes raw frames straight through untouched.
+    night_eng.set_mode('off')
+    raw=base.astype(np.uint8)
+    assert night_eng.enhance(raw,2.2) is raw
+
+    # Daytime clarity reduces lens glare black floor on real high-contrast bright scenes.
+    day_scene=np.full((128,160,3),180,dtype=np.uint8)
+    day_scene[:,:40]=32
+    day_scene[:16,60:100]=255
+    day_eng=LowLight(mode='auto')
+    clear=day_eng.enhance(day_scene,1.0)
+    assert int(np.mean(clear[:,10:30,0])) < 30 and int(clear[4,80,0]) >= 250
+
+    # Hardware ISP safety: keep AUTO exposure (never force MANUAL), boost ISP gamma/BLC in dark, restore on exit.
+    import camera_low_light as cll
+    cam_state={cll.EXPOSURE:(-6,cll.MANUAL)}
+    amp_state={cll.SHARPNESS:(2,cll.MANUAL),cll.GAMMA:(120,cll.MANUAL),cll.BACKLIGHT:(1,cll.MANUAL)}
+    amp_ranges={cll.SHARPNESS:(0,7,1,2,cll.MANUAL),cll.GAMMA:(90,150,1,120,cll.MANUAL),cll.BACKLIGHT:(0,2,1,1,cll.MANUAL)}
+    exp_writes=[]
+    def fake_range(iface,prop):
+        return (-11,-3,1,-6,cll.AUTO|cll.MANUAL) if iface=='cam' else amp_ranges[prop]
+    def fake_read(iface,prop):
+        return cam_state[prop] if iface=='cam' else amp_state[prop]
+    def fake_write(iface,prop,val,flags):
+        if iface=='cam':
+            exp_writes.append((val,flags))
+            cam_state[prop]=(val,flags)
+        else:
+            amp_state[prop]=(val,flags)
+    with patch.object(cll,'_read_range',fake_range),patch.object(cll,'_read_prop',fake_read),patch.object(cll,'_write_prop',fake_write):
+        hw=LowLight(('cam','amp'))
+        assert cam_state[cll.EXPOSURE][1]==cll.AUTO
+        assert all(flg==cll.AUTO for _,flg in exp_writes)
+        hw.enhance(np.full((128,160,3),18,dtype=np.uint8),1.0)
+        assert amp_state[cll.GAMMA][0]==150 and amp_state[cll.BACKLIGHT][0]==2 and amp_state[cll.SHARPNESS][0]==1
+        assert cam_state[cll.EXPOSURE][1]==cll.AUTO
+        hw.enhance(day_scene,2.0)
+        hw.enhance(day_scene,2.7)
+        assert amp_state[cll.GAMMA][0]==120 and amp_state[cll.BACKLIGHT][0]==1 and amp_state[cll.SHARPNESS][0]==4
+        hw.restore()
+        assert amp_state[cll.GAMMA]==(120,cll.MANUAL) and amp_state[cll.SHARPNESS]==(2,cll.MANUAL)
+        assert cam_state[cll.EXPOSURE]==(-6,cll.MANUAL)
+
 
 async def verify_driver():
     # Use the actual Python worker, shared frame, stop pipe and startup timer,
@@ -110,6 +169,10 @@ async def verify_reopen():
         assert track.enabled and not source.light.active
         command(n,True,True)
         assert source.light.active and replies[-1]['cameraRequestId']==n and replies[-1]['direction']=='light'
+        peer.camera_control(dict(type='cameraNight',mode='night',cameraRequestId=n),channel)
+        assert source.night_mode=='night' and replies[-1]['direction']=='night' and replies[-1]['state']=='night'
+        peer.camera_control(dict(type='cameraNight',mode='off',cameraRequestId=n-1),channel)
+        assert source.night_mode=='night','Stale cameraRequestId must not alter night mode'
         command(n,False)
         assert not source.light.active
     await asyncio.wait_for(source.worker,1)

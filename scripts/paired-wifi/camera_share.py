@@ -25,6 +25,19 @@ class CameraSource:
         self.light = light
         self.light_owner = None
         self.light_feedback = None
+        self.night_mode = 'auto'
+        self._mode_writer = None
+
+    def attach_mode_writer(self, writer):
+        self._mode_writer = writer
+
+    def set_night_mode(self, mode):
+        if mode not in ('auto', 'night', 'off'):
+            return self.night_mode
+        self.night_mode = mode
+        if self._mode_writer is not None:
+            self._mode_writer(mode)
+        return self.night_mode
 
     def report(self, phase, **fields):
         if self.diag:
@@ -102,7 +115,11 @@ class CameraSource:
                     for track in tuple(self.tracks):
                         track.publish(pixels,fps,stamp)
                 try:
-                    reason = await self.reader(backend,min(5.9,remaining),finished,publish,self.report)
+                    from camera_device import read_stream as default_reader
+                    if self.reader is default_reader:
+                        reason = await self.reader(backend,min(5.9,remaining),finished,publish,self.report,mode_control=self)
+                    else:
+                        reason = await self.reader(backend,min(5.9,remaining),finished,publish,self.report)
                 except (OSError, RuntimeError, MemoryError) as exc:
                     reason = type(exc).__name__
                 if finished.done():

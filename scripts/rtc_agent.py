@@ -440,7 +440,9 @@ class FastH264Encoder(H264Encoder):
                     codec.framerate=fractions.Fraction(int(target_fps));codec.time_base=fractions.Fraction(1,90000);codec.gop_size=max(60,int(target_fps*30));codec.max_b_frames=0
                     if encoder=='libx264':codec.profile='Baseline'
                     level='6.0' if frame.width*frame.height*target_fps>3840*2160*60 else ('5.2' if frame.width*frame.height>1920*1080 else '4.2')
-                    codec.options=({'usage':'ultralowlatency','quality':'speed','rc':'cbr','profile':'constrained_baseline','forced_idr':'1','async_depth':'1','enforce_hrd':'0','filler_data':'0','latency':'true','preencode':'0','preanalysis':'0','vbaq':'0','me_quarter_pel':'0','high_motion_quality_boost_enable':'0'} if encoder=='h264_amf' else {'preset':'ultrafast','tune':'zerolatency','level':level,'x264-params':'bframes=0:rc-lookahead=0:sync-lookahead=0:scenecut=0'})
+                    amf_quality = 'balanced' if self.camera_video else 'speed'
+                    amf_detail = '1' if self.camera_video else '0'
+                    codec.options=({'usage':'ultralowlatency','quality':amf_quality,'rc':'cbr','profile':'constrained_baseline','forced_idr':'1','async_depth':'1','enforce_hrd':'0','filler_data':'0','latency':'true','preencode':'0','preanalysis':'0','vbaq':amf_detail,'me_quarter_pel':amf_detail,'high_motion_quality_boost_enable':'0'} if encoder=='h264_amf' else {'preset':'ultrafast','tune':'zerolatency','level':level,'x264-params':'bframes=0:rc-lookahead=0:sync-lookahead=0:scenecut=0'})
                     if rescue and encoder=='libx264':
                         kbps=max(1,self.target_bitrate//1000)
                         opts=codec.options
@@ -901,19 +903,30 @@ class DesktopSession:
     def camera_control(self,event,channel):
         camera=getattr(self,'camera_send',None)
         if not camera or channel.label!='input' or not channel.ordered:return
-        enabled=event.get('enabled')
+        kind=event.get('type')
         request=event.get('cameraRequestId')
-        if type(enabled) is not bool:return
         if request is not None and (type(request) is not int or not 0<=request<2**53):return
-        light=event.get('type')=='cameraLight'
-        direction='light' if light else event.get('direction')
-        if not light and direction not in ('host','viewer'):return
         def reply(which,state,detail=None):
             if channel.readyState!='open':return
             data={'type':'cameraStatus','direction':which,'state':state,'detail':detail}
             if request is not None:data['cameraRequestId']=request
             try:channel.send(json.dumps(data,separators=(',',':')))
             except Exception:pass
+        if kind=='cameraNight':
+            mode=event.get('mode')
+            if mode not in ('auto','night','off'):return
+            if not self.accessory_allowed('camera'):
+                reply('night','error','请先验证摄像头密码。')
+                return
+            if request is None or request!=getattr(self,'camera_request',None):return
+            applied=camera.source.set_night_mode(mode)
+            reply('night',applied)
+            return
+        enabled=event.get('enabled')
+        if type(enabled) is not bool:return
+        light=kind=='cameraLight'
+        direction='light' if light else event.get('direction')
+        if not light and direction not in ('host','viewer'):return
         if enabled and not self.accessory_allowed('camera'):
             reply(direction,'error','请先验证摄像头密码。')
             return
@@ -934,6 +947,8 @@ class DesktopSession:
                 audio.set_camera_output(False,None)
                 self.update_audio_priority()
             reply('host',state,detail)
+            if state=='on':
+                reply('night',getattr(camera.source,'night_mode','auto'))
         camera.configure(enabled,camera_status)
         if audio:
             audio.set_camera_output(enabled,lambda *args:reply('hostAudio',*args))
@@ -1003,7 +1018,9 @@ class DesktopSession:
             features.append('accessoryLock')
             if self.accessory_access.device and self.accessory_access.access.browser_key:
                 features.append('accessoryRemember')
-        if getattr(self,'camera_send',None):features.append('cameraShare')
+        if getattr(self,'camera_send',None):
+            features.append('cameraShare')
+            features.append('cameraNight')
         if getattr(getattr(getattr(self,'camera_send',None),'source',None),'light',None):features.append('cameraLight')
         if getattr(self,'camera_send',None) and getattr(self,'wifi_audio',None):features.append('cameraAudio')
         if getattr(track,'window_frames',None):features.append('sharedWindowVideo')
@@ -1443,7 +1460,7 @@ class DesktopSession:
                     if event.get('type')=='cameraRefresh' and channel.label=='input':
                         self.refresh_camera()
                         return
-                    if event.get('type') in ('cameraState','cameraLight'):
+                    if event.get('type') in ('cameraState','cameraLight','cameraNight'):
                         self.camera_control(event,channel)
                         return
                     if event.get('type')=='retireInputStream':

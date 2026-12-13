@@ -14,17 +14,19 @@
   const video=make('video');video.muted=true;video.playsInline=true;video.autoplay=true;
   video.className='camera-preview';video.setAttribute('aria-label','电脑摄像头画面');
   const bar=make('div'), details=make('div'),live=make('span'),sound=make('small'),close=make('button','关闭摄像头');
-  const actions=make('div'),light=make('button','屏幕补光'),lightStatus=make('small');
-  actions.className='camera-actions';light.type='button';light.hidden=true;lightStatus.setAttribute('role','status');
+  const actions=make('div'),night=make('button','夜视: 自动'),light=make('button','屏幕补光'),lightStatus=make('small');
+  actions.className='camera-actions';night.type='button';night.hidden=true;light.type='button';light.hidden=true;lightStatus.setAttribute('role','status');
   bar.className='camera-toolbar';live.setAttribute('role','status');close.type='button';
-  details.append(live,sound,lightStatus);actions.append(light,close);bar.append(details,actions);
+  details.append(live,sound,lightStatus);actions.append(night,light,close);bar.append(details,actions);
   stage.append(video,bar);document.getElementById('glassScreen').append(stage);
   controls.append(host,viewer);panel.append(controls,status);
   const tab=make('button');tools.decorate(tab,'camera','摄像头',true);
   document.getElementById('workspaceTools').append(tab);
 
   let connection=null,request=0,capture=null,hostOn=false,viewerOn=false,watching=null;
-  let cameraRequestId=0,openingHost=null,lightRequested=false;
+  let cameraRequestId=0,openingHost=null,lightRequested=false,nightMode='auto';
+  const nightOrder=['auto','night','off'];
+  const nightLabels={auto:'夜视: 自动',night:'夜视: 黑白',off:'夜视: 原画'};
   const usedTracks=new WeakSet();
   let frameCallback=null,firstFrameTimer=0,statsTimer=0;
   let cameraSample=null;
@@ -41,6 +43,22 @@
     if(direction==='host')message.cameraRequestId=cameraRequestId;
     try{connection.channel.send(JSON.stringify(message));return true;}catch{return false;}
   }
+  function showNight(mode){
+    nightMode=nightLabels[mode]?mode:'auto';
+    night.textContent=nightLabels[nightMode];
+    night.setAttribute('aria-pressed',String(nightMode!=='off'));
+    night.title=nightMode==='auto'?'自动日夜清晰与彩色夜视增强（点击切换黑白夜视）':
+      nightMode==='night'?'高清晰黑白夜视模式（点击切换原画）':'摄像头原画输出（点击开启自动夜视）';
+  }
+  night.onclick=()=>{
+    if(night.hidden||!hostOn||!connection?.withNight||document.hidden)return;
+    const next=nightOrder[(nightOrder.indexOf(nightMode)+1)%nightOrder.length];
+    try{
+      if(connection.channel.readyState!=='open')throw Error();
+      connection.channel.send(JSON.stringify({type:'cameraNight',mode:next,cameraRequestId}));
+      showNight(next);
+    }catch{lightStatus.textContent='夜视模式未切换，请检查连接。';}
+  };
   function showLight(state,detail){
     lightRequested=state==='starting'||state==='on';
     light.disabled=state==='stopping';
@@ -91,6 +109,8 @@
       if(reply.state==='error'){
         stopHost(reply.detail||'电脑摄像头暂不可用。');
       }
+    }else if(reply.direction==='night'&&hostOn&&reply.cameraRequestId===cameraRequestId&&nightLabels[reply.state]){
+      showNight(reply.state);
     }else if(reply.direction==='light'&&hostOn&&!light.hidden&&reply.cameraRequestId===cameraRequestId){
       if(reply.state==='off'||reply.state==='error'||lightRequested&&(reply.state==='on'||reply.state==='starting')){
         showLight(reply.state,reply.detail);
@@ -111,6 +131,7 @@
     openingHost=null;
     if(!hostOn)return;
     send('host',false);hostOn=false;cameraSample=null;
+    night.hidden=true;showNight('auto');
     light.hidden=true;showLight('');
     clearTimeout(firstFrameTimer);
     clearInterval(statsTimer);
@@ -150,6 +171,7 @@
         if(presentedCount<firstCount)return;
         clearTimeout(firstFrameTimer);
         live.textContent='电脑摄像头 · '+video.videoWidth+' × '+video.videoHeight;
+        night.hidden=connection.withNight!==true;
         light.hidden=connection.withLight!==true;
       }
       lastFrameAt=now;
@@ -326,5 +348,5 @@
   tab.onclick=()=>{if(tools.openDialog(panel)&&load()){openingHost=null;status.textContent='请选择摄像头。';}};
   document.addEventListener('visibilitychange',()=>{if(document.hidden)stopAll();});
   window.addEventListener('pagehide',stopAll);
-  buttons();showLight('');
+  buttons();showNight('auto');showLight('');
 })();

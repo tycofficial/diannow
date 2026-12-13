@@ -12,7 +12,7 @@ const deferred=()=>{
   return {promise,resolve};
 };
 
-function fixture({relay=false,legacyDelay=false,portrait=false,errors=[],safari=false,hd=false,withLight=false}={}){
+function fixture({relay=false,legacyDelay=false,portrait=false,errors=[],safari=false,hd=false,withLight=false,withNight=false}={}){
   let now=6000,id=0,callback,stats;
   const elements=[],intervals=new Map(),timeouts=new Map();
   const messages=[],views=[],sound=[],grants=[],requests=[],constraints=[],replacements=[],parameters=[];
@@ -46,7 +46,7 @@ function fixture({relay=false,legacyDelay=false,portrait=false,errors=[],safari=
       if(safari&&value.degradationPreference)throw Error('Unsupported preference');
     },
   };
-  const connection={channel,camera:{receiver,sender},withAudio:true,withLight,relayed:()=>relay};
+  const connection={channel,camera:{receiver,sender},withAudio:true,withLight,withNight,relayed:()=>relay};
   const window=Object.assign(new EventTarget(),{
     diannowWindowTools:{modal:()=>panel,openDialog(node){node.open=true;return true;},decorate(){}},
     diannowCameraConnection:()=>connection,diannowAppChannel:()=>channel,
@@ -80,7 +80,7 @@ function fixture({relay=false,legacyDelay=false,portrait=false,errors=[],safari=
   const find=text=>elements.find(item=>item.textContent===text);
   const stage=ids.glassScreen.children[0],video=stage.children[0],tab=ids.workspaceTools.children[0];
   const host=find('开启电脑摄像头'),viewer=find('共享此设备摄像头'),close=find('关闭摄像头');
-  const light=find('屏幕补光'),[soundStatus,lightStatus]=elements.filter(item=>item.tag==='small');
+  const night=find('夜视: 自动'),light=find('屏幕补光'),[soundStatus,lightStatus]=elements.filter(item=>item.tag==='small');
   const status=panel.children.find(item=>item.role==='status'),live=elements.find(item=>item.tag==='span');
   const row={id:'camera',type:'inbound-rtp',kind:'video',trackIdentifier:'camera-track',
     bytesReceived:0,framesDecoded:0,packetsLost:0,framesDropped:0,jitterBufferDelay:0,jitterBufferEmittedCount:0};
@@ -104,7 +104,9 @@ function fixture({relay=false,legacyDelay=false,portrait=false,errors=[],safari=
   const enabled=direction=>messages.filter(item=>item.type==='cameraState'&&item.direction===direction).map(item=>item.enabled);
   return {window,document,channel,receiver,sender,mediaDevices,tracks,requests,constraints,replacements,parameters,
     host,viewer,close,stage,panel,video,live,status,views,sound,grants,notify,tick,enabled,intervals,timeouts,
-    light,lightStatus,soundStatus,frame:()=>callback,lights:()=>messages.filter(item=>item.type==='cameraLight'),
+    night,light,lightStatus,soundStatus,frame:()=>callback,
+    lights:()=>messages.filter(item=>item.type==='cameraLight'),
+    nights:()=>messages.filter(item=>item.type==='cameraNight'),
     hostIds:()=>messages.filter(item=>item.type==='cameraState'&&item.direction==='host').map(item=>item.cameraRequestId),
     open:()=>tab.onclick(),refreshes:()=>messages.filter(item=>item.type==='cameraRefresh').length,
     metrics:()=>clone(window.diannowCameraMetrics())};
@@ -142,6 +144,7 @@ async function checkHost(){
   assert.equal(f.receiver.jitterBufferTarget,8);assert.equal(f.timeouts.size,1);
   await f.tick({presented:30,bytes:100000,decoded:30});
   assert.equal(f.light.hidden,true,'Older hosts do not expose screen lighting');
+  assert.equal(f.night.hidden,true,'Older hosts do not expose night vision mode');
   assert.equal(f.timeouts.size,0);assert.equal(f.metrics().cameraMbps,null);
   await f.tick({presented:24,bytes:625000,decoded:30,lost:2,jitter:.020});
   assert.deepEqual(f.metrics(),{cameraWidth:1920,cameraHeight:1080,cameraFps:24,cameraBufferMs:20,cameraMbps:5,cameraLoss:2});
@@ -337,10 +340,35 @@ async function checkSenderRetry(){
   }
 }
 
+async function checkNight(){
+  const f=fixture({withNight:true,withLight:true});
+  f.open();await f.host.onclick();
+  const [id]=f.hostIds();
+  assert.equal(f.night.hidden,true,'Night mode waits for the first picture');
+  f.notify('night','night',id);
+  await f.tick({presented:1,decoded:1});
+  assert.equal(f.night.hidden,false);
+  assert.equal(f.night.textContent,'夜视: 黑白');
+  assert.equal(f.night['aria-pressed'],'true');
+  f.night.onclick();
+  assert.deepEqual(f.nights().at(-1),{type:'cameraNight',mode:'off',cameraRequestId:id});
+  assert.equal(f.night.textContent,'夜视: 原画');
+  assert.equal(f.night['aria-pressed'],'false');
+  f.night.onclick();
+  assert.deepEqual(f.nights().at(-1),{type:'cameraNight',mode:'auto',cameraRequestId:id});
+  assert.equal(f.night.textContent,'夜视: 自动');
+  assert.equal(f.night['aria-pressed'],'true');
+  f.notify('night','off',id+1);
+  assert.equal(f.night.textContent,'夜视: 自动','Stale night replies are ignored');
+  f.close.onclick();
+  assert.equal(f.night.hidden,true);
+}
+
 await checkUnlock();
 await checkHost();
 await checkReopen();
 await checkLight();
+await checkNight();
 await checkUpload();
 await checkSenderRetry();
-console.log('Verified camera unlock, reopen, explicit screen lighting, teardown, stats, jitter, bounded decoder recovery, full-resolution iPad upload and one orientation-aware retry.');
+console.log('Verified camera unlock, reopen, explicit screen lighting, night vision modes, teardown, stats, jitter, bounded decoder recovery, full-resolution iPad upload and one orientation-aware retry.');

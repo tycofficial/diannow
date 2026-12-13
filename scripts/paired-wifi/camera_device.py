@@ -13,6 +13,8 @@ import time
 
 MAX_PIXELS = 1920 * 1200
 STARTUP_LIMIT = 10.6
+MODE_BYTES = {'auto': b'A', 'night': b'N', 'off': b'O'}
+BYTE_MODES = {value: key for key, value in MODE_BYTES.items()}
 
 
 def open_windows_camera(backend):
@@ -47,6 +49,7 @@ def run_device():
     if not name.startswith('Local\\diannow-camera-') or sys.argv[1] not in ('dshow', 'msmf'):
         return 2
     stopped, ack, released = threading.Event(), threading.Event(), threading.Event()
+    mode_state = ['auto']
 
     # A blocking CRT read on stdin can also hold the Windows descriptor
     # lock while NumPy/OpenCV loads DLLs. Use the native pipe handle here.
@@ -57,8 +60,13 @@ def run_device():
     def monitor_host():
         command, count = ctypes.c_char(), ctypes.c_ulong()
         try:
-            while read(pipe,ctypes.byref(command),1,ctypes.byref(count),None) and count.value and command.value==b'+':
-                ack.set()
+            while read(pipe,ctypes.byref(command),1,ctypes.byref(count),None) and count.value:
+                if command.value == b'+':
+                    ack.set()
+                elif command.value in BYTE_MODES:
+                    mode_state[0] = BYTE_MODES[command.value]
+                else:
+                    break
         finally:
             stopped.set()
             ack.set()
@@ -71,7 +79,7 @@ def run_device():
     import numpy as np
     from camera_lens import widest_lens
     from camera_low_light import LowLight
-    cv2.setNumThreads(2)
+    cv2.setNumThreads(4)
     threading.Thread(target=monitor_host, daemon=True).start()
     phase = 'open'
     camera = None
@@ -108,6 +116,7 @@ def run_device():
                     if h*w>MAX_PIXELS:
                         raise OSError('format')
                     # Do not reuse the single slot until the host owns its copy.
+                    enhance.set_mode(mode_state[0])
                     target = np.ndarray((h,w,4), dtype=np.uint8, buffer=memory)
                     cv2.cvtColor(enhance.enhance(pixels,now),cv2.COLOR_BGR2BGRA,dst=target)
                     del target
@@ -129,7 +138,7 @@ def run_device():
     return 0
 
 
-async def read_stream(backend, limit, stopped, publish, event):
+async def read_stream(backend, limit, stopped, publish, event, mode_control=None):
     """Bound both first picture and subsequent driver reads, including native hangs."""
     import numpy as np
     name = 'Local\\diannow-camera-'+secrets.token_hex(16)
@@ -139,10 +148,18 @@ async def read_stream(backend, limit, stopped, publish, event):
             sys.executable,'-B','-u',str(Path(__file__).resolve()),backend,
             stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,
             creationflags=subprocess.CREATE_NO_WINDOW,limit=1024)
+        def write_mode(mode):
+            code = MODE_BYTES.get(mode)
+            if code and proc.stdin and not proc.stdin.is_closing():
+                with suppress(OSError, ConnectionError):
+                    proc.stdin.write(code)
         try:
             if stopped.done():
                 return 'closed'
             proc.stdin.write((name+'\n').encode('ascii'))
+            if mode_control is not None:
+                mode_control.attach_mode_writer(write_mode)
+                write_mode(mode_control.night_mode)
             first = True
             while not stopped.done():
                 read = asyncio.create_task(proc.stdout.readline())
@@ -177,6 +194,8 @@ async def read_stream(backend, limit, stopped, publish, event):
         except (ValueError,KeyError,OSError,ConnectionError):
             return 'worker_io'
         finally:
+            if mode_control is not None:
+                mode_control.attach_mode_writer(None)
             proc.stdin.close()
             try:
                 await asyncio.wait_for(proc.wait(), .7)
