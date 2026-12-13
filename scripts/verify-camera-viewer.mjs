@@ -12,18 +12,41 @@ const deferred=()=>{
   return {promise,resolve};
 };
 
-function fixture({relay=false,legacyDelay=false,portrait=false,errors=[],safari=false,hd=false,withLight=false,withNight=false}={}){
+function fixture({relay=false,legacyDelay=false,portrait=false,errors=[],safari=false,hd=false,withLight=false,withNight=false,canvasContext=true,drawError=false}={}){
   let now=6000,id=0,callback,stats;
   const elements=[],intervals=new Map(),timeouts=new Map();
   const messages=[],views=[],sound=[],grants=[],requests=[],constraints=[],replacements=[],parameters=[];
+  const canvasDraws=[],canvasContexts=[];
   function createElement(tag){
     const item={tag,children:[],dataset:{},textContent:'',append(...items){this.children.push(...items);},
       setAttribute(name,value){this[name]=value;},focus(){},close(){this.open=false;}};
     if(tag==='video')Object.assign(item,{
-      videoWidth:1920,videoHeight:1080,play:async()=>{},pause(){},
+      videoWidth:1920,videoHeight:1080,currentTime:0,readyState:4,ended:false,play:async()=>{},pause(){},
       requestVideoFrameCallback(fn){callback=fn;return ++id;},
       cancelVideoFrameCallback(){callback=null;},
     });
+    if(tag==='canvas'){
+      const forbidden=name=>()=>{throw new Error('Forbidden pixel readback/export: '+name);};
+      Object.assign(item,{
+        width:0,height:0,
+        toDataURL:forbidden('toDataURL'),
+        toBlob:forbidden('toBlob'),
+        captureStream:forbidden('captureStream'),
+        getContext(type,options){
+          canvasContexts.push({type,options:options?clone(options):null});
+          if(!canvasContext)return null;
+          return {
+            drawImage(source,x,y,width,height){
+              if(typeof drawError==='function'?drawError(canvasDraws.length):drawError){
+                throw new Error('drawImage failed');
+              }
+              canvasDraws.push({source,x,y,width,height,canvasWidth:item.width,canvasHeight:item.height});
+            },
+            getImageData:forbidden('getImageData'),
+          };
+        },
+      });
+    }
     elements.push(item);
     return item;
   }
@@ -79,6 +102,8 @@ function fixture({relay=false,legacyDelay=false,portrait=false,errors=[],safari=
     setTimeout:schedule(timeouts),clearTimeout:key=>timeouts.delete(key)},{filename:'wifi/camera.js'});
   const find=text=>elements.find(item=>item.textContent===text);
   const stage=ids.glassScreen.children[0],video=stage.children[0],tab=ids.workspaceTools.children[0];
+  const canvas=stage.children.find(item=>item.tag==='canvas');
+  const stallHint=stage.children.find(item=>item.className==='camera-stall-hint');
   const host=find('开启电脑摄像头'),viewer=find('共享此设备摄像头'),close=find('关闭摄像头');
   const night=find('夜视: 自动'),light=find('屏幕补光'),[soundStatus,lightStatus]=elements.filter(item=>item.tag==='small');
   const status=panel.children.find(item=>item.role==='status'),live=elements.find(item=>item.tag==='span');
@@ -102,9 +127,18 @@ function fixture({relay=false,legacyDelay=false,portrait=false,errors=[],safari=
   const notify=(direction,state,cameraRequestId,detail)=>channel.dispatchEvent(new MessageEvent('message',{
     data:JSON.stringify({type:'cameraStatus',direction,state,cameraRequestId,detail})}));
   const enabled=direction=>messages.filter(item=>item.type==='cameraState'&&item.direction===direction).map(item=>item.enabled);
+  function runMirrorPoll(stepMs=100){
+    now+=stepMs;
+    const entry=[...timeouts.entries()].find(([,item])=>item.delay===100);
+    if(!entry)return false;
+    timeouts.delete(entry[0]);
+    entry[1].fn();
+    return true;
+  }
   return {window,document,channel,receiver,sender,mediaDevices,tracks,requests,constraints,replacements,parameters,
-    host,viewer,close,stage,panel,video,live,status,views,sound,grants,notify,tick,enabled,intervals,timeouts,
-    night,light,lightStatus,soundStatus,frame:()=>callback,
+    host,viewer,close,stage,panel,video,canvas,stallHint,live,status,views,sound,grants,notify,tick,enabled,intervals,timeouts,
+    night,light,lightStatus,soundStatus,canvasDraws,canvasContexts,runMirrorPoll,
+    advanceNow:ms=>{now+=ms;return now;},setDrawError:value=>{drawError=value;},frame:()=>callback,
     lights:()=>messages.filter(item=>item.type==='cameraLight'),
     nights:()=>messages.filter(item=>item.type==='cameraNight'),
     hostIds:()=>messages.filter(item=>item.type==='cameraState'&&item.direction==='host').map(item=>item.cameraRequestId),
@@ -719,6 +753,300 @@ async function checkDisplayStallRecovery(){
   assert.equal(hidden.intervals.size,0);assert.equal(hidden.refreshes(),0);
 }
 
+async function checkLightCanvasMirror(){
+  // 1. Canvas stays hidden before lighting and until the first real frame draws successfully.
+  const f=fixture({withLight:true,withNight:true});
+  f.window.confirm=()=>true;
+  f.open();await f.host.onclick();
+  const [id]=f.hostIds(),initialStream=f.video.srcObject;
+  assert.equal(f.canvas.hidden,true);
+  assert.equal(f.stage.children[0],f.video,'Video remains in the stage document');
+  await f.tick({presented:10,bytes:125000,decoded:10});
+  assert.equal(f.canvas.hidden,true,'Normal mode must not show canvas overlay');
+  assert.equal(f.canvasDraws.length,0);
+
+  // Turn on screen lighting: canvas remains hidden until first real frame with readyState >= 2 draws.
+  f.video.readyState=1;
+  f.light.onclick();
+  assert.equal(f.lightStatus.dataset.state,'starting');
+  assert.equal(f.canvas.hidden,true,'Canvas must not appear before first successful draw');
+  f.frame()(7100,{presentedFrames:11});
+  assert.equal(f.canvas.hidden,true,'Video without current frame data must not draw or reveal canvas');
+  assert.equal(f.canvasDraws.length,0);
+
+  f.video.readyState=4;
+  f.frame()(7133,{presentedFrames:12});
+  assert.equal(f.canvas.hidden,false,'Canvas reveals only after first successful draw');
+  assert.deepEqual(f.canvasContexts[0],{type:'2d',options:{alpha:false}});
+  assert.equal(f.canvasDraws.length,1);
+  assert.equal(f.canvasDraws[0].source,f.video,'Canvas draws from the same video element');
+  assert.equal(f.canvas.width,1920);assert.equal(f.canvas.height,1080);
+  assert.equal(f.video.hidden,undefined,'Video remains visible in document');
+  assert.equal(f.video.srcObject,initialStream,'Canvas mirror must not replace track or stream');
+  assert.deepEqual(f.sound,[true]);assert.deepEqual(f.enabled('host'),[true]);
+
+  // Duplicate presentedFrames must not redraw or double-count.
+  f.frame()(7166,{presentedFrames:12});
+  assert.equal(f.canvasDraws.length,1,'Duplicate presentedFrames must not redraw');
+
+  // Night vision switching during screen lighting leaves mirror and lighting intact.
+  f.notify('light','on',id);
+  f.night.onclick();
+  assert.equal(f.night.textContent,'夜视: 黑白');
+  assert.equal(f.canvas.hidden,false);
+  f.frame()(7200,{presentedFrames:13});
+  assert.equal(f.canvasDraws.length,2);
+
+  // 2. When requestVideoFrameCallback disconnects, bounded fallback follows currentTime for drawing
+  // only: it must not fabricate frames, hide stalls, or block lost-keyframe recovery.
+  f.video.currentTime=1.0;
+  f.frame()(f.advanceNow(33),{presentedFrames:14});
+  const drawsBeforeFallback=f.canvasDraws.length;
+  // Within 250ms grace window: fallback stands down.
+  assert.equal(f.runMirrorPoll(100),true);
+  assert.equal(f.canvasDraws.length,drawsBeforeFallback,'Fallback must not draw while rVFC is recent');
+  assert.equal(f.runMirrorPoll(100),true);
+  assert.equal(f.canvasDraws.length,drawsBeforeFallback);
+  // Past 250ms silence, unchanged currentTime must not draw or count.
+  assert.equal(f.runMirrorPoll(100),true);
+  assert.equal(f.canvasDraws.length,drawsBeforeFallback,'Unchanged currentTime must not draw or count old frame');
+  // Advancing currentTime alone redraws canvas as fallback without counting a new frame.
+  f.video.currentTime=1.1;
+  assert.equal(f.runMirrorPoll(100),true);
+  assert.equal(f.canvasDraws.length,drawsBeforeFallback+1,'Advancing currentTime refreshes canvas via fallback');
+  // Same currentTime on next poll -> no redraw.
+  assert.equal(f.runMirrorPoll(100),true);
+  assert.equal(f.canvasDraws.length,drawsBeforeFallback+1,'Same currentTime must not redraw');
+  await f.tick({bytes:125000,decoded:0});
+  f.video.currentTime=1.2;
+  assert.equal(f.runMirrorPoll(100),true);
+  assert.equal(f.canvasDraws.length,drawsBeforeFallback+2);
+  await f.tick({bytes:125000,decoded:0});
+  assert.equal(f.metrics().cameraFps,0,'currentTime-only poll must not count fake frames');
+  assert.match(f.live.textContent,/画面暂未更新/,'currentTime-only poll must not mask a real stall');
+  assert.equal(f.refreshes(),1,'currentTime-only poll must not block lost-keyframe recovery');
+
+  // 3. Turning off lighting cleans up canvas, backing store, and fallback timer completely.
+  f.light.onclick();
+  assert.equal(f.lightStatus.dataset.state,'stopping');
+  assert.equal(f.canvas.hidden,true);
+  assert.equal(f.canvas.width,0);assert.equal(f.canvas.height,0);
+  assert.equal(f.timeouts.size,0,'Mirror fallback timer must clear on light off');
+  f.notify('light','off',id);
+  assert.equal(f.canvas.hidden,true);assert.equal(f.timeouts.size,0);
+
+  // 4. Draw failure falls back to original video without closing camera or turning off light.
+  f.light.onclick();f.notify('light','on',id);
+  f.frame()(f.advanceNow(33),{presentedFrames:15});
+  assert.equal(f.canvas.hidden,false);
+  f.setDrawError(true);
+  f.frame()(f.advanceNow(33),{presentedFrames:16});
+  assert.equal(f.canvas.hidden,true,'Draw failure must hide canvas and fall back to video');
+  assert.equal(f.canvas.width,0);assert.equal(f.canvas.height,0);
+  assert.equal(f.timeouts.size,0);
+  assert.equal(f.stage.hidden,false,'Draw failure must not close camera');
+  assert.equal(f.lightStatus.dataset.state,'on','Draw failure must not turn off lighting');
+  assert.deepEqual(f.sound,[true]);
+  f.close.onclick();
+
+  // 5. Missing 2D context falls back cleanly without throwing.
+  const noCtx=fixture({withLight:true,canvasContext:false});
+  noCtx.window.confirm=()=>true;
+  noCtx.open();await noCtx.host.onclick();
+  await noCtx.tick({presented:2,bytes:125000,decoded:2});
+  noCtx.light.onclick();noCtx.notify('light','on',noCtx.hostIds()[0]);
+  noCtx.frame()(noCtx.advanceNow(33),{presentedFrames:3});
+  assert.equal(noCtx.canvas.hidden,true);
+  assert.equal(noCtx.timeouts.size,0);
+  assert.equal(noCtx.stage.hidden,false);
+  noCtx.close.onclick();
+
+  // 6. Cleanup on light error, visibility hidden, pagehide, and channel close.
+  for(const teardown of [
+    s=>s.notify('light','error',s.hostIds()[0],'补光失败'),
+    s=>{s.document.hidden=true;s.document.dispatchEvent(new Event('visibilitychange'));},
+    s=>s.window.dispatchEvent(new Event('pagehide')),
+    s=>{s.channel.readyState='closed';s.channel.dispatchEvent(new Event('close'));},
+  ]){
+    const s=fixture({withLight:true});
+    s.window.confirm=()=>true;
+    s.open();await s.host.onclick();
+    await s.tick({presented:2,bytes:125000,decoded:2});
+    s.light.onclick();s.notify('light','on',s.hostIds()[0]);
+    s.frame()(s.advanceNow(33),{presentedFrames:3});
+    assert.equal(s.canvas.hidden,false);
+    teardown(s);
+    assert.equal(s.canvas.hidden,true,'Teardown must hide canvas');
+    assert.equal(s.canvas.width,0);assert.equal(s.canvas.height,0);
+    assert.equal(s.timeouts.size,0,'Teardown must clear mirror fallback timer');
+  }
+
+  // 7. Real playback frame progression counts once without duplicating stats playbackCount or rVFC.
+  const playback=fixture({withLight:true});
+  let played=0;
+  playback.window.confirm=()=>true;
+  playback.video.requestVideoFrameCallback=undefined;
+  playback.video.getVideoPlaybackQuality=()=>({totalVideoFrames:played,droppedVideoFrames:0});
+  playback.open();await playback.host.onclick();
+  const [playbackId]=playback.hostIds();
+  played=10;
+  await playback.tick({bytes:125000,decoded:10});
+  assert.equal(playback.metrics().cameraFps,10);
+  playback.light.onclick();playback.notify('light','on',playbackId);
+  played=13;
+  assert.equal(playback.runMirrorPoll(100),true);
+  assert.equal(playback.canvasDraws.length,1);
+  assert.equal(playback.canvas.hidden,false);
+  playback.video.currentTime=1.5;
+  assert.equal(playback.runMirrorPoll(100),true);
+  assert.equal(playback.canvasDraws.length,2);
+  await playback.tick({bytes:125000,decoded:3});
+  assert.equal(playback.metrics().cameraFps,3,'Playback frames counted by poll must not be double-counted by stats');
+  playback.video.currentTime=2.0;
+  assert.equal(playback.runMirrorPoll(100),true);
+  await playback.tick({bytes:125000,decoded:0});
+  playback.video.currentTime=2.5;
+  assert.equal(playback.runMirrorPoll(100),true);
+  await playback.tick({bytes:125000,decoded:0});
+  assert.equal(playback.metrics().cameraFps,0);
+  assert.equal(playback.refreshes(),1,'Legacy playback fallback must not block keyframe recovery on currentTime alone');
+  playback.close.onclick();
+
+  const hybrid=fixture({withLight:true});
+  let hybridPlayed=0;
+  hybrid.window.confirm=()=>true;
+  hybrid.video.getVideoPlaybackQuality=()=>({totalVideoFrames:hybridPlayed,droppedVideoFrames:0});
+  hybrid.open();await hybrid.host.onclick();
+  const [hybridId]=hybrid.hostIds();
+  hybridPlayed=1;hybrid.frame()(hybrid.advanceNow(100),{presentedFrames:1});
+  await hybrid.tick({bytes:125000,decoded:1});
+  hybrid.light.onclick();hybrid.notify('light','on',hybridId);
+  hybridPlayed=2;hybrid.frame()(hybrid.advanceNow(100),{presentedFrames:2});
+  hybridPlayed=3;hybrid.frame()(hybrid.advanceNow(100),{presentedFrames:3});
+  await hybrid.tick({bytes:125000,decoded:2});
+  assert.equal(hybrid.metrics().cameraFps,2,'rVFC frames must not double-count with playback quality');
+  hybridPlayed=5;
+  assert.equal(hybrid.runMirrorPoll(100),true);
+  assert.equal(hybrid.runMirrorPoll(100),true);
+  await hybrid.tick({bytes:125000,decoded:2});
+  assert.equal(hybrid.metrics().cameraFps,2,'Silent rVFC fallback counts only real new playback frames once');
+  hybrid.close.onclick();
+}
+
+async function checkManualStallRecovery(){
+  const f=fixture({withLight:true,withNight:true});
+  let plays=0;
+  f.window.confirm=()=>true;
+  f.video.play=async()=>{plays++;};
+  f.open();await f.host.onclick();
+  const [id]=f.hostIds(),initialStream=f.video.srcObject;
+  await f.tick({presented:30,bytes:125000,decoded:30});
+  f.light.onclick();f.notify('light','on',id);
+  f.frame()(f.advanceNow(33),{presentedFrames:31});
+  assert.equal(f.canvas.hidden,false);
+  assert.equal(f.stallHint.hidden,true);
+
+  // Tapping while healthy does nothing.
+  f.canvas.onclick();f.video.onclick();
+  assert.equal(plays,1,'Tap during healthy playback must not trigger recovery');
+
+  // Exhaust automatic recovery and confirm visible stall hint stays shown.
+  for(let n=0;n<28;n++)await f.tick({bytes:125000,decoded:30});
+  assert.equal(f.stallHint.hidden,false,'Visible stall hint must appear when frames stop');
+  assert.equal(f.stage.dataset.stalled,'true');
+  assert.match(f.live.textContent,/画面暂未更新/);
+  const playsAfterAuto=plays,streamAfterAuto=f.video.srcObject;
+
+  // First manual tap tries play() without rebinding or reopening hardware.
+  f.canvas.onclick();
+  assert.equal(plays,playsAfterAuto+1,'First manual tap retries play()');
+  assert.equal(f.video.srcObject,streamAfterAuto,'First manual tap does not immediately rebind');
+  assert.match(f.stallHint.textContent,/正在恢复/);
+  assert.deepEqual(f.enabled('host'),[true],'Manual recovery must not reopen camera hardware');
+  assert.deepEqual(f.sound,[true]);assert.deepEqual(f.grants,['camera']);
+
+  // Immediate repeat tap is bounded by cooldown.
+  f.stallHint.onclick();
+  assert.equal(plays,playsAfterAuto+1,'Manual recovery respects cooldown');
+
+  // Second manual tap after cooldown rebinds the same remote video track.
+  f.advanceNow(1000);
+  f.video.onclick();
+  assert.notEqual(f.video.srcObject,streamAfterAuto,'Second manual tap rebinds MediaStream');
+  assert.equal(f.video.srcObject.getVideoTracks()[0],f.receiver.track,'Manual rebind reuses same track');
+  assert.equal(plays,playsAfterAuto+2);
+  assert.equal(f.canvas.hidden,true,'Canvas hides after rebind until next real frame draws');
+  assert.deepEqual(f.enabled('host'),[true]);assert.deepEqual(f.sound,[true]);
+
+  // Further taps are bounded by session cap.
+  for(let n=0;n<6;n++){
+    f.advanceNow(1000);
+    f.canvas.onclick();
+  }
+  assert.equal(plays,playsAfterAuto+4,'Manual recovery stops at bounded session cap');
+
+  // Fresh frame clears stall hint and restores canvas mirror while lighting is on.
+  f.frame()(f.advanceNow(33),{presentedFrames:1});
+  assert.equal(f.stallHint.hidden,true,'Fresh frame hides stall hint');
+  assert.equal(f.stage.dataset.stalled,'false');
+  assert.equal(f.canvas.hidden,false,'Canvas resumes on first real frame after manual recovery');
+  assert.notEqual(f.video.srcObject,initialStream);
+
+  f.close.onclick();
+  assert.equal(f.stallHint.hidden,true);
+  assert.equal(f.canvas.hidden,true);
+  assert.equal(f.timeouts.size,0);
+
+  // Active double-click recovery during screen lighting even when FPS looks healthy.
+  const liveLight=fixture({withLight:true,withNight:true});
+  let livePlays=0;
+  liveLight.window.confirm=()=>true;
+  liveLight.video.play=async()=>{livePlays++;};
+  liveLight.open();await liveLight.host.onclick();
+  const [liveId]=liveLight.hostIds(),liveInitialStream=liveLight.video.srcObject;
+  await liveLight.tick({presented:30,bytes:125000,decoded:30});
+  assert.doesNotMatch(liveLight.lightStatus.textContent,/双击画面/);
+  liveLight.video.ondblclick();liveLight.canvas.ondblclick();
+  assert.equal(livePlays,1,'Double-click outside screen lighting must not recover healthy stream');
+  assert.equal(liveLight.video.srcObject,liveInitialStream);
+
+  liveLight.light.onclick();liveLight.notify('light','on',liveId);
+  assert.match(liveLight.lightStatus.textContent,/双击画面/,'Screen lighting shows explicit double-click recovery hint');
+  liveLight.frame()(liveLight.advanceNow(33),{presentedFrames:31});
+  assert.equal(liveLight.canvas.hidden,false);assert.equal(liveLight.stallHint.hidden,true);
+
+  liveLight.canvas.onclick();liveLight.video.onclick();
+  assert.equal(livePlays,1,'Single click during healthy lighting must not trigger recovery');
+  assert.equal(liveLight.video.srcObject,liveInitialStream);
+
+  liveLight.canvas.ondblclick();
+  const liveRebound=liveLight.video.srcObject;
+  assert.notEqual(liveRebound,liveInitialStream,'Double-click during lighting rebinds MediaStream');
+  assert.equal(liveRebound.getVideoTracks()[0],liveLight.receiver.track,'Double-click reuses same remote video track');
+  assert.equal(livePlays,2,'Double-click calls play() on rebound stream');
+  assert.equal(liveLight.canvas.hidden,true,'Canvas hides after double-click rebind until next real frame');
+  assert.match(liveLight.stallHint.textContent,/正在恢复/);
+  assert.deepEqual(liveLight.enabled('host'),[true],'Double-click recovery must not reopen hardware');
+  assert.deepEqual(liveLight.sound,[true]);assert.deepEqual(liveLight.grants,['camera']);
+  assert.equal(liveLight.lightStatus.dataset.state,'on');
+
+  liveLight.video.ondblclick();
+  assert.equal(livePlays,2,'Immediate repeat double-click respects cooldown');
+  assert.equal(liveLight.video.srcObject,liveRebound);
+  for(let n=0;n<6;n++){
+    liveLight.advanceNow(1000);
+    liveLight.video.ondblclick();
+  }
+  assert.equal(livePlays,5,'Double-click recovery stops at bounded session cap');
+
+  liveLight.frame()(liveLight.advanceNow(33),{presentedFrames:1});
+  assert.equal(liveLight.stallHint.hidden,true);
+  assert.equal(liveLight.canvas.hidden,false);
+  liveLight.light.onclick();liveLight.notify('light','off',liveId);
+  assert.doesNotMatch(liveLight.lightStatus.textContent,/双击画面/);
+  liveLight.close.onclick();
+}
+
 await checkUnlock();
 await checkHost();
 await checkReopen();
@@ -726,7 +1054,9 @@ await checkWatchdog();
 await checkRecoveryWatchdog();
 await checkDisplayStallRecovery();
 await checkLight();
+await checkLightCanvasMirror();
+await checkManualStallRecovery();
 await checkNight();
 await checkUpload();
 await checkSenderRetry();
-console.log('Verified camera unlock, reopen, 23s/54s recovery watchdog, slow first frame, cancellation, bounded display-stall recovery, explicit screen lighting, night vision modes, teardown, stats, jitter, bounded decoder recovery, full-resolution iPad upload and one orientation-aware retry.');
+console.log('Verified camera unlock, reopen, 23s/54s recovery watchdog, slow first frame, cancellation, bounded display-stall and manual tap recovery, screen-lighting opaque canvas mirror with rVFC/currentTime fallback and cleanup, night vision modes, teardown, stats, jitter, bounded decoder recovery, full-resolution iPad upload and one orientation-aware retry.');

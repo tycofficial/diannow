@@ -13,12 +13,14 @@
   const stage=make('section');stage.id='hostCameraView';stage.hidden=true;stage.setAttribute('aria-label','电脑摄像头');
   const video=make('video');video.muted=true;video.playsInline=true;video.autoplay=true;
   video.className='camera-preview';video.setAttribute('aria-label','电脑摄像头画面');
+  const canvas=make('canvas');canvas.className='camera-canvas';canvas.hidden=true;canvas.setAttribute('aria-hidden','true');
+  const stallHint=make('button','画面暂未更新，轻点画面恢复');stallHint.type='button';stallHint.className='camera-stall-hint';stallHint.hidden=true;
   const bar=make('div'), details=make('div'),live=make('span'),sound=make('small'),close=make('button','关闭摄像头');
   const actions=make('div'),night=make('button','夜视: 自动'),light=make('button','屏幕补光'),lightStatus=make('small');
   actions.className='camera-actions';night.type='button';night.hidden=true;light.type='button';light.hidden=true;lightStatus.setAttribute('role','status');
   bar.className='camera-toolbar';live.setAttribute('role','status');close.type='button';
   details.append(live,sound,lightStatus);actions.append(night,light,close);bar.append(details,actions);
-  stage.append(video,bar);document.getElementById('glassScreen').append(stage);
+  stage.append(video,canvas,stallHint,bar);document.getElementById('glassScreen').append(stage);
   controls.append(host,viewer);panel.append(controls,status);
   const tab=make('button');tools.decorate(tab,'camera','摄像头',true);
   document.getElementById('workspaceTools').append(tab);
@@ -32,7 +34,33 @@
   const nightLabels={auto:'夜视: 自动',night:'夜视: 黑白',off:'夜视: 原画'};
   const usedTracks=new WeakSet();
   let frameCallback=null,firstFrameTimer=0,statsTimer=0;
+  let mirrorTimer=0,mirrorToken=0,mirrorActive=false,mirrorShown=false,mirrorFailed=false,mirrorCtx=null;
+  let syncMirror=null,manualRecover=null;
   let cameraSample=null;
+  const stallHintText='画面暂未更新，轻点画面恢复';
+  function clearCanvas(){
+    canvas.hidden=true;
+    if(canvas.width||canvas.height){canvas.width=0;canvas.height=0;}
+    mirrorCtx=null;
+  }
+  function stopMirror(){
+    mirrorToken++;
+    clearTimeout(mirrorTimer);mirrorTimer=0;
+    mirrorActive=false;mirrorShown=false;
+    clearCanvas();
+  }
+  function setStallHint(visible,text){
+    stallHint.hidden=!visible;
+    if(text)stallHint.textContent=text;
+    stage.dataset.stalled=visible?'true':'false';
+  }
+  const triggerManualRecovery=()=>{manualRecover?.(false);};
+  const triggerLightRecovery=()=>{if(lightRequested)manualRecover?.(true);};
+  video.onclick=triggerManualRecovery;
+  canvas.onclick=triggerManualRecovery;
+  stallHint.onclick=triggerManualRecovery;
+  video.ondblclick=triggerLightRecovery;
+  canvas.ondblclick=triggerLightRecovery;
   window.diannowCameraMetrics=()=>hostOn&&cameraSample?cameraSample:{};
   function buttons(){
     host.textContent=hostOn?'关闭电脑摄像头':'开启电脑摄像头';
@@ -68,8 +96,11 @@
     light.textContent=lightRequested?'关闭补光':'屏幕补光';
     light.setAttribute('aria-pressed',String(lightRequested));
     lightStatus.dataset.state=state;
-    lightStatus.textContent=detail||({starting:'正在开启屏幕补光…',on:'屏幕补光已开启',
+    const base=detail||({starting:'正在开启屏幕补光…',on:'屏幕补光已开启',
       stopping:'正在关闭屏幕补光…',off:'屏幕补光已关闭',error:'屏幕补光暂不可用。'})[state]||'';
+    lightStatus.textContent=state==='on'?base+' · 双击画面可恢复':base;
+    if(syncMirror)syncMirror();
+    else if(!lightRequested)stopMirror();
   }
   light.onclick=()=>{
     if(light.hidden||light.disabled||!hostOn||!connection?.withLight||document.hidden)return;
@@ -141,8 +172,12 @@
   function onClose(){stopAll();status.textContent='连接断开，摄像头已停止。';}
   function stopHost(message){
     openingHost=null;
-    if(!hostOn)return;
+    if(!hostOn){
+      syncMirror=null;manualRecover=null;mirrorFailed=false;stopMirror();setStallHint(false,stallHintText);
+      return;
+    }
     send('host',false);hostOn=false;hostWaiting=false;hostProgress='';hostStartedAt=0;hostTimeoutMs=0;extendHostWatchdog=null;cameraSample=null;
+    syncMirror=null;manualRecover=null;mirrorFailed=false;stopMirror();setStallHint(false,stallHintText);
     close.textContent='关闭摄像头';
     night.hidden=true;showNight('auto');
     light.hidden=true;showLight('');
@@ -174,12 +209,87 @@
     const started=performance.now();
     hostStartedAt=started;hostTimeoutMs=hostFirstFrameTimeoutMs;
     let currentStream=stream,bindToken=0;
-    let presentedCount=0,lastFrameAt=null,sampled=started,sampledFrames=0,lastPresentedFrames=null;
+    let presentedCount=0,lastFrameAt=null,sampled=started,sampledFrames=0,lastPresentedFrames=null,lastMediaTime=null;
+    let lastRvfcAt=0,lastVideoTime=Number.isFinite(video.currentTime)?video.currentTime:0;
     let displayStallTicks=0,playTriedForStall=false,displayPlayAttempts=0,displayRebindAttempts=0,lastDisplayRecovery=-Infinity;
+    let manualPlayTried=false,manualRecoveryAttempts=0,lastManualRecovery=-Infinity;
     const displayRecoveryCooldownMs=4000,maxDisplayPlayAttempts=3,maxDisplayRebindAttempts=2;
+    const manualRecoveryCooldownMs=1000,maxManualRecoveryAttempts=4;
+    const mirrorPollMs=100,rvfcSilentMs=250;
     const relayed=()=>connection?.relayed?.()===true;
     let delay=relayed()?30:8,readingStats=false,previous=null,lastRepair=-Infinity,timerToken=0;
     const active=()=>hostOn&&cameraRequestId===requestId&&video.srcObject===currentStream;
+    function failMirror(){
+      mirrorFailed=true;
+      stopMirror();
+    }
+    function drawMirrorFrame(){
+      if(!mirrorActive||mirrorFailed||!active()||document.hidden)return false;
+      const width=video.videoWidth,height=video.videoHeight;
+      if(!width||!height)return false;
+      if(video.readyState!==undefined&&video.readyState<2)return false;
+      if(!mirrorCtx){
+        try{mirrorCtx=canvas.getContext?.('2d',{alpha:false})||null;}catch{mirrorCtx=null;}
+      }
+      if(!mirrorCtx||typeof mirrorCtx.drawImage!=='function'){
+        failMirror();
+        return false;
+      }
+      try{
+        if(canvas.width!==width||canvas.height!==height){
+          canvas.width=width;
+          canvas.height=height;
+        }
+        mirrorCtx.drawImage(video,0,0,width,height);
+      }catch{
+        failMirror();
+        return false;
+      }
+      if(!mirrorShown){
+        mirrorShown=true;
+        canvas.hidden=false;
+      }
+      return true;
+    }
+    function scheduleMirrorFallback(){
+      clearTimeout(mirrorTimer);mirrorTimer=0;
+      if(!mirrorActive||mirrorFailed||!active()||document.hidden)return;
+      const token=++mirrorToken;
+      function poll(){
+        if(token!==mirrorToken||!mirrorActive||mirrorFailed||!active()||document.hidden)return;
+        const now=performance.now();
+        const rvfcAlive=Boolean(video.requestVideoFrameCallback)&&lastRvfcAt>0&&now-lastRvfcAt<rvfcSilentMs;
+        if(!rvfcAlive&&!video.ended){
+          const added=consumePlaybackCount();
+          const ready=Boolean(video.videoWidth&&video.videoHeight&&
+            (video.readyState===undefined||video.readyState>=2));
+          const currentTime=video.currentTime;
+          const timeAdvanced=ready&&Number.isFinite(currentTime)&&currentTime>lastVideoTime;
+          if(timeAdvanced)lastVideoTime=currentTime;
+          if(added>0||timeAdvanced)drawMirrorFrame();
+          if(added>0&&active())picture(now,added);
+        }
+        if(token===mirrorToken&&mirrorActive&&!mirrorFailed&&active()&&!document.hidden){
+          mirrorTimer=setTimeout(poll,mirrorPollMs);
+        }
+      }
+      mirrorTimer=setTimeout(poll,mirrorPollMs);
+    }
+    syncMirror=()=>{
+      if(!active()||document.hidden||!lightRequested){
+        mirrorFailed=false;
+        stopMirror();
+        return;
+      }
+      if(mirrorActive||mirrorFailed)return;
+      mirrorActive=true;
+      mirrorShown=false;
+      canvas.hidden=true;
+      if(Number.isFinite(video.currentTime)&&video.currentTime>lastVideoTime){
+        lastVideoTime=video.currentTime;
+      }
+      scheduleMirrorFallback();
+    };
     function armFirstFrameTimer(delayMs){
       clearTimeout(firstFrameTimer);
       const token=++timerToken;
@@ -222,12 +332,22 @@
       lastFrameAt=now;
       displayStallTicks=0;
       playTriedForStall=false;
+      manualPlayTried=false;
+      setStallHint(false,stallHintText);
     }
     function playbackFrames(){
       const quality=video.getVideoPlaybackQuality?.();
       return quality&&quality.totalVideoFrames-quality.droppedVideoFrames;
     }
     let playbackCount;
+    function consumePlaybackCount(){
+      if(!Number.isFinite(playbackCount))return 0;
+      const count=playbackFrames();
+      if(!Number.isFinite(count))return 0;
+      const added=count<playbackCount?count:count-playbackCount;
+      playbackCount=count;
+      return added;
+    }
     function attachFrameWatcher(){
       if(frameCallback!==null){
         video.cancelVideoFrameCallback?.(frameCallback);
@@ -235,29 +355,45 @@
       }
       video.onloadeddata=video.ontimeupdate=null;
       lastPresentedFrames=null;
-      playbackCount=undefined;
+      lastMediaTime=null;
+      lastRvfcAt=0;
+      playbackCount=playbackFrames();
       const token=++bindToken,boundStream=currentStream;
       const bound=()=>active()&&bindToken===token&&video.srcObject===boundStream;
       if(video.requestVideoFrameCallback){
         function presented(now,metadata){
           if(!bound())return;
-          const frames=metadata?.presentedFrames;
-          if(!Number.isFinite(frames)||frames!==lastPresentedFrames){
+          const frames=metadata?.presentedFrames,mediaTime=metadata?.mediaTime;
+          const fresh=Number.isFinite(frames)?frames!==lastPresentedFrames:
+            !Number.isFinite(mediaTime)||mediaTime!==lastMediaTime;
+          if(fresh){
             if(Number.isFinite(frames))lastPresentedFrames=frames;
+            if(Number.isFinite(mediaTime))lastMediaTime=mediaTime;
+            lastRvfcAt=now;
+            const played=playbackFrames();
+            if(Number.isFinite(played))playbackCount=played;
+            if(Number.isFinite(video.currentTime)&&video.currentTime>lastVideoTime){
+              lastVideoTime=video.currentTime;
+            }
+            if(mirrorActive)drawMirrorFrame();
             picture(now);
           }
           if(bound())frameCallback=video.requestVideoFrameCallback(presented);
         }
         frameCallback=video.requestVideoFrameCallback(presented);
-      }else{
-        playbackCount=playbackFrames();
-        if(!Number.isFinite(playbackCount)){
-          let time=-1;
-          video.onloadeddata=video.ontimeupdate=()=>{
-            if(!bound())return;
-            if(video.currentTime>time){time=video.currentTime;picture(performance.now());}
-          };
-        }
+      }else if(!Number.isFinite(playbackCount)){
+        let time=-1;
+        video.onloadeddata=video.ontimeupdate=()=>{
+          if(!bound())return;
+          if(video.currentTime>time){
+            time=video.currentTime;
+            if(Number.isFinite(video.currentTime)&&video.currentTime>lastVideoTime){
+              lastVideoTime=video.currentTime;
+            }
+            if(mirrorActive)drawMirrorFrame();
+            picture(performance.now());
+          }
+        };
       }
     }
     function resumePlayback(){
@@ -266,23 +402,53 @@
     function rebindTrack(){
       const track=receiver?.track;
       if(!active()||!track||track.readyState==='ended')return false;
+      const wasMirror=mirrorActive;
+      if(wasMirror)stopMirror();
       const nextStream=new MediaStream([track]);
       currentStream=nextStream;
       video.srcObject=null;
       video.srcObject=nextStream;
+      lastVideoTime=Number.isFinite(video.currentTime)?video.currentTime:0;
       attachFrameWatcher();
       resumePlayback();
+      if(wasMirror&&lightRequested){
+        mirrorFailed=false;
+        syncMirror?.();
+      }
       return true;
     }
+    manualRecover=(force=false)=>{
+      if(!active()||document.hidden||lastFrameAt===null)return;
+      const now=performance.now();
+      const stalled=!stallHint.hidden||now-lastFrameAt>=2000;
+      if(!stalled&&!(force&&lightRequested))return;
+      if(now-lastManualRecovery<manualRecoveryCooldownMs||manualRecoveryAttempts>=maxManualRecoveryAttempts)return;
+      manualRecoveryAttempts++;
+      lastManualRecovery=now;
+      lastDisplayRecovery=Math.max(lastDisplayRecovery,now);
+      displayStallTicks=0;
+      setStallHint(true,'正在恢复画面…');
+      if(!force&&!manualPlayTried){
+        manualPlayTried=true;
+        if(lightRequested&&mirrorFailed){
+          mirrorFailed=false;
+          syncMirror?.();
+        }
+        resumePlayback();
+      }else{
+        manualPlayTried=true;
+        if(lightRequested&&mirrorFailed)mirrorFailed=false;
+        rebindTrack();
+        if(lightRequested&&!mirrorActive&&!mirrorFailed)syncMirror?.();
+      }
+    };
     attachFrameWatcher();
     statsTimer=setInterval(async()=>{
       if(!active()||readingStats)return;
       const now=performance.now();
-      if(Number.isFinite(playbackCount)){
-        const count=playbackFrames();
-        const added=count<playbackCount?count:count-playbackCount;
+      if(!video.requestVideoFrameCallback){
+        const added=consumePlaybackCount();
         if(added>0)picture(now,added);
-        playbackCount=count;
       }
       const beforeStatsPresented=presentedCount;
       const rate=Math.max(0,Math.round((presentedCount-sampledFrames)*1000/Math.max(1,now-sampled)));
@@ -294,8 +460,10 @@
         }
         live.textContent=waitingStatus(now-started);
       }else{
+        const stalled=now-lastFrameAt>2000;
         live.textContent='电脑摄像头 · '+video.videoWidth+' × '+video.videoHeight+
-          (now-lastFrameAt>2000?' · 画面暂未更新':' · '+rate+' fps');
+          (stalled?' · 画面暂未更新':' · '+rate+' fps');
+        setStallHint(stalled,stallHintText);
       }
       if(!receiver?.getStats)return;
       readingStats=true;
@@ -327,20 +495,23 @@
         // while WebRTC keeps decoding. Confirm the stall, try play(), then rebind the same track.
         if(lastFrameAt!==null&&decoded>0&&presentedCount===beforeStatsPresented&&now-lastFrameAt>=1000){
           displayStallTicks++;
-          if(displayStallTicks>=2&&now-lastFrameAt>=2000&&!document.hidden&&now-lastDisplayRecovery>=displayRecoveryCooldownMs){
-            if(!playTriedForStall&&displayPlayAttempts<maxDisplayPlayAttempts){
-              playTriedForStall=true;
-              displayPlayAttempts++;
-              displayStallTicks=0;
-              lastDisplayRecovery=now;
-              lastRepair=Math.max(lastRepair,now);
-              resumePlayback();
-            }else if(displayRebindAttempts<maxDisplayRebindAttempts&&rebindTrack()){
-              playTriedForStall=true;
-              displayRebindAttempts++;
-              displayStallTicks=0;
-              lastDisplayRecovery=now;
-              lastRepair=Math.max(lastRepair,now);
+          if(displayStallTicks>=2&&now-lastFrameAt>=2000&&!document.hidden){
+            setStallHint(true,stallHintText);
+            if(now-lastDisplayRecovery>=displayRecoveryCooldownMs){
+              if(!playTriedForStall&&displayPlayAttempts<maxDisplayPlayAttempts){
+                playTriedForStall=true;
+                displayPlayAttempts++;
+                displayStallTicks=0;
+                lastDisplayRecovery=now;
+                lastRepair=Math.max(lastRepair,now);
+                resumePlayback();
+              }else if(displayRebindAttempts<maxDisplayRebindAttempts&&rebindTrack()){
+                playTriedForStall=true;
+                displayRebindAttempts++;
+                displayStallTicks=0;
+                lastDisplayRecovery=now;
+                lastRepair=Math.max(lastRepair,now);
+              }
             }
           }
         }else{

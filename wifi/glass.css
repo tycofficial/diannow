@@ -322,8 +322,14 @@ body.glass-pad{display:flex!important;flex-direction:column;gap:8px;height:100dv
 #accessoryPasswordDialog button[type=submit]{background:linear-gradient(155deg,rgba(235,250,255,.95),rgba(174,226,255,.88));border-color:rgba(255,255,255,.78);color:#082032;font-weight:650;box-shadow:inset 0 1px 0 #fff,0 6px 18px rgba(6,18,36,.30)!important}
 #accessoryPasswordDialog button:disabled{opacity:.6}
 .camera-view #glassScreen>:is(#desktopInput,#remoteCursor,#screen,#overlay,#actionReceipt){visibility:hidden!important;pointer-events:none!important}
-#hostCameraView{position:absolute;inset:0;z-index:6;display:grid;grid-template-rows:minmax(0,1fr) auto;min-width:0;min-height:0;background:#0a121b}
-#hostCameraView video{width:100%;height:100%;object-fit:contain;border-radius:0;background:#080d13}
+#hostCameraView{position:absolute;inset:0;z-index:6;display:grid;grid-template-columns:minmax(0,1fr);grid-template-rows:minmax(0,1fr) auto;min-width:0;min-height:0;background:#0a121b}
+#hostCameraView video,#hostCameraView canvas.camera-canvas{grid-row:1;grid-column:1;position:static!important;inset:auto!important;display:block;min-width:0;min-height:0;width:auto!important;height:auto!important;align-self:stretch!important;justify-self:stretch!important;max-width:none!important;max-height:none!important;margin:0!important;padding:0!important;border:0!important;border-radius:0!important;object-fit:contain!important;background:#080d13!important;transform:none!important;opacity:1!important;visibility:visible!important}
+#hostCameraView video{z-index:0}
+#hostCameraView canvas.camera-canvas{z-index:1;pointer-events:auto!important;touch-action:manipulation;cursor:pointer}
+#hostCameraView canvas.camera-canvas[hidden]{display:none!important}
+#hostCameraView .camera-stall-hint{grid-row:1;grid-column:1;align-self:end;justify-self:center;z-index:2;margin:0 12px 14px;padding:8px 14px;min-height:40px;border:1px solid rgba(255,230,170,.55);border-radius:999px!important;background:rgba(12,20,34,.84)!important;color:#fff3d6!important;font-size:.82rem;line-height:1.3;box-shadow:0 6px 20px rgba(2,8,20,.55)!important;touch-action:manipulation}
+#hostCameraView .camera-stall-hint[hidden]{display:none!important}
+#hostCameraView .camera-toolbar{grid-row:2;grid-column:1;position:relative;z-index:2}
 .camera-toolbar{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:6px 12px;padding:6px 10px;min-height:44px;color:var(--ink);border-top:1px solid rgba(255,255,255,.24);background:linear-gradient(152deg,rgba(255,255,255,.12),rgba(14,26,46,.36) 58%,rgba(195,232,255,.10));-webkit-backdrop-filter:blur(4px) saturate(200%);backdrop-filter:blur(4px) saturate(200%);box-shadow:inset 0 1px 0 rgba(255,255,255,.55)}
 .camera-toolbar>div:first-child{flex:1 1 14rem;min-width:0;overflow-wrap:anywhere}
 .camera-toolbar span{font-variant-numeric:tabular-nums;font-size:.83rem}
