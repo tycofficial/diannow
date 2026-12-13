@@ -116,9 +116,9 @@ class Synthetic:
 dev.open_windows_camera=lambda _,stopped=None: (Synthetic(),30)
 raise SystemExit(dev.run_device())
 """
-    async def fake(exe,flag,u,script,backend,**options):
+    async def fake(exe,flag,u,script,backend,*extra,**options):
         pythonw=Path(exe).with_name('pythonw.exe')
-        return await spawn(str(pythonw) if pythonw.exists() else exe,flag,u,'-c',stub,str(Path(script).parent),backend,**options)
+        return await spawn(str(pythonw) if pythonw.exists() else exe,flag,u,'-c',stub,str(Path(script).parent),backend,*extra,**options)
     with patch.object(asyncio,'create_subprocess_exec',fake):
         stopped=asyncio.get_running_loop().create_future()
         frames=[]
@@ -324,9 +324,9 @@ def fake_open(_,stopped=None):
 dev.open_windows_camera=fake_open
 raise SystemExit(dev.run_device())
 """
-    async def fake_slow(exe, flag, u, script, backend, **options):
+    async def fake_slow(exe, flag, u, script, backend, *extra, **options):
         pythonw = Path(exe).with_name('pythonw.exe')
-        return await spawn(str(pythonw) if pythonw.exists() else exe, flag, u, '-c', slow_stub, str(Path(script).parent), backend, **options)
+        return await spawn(str(pythonw) if pythonw.exists() else exe, flag, u, '-c', slow_stub, str(Path(script).parent), backend, *extra, **options)
 
     events = []
     with patch.object(asyncio, 'create_subprocess_exec', fake_slow):
@@ -363,9 +363,9 @@ class Exit3Cam:
 dev.open_windows_camera=lambda _,stopped=None: (Exit3Cam(),30)
 raise SystemExit(dev.run_device())
 """
-    async def fake_exit3(exe, flag, u, script, backend, **options):
+    async def fake_exit3(exe, flag, u, script, backend, *extra, **options):
         pythonw = Path(exe).with_name('pythonw.exe')
-        return await spawn(str(pythonw) if pythonw.exists() else exe, flag, u, '-c', exit3_stub, str(Path(script).parent), backend, **options)
+        return await spawn(str(pythonw) if pythonw.exists() else exe, flag, u, '-c', exit3_stub, str(Path(script).parent), backend, *extra, **options)
 
     exit3_events = []
     with patch.object(asyncio, 'create_subprocess_exec', fake_exit3):
@@ -391,9 +391,9 @@ class HangReleaseCam:
 dev.open_windows_camera=lambda _,stopped=None: (HangReleaseCam(),30)
 raise SystemExit(dev.run_device())
 """
-    async def fake_hang_release(exe, flag, u, script, backend, **options):
+    async def fake_hang_release(exe, flag, u, script, backend, *extra, **options):
         pythonw = Path(exe).with_name('pythonw.exe')
-        return await spawn(str(pythonw) if pythonw.exists() else exe, flag, u, '-c', hang_release_stub, str(Path(script).parent), backend, **options)
+        return await spawn(str(pythonw) if pythonw.exists() else exe, flag, u, '-c', hang_release_stub, str(Path(script).parent), backend, *extra, **options)
 
     hang_events = []
     with patch.object(asyncio, 'create_subprocess_exec', fake_hang_release), \
@@ -422,9 +422,9 @@ def fast_open(_,stopped=None):
 dev.open_windows_camera=fast_open
 raise SystemExit(dev.run_device())
 """
-    async def fake_timeout(exe, flag, u, script, backend, **options):
+    async def fake_timeout(exe, flag, u, script, backend, *extra, **options):
         pythonw = Path(exe).with_name('pythonw.exe')
-        return await spawn(str(pythonw) if pythonw.exists() else exe, flag, u, '-c', timeout_stub, str(Path(script).parent), backend, **options)
+        return await spawn(str(pythonw) if pythonw.exists() else exe, flag, u, '-c', timeout_stub, str(Path(script).parent), backend, *extra, **options)
 
     timeout_events = []
     with patch.object(asyncio, 'create_subprocess_exec', fake_timeout):

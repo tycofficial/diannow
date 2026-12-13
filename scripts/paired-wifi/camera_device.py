@@ -36,6 +36,31 @@ ENHANCE_HEALTHY_RESET_STREAK = 6
 FAST_HOLD_INITIAL = 4.0
 FAST_HOLD_MAX = 16.0
 CADENCE_REPORT_INTERVAL = 5.0
+PROTOCOL_DIAGNOSTICS_ARG = '--diagnostics'
+
+
+def parse_worker_args(argv):
+    if not argv or argv[0] not in ('dshow', 'msmf'):
+        return None, False
+    extras = argv[1:]
+    if not extras:
+        return argv[0], False
+    if extras == [PROTOCOL_DIAGNOSTICS_ARG]:
+        return argv[0], True
+    return None, False
+
+
+def build_worker_command(backend, diagnostics=True, executable=None, script_path=None):
+    command = [
+        executable or sys.executable,
+        '-B',
+        '-u',
+        str(script_path or Path(__file__).resolve()),
+        backend,
+    ]
+    if diagnostics:
+        command.append(PROTOCOL_DIAGNOSTICS_ARG)
+    return command
 
 
 class FastBrightnessEnhancer:
@@ -325,7 +350,8 @@ def run_device():
     # An ad-hoc launch without a host cannot start a capture.
     started = time.perf_counter()
     name = sys.stdin.buffer.readline(100).decode('ascii').strip()
-    if not name.startswith('Local\\diannow-camera-') or sys.argv[1] not in ('dshow', 'msmf'):
+    backend, diagnostics = parse_worker_args(sys.argv[1:])
+    if not name.startswith('Local\\diannow-camera-') or backend is None:
         return 2
     stopped, ack, released = threading.Event(), threading.Event(), threading.Event()
     mode_state = ['auto']
@@ -371,18 +397,19 @@ def run_device():
             if stopped.is_set():
                 return 0
             open_at = time.perf_counter()
-            camera, fps = open_windows_camera(sys.argv[1], stopped=stopped)
+            camera, fps = open_windows_camera(backend, stopped=stopped)
             timings['openMs'] = round((time.perf_counter() - open_at) * 1000)
             if stopped.is_set():
                 return 0
-            emit(phase='open', **timings)
+            if diagnostics:
+                emit(phase='open', **timings)
             phase = 'first'
             setup_at = time.perf_counter()
             with ExitStack() as settings:
                 enhance = LowLight(settings.enter_context(widest_lens(camera)))
                 settings.callback(enhance.restore)
                 cadence_guard = EnhanceCadenceGuard(FastBrightnessEnhancer(cv2))
-                cadence_reporter = CadenceReporter()
+                cadence_reporter = CadenceReporter() if diagnostics else None
                 timings['setupMs'] = round((time.perf_counter() - setup_at) * 1000)
                 read_at = time.perf_counter()
                 missing_since = None
@@ -403,7 +430,8 @@ def run_device():
                     frame_read_ms = (now - frame_read_at) * 1000.0
                     if phase == 'first':
                         timings['readMs'] = round((now - read_at) * 1000)
-                        emit(phase='read', setupMs=timings['setupMs'], readMs=timings['readMs'])
+                        if diagnostics:
+                            emit(phase='read', setupMs=timings['setupMs'], readMs=timings['readMs'])
                     h,w = pixels.shape[:2]
                     if h%2 or w%2:
                         pixels=cv2.copyMakeBorder(pixels,0,h%2,0,w%2,cv2.BORDER_REPLICATE)
@@ -425,19 +453,20 @@ def run_device():
                         emit(w=w,h=h,fps=fps,at=now,**timings)
                     else:
                         emit(w=w,h=h,fps=fps,at=now)
-                    cadence_report = cadence_reporter.record(
-                        now,
-                        frame_read_ms,
-                        enhance_ms,
-                        used_fast,
-                        cadence_guard.fast_active,
-                        mode,
-                        fps,
-                        cadence_guard.budget_ms(fps),
-                        force=transitioned,
-                    )
-                    if cadence_report is not None:
-                        emit(cadence=cadence_report)
+                    if cadence_reporter is not None:
+                        cadence_report = cadence_reporter.record(
+                            now,
+                            frame_read_ms,
+                            enhance_ms,
+                            used_fast,
+                            cadence_guard.fast_active,
+                            mode,
+                            fps,
+                            cadence_guard.budget_ms(fps),
+                            force=transitioned,
+                        )
+                        if cadence_report is not None:
+                            emit(cadence=cadence_report)
                     phase = 'stream'
                     if not ack.wait(2):
                         break
@@ -462,7 +491,7 @@ async def read_stream(backend, limit, stopped, publish, event, mode_control=None
     started = time.perf_counter()
     with mmap.mmap(-1, MAX_PIXELS*4, tagname=name) as memory:
         proc = await asyncio.create_subprocess_exec(
-            sys.executable,'-B','-u',str(Path(__file__).resolve()),backend,
+            *build_worker_command(backend, diagnostics=True),
             stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,
             creationflags=subprocess.CREATE_NO_WINDOW,limit=1024)
         def write_mode(mode):
