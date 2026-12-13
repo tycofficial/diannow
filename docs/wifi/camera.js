@@ -25,6 +25,9 @@
 
   let connection=null,request=0,capture=null,hostOn=false,viewerOn=false,watching=null;
   let cameraRequestId=0,openingHost=null,lightRequested=false,nightMode='auto';
+  let hostWaiting=false,hostProgress='',hostStartedAt=0,hostTimeoutMs=0,extendHostWatchdog=null;
+  const hostFirstFrameTimeoutMs=23000,hostRecoveryTimeoutMs=54000;
+  const hostRecoveryDetail='Windows 正在恢复摄像头服务…';
   const nightOrder=['auto','night','off'];
   const nightLabels={auto:'夜视: 自动',night:'夜视: 黑白',off:'夜视: 原画'};
   const usedTracks=new WeakSet();
@@ -106,6 +109,15 @@
       if(!hostOn)return;
       // Legacy hosts can still be acknowledging a previous close.
       if(reply.state==='off'&&reply.cameraRequestId===cameraRequestId){stopHost();return;}
+      if(reply.state==='starting'&&reply.cameraRequestId===cameraRequestId&&hostWaiting&&reply.detail){
+        hostProgress=reply.detail;
+        if(reply.detail===hostRecoveryDetail)extendHostWatchdog?.(reply.cameraRequestId);
+        if(hostOn&&hostWaiting){
+          live.textContent=hostTimeoutMs>hostFirstFrameTimeoutMs?
+            waitingStatus(Math.max(0,performance.now()-hostStartedAt)):reply.detail;
+        }
+        return;
+      }
       if(reply.state==='error'){
         stopHost(reply.detail||'电脑摄像头暂不可用。');
       }
@@ -130,11 +142,12 @@
   function stopHost(message){
     openingHost=null;
     if(!hostOn)return;
-    send('host',false);hostOn=false;cameraSample=null;
+    send('host',false);hostOn=false;hostWaiting=false;hostProgress='';hostStartedAt=0;hostTimeoutMs=0;extendHostWatchdog=null;cameraSample=null;
+    close.textContent='关闭摄像头';
     night.hidden=true;showNight('auto');
     light.hidden=true;showLight('');
-    clearTimeout(firstFrameTimer);
-    clearInterval(statsTimer);
+    clearTimeout(firstFrameTimer);firstFrameTimer=0;
+    clearInterval(statsTimer);statsTimer=0;
     if(frameCallback!==null)video.cancelVideoFrameCallback?.(frameCallback);
     frameCallback=null;video.onloadeddata=video.ontimeupdate=null;video.pause();video.srcObject=null;
     stage.hidden=true;window.diannowSetCameraView?.(false);
@@ -144,15 +157,44 @@
     if(message&&!document.hidden)document.getElementById('notice').textContent=message;
   }
   window.diannowStopHostCamera=()=>stopHost();
-  function watchFrames(stream,receiver){
+  function waitingStatus(elapsedMs){
+    const seconds=Math.max(0,Math.floor(elapsedMs/1000));
+    const limit=Math.round((hostTimeoutMs||hostFirstFrameTimeoutMs)/1000);
+    if(hostProgress){
+      if(hostTimeoutMs>hostFirstFrameTimeoutMs){
+        return hostProgress+(seconds>0?' 已等待 '+seconds+' 秒（最长 '+limit+' 秒），可点击取消':'（最长 '+limit+' 秒，可点击取消）');
+      }
+      return hostProgress+(seconds>0?'（已等待 '+seconds+' 秒）':'');
+    }
+    if(seconds<4)return '正在打开电脑摄像头…'+(seconds>0?'（已等待 '+seconds+' 秒）':'');
+    if(seconds<10)return '正在等待电脑摄像头首帧… 已等待 '+seconds+' 秒，可点击取消';
+    return '电脑摄像头可能正在重新初始化… 已等待 '+seconds+' 秒（最长 '+limit+' 秒），可点击取消';
+  }
+  function watchFrames(stream,receiver,requestId){
     const started=performance.now();
-    let presentedCount=0,lastFrameAt=null,sampled=started,sampledFrames=0;
+    hostStartedAt=started;hostTimeoutMs=hostFirstFrameTimeoutMs;
+    let currentStream=stream,bindToken=0;
+    let presentedCount=0,lastFrameAt=null,sampled=started,sampledFrames=0,lastPresentedFrames=null;
+    let displayStallTicks=0,playTriedForStall=false,displayPlayAttempts=0,displayRebindAttempts=0,lastDisplayRecovery=-Infinity;
+    const displayRecoveryCooldownMs=4000,maxDisplayPlayAttempts=3,maxDisplayRebindAttempts=2;
     const relayed=()=>connection?.relayed?.()===true;
-    let delay=relayed()?30:8,readingStats=false,previous=null,lastRepair=-Infinity;
-    const active=()=>hostOn&&video.srcObject===stream;
-    firstFrameTimer=setTimeout(()=>{
-      if(active()&&lastFrameAt===null)stopHost('电脑摄像头首帧超时，已返回桌面。');
-    },12000);
+    let delay=relayed()?30:8,readingStats=false,previous=null,lastRepair=-Infinity,timerToken=0;
+    const active=()=>hostOn&&cameraRequestId===requestId&&video.srcObject===currentStream;
+    function armFirstFrameTimer(delayMs){
+      clearTimeout(firstFrameTimer);
+      const token=++timerToken;
+      firstFrameTimer=setTimeout(()=>{
+        if(token===timerToken&&active()&&lastFrameAt===null)stopHost('电脑摄像头首帧超时，已返回桌面。');
+      },delayMs);
+    }
+    armFirstFrameTimer(hostTimeoutMs);
+    extendHostWatchdog=id=>{
+      if(!active()||id!==requestId||lastFrameAt!==null||!hostWaiting||hostTimeoutMs>=hostRecoveryTimeoutMs)return;
+      hostTimeoutMs=hostRecoveryTimeoutMs;
+      const remaining=hostTimeoutMs-Math.max(0,performance.now()-started);
+      if(remaining<=0){stopHost('电脑摄像头首帧超时，已返回桌面。');return;}
+      armFirstFrameTimer(remaining);
+    };
     function setDelay(ms){
       try{
         if(receiver&&'jitterBufferTarget' in receiver)receiver.jitterBufferTarget=ms;
@@ -169,34 +211,70 @@
       presentedCount+=count;
       if(lastFrameAt===null){
         if(presentedCount<firstCount)return;
-        clearTimeout(firstFrameTimer);
+        timerToken++;
+        clearTimeout(firstFrameTimer);firstFrameTimer=0;
+        extendHostWatchdog=null;hostWaiting=false;hostProgress='';hostStartedAt=0;hostTimeoutMs=0;
+        close.textContent='关闭摄像头';
         live.textContent='电脑摄像头 · '+video.videoWidth+' × '+video.videoHeight;
         night.hidden=connection.withNight!==true;
         light.hidden=connection.withLight!==true;
       }
       lastFrameAt=now;
+      displayStallTicks=0;
+      playTriedForStall=false;
     }
     function playbackFrames(){
       const quality=video.getVideoPlaybackQuality?.();
       return quality&&quality.totalVideoFrames-quality.droppedVideoFrames;
     }
     let playbackCount;
-    if(video.requestVideoFrameCallback){
-      function presented(now){
-        if(!active())return;
-        picture(now);
-        frameCallback=video.requestVideoFrameCallback(presented);
+    function attachFrameWatcher(){
+      if(frameCallback!==null){
+        video.cancelVideoFrameCallback?.(frameCallback);
+        frameCallback=null;
       }
-      frameCallback=video.requestVideoFrameCallback(presented);
-    }else{
-      playbackCount=playbackFrames();
-      if(!Number.isFinite(playbackCount)){
-        let time=-1;
-        video.onloadeddata=video.ontimeupdate=()=>{
-          if(video.currentTime>time){time=video.currentTime;picture(performance.now());}
-        };
+      video.onloadeddata=video.ontimeupdate=null;
+      lastPresentedFrames=null;
+      playbackCount=undefined;
+      const token=++bindToken,boundStream=currentStream;
+      const bound=()=>active()&&bindToken===token&&video.srcObject===boundStream;
+      if(video.requestVideoFrameCallback){
+        function presented(now,metadata){
+          if(!bound())return;
+          const frames=metadata?.presentedFrames;
+          if(!Number.isFinite(frames)||frames!==lastPresentedFrames){
+            if(Number.isFinite(frames))lastPresentedFrames=frames;
+            picture(now);
+          }
+          if(bound())frameCallback=video.requestVideoFrameCallback(presented);
+        }
+        frameCallback=video.requestVideoFrameCallback(presented);
+      }else{
+        playbackCount=playbackFrames();
+        if(!Number.isFinite(playbackCount)){
+          let time=-1;
+          video.onloadeddata=video.ontimeupdate=()=>{
+            if(!bound())return;
+            if(video.currentTime>time){time=video.currentTime;picture(performance.now());}
+          };
+        }
       }
     }
+    function resumePlayback(){
+      try{Promise.resolve(video.play()).catch(()=>{});}catch{}
+    }
+    function rebindTrack(){
+      const track=receiver?.track;
+      if(!active()||!track||track.readyState==='ended')return false;
+      const nextStream=new MediaStream([track]);
+      currentStream=nextStream;
+      video.srcObject=null;
+      video.srcObject=nextStream;
+      attachFrameWatcher();
+      resumePlayback();
+      return true;
+    }
+    attachFrameWatcher();
     statsTimer=setInterval(async()=>{
       if(!active()||readingStats)return;
       const now=performance.now();
@@ -206,9 +284,16 @@
         if(added>0)picture(now,added);
         playbackCount=count;
       }
+      const beforeStatsPresented=presentedCount;
       const rate=Math.max(0,Math.round((presentedCount-sampledFrames)*1000/Math.max(1,now-sampled)));
       sampledFrames=presentedCount;sampled=now;
-      if(lastFrameAt!==null){
+      if(lastFrameAt===null){
+        if(now-started>=hostTimeoutMs){
+          stopHost('电脑摄像头首帧超时，已返回桌面。');
+          return;
+        }
+        live.textContent=waitingStatus(now-started);
+      }else{
         live.textContent='电脑摄像头 · '+video.videoWidth+' × '+video.videoHeight+
           (now-lastFrameAt>2000?' · 画面暂未更新':' · '+rate+' fps');
       }
@@ -223,18 +308,43 @@
         if(!inbound)return;
         const delta=key=>previous&&previous.id===inbound.id&&Number.isFinite(previous[key])&&Number.isFinite(inbound[key])?
           Math.max(0,inbound[key]-previous[key]):null;
-        const elapsed=delta('timestamp'),bytes=delta('bytesReceived'),loss=delta('packetsLost'),
+        const elapsed=delta('timestamp'),bytes=delta('bytesReceived'),decoded=delta('framesDecoded'),loss=delta('packetsLost'),
           emitted=delta('jitterBufferEmittedCount'),held=delta('jitterBufferDelay');
         const mbps=elapsed>0&&bytes!==null?Math.round(bytes*8/elapsed/10)/100:null;
         const buffer=emitted>0&&held!==null?Math.round(1000*held/emitted):null;
-        cameraSample={cameraWidth:video.videoWidth,cameraHeight:video.videoHeight,cameraFps:rate,
-          cameraBufferMs:buffer,cameraMbps:mbps,cameraLoss:loss};
-        if(lastFrameAt!==null&&now-lastFrameAt<2000&&mbps!==null)live.textContent+=' · '+mbps.toFixed(1)+' Mbps';
+        if(lastFrameAt!==null){
+          cameraSample={cameraWidth:video.videoWidth,cameraHeight:video.videoHeight,cameraFps:rate,
+            cameraBufferMs:buffer,cameraMbps:mbps,cameraLoss:loss};
+          if(now-lastFrameAt<2000&&mbps!==null)live.textContent+=' · '+mbps.toFixed(1)+' Mbps';
+        }
         // A lost first keyframe can stall decoding before any picture appears.
         // Ask for an IDR only while compressed video is actually arriving.
-        if(bytes>0&&delta('framesDecoded')===0&&now-(lastFrameAt??started)>1500&&now-lastRepair>4500){
+        if(bytes>0&&decoded===0&&now-(lastFrameAt??started)>1500&&now-lastRepair>4500){
           lastRepair=now;
           if(connection?.channel.readyState==='open')connection.channel.send(JSON.stringify({type:'cameraRefresh'}));
+        }
+        // Safari can freeze <video> presentation after host display/exposure changes
+        // while WebRTC keeps decoding. Confirm the stall, try play(), then rebind the same track.
+        if(lastFrameAt!==null&&decoded>0&&presentedCount===beforeStatsPresented&&now-lastFrameAt>=1000){
+          displayStallTicks++;
+          if(displayStallTicks>=2&&now-lastFrameAt>=2000&&!document.hidden&&now-lastDisplayRecovery>=displayRecoveryCooldownMs){
+            if(!playTriedForStall&&displayPlayAttempts<maxDisplayPlayAttempts){
+              playTriedForStall=true;
+              displayPlayAttempts++;
+              displayStallTicks=0;
+              lastDisplayRecovery=now;
+              lastRepair=Math.max(lastRepair,now);
+              resumePlayback();
+            }else if(displayRebindAttempts<maxDisplayRebindAttempts&&rebindTrack()){
+              playTriedForStall=true;
+              displayRebindAttempts++;
+              displayStallTicks=0;
+              lastDisplayRecovery=now;
+              lastRepair=Math.max(lastRepair,now);
+            }
+          }
+        }else{
+          displayStallTicks=0;
         }
         const late=loss>1||delta('framesDropped')>1;
         previous=inbound;
@@ -273,15 +383,15 @@
     const receiver=connection.camera.receiver,track=receiver.track;
     cameraRequestId++;
     if(!send('host',true)){status.textContent='电脑操作通道还未就绪。';return;}
-    hostOn=true;buttons();
+    hostOn=true;hostWaiting=true;hostProgress='';buttons();
     sound.dataset.state='starting';sound.textContent=connection.withAudio?'正在开启电脑麦克风…':'';
     if(connection.withAudio)window.diannowCameraSound?.(true);
     panel.close();stage.hidden=false;window.diannowSetCameraView?.(true);
-    close.focus({preventScroll:true});live.textContent='正在打开电脑摄像头…';
-    const stream=new MediaStream([track]);video.srcObject=stream;watchFrames(stream,receiver);
-    video.play().catch(()=>{if(video.srcObject===stream)stopHost('浏览器未能播放摄像头画面，已返回桌面。');});
+    close.textContent='取消打开';close.focus({preventScroll:true});live.textContent='正在打开电脑摄像头…';
+    const stream=new MediaStream([track]),id=cameraRequestId;video.srcObject=stream;watchFrames(stream,receiver,id);
+    video.play().catch(()=>{if(hostOn&&cameraRequestId===id&&video.srcObject===stream)stopHost('浏览器未能播放摄像头画面，已返回桌面。');});
   };
-  close.onclick=()=>{stopHost();tab.focus({preventScroll:true});};
+  close.onclick=()=>{stopHost(hostWaiting?'已取消打开电脑摄像头。':undefined);tab.focus({preventScroll:true});};
   async function configureUpload(sender,track){
     // Keep the captured dimensions. Leave congestion control and the actual
     // bitrate to WebRTC; Safari may reject unsupported optional parameters.

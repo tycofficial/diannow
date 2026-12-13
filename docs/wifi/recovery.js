@@ -248,7 +248,7 @@
   function waitForCandidates(pc,{relay,separate=false,retry=false,pad=false}){
     if(pc.iceGatheringState==='complete')return Promise.resolve();
     return new Promise(resolve=>{
-      const started=performance.now(),tcp=gathered.get(pc)?.tcp;
+      const started=performance.now(),record=gathered.get(pc),tcp=record?.tcp;
       let timer,settle,directGrace,settlingForDirect=false;
       const finish=()=>{
         clearTimeout(timer);clearTimeout(settle);clearTimeout(directGrace);
@@ -267,21 +267,23 @@
         const paths=used.map(candidatePaths);
         const directReady=paths.every(path=>path.mapped||path.nativeIPv6);
         const relayReady=paths.every(path=>path.relay);
+        const forcedRelay=Boolean(record?.relayOnly||window.diannowRoute?.relayOnly);
         if(directReady&&(!relay||relayReady)){
           if(settlingForDirect)return;
           settlingForDirect=true;clearTimeout(settle);
           // Give the other IP family a short chance to arrive without
           // delaying every connection until all STUN servers answer.
           settle=setTimeout(finish,paths.every(path=>path.mapped)?80:160);
-        }else if(directReady&&relay&&!tcp&&!directGrace&&window.diannowRoute?.mobileLink?.()&&!window.diannowRoute.relayOnly){
-          // A mapped mobile path and a slow TURN allocation can coexist.
+        }else if(directReady&&relay&&!tcp&&!directGrace&&!forcedRelay){
+          // A routable direct path and a slow TURN allocation can coexist on
+          // mobile and non-mobile links alike, including unknown link types.
           // Let either family and a late relay join this offer, then proceed
           // with the working public candidate. TCP remains the next attempt.
           directGrace=setTimeout(finish,Math.max(300,1100-(performance.now()-started)));
         }else if(relayReady&&!settle){
           // Keep the fallback ready, but let public candidates arrive before
           // framing a non-trickle SDP. This is bounded even on a blocked path.
-          const grace=tcp||window.diannowRoute?.relayOnly?85:Math.max(85,900-(performance.now()-started));
+          const grace=tcp||forcedRelay?85:Math.max(85,900-(performance.now()-started));
           settle=setTimeout(finish,relay?grace:85);
         }
       };

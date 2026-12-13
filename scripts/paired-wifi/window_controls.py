@@ -162,7 +162,21 @@ class ControlTree:
             getattr(pat,method)();return True
         return False
 
+WHEEL_STEP_LIMIT=960
+SCROLL_BURST_STEPS=4
+SCROLL_BURST_LIMIT=WHEEL_STEP_LIMIT*SCROLL_BURST_STEPS
 _SCROLL_TARGET_CACHE=(0,0,0,0,False,0.0)
+
+
+def scroll_steps(delta):
+    """Split a cumulative wheel delta into bounded WM_MOUSEWHEEL steps."""
+    remaining=max(-SCROLL_BURST_LIMIT,min(SCROLL_BURST_LIMIT,round(delta)))
+    steps=[]
+    while remaining:
+        step=max(-WHEEL_STEP_LIMIT,min(WHEEL_STEP_LIMIT,remaining))
+        steps.append(step)
+        remaining-=step
+    return steps
 
 
 def pixel_action(hwnd,box,event,held=None,click_visible=None):
@@ -219,7 +233,11 @@ def pixel_action(hwnd,box,event,held=None,click_visible=None):
         # one Win32 call per sample, even for a window on another monitor.
         delta=event.get('delta')
         if type(delta) not in (int,float) or not math.isfinite(delta):raise ValueError('滚动量无效')
-        send(0x20a,(max(-960,min(960,round(delta)))&65535)<<16,(sx&65535)|((sy&65535)<<16))
+        try:
+            send(0x20a,(max(-WHEEL_STEP_LIMIT,min(WHEEL_STEP_LIMIT,round(delta)))&65535)<<16,(sx&65535)|((sy&65535)<<16))
+        except (OSError,ValueError):
+            _SCROLL_TARGET_CACHE=(0,0,0,0,False,0.0)
+            raise
         return
     pt=w.POINT(sx,sy)
     user.ScreenToClient(target,c.byref(pt))

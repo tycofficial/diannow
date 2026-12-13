@@ -190,10 +190,10 @@ async function newestHostKeepsPriority(){
   console.log('A faster legacy host cannot steal a session from the current registered host.');
 }
 async function rotatedHostDiscovery(){
-  for(const path of ['current','primary','previous']){
-    const f=await fixture(),current=f.host+'-media86',previous=f.host+'-media65';
+  for(const path of ['current','primary','previous','legacy']){
+    const f=await fixture(),current=f.host+'-media87',previous=f.host+'-media86',legacy=f.host+'-media65';
     f.secret.authEpoch='a'.repeat(32);
-    f.route.target={current,primary:f.host,previous}[path];
+    f.route.target={current,primary:f.host,previous,legacy}[path];
     f.route.receive=async ({value,socket,id,dst})=>{
       if(value.type!=='runtime-query')return false;
       await socket.deliver(await socket.sealAnswer(id,dst,{type:'runtime',build:65}));
@@ -203,7 +203,7 @@ async function rotatedHostDiscovery(){
     const response=await offer();
     assert(response.ok);
     assert.deepEqual(f.events.filter(event=>event.type==='runtime-query').map(event=>event.dst),
-      {current:[f.host,current],primary:[f.host],previous:[f.host,current,previous]}[path]);
+      {current:[f.host,current],primary:[f.host],previous:[f.host,current,previous],legacy:[f.host,current,previous,legacy]}[path]);
     assert.deepEqual(f.events.filter(event=>event.type==='offer').map(event=>event.dst),[f.route.target]);
     if(path==='current'){
       f.route.target=f.host;f.events.length=0;
@@ -218,16 +218,16 @@ async function rotatedHostDiscovery(){
   console.log('Viewer update prefers the active primary, retains rolling fallbacks and forgets a retired route.');
 }
 async function cellularStartup(){
-  for(const scenario of ['current','primary','legacy','pad','redial']){
-    const f=await fixture(),current=f.host+'-media86',pad=scenario==='pad';
+  for(const scenario of ['current','previous','legacy-slot','primary','legacy','pad','redial']){
+    const f=await fixture(),current=f.host+'-media87',previous=f.host+'-media86',legacySlot=f.host+'-media65',pad=scenario==='pad';
     f.secret.authEpoch='a'.repeat(32);
     f.env.window.diannowRoute.directOnly=false;
-    f.route.target=scenario==='current'?current:f.host;
+    f.route.target={current,previous,'legacy-slot':legacySlot}[scenario]||f.host;
     if(scenario==='redial'){
       f.route.failStartup=1;
       f.env.setTimeout=(fn,ms)=>{if(ms===200)setImmediate(fn);return {};};
     }
-    const registration={build:86,answerCopy:1,answerInbox:1,offerReplayEpoch:'c'.repeat(32)};
+    const registration={build:87,answerCopy:1,answerInbox:1,offerReplayEpoch:'c'.repeat(32)};
     const settings={type:'ice-config',iceServers:[],relayAvailable:false,padProtocol:2};
     f.route.receive=async ({value,socket,id,dst})=>{
       const reply=value.type==='runtime-query'?{type:'runtime',...registration}:
@@ -244,8 +244,14 @@ async function cellularStartup(){
     const offer=f.api.padAnswer(f.secret,{type:'offer',sdp:'v=0'});
     assert(await config);assert.equal((await offer).sdp,'v=0');
     const request=pad?'pad-config':'ice-config';
+    const expectedProbes={
+      current:[f.host,current],
+      previous:[f.host,current,previous],
+      'legacy-slot':[f.host,current,previous,legacySlot],
+    }[scenario]||[f.host];
+    assert.deepEqual(f.events.filter(item=>item.type===request).map(item=>item.dst),expectedProbes,scenario);
     assert.deepEqual(f.events.map(item=>item.type),[
-      ...(scenario==='current'?[request]:[]),request,...(scenario==='legacy'?['runtime-query']:[]),'epoch-offer'
+      ...expectedProbes.map(()=>request),...(scenario==='legacy'?['runtime-query']:[]),'epoch-offer'
     ],scenario);
     assert.equal(f.events.at(-1).dst,f.route.target);
     assert.equal(f.sockets.length,scenario==='redial'?2:1);
@@ -258,8 +264,8 @@ async function cellularStartup(){
     f.env.setTimeout=(fn,ms)=>{if(ms===750)timer.resolve(fn);return {};};
     f.route.receive=async ({value,socket,id,dst})=>{
       if(value.type==='ice-config'){waiting.resolve();await release.promise;}
-      const reply=value.type==='runtime-query'?{type:'runtime',build:86}:
-        value.type==='ice-config'?{type:'ice-config',build:86,iceServers:[],relayAvailable:true}:
+      const reply=value.type==='runtime-query'?{type:'runtime',build:87}:
+        value.type==='ice-config'?{type:'ice-config',build:87,iceServers:[],relayAvailable:true}:
         {type:'answer',sdp:'v=0'};
       await socket.deliver(await socket.sealAnswer(id,dst,reply));return true;
     };
@@ -280,7 +286,7 @@ async function cellularStartup(){
     f.env.setTimeout=(fn,ms,...args)=>{if(ms===900)timer.resolve(()=>fn(...args));return {};};
     f.route.receive=async ({value,socket,id,dst})=>{
       assert.equal(value.type,'ice-config');waiting.resolve();await release.promise;
-      await socket.deliver(await socket.sealAnswer(id,dst,{type:'ice-config',build:86,iceServers:[],relayAvailable:true}));
+      await socket.deliver(await socket.sealAnswer(id,dst,{type:'ice-config',build:87,iceServers:[],relayAvailable:true}));
       return true;
     };
     const initial=f.api.api('/api/ice',{relayAttempt:true},f.secret);

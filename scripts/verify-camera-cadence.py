@@ -113,7 +113,7 @@ class Synthetic:
         time.sleep(.70)
         return True,np.full((49,65,3),251,dtype=np.uint8)
     def release(self):pass
-dev.open_windows_camera=lambda _: (Synthetic(),30)
+dev.open_windows_camera=lambda _,stopped=None: (Synthetic(),30)
 raise SystemExit(dev.run_device())
 """
     async def fake(exe,flag,u,script,backend,**options):
@@ -234,8 +234,459 @@ async def verify_fanout():
     assert device.released
 
 
+def verify_open_reconfig():
+    def make_cv2(props, warmup_frame=None):
+        sets = []
+        class FakeCapture:
+            def __init__(self, index, api):
+                self.index, self.api = index, api
+                self.released = False
+                self.reads = 0
+            def isOpened(self):
+                return True
+            def get(self, prop):
+                return props.get(prop, 0.0)
+            def set(self, prop, value):
+                sets.append((prop, value))
+                props[prop] = value
+                return True
+            def read(self):
+                self.reads += 1
+                if warmup_frame is not None:
+                    return True, warmup_frame
+                return False, None
+            def release(self):
+                self.released = True
+        cv2 = SimpleNamespace(
+            CAP_DSHOW=700,
+            CAP_MSMF=1400,
+            CAP_PROP_FRAME_WIDTH=3,
+            CAP_PROP_FRAME_HEIGHT=4,
+            CAP_PROP_FPS=5,
+            CAP_PROP_FOURCC=6,
+            VideoWriter_fourcc=lambda *chars: 0x47504A4D,
+            VideoCapture=FakeCapture,
+        )
+        return cv2, sets
+
+    for reported_fps, expected_fps in ((0.0, 30), (29.97, 30), (59.94, 60)):
+        cv2, sets = make_cv2({3: 1280, 4: 720, 5: reported_fps, 6: 0x47504A4D})
+        with patch.dict(sys.modules, {'cv2': cv2}):
+            cam, fps = camera_device.open_windows_camera('dshow')
+            assert sets == [], f'Unexpected DirectShow reconfiguration: {sets}'
+            assert fps == expected_fps
+            cam.release()
+
+    cv2, sets = make_cv2({3: 640, 4: 480, 5: 30.0, 6: 0x47504A4D})
+    with patch.dict(sys.modules, {'cv2': cv2}):
+        cam, fps = camera_device.open_windows_camera('dshow')
+        assert sets == [(3, 1280), (4, 720)] and fps == 30
+        cam.release()
+
+    cv2, sets = make_cv2({3: 640, 4: 480, 5: 15.0, 6: 0})
+    with patch.dict(sys.modules, {'cv2': cv2}):
+        cam, fps = camera_device.open_windows_camera('dshow')
+        assert sets == [(6, 0x47504A4D), (3, 1280), (4, 720), (5, 30)] and fps == 30
+        cam.release()
+
+    cv2, sets = make_cv2({3: 640, 4: 480, 5: 15.0, 6: 0}, warmup_frame=np.zeros((480, 640, 3), dtype=np.uint8))
+    with patch.dict(sys.modules, {'cv2': cv2}):
+        cam, fps = camera_device.open_windows_camera('dshow')
+        assert cam.reads == 1 and sets == [(3, 1280), (4, 720)] and fps == 30
+        cam.release()
+
+
+async def verify_driver_phases_and_teardown():
+    spawn = asyncio.create_subprocess_exec
+    slow_stub = """
+from pathlib import Path
+import sys,time
+sys.path.insert(0,str(Path(sys.argv[1]).parent))
+sys.path.insert(0,sys.argv[1])
+sys.argv=sys.argv[1:]
+import camera_device as dev
+import camera_low_light as cll
+orig_enhance=cll.LowLight.enhance
+def slow_enhance(self,pixels,now):
+    time.sleep(.10)
+    return orig_enhance(self,pixels,now)
+cll.LowLight.enhance=slow_enhance
+class Synthetic:
+    def read(self):
+        import numpy as np
+        time.sleep(.20)
+        return True,np.full((48,64,3),120,dtype=np.uint8)
+    def release(self):
+        time.sleep(.90)
+def fake_open(_,stopped=None):
+    time.sleep(.15)
+    return Synthetic(),30
+dev.open_windows_camera=fake_open
+raise SystemExit(dev.run_device())
+"""
+    async def fake_slow(exe, flag, u, script, backend, **options):
+        pythonw = Path(exe).with_name('pythonw.exe')
+        return await spawn(str(pythonw) if pythonw.exists() else exe, flag, u, '-c', slow_stub, str(Path(script).parent), backend, **options)
+
+    events = []
+    with patch.object(asyncio, 'create_subprocess_exec', fake_slow):
+        stopped = asyncio.get_running_loop().create_future()
+        frames = []
+        def accept(pixels, *args):
+            frames.append(pixels)
+            stopped.set_result(None)
+        reason = await camera_device.read_stream('dshow', 5.0, stopped, accept, lambda phase, **kw: events.append((phase, kw)))
+        assert reason == 'closed' and len(frames) == 1
+
+    phases = [p for p, _ in events]
+    assert 'driver_phase' in phases and 'first' in phases and 'teardown' in phases
+    for _, fields in events:
+        assert all(isinstance(v, (int, float, str, bool)) for v in fields.values()), f'Non-scalar timing field: {fields}'
+    first_info = dict(events)['first']
+    assert first_info['openMs'] >= 100 and first_info['readMs'] >= 150 and first_info['enhanceMs'] >= 70
+    assert 'importMs' in first_info and 'setupMs' in first_info
+    teardown_info = dict(events)['teardown']
+    assert teardown_info['killed'] is False and teardown_info['cleanupMs'] >= 750
+    assert teardown_info['abnormal'] is False and teardown_info['exitCode'] == 0
+
+    exit3_stub = """
+import os,sys
+sys.path.insert(0,sys.argv[1])
+sys.argv=sys.argv[1:]
+import camera_device as dev
+class Exit3Cam:
+    def read(self):
+        import numpy as np
+        return True,np.full((48,64,3),120,dtype=np.uint8)
+    def release(self):
+        os._exit(3)
+dev.open_windows_camera=lambda _,stopped=None: (Exit3Cam(),30)
+raise SystemExit(dev.run_device())
+"""
+    async def fake_exit3(exe, flag, u, script, backend, **options):
+        pythonw = Path(exe).with_name('pythonw.exe')
+        return await spawn(str(pythonw) if pythonw.exists() else exe, flag, u, '-c', exit3_stub, str(Path(script).parent), backend, **options)
+
+    exit3_events = []
+    with patch.object(asyncio, 'create_subprocess_exec', fake_exit3):
+        stopped = asyncio.get_running_loop().create_future()
+        reason = await camera_device.read_stream('dshow', 5.0, stopped,
+                                                 lambda *_: stopped.set_result(None),
+                                                 lambda phase, **kw: exit3_events.append((phase, kw)))
+        assert reason == 'closed'
+    exit3_teardown = dict(exit3_events)['teardown']
+    assert exit3_teardown['abnormal'] is True and exit3_teardown['exitCode'] == 3 and exit3_teardown['killed'] is False
+
+    hang_release_stub = """
+import sys,time
+sys.path.insert(0,sys.argv[1])
+sys.argv=sys.argv[1:]
+import camera_device as dev
+class HangReleaseCam:
+    def read(self):
+        import numpy as np
+        return True,np.full((48,64,3),120,dtype=np.uint8)
+    def release(self):
+        time.sleep(2.0)
+dev.open_windows_camera=lambda _,stopped=None: (HangReleaseCam(),30)
+raise SystemExit(dev.run_device())
+"""
+    async def fake_hang_release(exe, flag, u, script, backend, **options):
+        pythonw = Path(exe).with_name('pythonw.exe')
+        return await spawn(str(pythonw) if pythonw.exists() else exe, flag, u, '-c', hang_release_stub, str(Path(script).parent), backend, **options)
+
+    hang_events = []
+    with patch.object(asyncio, 'create_subprocess_exec', fake_hang_release), \
+         patch.object(camera_device, 'CLEANUP_TIMEOUT', 0.15):
+        stopped = asyncio.get_running_loop().create_future()
+        reason = await camera_device.read_stream('dshow', 5.0, stopped,
+                                                 lambda *_: stopped.set_result(None),
+                                                 lambda phase, **kw: hang_events.append((phase, kw)))
+        assert reason == 'closed'
+    hang_teardown = dict(hang_events)['teardown']
+    assert hang_teardown['abnormal'] is True and hang_teardown['killed'] is True
+
+    timeout_stub = """
+import sys,time
+sys.path.insert(0,sys.argv[1])
+sys.argv=sys.argv[1:]
+import camera_device as dev
+class StuckRead:
+    def read(self):
+        time.sleep(3.5)
+        return False,None
+    def release(self):pass
+def fast_open(_,stopped=None):
+    time.sleep(.05)
+    return StuckRead(),30
+dev.open_windows_camera=fast_open
+raise SystemExit(dev.run_device())
+"""
+    async def fake_timeout(exe, flag, u, script, backend, **options):
+        pythonw = Path(exe).with_name('pythonw.exe')
+        return await spawn(str(pythonw) if pythonw.exists() else exe, flag, u, '-c', timeout_stub, str(Path(script).parent), backend, **options)
+
+    timeout_events = []
+    with patch.object(asyncio, 'create_subprocess_exec', fake_timeout):
+        reason = await camera_device.read_stream('dshow', 2.2, asyncio.get_running_loop().create_future(),
+                                                 lambda *_: None, lambda phase, **kw: timeout_events.append((phase, kw)))
+        assert reason == 'first_timeout'
+    timeout_info = dict(timeout_events)['driver_timeout']
+    assert timeout_info['stage'] == 'read' and 'openMs' in timeout_info
+    assert dict(timeout_events)['teardown']['abnormal'] is False
+
+
+async def verify_recovery_budget_and_stale():
+    assert camera_device.PREFERRED_LIMIT >= 6.5
+    assert camera_device.STARTUP_LIMIT < 19.0
+    worst_before_retry = (
+        camera_device.REOPEN_COOLDOWN
+        + camera_device.PREFERRED_LIMIT + camera_device.TIMEOUT_CLEANUP + camera_device.RETRY_PAUSE
+        + camera_device.FALLBACK_LIMIT + camera_device.TIMEOUT_CLEANUP + camera_device.RETRY_PAUSE
+    )
+    retry_budget = camera_device.STARTUP_LIMIT - worst_before_retry - camera_device.TIMEOUT_CLEANUP
+    assert retry_budget >= 5.5
+    assert worst_before_retry + retry_budget + camera_device.TIMEOUT_CLEANUP < 19.0
+
+    # Simulate measured failure: dshow timeout -> msmf open failure -> dshow retry succeeds with ample budget.
+    clock = [100.0]
+    attempts = []
+    async def measured_reader(backend, limit, stopped, publish, event):
+        attempts.append((backend, limit))
+        if len(attempts) == 1:
+            clock[0] += limit + camera_device.TIMEOUT_CLEANUP
+            return 'first_timeout'
+        if len(attempts) == 2:
+            clock[0] += 0.9
+            return 'open'
+        clock[0] += 5.25
+        publish(np.full((48, 64, 4), 77, dtype=np.uint8), 30, clock[0])
+        await stopped
+        return 'closed'
+
+    with patch.object(camera_share.time, 'perf_counter', lambda: clock[0]):
+        source = camera_share.CameraSource(measured_reader)
+        source.set_night_mode('night')
+        track = camera_share.WindowsCameraTrack(source)
+        track.configure(True, lambda *_: None)
+        frame = await asyncio.wait_for(track.recv(), 2.0)
+        assert frame.to_ndarray()[0, 0, 0] == 77
+        assert [b for b, _ in attempts] == ['dshow', 'msmf', 'dshow']
+        assert attempts[0][1] >= 6.5 and attempts[1][1] <= 3.0 and attempts[2][1] >= 6.5
+        assert clock[0] - 100.0 < 19.0
+        assert source.preferred == 'dshow' and source.night_mode == 'night'
+        track.stop()
+        if source.worker:
+            await asyncio.wait_for(source.worker, 1.0)
+        assert source.worker is None
+
+    # Rapid close + reopen: never overlap drivers, never publish stale frames, never hold camera after last close.
+    active = 0
+    max_active = 0
+    generation = 0
+    async def rapid_reader(backend, limit, stopped, publish, event):
+        nonlocal active, max_active, generation
+        generation += 1
+        gen = generation
+        active += 1
+        max_active = max(max_active, active)
+        try:
+            publish(np.full((48, 64, 4), 10 if gen == 1 else 99, dtype=np.uint8), 30, time.perf_counter())
+            await stopped
+            if gen == 1:
+                await asyncio.sleep(0.05)
+                # Attempt a stale publish during teardown after track already reopened.
+                publish(np.full((48, 64, 4), 11, dtype=np.uint8), 30, time.perf_counter())
+            return 'closed'
+        finally:
+            active -= 1
+
+    source = camera_share.CameraSource(rapid_reader)
+    track = camera_share.WindowsCameraTrack(source)
+    track.configure(True, lambda *_: None)
+    first_frame = await asyncio.wait_for(track.recv(), 1.0)
+    assert first_frame.to_ndarray()[0, 0, 0] == 10
+    track.configure(False, lambda *_: None)
+    track.configure(True, lambda *_: None)
+    reopened_frame = await asyncio.wait_for(track.recv(), 1.5)
+    assert reopened_frame.to_ndarray()[0, 0, 0] == 99
+    track.stop()
+    if source.worker:
+        await asyncio.wait_for(source.worker, 1.0)
+    assert max_active == 1 and active == 0 and source.worker is None
+
+
+async def verify_exceptional_recovery():
+    # 1. Abnormal teardown (exitCode=3) after actual stream -> reopen shortly after ->
+    #    initial bounded attempts fail -> early 'Windows 正在恢复摄像头服务…' feedback ->
+    #    single cancellable wait to +36s -> one preferred DShow attempt up to 8s succeeds.
+    clock = [100.0]
+    waits = []
+    attempts = []
+    phase = ['stream']
+
+    async def recovery_reader(backend, limit, stopped, publish, event):
+        if phase[0] == 'stream':
+            publish(np.full((48, 64, 4), 21, dtype=np.uint8), 30, clock[0])
+            await stopped
+            clock[0] += 1.8
+            event('teardown', backend=backend, cleanupMs=1800, killed=False, exitCode=3, abnormal=True)
+            return 'closed'
+        attempts.append((backend, limit, clock[0]))
+        if len(attempts) <= 3:
+            clock[0] += limit + camera_device.TIMEOUT_CLEANUP
+            event('teardown', backend=backend, cleanupMs=800, killed=True, abnormal=False)
+            return 'first_timeout'
+        clock[0] += 2.0
+        publish(np.full((48, 64, 4), 88, dtype=np.uint8), 30, clock[0])
+        await stopped
+        event('teardown', backend=backend, cleanupMs=100, killed=False, exitCode=0, abnormal=False)
+        return 'closed'
+
+    async def fake_wait(self, finished, timeout):
+        if timeout > 0 and not finished.done():
+            waits.append((timeout, clock[0], list(feedbacks)))
+            clock[0] += timeout
+
+    feedbacks = []
+    def record_feedback(state, detail=None):
+        feedbacks.append((state, detail, clock[0]))
+
+    with patch.object(camera_share.time, 'perf_counter', lambda: clock[0]), \
+         patch.object(camera_share.CameraSource, '_wait', fake_wait):
+        source = camera_share.CameraSource(recovery_reader)
+        track = camera_share.WindowsCameraTrack(source)
+        track.configure(True, record_feedback)
+        frame = await asyncio.wait_for(track.recv(), 1.0)
+        assert frame.to_ndarray()[0, 0, 0] == 21
+        track.configure(False, record_feedback)
+        if source.worker:
+            await asyncio.wait_for(source.worker, 1.0)
+        assert source._bad_teardown_at == 101.8
+
+        phase[0] = 'reopen'
+        feedbacks.clear()
+        waits.clear()
+        clock[0] = 102.3
+        track.configure(True, record_feedback)
+        recovered = await asyncio.wait_for(track.recv(), 1.0)
+        assert recovered.to_ndarray()[0, 0, 0] == 88
+        assert [b for b, _, _ in attempts] == ['dshow', 'msmf', 'dshow', 'dshow']
+        assert attempts[3][1] == camera_device.RECOVERY_LIMIT == 8.0
+        assert attempts[3][2] >= 101.8 + camera_device.RECOVERY_WAIT_FROM_TEARDOWN - 0.01
+        recovery_waits = [w for w in waits if w[0] > 1.0]
+        assert len(recovery_waits) == 1
+        assert ('starting', 'Windows 正在恢复摄像头服务…') in [(s, d) for s, d, _ in recovery_waits[0][2]]
+        assert clock[0] - 102.3 < 54.0
+        assert feedbacks[-1][:2] == ('on', None)
+        assert source._bad_teardown_at is None and source.starting_detail is None
+        track.stop()
+        if source.worker:
+            await asyncio.wait_for(source.worker, 1.0)
+        assert source.worker is None
+
+    # 2. Cancellation during exceptional recovery wait exits immediately with no recovery capture.
+    clock[0] = 200.0
+    attempts.clear()
+    feedbacks.clear()
+    in_recovery_wait = asyncio.Event()
+
+    async def cancel_reader(backend, limit, stopped, publish, event):
+        attempts.append(backend)
+        if len(attempts) == 1:
+            publish(np.full((48, 64, 4), 33, dtype=np.uint8), 30, clock[0])
+            await stopped
+            clock[0] += 2.0
+            event('teardown', backend=backend, cleanupMs=2000, killed=True, abnormal=True)
+            return 'closed'
+        clock[0] += limit + camera_device.TIMEOUT_CLEANUP
+        return 'first_timeout'
+
+    async def cancellable_wait(self, finished, timeout):
+        if timeout > 1.0:
+            in_recovery_wait.set()
+            await finished
+        elif timeout > 0 and not finished.done():
+            clock[0] += timeout
+
+    with patch.object(camera_share.time, 'perf_counter', lambda: clock[0]), \
+         patch.object(camera_share.CameraSource, '_wait', cancellable_wait):
+        source = camera_share.CameraSource(cancel_reader)
+        track = camera_share.WindowsCameraTrack(source)
+        track.configure(True, record_feedback)
+        await asyncio.wait_for(track.recv(), 1.0)
+        track.configure(False, record_feedback)
+        if source.worker:
+            await asyncio.wait_for(source.worker, 1.0)
+        assert source._bad_teardown_at == 202.0
+
+        feedbacks.clear()
+        clock[0] = 202.5
+        track.configure(True, record_feedback)
+        await asyncio.wait_for(in_recovery_wait.wait(), 1.0)
+        assert ('starting', 'Windows 正在恢复摄像头服务…') in [(s, d) for s, d, _ in feedbacks]
+        assert len(attempts) == 4
+        track.configure(False, record_feedback)
+        if source.worker:
+            await asyncio.wait_for(source.worker, 1.0)
+        assert len(attempts) == 4
+        assert source.worker is None and source.starting_detail is None
+        track.stop()
+
+    # 3. Single recovery failure does not loop; normal teardown and expired hint stay on ordinary policy.
+    for case, teardown_fields, reopen_delay, expected_attempts, expect_recovery_msg in (
+        ('recovery_fail', dict(killed=False, exitCode=3, abnormal=True), 0.5, ['dshow', 'msmf', 'dshow', 'dshow'], True),
+        ('normal_teardown', dict(killed=False, exitCode=0, abnormal=False), 0.5, ['dshow', 'msmf', 'dshow'], False),
+        ('expired_hint', dict(killed=False, exitCode=3, abnormal=True), camera_device.RECOVERY_HINT_TTL + 1.0, ['dshow', 'msmf', 'dshow'], False),
+    ):
+        clock[0] = 300.0
+        attempts.clear()
+        feedbacks.clear()
+        phase[0] = 'stream'
+
+        async def policy_reader(backend, limit, stopped, publish, event):
+            if phase[0] == 'stream':
+                publish(np.full((48, 64, 4), 44, dtype=np.uint8), 30, clock[0])
+                await stopped
+                clock[0] += 1.0
+                event('teardown', backend=backend, cleanupMs=1000, **teardown_fields)
+                return 'closed'
+            attempts.append(backend)
+            clock[0] += limit + camera_device.TIMEOUT_CLEANUP
+            return 'first_timeout'
+
+        with patch.object(camera_share.time, 'perf_counter', lambda: clock[0]), \
+             patch.object(camera_share.CameraSource, '_wait', fake_wait):
+            source = camera_share.CameraSource(policy_reader)
+            track = camera_share.WindowsCameraTrack(source)
+            track.configure(True, record_feedback)
+            await asyncio.wait_for(track.recv(), 1.0)
+            track.configure(False, record_feedback)
+            if source.worker:
+                await asyncio.wait_for(source.worker, 1.0)
+
+            phase[0] = 'reopen'
+            feedbacks.clear()
+            reopen_at = clock[0] + reopen_delay
+            clock[0] = reopen_at
+            track.configure(True, record_feedback)
+            if source.worker:
+                await asyncio.wait_for(source.worker, 1.0)
+            assert attempts == expected_attempts, f'{case}: {attempts}'
+            has_recovery_msg = ('starting', 'Windows 正在恢复摄像头服务…') in [(s, d) for s, d, _ in feedbacks]
+            assert has_recovery_msg is expect_recovery_msg, f'{case}: {feedbacks}'
+            assert feedbacks[-1][0] == 'error'
+            assert (clock[0] - reopen_at) < (54.0 if expect_recovery_msg else 19.0)
+            assert source._bad_teardown_at is None and source.worker is None
+            track.stop()
+
+
 verify_low_light()
+verify_open_reconfig()
 asyncio.run(verify_driver())
+asyncio.run(verify_driver_phases_and_teardown())
 asyncio.run(verify_reopen())
+asyncio.run(verify_recovery_budget_and_stale())
+asyncio.run(verify_exceptional_recovery())
 asyncio.run(verify_fanout())
-print('Delayed first frame, worker timeout, reopens, light ownership, uncropped BGRA, two-viewer capture and release verified.')
+print('Delayed first frame, phase timing, clean teardown, recovery budget, exceptional recovery, reopens, light ownership, uncropped BGRA, two-viewer capture and release verified.')

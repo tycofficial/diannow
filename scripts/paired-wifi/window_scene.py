@@ -14,7 +14,7 @@ import zlib
 import cv2
 import numpy as np
 from draft_input import DraftInput
-from window_controls import ControlTree, bounds, focus_window, identity, pixel_action, restore_if_minimized, reveal_window, window_keyboard_target, window_key, windows
+from window_controls import ControlTree, bounds, focus_window, identity, pixel_action, restore_if_minimized, reveal_window, scroll_steps, window_keyboard_target, window_key, windows
 
 def flat_label(region,name):
     """Describe ordinary monochrome text if its original backdrop is flat."""
@@ -46,6 +46,7 @@ class WindowSource:
         self.first=threading.Event();self.nodes={};self.sent_nodes={};self.hashes={};self.size=None
         self.scanned=0;self.serial=0;self.processed=-1;self.pending=[];self.box=None;self.model={}
         self.drag=None
+        self.scroll_progress=(0,0)
         self._box_at=0.0
         self._frame_pool=[]
         self._frame_shape=None
@@ -189,7 +190,7 @@ class WindowSource:
         now=time.monotonic()
         fast_motion=kind in ('hover','move','scrollBy')
         if self.closed:raise ValueError('窗口已经变化')
-        if not fast_motion or not self.box or now-self._box_at>=.05:
+        if not fast_motion or not self.box or now-getattr(self,'_box_at',0.0)>=.05:
             if identity(self.hwnd)!=self.ident:raise ValueError('窗口已经变化')
             if self.placement:
                 with self.lock:raw=self.latest
@@ -258,10 +259,24 @@ class WindowSource:
             previous,applied=getattr(self,'scroll_progress',(0,0))
             if type(seq) is not int or not previous<seq<=2**53-1:return
             if type(total) not in (int,float) or not math.isfinite(total) or abs(total)>=10**9:return
-            self.scroll_progress=(seq,total)
-            if total==applied:return
-            event={**event,'kind':'scroll','delta':total-applied}
-            kind='scroll'
+            delta=round(total-applied)
+            if delta==0:
+                self.scroll_progress=(seq,applied)
+                return
+            delivered=0
+            completed=False
+            try:
+                for step in scroll_steps(delta):
+                    if self.closed or (current is not None and not current()):
+                        raise ValueError('应用窗口已经变化')
+                    pixel_action(self.hwnd,self.box,{**event,'kind':'scroll','delta':step})
+                    delivered+=step
+                completed=True
+            finally:
+                self.scroll_progress=(seq,applied+delta if completed else applied+delivered)
+                if delivered:
+                    self.scanned=0
+            return
         if kind=='insert' and 'draft' in event:
             draft=getattr(self,'draft_input',None)
             if draft is None:self.draft_input=draft=DraftInput()
@@ -550,8 +565,9 @@ class WindowSession:
         if verb=='winMotion':
             if not self.disposed and self.source and event.get('window')==self.token and channel.label in ('input','pointer'):
                 if event.get('kind')=='scrollBy':
-                    seq=event.get('seq')
+                    seq,total=event.get('seq'),event.get('total')
                     if type(seq) is not int or not self.scroll_received<seq<=2**53-1:return True
+                    if type(total) not in (int,float) or not math.isfinite(total) or abs(total)>=10**9:return True
                     self.scroll_received=seq
                     self.pending_scroll={**event,'_arrived':time.monotonic()}
                 elif event.get('kind')=='hover':

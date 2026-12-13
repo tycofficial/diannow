@@ -10,6 +10,7 @@ from aiortc import MediaStreamTrack
 from aiortc.mediastreams import MediaStreamError
 
 CAMERA_FPS = 30
+RECOVERY_STARTING_DETAIL = 'Windows 正在恢复摄像头服务…'
 
 
 class CameraSource:
@@ -25,8 +26,12 @@ class CameraSource:
         self.light = light
         self.light_owner = None
         self.light_feedback = None
+        self._light_state = 0
         self.night_mode = 'auto'
         self._mode_writer = None
+        self._last_closed = 0.0
+        self._bad_teardown_at = None
+        self.starting_detail = None
 
     def attach_mode_writer(self, writer):
         self._mode_writer = writer
@@ -43,11 +48,20 @@ class CameraSource:
         if self.diag:
             self.diag('camera_capture', phase=phase, **fields)
 
+    def _report_light(self, on, ok=1):
+        state = 1 if on else 0
+        ok_code = 1 if ok else 0
+        if state == self._light_state and ok_code == 1:
+            return
+        self._light_state = state
+        self.report('light', on=state, ok=ok_code)
+
     def set_light(self, track, enabled, callback):
         if not enabled:
             if self.light_owner is track:
                 self.light_owner = self.light_feedback = None
                 self.light.stop()
+                self._report_light(0, 1)
             callback('off')
             return
         if not self.light or track not in self.tracks or not track.enabled or not track.announced:
@@ -60,8 +74,11 @@ class CameraSource:
         def status(state, detail=None):
             if self.light_feedback is not status:
                 return
-            if state in ('off','error'):
+            if state == 'on':
+                self._report_light(1, 1)
+            elif state in ('off','error'):
                 self.light_owner = self.light_feedback = None
+                self._report_light(0, 0 if state == 'error' else 1)
             callback(state,detail)
         self.light_owner, self.light_feedback = track, status
         try:
@@ -90,74 +107,144 @@ class CameraSource:
             self.finished = asyncio.get_running_loop().create_future()
             self.worker = asyncio.create_task(self.run(self.finished))
 
+    async def _wait(self, finished, timeout):
+        if timeout > 0 and not finished.done():
+            await asyncio.wait((finished,), timeout=timeout)
+
+    def _notify_starting(self, detail):
+        self.starting_detail = detail
+        for track in tuple(self.tracks):
+            track.notify_starting(detail)
+
     async def run(self, finished):
-        from camera_device import STARTUP_LIMIT
+        from camera_device import (
+            FALLBACK_LIMIT, PREFERRED_LIMIT, RECOVERY_HINT_TTL,
+            RECOVERY_LIMIT, RECOVERY_WAIT_FROM_TEARDOWN, REOPEN_COOLDOWN,
+            RETRY_PAUSE, STARTUP_LIMIT, TIMEOUT_CLEANUP,
+            read_stream as default_reader,
+        )
         cancelled = False
         try:
             start = time.perf_counter()
+            bad_teardown_at = self._bad_teardown_at
+            if bad_teardown_at is not None and not (0.0 <= start - bad_teardown_at <= RECOVERY_HINT_TTL):
+                self._bad_teardown_at = None
+                bad_teardown_at = None
+            if self._last_closed:
+                cooldown = REOPEN_COOLDOWN - (start - self._last_closed)
+                if cooldown > .01:
+                    self.report('cooldown', waitMs=round(cooldown * 1000))
+                    await self._wait(finished, cooldown)
+                    if finished.done() or not self.tracks:
+                        return
             deadline = start + STARTUP_LIMIT
             last_good = None
             recoveries = 0
             attempts = 0
             backend = self.preferred
+
+            async def run_attempt(active_backend, limit, recovery=False):
+                nonlocal last_good
+                streamed = False
+                def publish(pixels, fps, stamp):
+                    nonlocal last_good, streamed
+                    if finished.done() or finished is not self.finished or not self.tracks:
+                        return
+                    streamed = True
+                    last_good = time.perf_counter()
+                    self.preferred = active_backend
+                    self._bad_teardown_at = None
+                    self.starting_detail = None
+                    for track in tuple(self.tracks):
+                        track.publish(pixels, fps, stamp)
+                def on_event(phase, **fields):
+                    if phase == 'teardown' and streamed:
+                        if fields.get('abnormal') or fields.get('killed') or fields.get('exitCode') == 3:
+                            self._bad_teardown_at = time.perf_counter()
+                        else:
+                            self._bad_teardown_at = None
+                    if phase == 'cadence':
+                        fields['lightOn'] = self._light_state
+                    self.report(phase, **fields)
+                opening_fields = {'backend': active_backend, 'attempt': attempts, 'limitMs': round(limit * 1000)}
+                if recovery:
+                    opening_fields['recovery'] = True
+                self.report('opening', **opening_fields)
+                try:
+                    if self.reader is default_reader:
+                        return await self.reader(active_backend, limit, finished, publish, on_event, mode_control=self)
+                    return await self.reader(active_backend, limit, finished, publish, on_event)
+                except (OSError, RuntimeError, MemoryError) as exc:
+                    return type(exc).__name__
+
             while not finished.done() and self.tracks:
-                remaining = deadline-time.perf_counter()
-                if remaining < .5 or attempts >= 3:
+                remaining = deadline - time.perf_counter()
+                budget = remaining - TIMEOUT_CLEANUP
+                if budget < .5 or attempts >= 3:
                     break
                 attempts += 1
-                self.report('opening',backend=backend,attempt=attempts)
-                def publish(pixels,fps,stamp):
-                    nonlocal last_good
-                    if finished.done() or finished is not self.finished:
-                        return
-                    last_good = time.perf_counter()
-                    self.preferred = backend
-                    for track in tuple(self.tracks):
-                        track.publish(pixels,fps,stamp)
-                try:
-                    from camera_device import read_stream as default_reader
-                    if self.reader is default_reader:
-                        reason = await self.reader(backend,min(5.9,remaining),finished,publish,self.report,mode_control=self)
-                    else:
-                        reason = await self.reader(backend,min(5.9,remaining),finished,publish,self.report)
-                except (OSError, RuntimeError, MemoryError) as exc:
-                    reason = type(exc).__name__
-                if finished.done():
+                cap = PREFERRED_LIMIT if backend == self.preferred or backend == 'dshow' else FALLBACK_LIMIT
+                limit = min(cap, budget)
+                reason = await run_attempt(backend, limit)
+                if finished.done() or not self.tracks:
                     return
-                self.report('retry',backend=backend,reason=reason,elapsedMs=round((time.perf_counter()-start)*1000))
+                self.report('retry', backend=backend, reason=reason, elapsedMs=round((time.perf_counter()-start)*1000))
                 if last_good is not None:
                     for track in tuple(self.tracks):
                         self.stop_light(track)
                         track.announced = False
+                        track.frame = None
                         if track.request_keyframe:
                             track.request_keyframe()
-                    if last_good-start>30:
+                    if last_good - start > 30:
                         recoveries = 0
                     recoveries += 1
-                    if recoveries>2:
+                    if recoveries > 2:
                         break
                     start = time.perf_counter()
-                    deadline = start+STARTUP_LIMIT
+                    deadline = start + STARTUP_LIMIT
                     attempts, last_good = 0, None
                     backend = self.preferred
                 else:
-                    backend = 'msmf' if backend=='dshow' else 'dshow'
-                await asyncio.wait((finished,),timeout=.16)
-            if not finished.done():
-                self.report('failed',elapsedMs=round((time.perf_counter()-start)*1000))
+                    backend = 'msmf' if backend == 'dshow' else 'dshow'
+                    if attempts >= 3 or deadline - time.perf_counter() - TIMEOUT_CLEANUP < .5:
+                        break
+                await self._wait(finished, RETRY_PAUSE)
+
+            if not finished.done() and self.tracks and bad_teardown_at is not None and recoveries == 0:
+                self._notify_starting(RECOVERY_STARTING_DETAIL)
+                wait = max(0.0, bad_teardown_at + RECOVERY_WAIT_FROM_TEARDOWN - time.perf_counter())
+                self.report('recovery_wait', waitMs=round(wait * 1000),
+                            elapsedMs=round((time.perf_counter()-start)*1000))
+                if wait > 0:
+                    await self._wait(finished, wait)
+                if finished.done() or not self.tracks:
+                    return
+                self._bad_teardown_at = None
+                attempts += 1
+                reason = await run_attempt('dshow', RECOVERY_LIMIT, recovery=True)
+                if finished.done() or not self.tracks:
+                    return
+                self.report('retry', backend='dshow', reason=reason,
+                            elapsedMs=round((time.perf_counter()-start)*1000), recovery=True)
+
+            if not finished.done() and self.tracks:
+                self.report('failed', elapsedMs=round((time.perf_counter()-start)*1000))
                 for track in tuple(self.tracks):
                     track.failed()
         except asyncio.CancelledError:
             cancelled = True
             raise
         except Exception as error:
-            self.report('exception',reason=type(error).__name__)
+            self.report('exception', reason=type(error).__name__)
             if not finished.done():
                 for track in tuple(self.tracks):
                     track.failed()
         finally:
+            self.starting_detail = None
             if not finished.done():
                 finished.set_result(None)
+            self._last_closed = time.perf_counter()
             self.finished = self.worker = None
             self.report('closed')
             if not cancelled:
@@ -184,6 +271,10 @@ class WindowsCameraTrack(MediaStreamTrack):
         self.last_pts=-1
         self.request_keyframe=None
 
+    def notify_starting(self,detail):
+        if self.enabled and not self.announced and self.feedback:
+            self.feedback('starting',detail)
+
     def configure(self,enabled,feedback):
         self.feedback=feedback
         if self.enabled!=enabled:
@@ -194,7 +285,13 @@ class WindowsCameraTrack(MediaStreamTrack):
                 if self.last_pts>=0 and self.request_keyframe:self.request_keyframe()
                 self.source.subscribe(self)
             else:self.source.unsubscribe(self)
-        feedback('starting' if enabled and not self.announced else 'on' if enabled else 'off')
+        if enabled and not self.announced:
+            if self.source.starting_detail:
+                feedback('starting',self.source.starting_detail)
+            else:
+                feedback('starting')
+        else:
+            feedback('on' if enabled else 'off')
 
     def publish(self,pixels,fps,captured):
         if not self.enabled:
@@ -211,6 +308,7 @@ class WindowsCameraTrack(MediaStreamTrack):
 
     def failed(self):
         self.enabled=False
+        self.announced=False
         self.frame=None
         self.source.unsubscribe(self)
         if self.feedback:self.feedback('error','摄像头重新打开后仍未出画。请检查镜头遮挡、设备占用和 Windows 相机权限后重试。')
@@ -232,6 +330,7 @@ class WindowsCameraTrack(MediaStreamTrack):
 
     def stop(self):
         self.enabled=False
+        self.announced=False
         self.frame=None
         self.source.unsubscribe(self)
         super().stop()

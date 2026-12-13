@@ -25,26 +25,27 @@ function fixture(relayOnly=false,Peer=EventTarget){
     pc.localDescription={type:'offer',sdp:body};
     pc.dispatchEvent(new Event('icecandidate'));
   }
+  const flush=()=>new Promise(resolve=>setImmediate(resolve));
   async function advance(target){
     while(true){
       const next=[...pending].sort((a,b)=>a[1].at-b[1].at)[0];
       if(!next||next[1].at>target)break;
       pending.delete(next[0]);now=next[1].at;next[1].action();
-      await Promise.resolve();await Promise.resolve();
+      await flush();
     }
     now=target;
-    await Promise.resolve();await Promise.resolve();
+    await flush();
   }
-  async function gather({mixed=false,pad=false,separate=false}={}){
+  async function gather({peer=pc,mixed=false,pad=false,separate=false}={}){
     const api=window.diannowRecovery;
     const result={at:null,sdp:null};
-    (pad?api.gatherPad(pc,mixed):api.gather({peer:pc,local:Promise.resolve(),separate},mixed)).then(()=>{
-      result.at=now;result.sdp=pc.localDescription.sdp;
+    (pad?api.gatherPad(peer,mixed):api.gather({peer,local:Promise.resolve(),separate},mixed)).then(()=>{
+      result.at=now;result.sdp=peer.localDescription?.sdp??null;
     });
-    await Promise.resolve();await Promise.resolve();
+    await flush();
     return result;
   }
-  return {window,pc,gather,advance,update,api:window.diannowRecovery};
+  return {window,pc,gather,advance,flush,update,api:window.diannowRecovery};
 }
 
 for(const pad of [false,true]){
@@ -97,6 +98,42 @@ for(const pad of [false,true]){
   unproven.update(sdp(ipv6.replace('2001:db8::1','local-only.local')));
   const full=await unproven.gather({mixed:true,pad});
   await unproven.advance(1500);assert.equal(full.at,null,'mDNS alone must not shorten mixed gathering');
+
+  for(const mobileLink of [undefined,()=>false]){
+    const nonMobile=fixture();
+    if(mobileLink)nonMobile.window.diannowRoute.mobileLink=mobileLink;
+    nonMobile.update(sdp(ipv4));
+    const fast=await nonMobile.gather({mixed:true,pad});
+    await nonMobile.advance(1099);assert.equal(fast.at,null);
+    await nonMobile.advance(1100);
+    assert.equal(fast.at,1100,'Non-mobile and unknown-link peers with routable direct candidates need not exhaust the mixed TURN timer');
+  }
+
+  const nonMobileLateRelay=fixture();
+  nonMobileLateRelay.window.diannowRoute.mobileLink=()=>false;
+  nonMobileLateRelay.update(sdp(ipv4));
+  const nonMobileBoth=await nonMobileLateRelay.gather({mixed:true,pad});
+  await nonMobileLateRelay.advance(800);nonMobileLateRelay.update(sdp(ipv4,relay));
+  await nonMobileLateRelay.advance(880);assert.equal(nonMobileBoth.at,880);
+  assert.ok(nonMobileBoth.sdp.includes('typ relay'),'Non-mobile direct grace must still allow a late TURN candidate');
+
+  const nonMobilePrivate=fixture();
+  nonMobilePrivate.window.diannowRoute.mobileLink=()=>false;
+  nonMobilePrivate.update(sdp(ipv6.replace('2001:db8::1','192.168.1.3')));
+  const nonMobileFull=await nonMobilePrivate.gather({mixed:true,pad});
+  await nonMobilePrivate.advance(pad?2599:3399);
+  assert.equal(nonMobileFull.at,null,'Private candidates must preserve the full mixed deadline');
+  await nonMobilePrivate.advance(pad?2600:3400);
+  assert.equal(nonMobileFull.at,pad?2600:3400);
+
+  const forced=fixture(true);
+  forced.window.diannowRoute.mobileLink=()=>false;
+  forced.update(sdp(ipv4));
+  const forcedWait=await forced.gather({mixed:true,pad});
+  await forced.advance(pad?2599:3399);
+  assert.equal(forcedWait.at,null,'Forced relay must not shorten on direct candidates');
+  await forced.advance(pad?2600:3400);
+  assert.equal(forcedWait.at,pad?2600:3400);
 }
 
 for(const address of ['fe80::1','fd00::2','redacted.local','192.168.1.3']){
@@ -118,6 +155,30 @@ for(const address of ['fe80::1','fd00::2','redacted.local','192.168.1.3']){
   separate.update(video(ipv6)+control(ipv4));
   await separate.advance(360);
   assert.equal(complete.at,360);
+}
+{
+  const splitMixed=fixture();
+  splitMixed.window.diannowRoute.mobileLink=()=>false;
+  splitMixed.update(video(ipv4)+control());
+  const waiting=await splitMixed.gather({mixed:true,separate:true});
+  await splitMixed.advance(1200);
+  assert.equal(waiting.at,null,'Split mixed gathering must wait until the control section also has a routable direct candidate');
+  splitMixed.update(video(ipv4)+control(ipv4));
+  await splitMixed.advance(1499);
+  assert.equal(waiting.at,null,'A newly direct-ready split offer keeps the 300 ms minimum late-TURN grace');
+  await splitMixed.advance(1500);
+  assert.equal(waiting.at,1500,'Split mixed gathering finishes once both required sections have direct candidates and grace elapses');
+}
+{
+  const splitLateRelay=fixture();
+  splitLateRelay.window.diannowRoute.mobileLink=()=>false;
+  splitLateRelay.update(video(ipv6)+control(ipv4));
+  const both=await splitLateRelay.gather({mixed:true,separate:true});
+  await splitLateRelay.advance(800);
+  splitLateRelay.update(video(ipv6,relay)+control(ipv4,relay));
+  await splitLateRelay.advance(959);assert.equal(both.at,null);
+  await splitLateRelay.advance(960);assert.equal(both.at,960);
+  assert.ok(both.sdp.includes('typ relay'));
 }
 {
   const manual=fixture(true);
@@ -253,6 +314,54 @@ const emit=(pc,line,mid='input',ufrag='current')=>pc.dispatchEvent(Object.assign
   const missing=[];
   api.watchHandshake(peer,{sdp:control(ipv4)},true,ms=>missing.push(ms),()=>true,()=>{},true);
   assert.deepEqual(missing,[6500],'The longer TCP budget is reserved for two observed relay candidates');
+}
+{
+  const {api,gather,advance}=fixture();
+  const peer=api.newPeer([],false,false,true);
+  peer.localDescription={type:'offer',sdp:'v=0\r\n'+video('a=mid:video',credentials.trim(),ipv4)};
+  peer.iceGatheringState='gathering';peer.signalingState='have-local-offer';
+  const tcp=await gather({peer,mixed:true});
+  await advance(5799);assert.equal(tcp.at,null,'TCP fallback must preserve its 5800 ms deadline even when direct candidates exist');
+  await advance(5800);assert.equal(tcp.at,5800);
+}
+{
+  const {api,gather,advance}=fixture();
+  const peer=api.newPeer([],false,false,true);
+  peer.localDescription={type:'offer',sdp:'v=0\r\n'+video('a=mid:video',credentials.trim(),ipv4)};
+  peer.iceGatheringState='gathering';peer.signalingState='have-local-offer';
+  const tcpLate=await gather({peer,mixed:true});
+  await advance(4200);assert.equal(tcpLate.at,null);
+  emit(peer,relay,'video');
+  await advance(4279);assert.equal(tcpLate.at,null);
+  await advance(4280);assert.equal(tcpLate.at,4280);
+  const offer=api.localOffer(peer,true);
+  assert.equal(offer.reverse,false);
+  assert.equal(api.iceDiagnostic().iceStage,'mixed');
+  assert.ok(offer.sdp.includes('typ srflx')&&offer.sdp.includes('typ relay'));
+}
+{
+  const {api,gather,advance}=fixture();
+  const peer=api.newPeer([],false,true,false);
+  peer.localDescription={type:'offer',sdp:'v=0\r\n'+video('a=mid:video',credentials.trim(),ipv4)};
+  peer.iceGatheringState='gathering';peer.signalingState='have-local-offer';
+  const forced=await gather({peer,mixed:true});
+  await advance(3399);assert.equal(forced.at,null,'Peer-level forced relay must not shorten on direct candidates');
+  await advance(3400);assert.equal(forced.at,3400);
+}
+{
+  const {api,gather,advance}=fixture();
+  const peer=api.newPeer([],false,true,false);
+  peer.localDescription={type:'offer',sdp:'v=0\r\n'+video('a=mid:video',credentials.trim())};
+  peer.iceGatheringState='gathering';peer.signalingState='have-local-offer';
+  const forced=await gather({peer,mixed:true});
+  emit(peer,ipv4,'video');
+  await advance(100);assert.equal(forced.at,null,'Peer-level forced relay ignores direct candidate events');
+  emit(peer,relay,'video');
+  await advance(184);assert.equal(forced.at,null);
+  await advance(185);assert.equal(forced.at,185,'Peer-level forced relay settles after 85 ms once a relay candidate arrives');
+  const offer=api.localOffer(peer);
+  assert.ok(offer.sdp.includes('typ relay'));
+  assert.ok(!offer.sdp.includes('typ srflx'));
 }
 for(const state of ['in-progress','succeeded']){
   const {api,advance}=fixture();

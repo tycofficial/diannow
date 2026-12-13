@@ -181,6 +181,139 @@ def verify_wheel_coordinates():
 verify_wheel_coordinates()
 
 
+def verify_cumulative_scroll_delivery():
+    import window_controls
+    from unittest.mock import Mock
+
+    def decode_wheel(wparam):
+        assert (wparam&0xffff)==0
+        raw=(wparam>>16)&0xffff
+        return raw-0x10000 if raw>=0x8000 else raw
+
+    def make_source():
+        source=scene.WindowSource.__new__(scene.WindowSource)
+        source.hwnd=1;source.ident=(10,20);source.closed=False;source.lock=threading.Lock()
+        source.placement=None;source.box=(100,200,801,601);source.drag=None;source.scanned=1
+        source.scroll_progress=(0,0);source._box_at=0.0
+        return source
+
+    expected_lp=(500&65535)|((500&65535)<<16)
+
+    def make_windows(results=None):
+        outcomes=iter(results) if results is not None else None
+        posted=[]
+        def post_message(target,msg,wp,lp):
+            assert target==81 and msg==0x20a and lp==expected_lp
+            ok=next(outcomes) if outcomes is not None else 1
+            if ok:
+                posted.append(decode_wheel(wp))
+            return ok
+        win=SimpleNamespace(WindowFromPoint=Mock(return_value=81),GetAncestor=Mock(return_value=1),
+                            PostMessageW=Mock(side_effect=post_message))
+        return win,posted
+
+    # 1. Moderate coalesced bursts, negative deltas, reversals, duplicates and stale seqs.
+    win,posted=make_windows()
+    scroll_src=make_source()
+    with patch.object(scene,'bounds',return_value=scroll_src.box),patch.object(scene,'identity',return_value=scroll_src.ident),\
+         patch.object(window_controls,'user',win),patch.object(window_controls.time,'monotonic',return_value=100),\
+         patch.object(window_controls,'_SCROLL_TARGET_CACHE',(0,0,0,0,False,0.0)):
+        scroll_src.act(dict(kind='scrollBy',seq=1,total=1200,x=.5,y=.5))
+        assert posted==[960,240] and win.WindowFromPoint.call_count==1
+        posted.clear()
+        scroll_src.act(dict(kind='scrollBy',seq=2,total=-1200,x=.5,y=.5))
+        assert posted==[-960,-960,-480] and sum(posted)==-2400
+        posted.clear()
+        scroll_src.act(dict(kind='scrollBy',seq=3,total=-2700,x=.5,y=.5))
+        assert posted==[-960,-540] and sum(posted)==-1500
+        posted.clear()
+        scroll_src.act(dict(kind='scrollBy',seq=4,total=-2700,x=.5,y=.5))
+        scroll_src.act(dict(kind='scrollBy',seq=4,total=-1500,x=.5,y=.5))
+        scroll_src.act(dict(kind='scrollBy',seq=2,total=0,x=.5,y=.5))
+        scroll_src.act(dict(kind='scrollBy',seq=True,total=0,x=.5,y=.5))
+        scroll_src.act(dict(kind='scrollBy',seq=5,total=float('nan'),x=.5,y=.5))
+        scroll_src.act(dict(kind='scrollBy',seq=5,total=10**9,x=.5,y=.5))
+        assert posted==[]
+        scroll_src.act(dict(kind='scrollBy',seq=5,total=-2580,x=.5,y=.5))
+        assert posted==[120]
+        # Ordinary non-cumulative scroll remains clamped to a single 960 wheel step.
+        posted.clear()
+        scroll_src.act(dict(kind='scroll',x=.5,y=.5,delta=1200))
+        scroll_src.act(dict(kind='scroll',x=.5,y=.5,delta=-1200))
+        assert posted==[960,-960]
+
+    # 2. Failed delivery (complete and partial, positive and negative) recovers on newer reliable checkpoint.
+    win,posted=make_windows([0,1,1,1,0,1,1,0,1])
+    fail_src=make_source()
+    with patch.object(scene,'bounds',return_value=fail_src.box),patch.object(scene,'identity',return_value=fail_src.ident),\
+         patch.object(window_controls,'user',win),patch.object(window_controls.time,'monotonic',return_value=100),\
+         patch.object(window_controls,'_SCROLL_TARGET_CACHE',(0,0,0,0,False,0.0)):
+        try:
+            fail_src.act(dict(kind='scrollBy',seq=1,total=1200,x=.5,y=.5))
+        except ValueError:
+            pass
+        else:
+            raise AssertionError('Failed wheel delivery must raise ValueError')
+        assert posted==[] and window_controls._SCROLL_TARGET_CACHE==(0,0,0,0,False,0.0)
+        # Duplicate and stale sequences after failure must still be rejected.
+        fail_src.act(dict(kind='scrollBy',seq=1,total=1200,x=.5,y=.5))
+        fail_src.act(dict(kind='scrollBy',seq=0,total=600,x=.5,y=.5))
+        assert win.PostMessageW.call_count==1
+        # Newer reliable checkpoint recovers full 1200 and re-resolves cleared cache.
+        fail_src.act(dict(kind='scrollBy',seq=2,total=1200,x=.5,y=.5))
+        assert posted==[960,240] and win.WindowFromPoint.call_count==2
+        posted.clear()
+        # Partial positive burst failure (+960 delivered, +240 fails), then checkpoint delivers only +240.
+        try:
+            fail_src.act(dict(kind='scrollBy',seq=3,total=2400,x=.5,y=.5))
+        except ValueError:
+            pass
+        else:
+            raise AssertionError('Partial positive wheel failure must raise ValueError')
+        assert posted==[960]
+        fail_src.act(dict(kind='scrollBy',seq=3,total=2400,x=.5,y=.5))
+        fail_src.act(dict(kind='scrollBy',seq=2,total=1200,x=.5,y=.5))
+        assert posted==[960]
+        fail_src.act(dict(kind='scrollBy',seq=4,total=2400,x=.5,y=.5))
+        assert posted==[960,240]
+        posted.clear()
+        # Partial negative burst failure (-960 delivered, -240 fails), then checkpoint delivers only -240.
+        try:
+            fail_src.act(dict(kind='scrollBy',seq=5,total=1200,x=.5,y=.5))
+        except ValueError:
+            pass
+        else:
+            raise AssertionError('Partial negative wheel failure must raise ValueError')
+        assert posted==[-960]
+        fail_src.act(dict(kind='scrollBy',seq=6,total=1200,x=.5,y=.5))
+        assert posted==[-960,-240]
+
+    # 3. Extreme jumps stay bounded per event without creating a catch-up storm.
+    win,posted=make_windows()
+    bound_src=make_source()
+    with patch.object(scene,'bounds',return_value=bound_src.box),patch.object(scene,'identity',return_value=bound_src.ident),\
+         patch.object(window_controls,'user',win),patch.object(window_controls.time,'monotonic',return_value=100),\
+         patch.object(window_controls,'_SCROLL_TARGET_CACHE',(0,0,0,0,False,0.0)):
+        bound_src.act(dict(kind='scrollBy',seq=1,total=50000,x=.5,y=.5))
+        assert posted==[960,960,960,960]
+        posted.clear()
+        bound_src.act(dict(kind='scrollBy',seq=2,total=50120,x=.5,y=.5))
+        assert posted==[120]
+        posted.clear()
+        bound_src.act(dict(kind='scrollBy',seq=3,total=49880,x=.5,y=.5))
+        assert posted==[-240]
+        posted.clear()
+        bound_src.act(dict(kind='scrollBy',seq=4,total=-50000,x=.5,y=.5))
+        assert posted==[-960,-960,-960,-960]
+        posted.clear()
+        bound_src.act(dict(kind='scrollBy',seq=5,total=-50120,x=.5,y=.5))
+        assert posted==[-120]
+    print('Bounded cumulative wheel delivery, negative reversals, duplicate/stale rejection, and failed-post recovery verified.')
+
+
+verify_cumulative_scroll_delivery()
+
+
 class FirstFrame:
     def __init__(self, results, placement):
         self.closed=False
@@ -312,8 +445,62 @@ async def verify_transactional_app_switch():
         capture_ready.set()
         session.close()
 
+async def verify_coalesced_scroll_session():
+    import asyncio
+    import json
+    import window_controls
+    from unittest.mock import Mock
+
+    def decode_wheel(wparam):
+        assert (wparam&0xffff)==0
+        raw=(wparam>>16)&0xffff
+        return raw-0x10000 if raw>=0x8000 else raw
+
+    scroll_src=scene.WindowSource.__new__(scene.WindowSource)
+    scroll_src.hwnd=1;scroll_src.ident=(10,20);scroll_src.closed=False;scroll_src.lock=threading.Lock()
+    scroll_src.placement=None;scroll_src.box=(100,200,801,601);scroll_src.drag=None;scroll_src.scanned=1
+    scroll_src.scroll_progress=(0,0);scroll_src._box_at=0.0
+    outcomes=iter([0,1,1])
+    posted=[]
+    def post_message(target,msg,wp,lp):
+        assert target==81 and msg==0x20a
+        ok=next(outcomes)
+        if ok:posted.append(decode_wheel(wp))
+        return ok
+    win=SimpleNamespace(WindowFromPoint=Mock(return_value=81),GetAncestor=Mock(return_value=1),
+                        PostMessageW=Mock(side_effect=post_message))
+    replies=[]
+    input_channel=SimpleNamespace(label='input',readyState='open',send=lambda message:replies.append(json.loads(message)))
+    pointer_channel=SimpleNamespace(label='pointer',readyState='open',send=lambda message:None)
+    session=scene.WindowSession.__new__(scene.WindowSession)
+    session.__dict__.update(source=scroll_src,epoch=1,token='token',jobs=set(),keyboard_jobs=set(),
+                            channel=input_channel,disposed=False,pending_motion=None,pending_scroll=None,
+                            scroll_received=0,hover_received=0,motion_job=None,
+                            desktop=SimpleNamespace(input_retired=False,closed=False,input=SimpleNamespace()))
+    async def immediate(fun,*args):
+        return fun(*args)
+    session.run=immediate
+    with patch.object(scene,'bounds',return_value=scroll_src.box),patch.object(scene,'identity',return_value=scroll_src.ident),\
+         patch.object(window_controls,'user',win),\
+         patch.object(window_controls,'_SCROLL_TARGET_CACHE',(0,0,0,0,False,0.0)):
+        assert session.dispatch(dict(type='winMotion',kind='scrollBy',window='token',seq=1,total=600,x=.5,y=.5),pointer_channel)
+        assert session.dispatch(dict(type='winMotion',kind='scrollBy',window='token',seq=2,total=1200,x=.5,y=.5),pointer_channel)
+        assert session.dispatch(dict(type='winMotion',kind='scrollBy',window='token',seq=3,total=float('nan'),x=.5,y=.5),pointer_channel)
+        assert session.scroll_received==2 and session.pending_scroll['seq']==2
+        await session.motion_job
+        assert posted==[] and scroll_src.scroll_progress==(2,0)
+        assert session.dispatch(dict(type='winAct',kind='scrollBy',window='token',id='chk',seq=3,total=1200,x=.5,y=.5),input_channel)
+        await asyncio.gather(*session.jobs)
+        assert posted==[960,240] and scroll_src.scroll_progress==(3,1200)
+        assert replies[-1]=={'type':'appsReply','id':'chk','ok':True}
+        assert session.dispatch(dict(type='winAct',kind='scrollBy',window='token',id='stale',seq=2,total=600,x=.5,y=.5),input_channel)
+        await asyncio.gather(*session.jobs)
+        assert posted==[960,240] and replies[-1]=={'type':'appsReply','id':'stale','ok':True}
+
+
 if __name__=='__main__':
     import asyncio
     asyncio.run(verify_stale_terminal_scroll_and_ended_track())
+    asyncio.run(verify_coalesced_scroll_session())
     asyncio.run(verify_transactional_app_switch())
     print('Late reliable scroll tails are discarded and a stopped native track can safely return to desktop.')

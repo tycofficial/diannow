@@ -5,8 +5,9 @@
   const decoder = new TextDecoder();
   const endpoint = 'wss://0.peerjs.com/peerjs';
   const rotatedHostBuild = 65;
-  const currentHostBuild = 86;
-  const viewerBuild = 86;
+  const previousHostBuild = 86;
+  const currentHostBuild = 87;
+  const viewerBuild = 87;
   const ice = {iceServers:window.diannowRoute.stun,relayAvailable:true};
   const clockOffsetKey = 'diannow.host-clock-offset';
   let clockOffsetMs = 0;
@@ -520,12 +521,13 @@
       .finally(()=>{settled=true;clearTimeout(timer);});
   }
   function rotatedHost(host,ask){
-    // The primary outlives the handover slot. Do not add the slot's grace
-    // period to every first connection after a rollout is complete.
-    const staging=host+'-media'+currentHostBuild;
-    const [first,second]=[host,staging];
-    return withBackup(ask(first),
-      ()=>withBackup(ask(second),()=>ask(host+'-media'+rotatedHostBuild),350),250);
+    // Prefer the canonical primary first, then the current and prior rolling
+    // handover slots, and finally the legacy rotated fallback.
+    const current=host+'-media'+currentHostBuild;
+    const previous=host+'-media'+previousHostBuild;
+    return withBackup(ask(host),
+      ()=>withBackup(ask(current),
+        ()=>withBackup(ask(previous),()=>ask(host+'-media'+rotatedHostBuild),350),350),350);
   }
   async function browserStatus(state,request,device){
     const canonical=request.host,rolling=canonical+'-media41';
@@ -634,7 +636,7 @@
         request.accessTarget=reply.address;
         if(reply.value.approved&&reply.value.mediaBuild>=41&&
            [request.host,request.host+'-media41',request.host+'-media'+rotatedHostBuild,
-            request.host+'-media'+currentHostBuild].includes(reply.address)){
+            request.host+'-media'+previousHostBuild,request.host+'-media'+currentHostBuild].includes(reply.address)){
           rememberMediaHost(state,reply.address,reply.value);
           // Enrollment on a draining process does not pin subsequent media
           // to it. Discover the current peer using the same device grant.
