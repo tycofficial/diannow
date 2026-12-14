@@ -61,9 +61,11 @@ async def verify():
 
 
 async def verify_startup_primes_once(rolling):
-    # Pending native import and ICE gathering must not delay registration.
-    # Reconnecting to the broker must not allocate another startup warm peer.
+    # Pending native import, slow display check, and ICE gathering must not delay registration.
+    # Reconnecting to the broker must not duplicate an in-flight display check or startup warm peer.
     native_ready = asyncio.Event()
+    workspace_started = asyncio.Event()
+    workspace_ready = asyncio.Event()
     imports = []
     registrations = []
     startup_primes = []
@@ -72,9 +74,11 @@ async def verify_startup_primes_once(rolling):
     service = host.Service.__new__(host.Service)
     service.host = 'test-host'
     service.token = 'test-token'
+    service.state = Path('state')
     service.rolling = rolling
     service.rolling_slot = 70
     service.drained = False
+    service.workspace_task = None
     service.stats = {}
     service.status = lambda **kw: None
 
@@ -84,8 +88,9 @@ async def verify_startup_primes_once(rolling):
         await native_ready.wait()
 
     async def fake_workspace():
-        assert registrations == []
-        restored.append(True)
+        restored.append(len(registrations))
+        workspace_started.set()
+        await workspace_ready.wait()
 
     def prime_direct():
         assert service.warming is not None
@@ -128,12 +133,23 @@ async def verify_startup_primes_once(rolling):
             address = 'test-host-media70' if rolling else 'test-host'
             assert registrations == [address, address]
             assert imports == ['rtc_agent']
-            assert restored == ([] if rolling else [True])
-            assert startup_primes == ([] if rolling else [1])
+            if rolling:
+                assert restored == []
+                assert service.workspace_task is None
+                assert startup_primes == []
+            else:
+                await asyncio.wait_for(workspace_started.wait(), 2)
+                assert not workspace_ready.is_set(), 'Slow display check must not block broker registration'
+                assert service.workspace_task is not None and not service.workspace_task.done()
+                assert len(restored) == 1, 'Reconnect must not duplicate an in-flight workspace check'
+                assert startup_primes == [1]
         finally:
+            workspace_ready.set()
             native_ready.set()
             running.cancel()
             await asyncio.gather(running, return_exceptions=True)
+            if service.workspace_task:
+                await asyncio.gather(service.workspace_task, return_exceptions=True)
             if service.warming:
                 await service.warming
 
@@ -195,7 +211,7 @@ async def verify_reconnect_rechecks_workspace():
         running = asyncio.create_task(service.run())
         try:
             await asyncio.wait_for(rechecked.wait(), 2)
-            assert workspace_checks == [0, 2]
+            assert len(workspace_checks) == 2 and workspace_checks[0] in (0, 1) and workspace_checks[1] == 2
         finally:
             native_ready.set()
             running.cancel()

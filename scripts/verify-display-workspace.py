@@ -346,4 +346,345 @@ def verify_virtual_aware_paths():
 verify_virtual_aware_paths()
 
 
-print('Verified supplied mirror, independent real 4K, portrait rotation, rate fallback, persistence and rollback.')
+def verify_four_display_readonly_compatibility():
+    clone_adapter = Luid(200, 0)
+    ext_adapter = Luid(300, 0)
+    old_clone = record(0, 1, clone_adapter, 0, 0)
+    extra_output = record(0, 1, virtual_adapter, 0, 0)
+    ext_2k_output = record(0, 1, ext_adapter, 0, 0)
+    original_vdd_key = desktop.record_key(old_clone.target)
+    new_key = desktop.record_key(extra_output.target)
+    ext_key = desktop.record_key(ext_2k_output.target)
+    ext_is_physical = [False]
+
+    def names(rec, is_target):
+        if not is_target:
+            return SimpleNamespace(name='\\\\.\\DISPLAY3')
+        key = desktop.record_key(rec)
+        if key == physical_key:
+            return SimpleNamespace(path='\\\\?\\DISPLAY#LCD032#PANEL', friendly='Physical', manufacturer=12, product=1)
+        if key == ext_key and ext_is_physical[0]:
+            return SimpleNamespace(path='\\\\?\\DISPLAY#EXT999#PHYS2', friendly='External Physical', manufacturer=99, product=9)
+        if key == ext_key:
+            return SimpleNamespace(path='\\\\?\\DISPLAY#MTT1337#EXT2K', friendly='VDD by MTT', manufacturer=34, product=2)
+        marker = '#OLD' if key in (clone_key, original_vdd_key) else '#NEW'
+        return SimpleNamespace(path='\\\\?\\DISPLAY#MTT1337' + marker, friendly='VDD by MTT', manufacturer=34, product=2)
+
+    legacy_clone = record(0, 2, adapter, 0, 2)
+    ind_4k = record(0, 1, virtual_adapter, 3, 4)
+    ind_2k = record(0, 1, ext_adapter, 5, 6)
+    ready_4 = desktop.snapshot_from([physical, legacy_clone, ind_4k, ind_2k], [
+        source, physical_mode, target_mode(2, adapter, 1920, 1080, 60),
+        source_mode(0, virtual_adapter, (1920, 0, 3840, 2160)),
+        target_mode(1, virtual_adapter, 3840, 2160, 60),
+        source_mode(0, ext_adapter, (5760, 0, 2560, 1440)),
+        target_mode(1, ext_adapter, 2560, 1440, 60),
+    ])
+
+    def make_virtual_4(hz_4k):
+        v_records, v_modes = [], []
+        for base, bounds, hz in (
+            (physical, (0, 0, 1920, 1080), 60),
+            (old_clone, (0, 0, 1920, 1080), 60),
+            (extra_output, (1920, 0, 3840, 2160), hz_4k),
+            (ext_2k_output, (5760, 0, 2560, 1440), 60),
+        ):
+            clone = PathInfo.from_buffer_copy(base)
+            clone.flags |= desktop.VIRTUAL_MODE
+            clone.target.refresh = Rate(hz, 1)
+            first_index = len(v_modes)
+            v_modes += [
+                target_mode(clone.target.id, clone.target.adapter, bounds[2], bounds[3], hz),
+                source_mode(clone.source.id, clone.source.adapter, bounds),
+                Mode(type=3, id=clone.target.id, adapter=clone.target.adapter),
+            ]
+            clone.source.mode = ((first_index + 1) << 16) | 0xffff
+            clone.target.mode = (first_index << 16) | (first_index + 2)
+            v_records.append(clone)
+        return desktop.snapshot_from(v_records, v_modes)
+
+    virtual_4_60 = make_virtual_4(60)
+    virtual_4_120 = make_virtual_4(120)
+    current_virtual = [virtual_4_60]
+
+    def snapshot(flags=2):
+        return current_virtual[0] if flags & desktop.VIRTUAL_QUERY else ready_4
+
+    def forbid(*_args, **_kwargs):
+        raise AssertionError('Must not submit a 3-display config when a 4th display is active')
+
+    forbid_api = SimpleNamespace(SetDisplayConfig=forbid, ChangeDisplaySettingsExW=forbid, EnumDisplaySettingsW=forbid)
+
+    with TemporaryDirectory() as state, patch.object(desktop, 'name', side_effect=names), \
+         patch.object(desktop, 'paths', side_effect=snapshot), patch.object(desktop, 'api', forbid_api):
+        marker = Path(state, 'workspace-monitor-id.txt')
+        marker.write_text(r'DISPLAY\MTT1337\NEW', encoding='ascii')
+
+        # Read-only validation accepts an additional independent virtual 2K display.
+        assert desktop.restore_configured_workspace(state) == {'state': 'ready', 'bounds': (1920, 0, 3840, 2160), 'refresh': 60}
+        assert desktop.ensure_workspace_refresh(state, apply=True) == {'state': 'unsupported', 'bounds': (1920, 0, 3840, 2160), 'refresh': 60}
+
+        current_virtual[0] = virtual_4_120
+        assert desktop.ensure_workspace_refresh(state, apply=True) == {'state': 'ready', 'bounds': (1920, 0, 3840, 2160), 'refresh': 120}
+
+        # An extra physical display must still be rejected.
+        ext_is_physical[0] = True
+        for fn in (lambda: desktop.restore_configured_workspace(state),
+                   lambda: desktop.ensure_workspace_refresh(state, apply=True)):
+            try:
+                fn()
+            except RuntimeError:
+                pass
+            else:
+                raise AssertionError('An extra physical display must not pass 4-display validation')
+        ext_is_physical[0] = False
+
+        # Pointing to the 2K extended screen instead of the 4K workspace must be rejected.
+        marker.write_text(r'DISPLAY\MTT1337\EXT2K', encoding='ascii')
+        for fn in (lambda: desktop.restore_configured_workspace(state),
+                   lambda: desktop.ensure_workspace_refresh(state, apply=True)):
+            try:
+                fn()
+            except RuntimeError:
+                pass
+            else:
+                raise AssertionError('A 2K extended screen must not pass as the configured 4K workspace')
+
+        # Dangerous/mutating planners must keep strict 3-path protection and never submit.
+        for fn in (lambda: desktop.plan_workspace(),
+                   lambda: desktop.plan_virtual_workspace(False),
+                   lambda: desktop.plan_restore_workspace(r'DISPLAY\MTT1337\NEW'),
+                   lambda: desktop.plan_workspace_mode(True)):
+            try:
+                fn()
+            except RuntimeError:
+                pass
+            else:
+                raise AssertionError('Mutating display planners must reject 4-display topologies')
+
+
+verify_four_display_readonly_compatibility()
+
+
+def verify_four_display_cloned_baseline_restore():
+    import extended_layout
+
+    clone_adapter = Luid(200, 0)
+    ext_adapter = Luid(300, 0)
+    reboot_clone_adapter = Luid(201, 0)
+    reboot_4k_adapter = Luid(112, 0)
+    reboot_2k_adapter = Luid(301, 0)
+
+    old_clone = record(0, 1, clone_adapter, 0, 0)
+    work_4k = record(0, 1, virtual_adapter, 0, 0)
+    ext_2k = record(0, 1, ext_adapter, 0, 0)
+
+    reboot_clone = record(0, 1, reboot_clone_adapter, 0, 0)
+    reboot_4k = record(0, 1, reboot_4k_adapter, 0, 0)
+    reboot_2k = record(0, 1, reboot_2k_adapter, 0, 0)
+
+    old_vdd_keys = {clone_key, desktop.record_key(old_clone.target), desktop.record_key(reboot_clone.target)}
+    work_4k_keys = {(0, 100, 3), desktop.record_key(work_4k.target), desktop.record_key(reboot_4k.target)}
+    ext_2k_keys = {(0, 100, 4), desktop.record_key(ext_2k.target), desktop.record_key(reboot_2k.target)}
+    reboot_4k_key = desktop.record_key(reboot_4k.target)
+    reboot_2k_key = desktop.record_key(reboot_2k.target)
+    swap_ext = [False]
+
+    def names(rec, is_target):
+        if not is_target:
+            return SimpleNamespace(name='\\\\.\\DISPLAY3')
+        key = desktop.record_key(rec)
+        if key == physical_key:
+            return SimpleNamespace(path='\\\\?\\DISPLAY#LCD032#PANEL', friendly='Physical', manufacturer=12, product=1)
+        if key in old_vdd_keys:
+            return SimpleNamespace(path='\\\\?\\DISPLAY#MTT1337#OLD', friendly='VDD by MTT', manufacturer=34, product=2)
+        if key in work_4k_keys:
+            return SimpleNamespace(path='\\\\?\\DISPLAY#MTT1337#NEW', friendly='VDD by MTT', manufacturer=34, product=2)
+        if key in ext_2k_keys:
+            suffix = '#OTHER2K' if swap_ext[0] else '#EXT2K'
+            return SimpleNamespace(path='\\\\?\\DISPLAY#MTT1337' + suffix, friendly='VDD by MTT', manufacturer=34, product=2)
+        raise AssertionError(f'Unexpected target key: {key}')
+
+    def make_virtual(specs):
+        v_records, v_modes = [], []
+        for base, bounds, hz in specs:
+            clone = PathInfo.from_buffer_copy(base)
+            clone.flags |= desktop.VIRTUAL_MODE
+            clone.target.refresh = Rate(hz, 1)
+            first_index = len(v_modes)
+            v_modes += [
+                target_mode(clone.target.id, clone.target.adapter, bounds[2], bounds[3], hz),
+                source_mode(clone.source.id, clone.source.adapter, bounds),
+                Mode(type=3, id=clone.target.id, adapter=clone.target.adapter),
+            ]
+            clone.source.mode = ((first_index + 1) << 16) | 0xffff
+            clone.target.mode = (first_index << 16) | (first_index + 2)
+            v_records.append(clone)
+        return desktop.snapshot_from(v_records, v_modes)
+
+    baseline_virtual = make_virtual((
+        (physical, (0, 0, 1920, 1080), 60),
+        (old_clone, (0, 0, 1920, 1080), 60),
+        (work_4k, (1920, 0, 3840, 2160), 120),
+        (ext_2k, (5760, 0, 2560, 1440), 60),
+    ))
+    healthy_virtual_reboot = make_virtual((
+        (physical, (0, 0, 1920, 1080), 60),
+        (reboot_clone, (0, 0, 1920, 1080), 60),
+        (reboot_4k, (1920, 0, 3840, 2160), 120),
+        (reboot_2k, (5760, 0, 2560, 1440), 60),
+    ))
+    cloned_virtual_reboot = make_virtual((
+        (physical, (0, 0, 1920, 1080), 60),
+        (reboot_clone, (0, 0, 1920, 1080), 60),
+        (reboot_4k, (0, 0, 1920, 1080), 60),
+        (reboot_2k, (0, 0, 1920, 1080), 60),
+    ))
+    primary_changed_virtual = make_virtual((
+        (physical, (0, 0, 1280, 720), 60),
+        (reboot_clone, (0, 0, 1280, 720), 60),
+        (reboot_4k, (0, 0, 1280, 720), 60),
+        (reboot_2k, (0, 0, 1280, 720), 60),
+    ))
+    partial_virtual = make_virtual((
+        (physical, (0, 0, 1920, 1080), 60),
+        (reboot_clone, (0, 0, 1920, 1080), 60),
+        (reboot_4k, (0, 0, 1920, 1080), 60),
+        (reboot_2k, (5760, 0, 2560, 1440), 60),
+    ))
+
+    legacy_clone = record(0, 2, adapter, 0, 2)
+    legacy_4k_cloned = record(0, 3, adapter, 0, 3)
+    legacy_2k_cloned = record(0, 4, adapter, 0, 4)
+    ind_4k_reboot = record(0, 1, reboot_4k_adapter, 3, 4)
+    ind_4k_reboot.target.refresh = Rate(120, 1)
+    ind_2k_reboot = record(0, 1, reboot_2k_adapter, 5, 6)
+
+    healthy_legacy_reboot = desktop.snapshot_from([physical, legacy_clone, ind_4k_reboot, ind_2k_reboot], [
+        source, physical_mode, target_mode(2, adapter, 1920, 1080, 60),
+        source_mode(0, reboot_4k_adapter, (1920, 0, 3840, 2160)),
+        target_mode(1, reboot_4k_adapter, 3840, 2160, 120),
+        source_mode(0, reboot_2k_adapter, (5760, 0, 2560, 1440)),
+        target_mode(1, reboot_2k_adapter, 2560, 1440, 60),
+    ])
+    cloned_legacy_reboot = desktop.snapshot_from([physical, legacy_clone, legacy_4k_cloned, legacy_2k_cloned], [
+        source, physical_mode,
+        target_mode(2, adapter, 1920, 1080, 60),
+        target_mode(3, adapter, 1920, 1080, 60),
+        target_mode(4, adapter, 1920, 1080, 60),
+    ])
+    primary_changed_legacy = desktop.snapshot_from([physical, legacy_clone, legacy_4k_cloned, legacy_2k_cloned], [
+        source_mode(0, adapter, (0, 0, 1280, 720)),
+        target_mode(1, adapter, 1280, 720, 60),
+        target_mode(2, adapter, 1280, 720, 60),
+        target_mode(3, adapter, 1280, 720, 60),
+        target_mode(4, adapter, 1280, 720, 60),
+    ])
+    partial_legacy = desktop.snapshot_from([physical, legacy_clone, legacy_4k_cloned, record(0, 1, reboot_2k_adapter, 4, 5)], [
+        source, physical_mode,
+        target_mode(2, adapter, 1920, 1080, 60),
+        target_mode(3, adapter, 1920, 1080, 60),
+        source_mode(0, reboot_2k_adapter, (5760, 0, 2560, 1440)),
+        target_mode(1, reboot_2k_adapter, 2560, 1440, 60),
+    ])
+
+    current_virtual = [baseline_virtual]
+    current_legacy = [healthy_legacy_reboot]
+    calls = []
+
+    def snapshot(flags=2):
+        return current_virtual[0] if flags & desktop.VIRTUAL_QUERY else current_legacy[0]
+
+    def submit(count, records, mode_count, modes, flags):
+        assert count == 4 and (flags & SUPPLIED) and (flags & desktop.VIRTUAL_SUPPLIED)
+        calls.append((count, flags))
+        planned = desktop.snapshot_from(records[:count], modes[:mode_count])
+        active_planned = desktop.active_paths(planned)
+        assert desktop.source_bounds(planned, active_planned[reboot_4k_key]) == (1920, 0, 3840, 2160)
+        assert active_planned[reboot_4k_key].target.refresh.hz() == 120
+        assert desktop.source_bounds(planned, active_planned[reboot_2k_key]) == (5760, 0, 2560, 1440)
+        assert active_planned[reboot_2k_key].target.refresh.hz() == 60
+        if flags & APPLY:
+            assert not (flags & SAVE)
+            current_virtual[0] = healthy_virtual_reboot
+            current_legacy[0] = healthy_legacy_reboot
+        return 0
+
+    with TemporaryDirectory() as state, patch.object(desktop, 'name', side_effect=names), \
+         patch.object(desktop, 'paths', side_effect=snapshot), \
+         patch.object(desktop, 'api', SimpleNamespace(SetDisplayConfig=submit)), \
+         patch.object(extended_layout.time, 'sleep'):
+        Path(state, 'workspace-monitor-id.txt').write_text(r'DISPLAY\MTT1337\NEW', encoding='ascii')
+        baseline_file = Path(state, desktop.EXTENDED_LAYOUT_FILE)
+        extended_layout.save_baseline(baseline_file)
+
+        # Healthy 4-display layout remains strictly read-only even when extended-layout.json exists.
+        current_virtual[0] = healthy_virtual_reboot
+        current_legacy[0] = healthy_legacy_reboot
+        assert desktop.restore_configured_workspace(state) == {'state': 'ready', 'bounds': (1920, 0, 3840, 2160), 'refresh': 120}
+        assert not calls
+
+        # Extreme login case: all 4 displays collapsed into clone group -> restore via saved baseline.
+        current_virtual[0] = cloned_virtual_reboot
+        current_legacy[0] = cloned_legacy_reboot
+        restored = desktop.restore_configured_workspace(state)
+        assert restored == {'state': 'restored', 'bounds': (1920, 0, 3840, 2160), 'refresh': 120}
+        assert any(flags & APPLY for _, flags in calls)
+        assert not desktop.WORKSPACE_LOCK.locked() and not extended_layout.LAYOUT_LOCK.locked()
+
+        # Subsequent call sees healthy layout and performs no further mutations (no recovery loop).
+        before_second = len(calls)
+        assert desktop.restore_configured_workspace(state) == {'state': 'ready', 'bounds': (1920, 0, 3840, 2160), 'refresh': 120}
+        assert len(calls) == before_second
+
+        # Without extended-layout.json, 4-way clone is rejected without mutating CCD.
+        baseline_file.unlink()
+        calls.clear()
+        current_virtual[0] = cloned_virtual_reboot
+        current_legacy[0] = cloned_legacy_reboot
+        try:
+            desktop.restore_configured_workspace(state)
+        except RuntimeError:
+            pass
+        else:
+            raise AssertionError('4-way clone without extended-layout.json must not restore')
+        assert not calls
+
+        # Re-save baseline and verify mismatched device identity, changed primary, or partial clone never mutate.
+        current_virtual[0] = baseline_virtual
+        extended_layout.save_baseline(baseline_file)
+
+        for label, setup in (
+            ('device-set-changed', lambda: (swap_ext.__setitem__(0, True), current_virtual.__setitem__(0, cloned_virtual_reboot), current_legacy.__setitem__(0, cloned_legacy_reboot))),
+            ('primary-changed', lambda: (swap_ext.__setitem__(0, False), current_virtual.__setitem__(0, primary_changed_virtual), current_legacy.__setitem__(0, primary_changed_legacy))),
+            ('partial-clone', lambda: (swap_ext.__setitem__(0, False), current_virtual.__setitem__(0, partial_virtual), current_legacy.__setitem__(0, partial_legacy))),
+        ):
+            calls.clear()
+            setup()
+            try:
+                desktop.restore_configured_workspace(state)
+            except RuntimeError:
+                pass
+            else:
+                raise AssertionError(f'Unexpected baseline restore for {label}')
+            assert not calls, f'Must not submit CCD changes for {label}'
+        swap_ext[0] = False
+
+        # If re-queried topology is still cloned after apply_layout, fail once without looping.
+        current_virtual[0] = cloned_virtual_reboot
+        current_legacy[0] = cloned_legacy_reboot
+        with patch.object(extended_layout, 'apply_layout') as mock_apply:
+            try:
+                desktop.restore_configured_workspace(state)
+            except RuntimeError:
+                pass
+            else:
+                raise AssertionError('Still-cloned topology after apply_layout must fail without looping')
+            assert mock_apply.call_count == 1
+            assert mock_apply.call_args.kwargs == {'persist': False}
+
+
+verify_four_display_cloned_baseline_restore()
+
+
+print('Verified supplied mirror, independent real 4K, portrait rotation, rate fallback, persistence, rollback, 4-display read-only compatibility and 4-display cloned baseline restore.')

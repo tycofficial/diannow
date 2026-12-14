@@ -23,6 +23,7 @@ TARGET_MODE = 2
 PIXEL_FORMAT_32BPP = 4
 LANDSCAPE = (3840, 2160, 1)
 PORTRAIT = (2160, 3840, 2)
+EXTENDED_LAYOUT_FILE = 'extended-layout.json'
 WORKSPACE_LOCK = threading.Lock()
 
 
@@ -336,6 +337,114 @@ def _configured_instance(state):
     return instance
 
 
+def _validate_ready_workspace(snapshot, active, workspace):
+    source = record_key(workspace.source)
+    if sum(record_key(path.source) == source for path in active.values()) != 1:
+        raise RuntimeError('The configured workspace is not alongside the original mirror')
+    groups = {}
+    for path in active.values():
+        groups.setdefault(record_key(path.source), []).append(path)
+    pairs = [group for group in groups.values() if len(group) == 2]
+    if len(pairs) != 1 or any(len(group) > 2 for group in groups.values()):
+        raise RuntimeError('The configured workspace is not alongside the original mirror')
+    mirror = pairs[0]
+    mirror_models = [target_model(path.target) for path in mirror]
+    if (sum(model[0] for model in mirror_models) != 1
+            or len({source_bounds(snapshot, path) for path in mirror}) != 1
+            or source_bounds(snapshot, mirror[0])[:2] != (0, 0)):
+        raise RuntimeError('The original mirrored physical primary output was not found')
+    mirror_keys = {record_key(path.target) for path in mirror}
+    mirror_sources = {record_key(path.source) for path in mirror}
+    workspace_key = record_key(workspace.target)
+    if workspace_key in mirror_keys or source in mirror_sources or not target_model(workspace.target)[0]:
+        raise RuntimeError('The configured workspace is not alongside the original mirror')
+    extras = [path for key, path in active.items() if key not in mirror_keys and key != workspace_key]
+    if any(not target_model(extra.target)[0] or source_bounds(snapshot, extra)[:2] == (0, 0) for extra in extras):
+        raise RuntimeError('The configured workspace is not alongside the original mirror')
+    bounds = source_bounds(snapshot, workspace)
+    timing = target_mode(snapshot, workspace).signal
+    if sorted(bounds[2:]) != [2160, 3840] or not any(matches_timing(timing, rate) for rate in (60, 120)):
+        raise RuntimeError('The configured workspace does not have a verified native 4K mode')
+    return bounds, timing.vertical.hz()
+
+
+def _restore_cloned_extended_layout(state, instance, legacy_snapshot, legacy_active):
+    import extended_layout
+
+    baseline = extended_layout.load_baseline(Path(state) / EXTENDED_LAYOUT_FILE)
+    if len(legacy_active) < 4 or len(baseline.monitors) != len(legacy_active):
+        raise RuntimeError('Live display count does not match the saved extended-layout baseline')
+    if instance not in baseline.independent_instances:
+        raise RuntimeError('The configured workspace monitor is not an independent display in the saved baseline')
+
+    if len({record_key(path.source) for path in legacy_active.values()}) != 1:
+        raise RuntimeError('Expected all live displays to be in the primary clone group before baseline restore')
+    clone_modes = {source_bounds(legacy_snapshot, path) for path in legacy_active.values()}
+    if len(clone_modes) != 1 or next(iter(clone_modes))[:2] != (0, 0):
+        raise RuntimeError('The live cloned desktop is not at the primary origin')
+    legacy_instances = {monitor_instance(path) for path in legacy_active.values()}
+    if len(legacy_instances) != len(legacy_active) or legacy_instances != set(baseline.monitors):
+        raise RuntimeError('Live display identities do not strictly match the saved extended-layout baseline')
+
+    current = paths(2 | VIRTUAL_QUERY)
+    virtual_active = active_paths(current)
+    if (len(virtual_active) != len(legacy_active)
+            or not all(path.flags & VIRTUAL_MODE for path in virtual_active.values())):
+        raise RuntimeError('Windows did not expose matching virtual-aware paths for baseline restore')
+    by_instance = {}
+    for key, path in virtual_active.items():
+        inst = monitor_instance(path)
+        if inst in by_instance:
+            raise RuntimeError(f'Duplicate monitor instance ID reported by Windows: {inst}')
+        by_instance[inst] = key
+    if set(by_instance) != set(baseline.monitors):
+        raise RuntimeError('Virtual-aware display identities do not strictly match the saved baseline')
+
+    primary_path = virtual_active[by_instance[baseline.primary_instance]]
+    mirror_path = virtual_active[by_instance[baseline.mirror_vdd_instance]]
+    saved_primary = baseline.monitors[baseline.primary_instance]
+    saved_mirror = baseline.monitors[baseline.mirror_vdd_instance]
+    if target_model(primary_path.target) != saved_primary.model or target_model(mirror_path.target) != saved_mirror.model:
+        raise RuntimeError('Primary or mirror display model no longer matches the saved baseline')
+    primary_bounds = saved_primary.bounds
+    if next(iter(clone_modes)) != primary_bounds:
+        raise RuntimeError('Live cloned desktop bounds do not match the saved primary display')
+    if (source_bounds(current, primary_path) != primary_bounds
+            or primary_path.target.rotation != saved_primary.rotation
+            or primary_path.target.scaling != saved_primary.scaling
+            or not extended_layout.matches_mode_timing(
+                target_mode(current, primary_path).signal,
+                saved_primary.active_size[0],
+                saved_primary.active_size[1],
+                saved_primary.refresh,
+                saved_primary.scan,
+            )):
+        raise RuntimeError('Live physical primary display no longer matches the saved baseline')
+    if (source_bounds(current, mirror_path) != saved_mirror.bounds
+            or mirror_path.target.rotation != saved_mirror.rotation
+            or mirror_path.target.scaling != saved_mirror.scaling):
+        raise RuntimeError('Live mirror VDD no longer matches the saved baseline')
+
+    for ind_inst in baseline.independent_instances:
+        saved = baseline.monitors[ind_inst]
+        path = virtual_active[by_instance[ind_inst]]
+        if not saved.virtual or not target_model(path.target)[0] or target_model(path.target) != saved.model:
+            raise RuntimeError(f'Independent baseline monitor {ind_inst} no longer matches the saved virtual display')
+        if source_bounds(current, path) != primary_bounds:
+            raise RuntimeError(f'Independent baseline monitor {ind_inst} is not erroneously cloned')
+
+    plan = extended_layout.plan_restore_baseline(baseline)
+    extended_layout.apply_layout(plan, persist=False)
+
+    restored_snapshot = paths()
+    restored_active = active_paths(restored_snapshot)
+    restored_selected = [path for path in restored_active.values() if monitor_instance(path) == instance]
+    if len(restored_selected) != 1:
+        raise RuntimeError('The configured workspace monitor is not ready after baseline restore')
+    bounds, refresh = _validate_ready_workspace(restored_snapshot, restored_active, restored_selected[0])
+    return {'state': 'restored', 'bounds': bounds, 'refresh': refresh}
+
+
 def _restore_configured_workspace(state):
     instance = _configured_instance(state)
     if instance is None:
@@ -357,15 +466,11 @@ def _restore_configured_workspace(state):
     workspace = selected[0]
     source = record_key(workspace.source)
     if sum(record_key(path.source) == source for path in active.values()) == 1:
-        mirror, _ = mirror_paths(snapshot)
-        mirror_sources = {record_key(path.source) for path in mirror}
-        if len(active) != 3 or source in mirror_sources or not target_model(workspace.target)[0]:
-            raise RuntimeError('The configured workspace is not alongside the original mirror')
-        bounds = source_bounds(snapshot, workspace)
-        timing = target_mode(snapshot, workspace).signal
-        if sorted(bounds[2:]) != [2160, 3840] or not any(matches_timing(timing, rate) for rate in (60, 120)):
-            raise RuntimeError('The configured workspace does not have a verified native 4K mode')
-        return {'state': 'ready', 'bounds': bounds, 'refresh': timing.vertical.hz()}
+        bounds, refresh = _validate_ready_workspace(snapshot, active, workspace)
+        return {'state': 'ready', 'bounds': bounds, 'refresh': refresh}
+
+    if len(active) >= 4 and (Path(state) / EXTENDED_LAYOUT_FILE).is_file():
+        return _restore_cloned_extended_layout(state, instance, snapshot, active)
 
     plan = plan_restore_workspace(instance)
     apply_workspace(plan)
@@ -509,13 +614,20 @@ def ensure_workspace_refresh(state, *, apply=False):
         current = paths(2 | VIRTUAL_QUERY)
         active = active_paths(current)
         mirror, original_vdd, _ = virtual_mirror(current, None)
-        if len(active) != 3 or len({source_bounds(current, path) for path in mirror}) != 1:
+        mirror_keys = {record_key(path.target) for path in mirror}
+        mirror_sources = {record_key(path.source) for path in mirror}
+        non_mirror = {key: path for key, path in active.items() if key not in mirror_keys}
+        if (not non_mirror
+                or len({source_bounds(current, path) for path in mirror}) != 1
+                or any(record_key(path.source) in mirror_sources or not target_model(path.target)[0]
+                       for path in non_mirror.values())
+                or len({record_key(path.source) for path in non_mirror.values()}) != len(non_mirror)):
             raise RuntimeError('Expected a physical mirror and one independent VDD')
-        key, = active.keys() - {record_key(path.target) for path in mirror}
-        workspace = active[key]
-        if (monitor_instance(workspace) != instance or
-                target_model(workspace.target) != target_model(original_vdd.target) or
-                record_key(workspace.source) in {record_key(path.source) for path in mirror}):
+        matched = [(key, path) for key, path in non_mirror.items() if monitor_instance(path) == instance]
+        if len(matched) != 1:
+            raise RuntimeError('The configured VDD is not the independent output')
+        key, workspace = matched[0]
+        if target_model(workspace.target) != target_model(original_vdd.target):
             raise RuntimeError('The configured VDD is not the independent output')
         bounds = source_bounds(current, workspace)
         rotation = workspace.target.rotation
@@ -526,6 +638,8 @@ def ensure_workspace_refresh(state, *, apply=False):
         result = {'state': 'ready', 'bounds': bounds, 'refresh': timing.vertical.hz()}
         if matches_timing(timing, 120):
             return result
+        if len(active) != 3:
+            return {**result, 'state': 'unsupported'}
         try:
             plan = plan_workspace_mode(rotation == PORTRAIT[2], target=key, required_refresh=120)
         except WorkspaceModeUnsupported:

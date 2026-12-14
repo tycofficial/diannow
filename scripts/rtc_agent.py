@@ -640,6 +640,8 @@ class DesktopTrack(VideoStreamTrack):
         self.present_count=0
         self.last_present_stamp=None
         self.capture_recovery_started=None
+        self.extended_source=False
+        self.on_capture_lost=None
     def set_streaming(self,enabled):
         self.desktop_streaming=enabled
         if enabled or self.window_frames is not None and self.window_frames.source is not None:
@@ -657,6 +659,18 @@ class DesktopTrack(VideoStreamTrack):
         pending, self.prefetch = getattr(self, 'prefetch', None), None
         if pending is not None:
             pending.add_done_callback(lambda f: None if f.cancelled() else f.exception())
+    def switch_source(self,camera,frame_source,width,height,fps,*,extended=False,on_capture_lost=None):
+        self.camera=camera
+        self.frame_source=frame_source
+        self.previous_capture=None
+        self.extended_source=bool(extended)
+        self.on_capture_lost=on_capture_lost
+        self.width=width
+        self.height=height
+        self.fps=fps
+        self.delivery=DeliveryPolicy(fps,fixed=self.fixed_profile)
+        self.last_delivery=0
+        self.invalidate_source()
     def set_window_source(self,source):
         if self.window_frames is None or self.window_frames.source is source:
             return
@@ -694,7 +708,7 @@ class DesktopTrack(VideoStreamTrack):
         # Never share AVFrame metadata/pict_type across encoder threads.
         frame=av.VideoFrame.from_numpy_buffer(pixels,format='bgra' if pixels.ndim==3 else 'yuv420p')
         frame.opaque={'fps':self.fps,'fixedProfile':self.fixed_profile,'delivery':self.delivery,'sessionId':self.session_id,'preparedAt':now,'capturedAt':captured_at,'wifiRelayVideo':getattr(self,'wifi_relay_video',False)}
-        if self.fixed_profile and getattr(self,'share_video',False):
+        if self.fixed_profile and getattr(self,'share_video',False) and not getattr(self,'extended_source',False):
             frame.opaque={**frame.opaque,'sharedVideo':self.frame_source.video_profiles}
         frame.pts=round((now-self.first)*90000);frame.time_base=fractions.Fraction(1,90000)
         self.read_frames=getattr(self,'read_frames',0)+1
@@ -716,12 +730,22 @@ class DesktopTrack(VideoStreamTrack):
                     self.capture_recovery_started=now
                     print(json.dumps({'sessionId':self.session_id,'videoRecovery':'waiting-for-capture'}),flush=True)
                 elif now-self.capture_recovery_started>=self.capture_recovery_limit:
+                    if getattr(self,'extended_source',False) and getattr(self,'on_capture_lost',None) is not None:
+                        self.prefetch=None
+                        self.streaming.clear()
+                        self.on_capture_lost(error)
+                        continue
                     raise RuntimeError('Desktop capture did not recover.') from error
                 self.prefetch=None
                 await asyncio.sleep(.05)
                 continue
-            except RuntimeError:
+            except RuntimeError as error:
                 if epoch == getattr(self, 'stream_epoch', 0):
+                    if getattr(self,'extended_source',False) and getattr(self,'on_capture_lost',None) is not None:
+                        self.prefetch=None
+                        self.streaming.clear()
+                        self.on_capture_lost(error)
+                        continue
                     raise
                 continue
             if frame is not None and epoch == getattr(self, 'stream_epoch', 0):
@@ -884,9 +908,27 @@ class DesktopSession:
         self.input_retired=False
         self.state_gate=SessionStateGate()
         self.display_tasks=set();self.legacy_display_request=0
+        self.extended_session=None
         accessory_password=getattr(owner,'accessory_password',None)
         self.accessory_access=accessory_password.new_session(accessory_device) if accessory_password is not None else None
         self.accessory_unlock_task=None
+
+    @property
+    def extended_active(self):
+        ext=getattr(self,'extended_session',None)
+        return bool(ext is not None and ext.active)
+
+    def active_input(self):
+        ext=getattr(self,'extended_session',None)
+        if ext is not None and ext.active and ext.input is not None:
+            return ext.input
+        return self.input
+
+    def active_display(self):
+        ext=getattr(self,'extended_session',None)
+        if ext is not None and ext.active and ext.display is not None:
+            return ext.display
+        return self.owner.display
 
     def accessory_allowed(self,scope):
         return not self.closed and not self.input_retired and (self.accessory_access is None or self.accessory_access.allows(scope))
@@ -980,6 +1022,12 @@ class DesktopSession:
                 reply(error='无法验证功能密码。')
         self.accessory_unlock_task=asyncio.create_task(unlock())
     def submit_input(self,event,input_result,received_at):
+        ext=getattr(self,'extended_session',None)
+        if ext is not None:
+            rejection=ext.check_input(event)
+            if rejection is not None:
+                if event.get('id'):input_result(event['id'],rejection)
+                return
         if event.get('type') in ('move','button') and event.get('seq'):
             sequence=int(event['seq'])
             if event['type']=='move' and sequence<=self.move_sequence:
@@ -990,7 +1038,7 @@ class DesktopSession:
             self.move_sequence=max(self.move_sequence,sequence)
         event['_owner']=self.session_id
         callback=(lambda identifier,error:input_result(identifier,error,received_at)) if event.get('id') else None
-        self.input.submit(event,callback)
+        self.active_input().submit(event,callback)
     def recent_fps(self,track,now=None):
         now=time.perf_counter() if now is None else now
         # Measure frame delivery, not heartbeat arrival. A lost / delayed
@@ -1011,7 +1059,7 @@ class DesktopSession:
         callback_at=getattr(self.mic_sink,'last_callback',0)
         now=time.monotonic()
         features=['keyState','nativeTouch','relativePointer','cooperativeViewers','inputStreamRetirement','textStreaming','windowScrollV2','wheelStream']
-        if getattr(self.owner,'wifi_apps',None):features.extend(('windowHardwareKeys','windowIme','windowHover'))
+        if getattr(self.owner,'wifi_apps',None):features.extend(('windowHardwareKeys','windowIme','windowHover','extendedDesktop'))
         if getattr(self.owner,'wifi_files',None):features.append('fileTransfer')
         if getattr(self.owner,'wifi_files',None):features.extend(('speakerPlayback','speakerPlayer'))
         if getattr(self,'accessory_access',None) is not None:
@@ -1028,14 +1076,16 @@ class DesktopSession:
         recent_encode=getattr(encoder,'recent_encode_ms',None)
         if recent_encode is None and getattr(encoder,'shared_stream',None) is not None:
             recent_encode=getattr(encoder.shared_stream.encoder,'recent_encode_ms',None)
+        active_input=self.active_input()
+        active_display=self.active_display()
         value={'type':'pong','time':event.get('time'),'sent':track.sent,'stateProtocol':1,'displayProtocol':1,
                'fps':self.recent_fps(track),'newFrameFps':track.fresh_fps() if hasattr(track,'fresh_fps') else None,'videoEnabled':self.video_enabled,
                'encodeMs':round(recent_encode,1) if isinstance(recent_encode,(int,float)) and math.isfinite(recent_encode) else None,
-               'inputError':self.input.error,'touchInputMode':'native' if self.input.native_touch else 'compatible',
-               'cursor':self.input.cursor(),'display':{'virtual':bool(self.owner.display.get('virtual')),
-                   'mode':'virtual' if self.owner.display.get('virtual') else 'original',
-                   'width':self.source_width,'height':self.source_height,'name':self.owner.display.get('name'),
-                   'adaptive':bool(self.owner.display.get('virtual') and not self.owner.display.get('mirrored'))},
+               'inputError':active_input.error,'touchInputMode':'native' if active_input.native_touch else 'compatible',
+               'cursor':active_input.cursor(),'display':{'virtual':bool(active_display.get('virtual')),
+                   'mode':'virtual' if active_display.get('virtual') else 'original',
+                   'width':self.source_width,'height':self.source_height,'name':active_display.get('name'),
+                   'adaptive':bool(active_display.get('virtual') and not active_display.get('mirrored'))},
                'source':{'width':self.source_width,'height':self.source_height,'refresh':self.refresh},
                'stream':{'width':track.width,'height':track.height,'fps':track.fps},
                'audio':self.audio_track is not None or bool(getattr(self,'wifi_audio',None)),
@@ -1050,10 +1100,10 @@ class DesktopSession:
                'audioRouteError':self.owner.audio_router.error,
                'inputFeatures':features,
                'microphoneReady':bool((getattr(self,'wifi_audio',None) or self.mic_sink and self.mic_sink.device) and self.owner.audio_router.microphone_ready)}
-        if self.owner.display.get('mirrored'):
-            value['display'].update(mirrored=True,mirrorHz=self.owner.display['mirrorHz'],sourceHz=self.owner.display['sourceHz'])
+        if active_display.get('mirrored'):
+            value['display'].update(mirrored=True,mirrorHz=active_display['mirrorHz'],sourceHz=active_display['sourceHz'])
         if event.get('diagnostics') is True:
-            value.update(videoDiagnostics=self.video_diagnostics(),display={**self.owner.display,**value['display']},displays=displays(),
+            value.update(videoDiagnostics=self.video_diagnostics(),display={**active_display,**value['display']},displays=displays(),
                          audioCaptureRecoveries=getattr(self.audio_track,'recoveries',0),
                          audioCaptureDropped=getattr(self.audio_track,'capture_dropped',0),
                          microphoneRecoveries=getattr(self.mic_sink,'recoveries',0))
@@ -1134,7 +1184,8 @@ class DesktopSession:
                 'audioCaptureDropped':getattr(getattr(self,'audio_track',None),'capture_dropped',0)}
         route=getattr(getattr(self,'owner',None),'ice_config',{})
         result.update({key:route[key] for key in ('turnRouteCandidates','turnRouteSucceeded','turnRouteAllocationMs','turnRouteCached') if key in route})
-        capture=getattr(getattr(getattr(self,'owner',None),'frame_source',None),'camera_diagnostics',None)
+        frame_source=getattr(getattr(self,'track',None),'frame_source',None) or getattr(getattr(self,'owner',None),'frame_source',None)
+        capture=getattr(frame_source,'camera_diagnostics',None)
         if isinstance(capture,dict):result['capture']=capture
         producer=getattr(getattr(encoder,'shared_stream',None),'encoder',encoder)
         if producer is not None:result['encoderMemoryRetries']=getattr(producer,'memory_retries',0)
@@ -1171,7 +1222,7 @@ class DesktopSession:
         # A healthy transport must not be destroyed just because a mobile
         # timer or a busy event loop delayed the optional viewer heartbeat.
         if state=='connected':
-            return self.media_failure() not in (None,'window-video-sender-stalled')
+            return self.media_failure() not in (None,'window-video-sender-stalled','extended-video-sender-stalled')
         if state=='disconnected':return now-self.last_activity>90
         return now-self.created_at>35
     def set_video_enabled(self,enabled):
@@ -1205,7 +1256,9 @@ class DesktopSession:
             if (width,height,fps,fixed)==(track.width,track.height,track.fps,track.fixed_profile):return
             track.width,track.height,track.fps,track.fixed_profile=width,height,fps,fixed
             track.delivery=DeliveryPolicy(fps,fixed=fixed)
-            if hasattr(self.owner, 'update_capture_demand'):
+            if self.extended_active:
+                self.extended_session.update_fps(track.fps)
+            elif hasattr(self.owner, 'update_capture_demand'):
                 self.owner.update_capture_demand()
             else:
                 self.owner.ensure_capture_rate(track.fps)
@@ -1225,12 +1278,17 @@ class DesktopSession:
         for flow in (getattr(self,'turn_flow',None),getattr(self,'camera_flow',None)):
             if flow is not None:flow['audioEnabled']=enabled
     async def change_display(self,event,channel):
-        manager=self.owner.display_switch
-        reply=await manager.request(self.session_id,event,self.owner.display)
         def acknowledge(value):
             try:
                 if channel.readyState=='open':channel.send(json.dumps(value,separators=(',',':')))
             except Exception as error:print(json.dumps({'displayAckError':type(error).__name__}),flush=True)
+        if getattr(self.owner,'has_extended_sessions',lambda:False)():
+            acknowledge({'type':'displayAck','requestId':event.get('requestId'),
+                         'mode':event.get('mode'),'resolution':event.get('resolution','1440'),
+                         'stage':'applied','error':'扩展屏正在使用，请先退出扩展屏再切换显示器'})
+            return
+        manager=self.owner.display_switch
+        reply=await manager.request(self.session_id,event,self.owner.display)
         acknowledge(reply)
         if manager.claim_restart(self.session_id,event.get('requestId')):
             # This acknowledges accepted/persisted intent, not a new frame.
@@ -1262,6 +1320,8 @@ class DesktopSession:
         # A transient DXGI startup failure leaves the reader waiting on
         # streaming.wait(). Re-drive demand without recreating the peer.
         owner=self.owner
+        if getattr(getattr(self,'extended_session',None),'uses_own_capture',False):
+            return
         if (not self.closed and self.video_enabled and self.pc and self.pc.connectionState=='connected'
                 and not owner.closed and not getattr(owner,'display_changing',False)
                 and not owner.capture_ready_rate and owner.capture_job is None):
@@ -1276,6 +1336,9 @@ class DesktopSession:
             self.media_window_source=source
             self.media_progress=None
             self.window_stall_recovery=None
+        ext=getattr(self,'extended_session',None)
+        if ext is not None and (ext.switching or ext.offline):
+            self.media_progress=None;return None
         if self.closed or not self.pc or self.pc.connectionState!='connected' or (source is None and not getattr(self,'video_enabled',True)) or getattr(getattr(self,'owner',None),'display_changing',False):
             self.media_progress=None;return None
         if track is None or sender is None:return None
@@ -1299,7 +1362,7 @@ class DesktopSession:
         elif now-previous[1]>=8:
             recovering=getattr(track,'capture_recovery_started',None)
             if recovering is None or now-recovering>=track.capture_recovery_limit:
-                return 'video-sender-stalled'
+                return 'extended-video-sender-stalled' if self.extended_active else 'video-sender-stalled'
         return None
 
     def recover_stalled_window(self, now=None):
@@ -1455,6 +1518,7 @@ class DesktopSession:
                     if event.get('type')=='dropPendingInput' and channel.label in ('input','state','pointer'):
                         self.input_retired=True
                         self.input.discard_owner_input(self.session_id)
+                        if getattr(self,'extended_session',None):self.extended_session.discard_input()
                         asyncio.create_task(self.close('viewer-reload'))
                         return
                     if event.get('type')=='cameraRefresh' and channel.label=='input':
@@ -1477,12 +1541,26 @@ class DesktopSession:
                         self.primary_input=channel
                     self.last_activity=time.monotonic()
                     apps=getattr(self.owner,'wifi_apps',None)
+                    if event.get('type') in ('extList','extStart','extEnd'):
+                        if apps and channel.label=='input' and channel.ordered:
+                            if not getattr(self,'extended_session',None):
+                                from extended_session import ExtendedSession
+                                self.extended_session=ExtendedSession(self)
+                            self.extended_session.dispatch(event,channel)
+                        return
                     if apps and channel.label in ('input','pointer') and event.get('type') in ('winList','winSelect','winEnd','winAct','winConsumed','winFit','winMotion','winRefresh'):
                         if channel.label=='pointer' and event.get('type')!='winMotion':return
+                        if event.get('type')=='winSelect' and getattr(getattr(self,'extended_session',None),'blocks_window_mode',False):
+                            req=event.get('id')
+                            if isinstance(req,str) and 1<=len(req)<=64 and channel.readyState=='open':
+                                channel.send(json.dumps({'type':'appsReply','id':req,'error':'扩展屏使用中，请先退出扩展屏再进入单窗口模式'},ensure_ascii=False,separators=(',',':')))
+                            return
                         if not getattr(self,'window_scene',None):
                             from window_scene import WindowSession
                             self.window_scene=WindowSession(self)
                         self.window_scene.dispatch(event,channel);return
+                    if apps and channel.label=='input' and event.get('type')=='appOpen' and self.extended_active:
+                        self.extended_session.dispatch_app_open(apps,event,channel);return
                     if apps and channel.label=='input' and apps.dispatch(event,self.session_id,
                             lambda value:channel.send(json.dumps(value,separators=(',',':'))) if channel.readyState=='open' else None):return
                     if event.get('type')=='sessionState':
@@ -1530,6 +1608,7 @@ class DesktopSession:
                     # its state lock from the ICE receive callback.
                     self.input.discard_owner_input(self.session_id)
                     self.input.submit({'type':'release','_owner':self.session_id},None)
+                    if getattr(self,'extended_session',None):self.extended_session.release_held_input()
                 if channel.label=='input':
                     self.input_channels.discard(channel)
                     if not any(ch.readyState=='open' for ch in self.input_channels):
@@ -1558,6 +1637,7 @@ class DesktopSession:
             elif pc.connectionState in ('disconnected','failed','closed') and getattr(self,'camera_send',None):
                 self.camera_send.source.stop_light(self.camera_send)
             self.owner.update_input_state()
+            if getattr(self,'extended_session',None):self.extended_session.on_connection_state(pc.connectionState)
             if pc.connectionState in ['failed','closed']:asyncio.create_task(self.close('transport-'+pc.connectionState))
         async def expire_idle():
             next_check=time.perf_counter()+1
@@ -1572,6 +1652,10 @@ class DesktopSession:
                 failure=self.media_failure(now)
                 if failure=='window-video-sender-stalled':
                     self.recover_stalled_window()
+                    continue
+                if failure=='extended-video-sender-stalled':
+                    if getattr(self,'extended_session',None):
+                        self.extended_session.mark_offline('扩展屏画面停止更新，已断开扩展屏')
                     continue
                 if failure:
                     print(json.dumps({
@@ -1631,6 +1715,7 @@ class DesktopSession:
             # desktop consumer has already left, even if teardown is pending.
             self.owner.update_capture_demand(immediate=True)
         if getattr(self,'window_scene',None):self.window_scene.close()
+        if getattr(self,'extended_session',None):await self.extended_session.close()
         if getattr(self,'camera_send',None):
             self.camera_send.stop()
             self.camera_receive.stop()
@@ -1687,6 +1772,11 @@ class DesktopAgent:
             from display_switch import FIT_SIZES
             from display_target import adaptive_preference
             fitting=mode=='virtual' and resolution in FIT_SIZES
+            has_extended=self.has_extended_sessions()
+            if not has_extended:
+                has_extended=await asyncio.to_thread(self.has_reserved_extended_displays)
+            if has_extended:
+                raise RuntimeError('扩展屏正在使用，请先退出扩展屏再切换显示器')
             has_windows=any(getattr(getattr(getattr(s,'track',None),'window_frames',None),'source',None)
                             is not None for s in self.sessions if not s.closed)
             if fitting and has_windows:
@@ -1765,6 +1855,21 @@ class DesktopAgent:
         self.capture_job=None
         self.capture_idle_timer=None
 
+    def has_extended_sessions(self):
+        return any(not s.closed and getattr(getattr(s,'extended_session',None),'blocks_display_switch',False) for s in self.sessions)
+
+    def has_reserved_extended_displays(self):
+        pool=getattr(self,'extended_pool',None)
+        if pool is None:
+            try:
+                import extended_pool as pool
+            except Exception:
+                return False
+        try:
+            return bool(pool.reserved_names())
+        except Exception:
+            return False
+
     def adopt_capture_display(self,target,output,rebind):
         self.display=target
         self.capture_output=output
@@ -1773,6 +1878,7 @@ class DesktopAgent:
         self.input.bounds=self.input.touch.bounds=bounds
         self.source_width,self.source_height=bounds[2:4]
         for session in self.sessions:
+            if getattr(getattr(session,'extended_session',None),'uses_own_capture',False):continue
             session.source_width,session.source_height=self.source_width,self.source_height
             session.refresh=self.refresh
             if not rebind or session.closed:continue
@@ -1816,6 +1922,7 @@ class DesktopAgent:
     def wanted_capture_rate(self):
         wanted = max((getattr(s.track, 'fps', 0) or getattr(s, 'starting_capture_fps', 0)
                       for s in self.sessions if not s.closed and s.video_enabled
+                      and not getattr(getattr(s, 'extended_session', None), 'uses_own_capture', False)
                       and getattr(s.pc, 'connectionState', None) not in ('disconnected', 'failed', 'closed')), default=0)
         return min(120, self.refresh, wanted)
 
@@ -1824,7 +1931,11 @@ class DesktopAgent:
         for session in self.sessions:
             if session.track is not None:
                 active = session.pc is not None and session.pc.connectionState == 'connected'
-                session.track.set_streaming(ready and not session.closed and session.video_enabled and active)
+                ext = getattr(session, 'extended_session', None)
+                if ext is not None and ext.uses_own_capture:
+                    session.track.set_streaming(ext.capture_ready and not session.closed and session.video_enabled and active)
+                else:
+                    session.track.set_streaming(ready and not session.closed and session.video_enabled and active)
 
     def update_capture_demand(self, *, immediate=False):
         """Serialize hardware changes; audio, input and window capture stay independent."""
@@ -1878,7 +1989,7 @@ class DesktopAgent:
         # a 60fps stream. Keep one shared producer at the highest requested
         # viewer rate. Never lower it during an active session or restart it
         # because of network feedback; a new session after idle starts fresh.
-        rate=min(120,self.refresh,max([int(requested),*(getattr(session.track,'fps',0) for session in self.sessions if not session.closed and getattr(session,'video_enabled',True) and session.track is not None)]))
+        rate=min(120,self.refresh,max([int(requested),*(getattr(session.track,'fps',0) for session in self.sessions if not session.closed and getattr(session,'video_enabled',True) and not getattr(getattr(session,'extended_session',None),'uses_own_capture',False) and session.track is not None)]))
         if self.camera.is_capturing and rate<=getattr(self,'capture_rate',0):return
         self.camera.start(target_fps=rate,video_mode=True)
         self.capture_rate=rate

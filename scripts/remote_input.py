@@ -1,5 +1,5 @@
 """Input used only by the authenticated remote viewer's WebRTC data channel."""
-import ctypes, threading, queue, time,json,os
+import ctypes, threading, queue, time, json, os, math
 from ctypes import wintypes
 from touch_injection import NativeTouch
 
@@ -22,6 +22,8 @@ user32.WindowFromPoint.argtypes=[POINT];user32.WindowFromPoint.restype=wintypes.
 user32.GetAncestor.argtypes=[wintypes.HWND,wintypes.UINT];user32.GetAncestor.restype=wintypes.HWND
 user32.SetForegroundWindow.argtypes=[wintypes.HWND];user32.SetForegroundWindow.restype=wintypes.BOOL
 user32.GetForegroundWindow.restype=wintypes.HWND
+user32.GetWindowRect.argtypes=[wintypes.HWND,ctypes.POINTER(wintypes.RECT)]
+user32.GetWindowRect.restype=wintypes.BOOL
 user32.GetWindowThreadProcessId.argtypes=[wintypes.HWND,ctypes.POINTER(wintypes.DWORD)]
 user32.GetWindow.argtypes=[wintypes.HWND,wintypes.UINT];user32.GetWindow.restype=wintypes.HWND
 user32.GetWindowLongW.argtypes=[wintypes.HWND,ctypes.c_int];user32.GetWindowLongW.restype=wintypes.LONG
@@ -132,6 +134,10 @@ def key(vk,up=False):
 def mouse(flags,data=0,x=0,y=0): return INPUT(type=0,mi=MOUSEINPUT(dx=x,dy=y,mouseData=data & 0xffffffff,dwFlags=flags))
 
 MOTION_SUPERSEDED=object()
+EXTENDED_FOCUS_ERROR='请先点选此扩展屏内的窗口'
+EXTENDED_CURSOR_ERROR='指针不在当前扩展屏内'
+EXTENDED_BOUNDS_ERROR='输入超出当前扩展屏范围'
+_DISPATCH_LOCK=threading.RLock()
 
 class MotionInputQueue(queue.Queue):
     """Replace unsent motion while preserving every key/contact boundary."""
@@ -185,6 +191,7 @@ class RemoteInput:
         self.owners={};self.touch_owner=None;self.state_lock=threading.RLock()
         self.submission_lock=threading.Lock()
         self.bounds=None
+        self.strict_bounds_guard=False
         self.events=MotionInputQueue(maxsize=512);self.buttons=set();self.stuck_buttons=set();self.window_drag=None;self.window_drag_restore=None;self.pressed=set();self.running=True;self.error=None;self.enabled=False;self.on_result=None;self.input_epoch=0;self.owner_epochs={}
         self.thread=threading.Thread(target=self.run,name='RemoteInput',daemon=True);self.thread.start()
     def submit(self,event,on_result=None):
@@ -215,17 +222,18 @@ class RemoteInput:
     def release_all(self):
         with self.state_lock:self._release_all()
     def _release_all(self):
-        self._release_touch()
-        self.touch_owner=None;self.owners.clear()
-        prior=getattr(self,'window_drag_restore',None)
-        self.window_drag=None;self.window_drag_restore=None
-        for button in list(self.buttons|getattr(self,'stuck_buttons',set())):
-            try:self._release_button(button)
-            except OSError:pass
-        self.buttons.clear()
-        self._restore_cursor(prior)
-        if self.pressed:emit([key(vk,True) for vk in list(self.pressed)])
-        self.pressed.clear()
+        with _DISPATCH_LOCK:
+            self._release_touch()
+            self.touch_owner=None;self.owners.clear()
+            prior=getattr(self,'window_drag_restore',None)
+            self.window_drag=None;self.window_drag_restore=None
+            for button in list(self.buttons|getattr(self,'stuck_buttons',set())):
+                try:self._release_button(button)
+                except OSError:pass
+            self.buttons.clear()
+            self._restore_cursor(prior)
+            if self.pressed:emit([key(vk,True) for vk in list(self.pressed)])
+            self.pressed.clear()
     def discard_owner_input(self,owner):
         with self.submission_lock:
             self.owner_epochs[owner]=self.owner_epochs.get(owner,0)+1
@@ -237,19 +245,20 @@ class RemoteInput:
     def release_owner(self,owner,forget=True):
         if forget:self.discard_owner_input(owner)
         with self.state_lock:
-            if self.touch_owner==owner:self._release_touch();self.touch_owner=None
-            if getattr(self,'window_drag',None) is not None and not any(0 in value['buttons'] for value in self.owners.values()):
-                self.end_visible_drag(self.window_drag)
-            state=self.owners.pop(owner,None)
-            if not state:return
-            for vk in state['keys']:
-                if not any(vk in value['keys'] for value in self.owners.values()):emit([key(vk,True)]);self.pressed.discard(vk)
-            for button in state['buttons']:
-                if not any(button in value['buttons'] for value in self.owners.values()):self._release_button(button)
-            if not forget:
-                state['keys'].clear();state['buttons'].clear();state['touchGesture']=None
-                state['pointerArmed']=False
-                self.owners[owner]=state
+            with _DISPATCH_LOCK:
+                if self.touch_owner==owner:self._release_touch();self.touch_owner=None
+                if getattr(self,'window_drag',None) is not None and not any(0 in value['buttons'] for value in self.owners.values()):
+                    self.end_visible_drag(self.window_drag)
+                state=self.owners.pop(owner,None)
+                if not state:return
+                for vk in state['keys']:
+                    if not any(vk in value['keys'] for value in self.owners.values()):emit([key(vk,True)]);self.pressed.discard(vk)
+                for button in state['buttons']:
+                    if not any(button in value['buttons'] for value in self.owners.values()):self._release_button(button)
+                if not forget:
+                    state['keys'].clear();state['buttons'].clear();state['touchGesture']=None
+                    state['pointerArmed']=False
+                    self.owners[owner]=state
     def disable(self):
         with self.state_lock:
             with self.submission_lock:
@@ -494,6 +503,53 @@ class RemoteInput:
                 if gesture['drag']:emit_event('move',x=x,y=y);emit_event('button',button=0,down=False)
                 elif phase=='up' and not gesture['moved']:
                     emit_event('button',button=0,down=True,x=x,y=y);emit_event('button',button=0,down=False)
+    def _point_in_bounds(self,x,y):
+        if not self.bounds:return False
+        left,top,width,height=self.bounds
+        return width>0 and height>0 and left<=x<left+width and top<=y<top+height
+
+    def _foreground_window_in_bounds(self):
+        if not self.bounds:return False
+        get_fg=getattr(user32,'GetForegroundWindow',None)
+        get_rect=getattr(user32,'GetWindowRect',None)
+        if not get_fg or not get_rect:return False
+        hwnd=get_fg()
+        if not hwnd:return False
+        get_ancestor=getattr(user32,'GetAncestor',None)
+        root=(get_ancestor(hwnd,2) or hwnd) if get_ancestor else hwnd
+        rect=wintypes.RECT()
+        if not get_rect(root,ctypes.byref(rect)):return False
+        if rect.right<=rect.left or rect.bottom<=rect.top:return False
+        return self._point_in_bounds((rect.left+rect.right)/2,(rect.top+rect.bottom)/2)
+
+    def check_foreground_guard(self):
+        if not self.strict_bounds_guard:return None
+        return None if self._foreground_window_in_bounds() else EXTENDED_FOCUS_ERROR
+
+    def _require_foreground_in_bounds(self):
+        if self.strict_bounds_guard and not self._foreground_window_in_bounds():
+            raise PermissionError(EXTENDED_FOCUS_ERROR)
+
+    def _cursor_in_bounds(self):
+        if not self.bounds:return False
+        get_pos=getattr(user32,'GetCursorPos',None)
+        if not get_pos:return False
+        point=POINT()
+        if not get_pos(ctypes.byref(point)):return False
+        return self._point_in_bounds(point.x,point.y)
+
+    def _require_cursor_in_bounds(self):
+        if self.strict_bounds_guard and not self._cursor_in_bounds():
+            raise PermissionError(EXTENDED_CURSOR_ERROR)
+
+    def _require_valid_coords(self,event):
+        if not self.strict_bounds_guard:return
+        x,y=event.get('x'),event.get('y')
+        if (type(x) not in (int,float) or type(y) not in (int,float)
+                or not (math.isfinite(x) and math.isfinite(y))
+                or not (0<=x<=1 and 0<=y<=1)):
+            raise ValueError(EXTENDED_BOUNDS_ERROR)
+
     def cursor(self):
         point=POINT()
         if not user32.GetCursorPos(ctypes.byref(point)) or not self.bounds:return None
@@ -524,39 +580,41 @@ class RemoteInput:
                 # button currently held by somebody at the physical computer.
                 return
         snapshot=event.get('relativeSnapshot')
-        if kind=='button' and isinstance(snapshot,dict):self._apply({'type':'relative','_owner':owner,'totalX':snapshot.get('totalX',0),'totalY':snapshot.get('totalY',0),'seq':snapshot.get('seq',0)})
         if kind=='touch':
-            if 'gesture' in event:
-                gesture=int(event['gesture']);sequence=int(event.get('touchSeq',0));phase=event.get('phase')
-                if phase=='down':
-                    if gesture<=state.get('lastTouchGesture',-1):return
-                    state['lastTouchGesture']=gesture;state['touchGesture']=gesture;state['touchSeq']=0
-                if gesture!=state.get('touchGesture') or sequence<=state.get('touchSeq',0):
-                    return MOTION_SUPERSEDED if event.get('motionSample') else None
-                state['touchSeq']=sequence
-                if phase in ['up','cancel']:state['touchGesture']=None
-            if event.get('phase')=='down':
-                state['pointerArmed']=True
-                try:self._allow_pointer_action(event)
-                except PermissionError:
-                    state['touchGesture']=None
-                    if self.touch_owner==owner:
-                        self.touch_owner=None
-                        try:self._release_touch()
-                        except OSError:pass
-                    raise
-                if self.touch_owner and self.touch_owner!=owner:self._release_touch()
-                self.touch_owner=owner
-            if self.touch_owner==owner:
-                if self.native_touch:
-                    try:self.touch.apply(event)
-                    except OSError as error:
-                        self._touch_failed(error)
-                        self._compatible_touch({**event,'phase':'down'},owner)
-                        if event.get('phase')!='down':self._compatible_touch(event,owner)
-                else:self._compatible_touch(event,owner)
-                if event.get('phase') in ['up','cancel']:self.touch_owner=None
-            elif event.get('motionSample'):return MOTION_SUPERSEDED
+            if self.strict_bounds_guard and event.get('phase') in ('down','move') and ('x' in event or 'y' in event):
+                self._require_valid_coords(event)
+            with _DISPATCH_LOCK:
+                if 'gesture' in event:
+                    gesture=int(event['gesture']);sequence=int(event.get('touchSeq',0));phase=event.get('phase')
+                    if phase=='down':
+                        if gesture<=state.get('lastTouchGesture',-1):return
+                        state['lastTouchGesture']=gesture;state['touchGesture']=gesture;state['touchSeq']=0
+                    if gesture!=state.get('touchGesture') or sequence<=state.get('touchSeq',0):
+                        return MOTION_SUPERSEDED if event.get('motionSample') else None
+                    state['touchSeq']=sequence
+                    if phase in ['up','cancel']:state['touchGesture']=None
+                if event.get('phase')=='down':
+                    state['pointerArmed']=True
+                    try:self._allow_pointer_action(event)
+                    except PermissionError:
+                        state['touchGesture']=None
+                        if self.touch_owner==owner:
+                            self.touch_owner=None
+                            try:self._release_touch()
+                            except OSError:pass
+                        raise
+                    if self.touch_owner and self.touch_owner!=owner:self._release_touch()
+                    self.touch_owner=owner
+                if self.touch_owner==owner:
+                    if self.native_touch:
+                        try:self.touch.apply(event)
+                        except OSError as error:
+                            self._touch_failed(error)
+                            self._compatible_touch({**event,'phase':'down'},owner)
+                            if event.get('phase')!='down':self._compatible_touch(event,owner)
+                    else:self._compatible_touch(event,owner)
+                    if event.get('phase') in ['up','cancel']:self.touch_owner=None
+                elif event.get('motionSample'):return MOTION_SUPERSEDED
         elif kind=='relativeAnchor':
             sequence=event.get('seq');x=event.get('totalX');y=event.get('totalY')
             if type(sequence) is int and state.get('relativeSeq',0)<=sequence<=2**53-1 and all(
@@ -577,55 +635,74 @@ class RemoteInput:
             previous=state.get('fraction',(0,0));x=max(-2000,min(2000,dx))+previous[0];y=max(-2000,min(2000,dy))+previous[1]
             dx=round(x);dy=round(y);state['fraction']=(x-dx,y-dy)
             if dx or dy:
-                if self.bounds:
-                    point=POINT();user32.GetCursorPos(ctypes.byref(point));left,top,width,height=self.bounds
-                    x=point.x if left<=point.x<left+width else left+width/2;y=point.y if top<=point.y<top+height else top+height/2
-                    self.apply({'type':'move','x':max(0,min(1,(x+dx-left)/max(1,width-1))),'y':max(0,min(1,(y+dy-top)/max(1,height-1))),'_owner':owner})
-                else:emit([mouse(1,x=dx,y=dy)])
+                with _DISPATCH_LOCK:
+                    if self.bounds:
+                        point=POINT();user32.GetCursorPos(ctypes.byref(point));left,top,width,height=self.bounds
+                        x=point.x if left<=point.x<left+width else left+width/2;y=point.y if top<=point.y<top+height else top+height/2
+                        self.apply({'type':'move','x':max(0,min(1,(x+dx-left)/max(1,width-1))),'y':max(0,min(1,(y+dy-top)/max(1,height-1))),'_owner':owner})
+                    else:emit([mouse(1,x=dx,y=dy)])
         elif kind=='keyState':
             code=str(event.get('code',''));vk=PHYSICAL.get(code,KEYS.get(code))
             if vk is None:return
             if event.get('down'):
-                emit([key(vk)]);state['keys'].add(vk);self.pressed.add(vk)
+                with _DISPATCH_LOCK:
+                    self._require_foreground_in_bounds()
+                    emit([key(vk)]);state['keys'].add(vk);self.pressed.add(vk)
             else:
-                state['keys'].discard(vk)
-                if not any(vk in value['keys'] for value in self.owners.values()):emit([key(vk,True)]);self.pressed.discard(vk)
+                with _DISPATCH_LOCK:
+                    state['keys'].discard(vk)
+                    if not any(vk in value['keys'] for value in self.owners.values()):emit([key(vk,True)]);self.pressed.discard(vk)
         elif kind=='move':
             if not state.get('pointerArmed',False):return MOTION_SUPERSEDED if event.get('motionSample') else None
             sequence=int(event.get('seq',0))
             if sequence and sequence<=state.get('moveSeq',0):return MOTION_SUPERSEDED if event.get('motionSample') else None
+            if self.strict_bounds_guard:self._require_valid_coords(event)
             if sequence:state['moveSeq']=sequence
             x=max(0,min(1,float(event.get('x',0))));y=max(0,min(1,float(event.get('y',0))))
             pixels=None
-            if self.bounds:
-                left,top,width,height=self.bounds;vx=user32.GetSystemMetrics(76);vy=user32.GetSystemMetrics(77);vw=user32.GetSystemMetrics(78);vh=user32.GetSystemMetrics(79)
-                pixels=(left+round(x*(width-1)),top+round(y*(height-1)))
-                x=(left+x*(width-1)-vx)/max(1,vw-1);y=(top+y*(height-1)-vy)/max(1,vh-1)
-            try:emit([mouse(0x8001|(0x4000 if self.bounds else 0),x=round(x*65535),y=round(y*65535))])
-            except OSError:
-                # Cursor positioning can still work on the ordinary desktop
-                # while Windows blocks synthetic buttons in the foreground app.
-                if not (pixels and elevated_window(user32.GetForegroundWindow()) and user32.SetCursorPos(*pixels)):raise
+            with _DISPATCH_LOCK:
+                if self.bounds:
+                    left,top,width,height=self.bounds;vx=user32.GetSystemMetrics(76);vy=user32.GetSystemMetrics(77);vw=user32.GetSystemMetrics(78);vh=user32.GetSystemMetrics(79)
+                    pixels=(left+round(x*(width-1)),top+round(y*(height-1)))
+                    x=(left+x*(width-1)-vx)/max(1,vw-1);y=(top+y*(height-1)-vy)/max(1,vh-1)
+                try:emit([mouse(0x8001|(0x4000 if self.bounds else 0),x=round(x*65535),y=round(y*65535))])
+                except OSError:
+                    # Cursor positioning can still work on the ordinary desktop
+                    # while Windows blocks synthetic buttons in the foreground app.
+                    if not (pixels and elevated_window(user32.GetForegroundWindow()) and user32.SetCursorPos(*pixels)):raise
         elif kind=='button':
-            if 'x' in event and 'y' in event:
-                # Unreliable motion may overtake reliable DOWN/UP. A button
-                # must act at its own coordinates even in that ordering, while
-                # keeping the highest motion fence for later stale packets.
-                state['moveSeq']=max(state.get('moveSeq',0),int(event.get('seq',0)))
-                self.apply({'type':'move','x':event['x'],'y':event['y'],'_owner':owner})
             button=int(event.get('button',0));down=bool(event.get('down'))
             if button not in [0,1,2]:return
-            if down:
-                self._clear_stuck_buttons()
-                self._allow_pointer_action(event)
-                if button not in self.buttons:
-                    fg_fn=getattr(user32,'GetForegroundWindow',None)
-                    if fg_fn and elevated_window(fg_fn()):self.focus_pointer_window()
-                    if emit([mouse({0:2,1:32,2:8}[button])]):self.focus_pointer_window()
-                state['buttons'].add(button);self.buttons.add(button)
-            else:
-                state['buttons'].discard(button)
-                if not any(button in value['buttons'] for value in self.owners.values()):self._release_button(button)
+            with _DISPATCH_LOCK:
+                if isinstance(snapshot,dict):
+                    self._apply({'type':'relative','_owner':owner,'totalX':snapshot.get('totalX',0),'totalY':snapshot.get('totalY',0),'seq':snapshot.get('seq',0)})
+                if down:
+                    if 'x' in event or 'y' in event:
+                        # Unreliable motion may overtake reliable DOWN/UP. A button
+                        # must act at its own coordinates even in that ordering, while
+                        # keeping the highest motion fence for later stale packets.
+                        self._require_valid_coords(event)
+                        state['moveSeq']=max(state.get('moveSeq',0),int(event.get('seq',0)))
+                        self.apply({'type':'move','x':event['x'],'y':event['y'],'_owner':owner})
+                    else:
+                        self._require_cursor_in_bounds()
+                    self._clear_stuck_buttons()
+                    self._allow_pointer_action(event)
+                    if button not in self.buttons:
+                        if not self.strict_bounds_guard:
+                            fg_fn=getattr(user32,'GetForegroundWindow',None)
+                            if fg_fn and elevated_window(fg_fn()):self.focus_pointer_window()
+                        if emit([mouse({0:2,1:32,2:8}[button])]) and not self.strict_bounds_guard:
+                            self.focus_pointer_window()
+                    state['buttons'].add(button);self.buttons.add(button)
+                else:
+                    if 'x' in event and 'y' in event:
+                        px,py=event.get('x'),event.get('y')
+                        if type(px) in (int,float) and type(py) in (int,float) and math.isfinite(px) and math.isfinite(py):
+                            state['moveSeq']=max(state.get('moveSeq',0),int(event.get('seq',0)))
+                            self.apply({'type':'move','x':max(0,min(1,px)),'y':max(0,min(1,py)),'_owner':owner})
+                    state['buttons'].discard(button)
+                    if not any(button in value['buttons'] for value in self.owners.values()):self._release_button(button)
         elif kind in ('wheel','wheelStream'):
             if kind=='wheelStream':
                 seq=event.get('seq');total=event.get('total')
@@ -639,40 +716,52 @@ class RemoteInput:
                 value=max(-1200,min(1200,int(event.get('delta',0))))
             if not value:return
             state['pointerArmed']=True
-            batch=[]
-            moved_pos=False
-            if 'x' in event and 'y' in event:
-                px=max(0,min(1,float(event['x'])));py=max(0,min(1,float(event['y'])))
-                last_pos=state.get('lastWheelPos')
-                if last_pos is None or abs(px-last_pos[0])>1e-4 or abs(py-last_pos[1])>1e-4:
-                    moved_pos=True
-                    state['lastWheelPos']=(px,py)
-                    if self.bounds:
-                        left,top,width,height=self.bounds;vx=user32.GetSystemMetrics(76);vy=user32.GetSystemMetrics(77);vw=user32.GetSystemMetrics(78);vh=user32.GetSystemMetrics(79)
-                        mx=(left+px*(width-1)-vx)/max(1,vw-1);my=(top+py*(height-1)-vy)/max(1,vh-1)
-                    else:
-                        mx,my=px,py
-                    batch.append(mouse(0x8001|(0x4000 if self.bounds else 0),x=round(mx*65535),y=round(my*65535)))
-            batch.append(mouse(0x0800,value))
-            emit(batch)
-            now=time.monotonic()
-            if 'x' in event and 'y' in event and (moved_pos or now-state.get('lastWheelFocus',0)>.35):
-                state['lastWheelFocus']=now
-                self.focus_pointer_window()
+            with _DISPATCH_LOCK:
+                batch=[]
+                moved_pos=False
+                if 'x' in event or 'y' in event:
+                    self._require_valid_coords(event)
+                if 'x' in event and 'y' in event:
+                    px=max(0,min(1,float(event['x'])));py=max(0,min(1,float(event['y'])))
+                    last_pos=state.get('lastWheelPos')
+                    if self.strict_bounds_guard or last_pos is None or abs(px-last_pos[0])>1e-4 or abs(py-last_pos[1])>1e-4:
+                        moved_pos=True
+                        state['lastWheelPos']=(px,py)
+                        if self.bounds:
+                            left,top,width,height=self.bounds;vx=user32.GetSystemMetrics(76);vy=user32.GetSystemMetrics(77);vw=user32.GetSystemMetrics(78);vh=user32.GetSystemMetrics(79)
+                            mx=(left+px*(width-1)-vx)/max(1,vw-1);my=(top+py*(height-1)-vy)/max(1,vh-1)
+                        else:
+                            mx,my=px,py
+                        batch.append(mouse(0x8001|(0x4000 if self.bounds else 0),x=round(mx*65535),y=round(my*65535)))
+                else:
+                    self._require_cursor_in_bounds()
+                batch.append(mouse(0x0800,value))
+                emit(batch)
+                now=time.monotonic()
+                if not self.strict_bounds_guard and 'x' in event and 'y' in event and (moved_pos or now-state.get('lastWheelFocus',0)>.35):
+                    state['lastWheelFocus']=now
+                    self.focus_pointer_window()
         elif kind=='text':
             if 'draft' in event:
-                draft=state.get('draftInput')
-                if draft is None:
-                    from draft_input import DraftInput
-                    state['draftInput']=draft=DraftInput()
-                draft.apply(event,self.insert_text,user32.GetForegroundWindow())
+                with _DISPATCH_LOCK:
+                    self._require_foreground_in_bounds()
+                    draft=state.get('draftInput')
+                    if draft is None:
+                        from draft_input import DraftInput
+                        state['draftInput']=draft=DraftInput()
+                    draft.apply(event,self.insert_text,user32.GetForegroundWindow())
             else:
+                if self.strict_bounds_guard:
+                    with _DISPATCH_LOCK:
+                        self._require_foreground_in_bounds()
                 self.insert_text(str(event.get('text',''))[:4096],physical_key=True)
         elif kind=='key':
             name=str(event.get('key',''));vk=KEYS.get(name,KEYS.get(name.upper()))
             if vk is None:return
             modifiers=[KEYS[m] for m in event.get('modifiers',[]) if m in ['Control','Alt','Shift','Meta']]
-            self.tap(vk,modifiers)
+            with _DISPATCH_LOCK:
+                self._require_foreground_in_bounds()
+                self.tap(vk,modifiers)
         elif kind=='release':self.release_owner(owner,forget=False)
 
     text_char_delay = 0.004
@@ -713,7 +802,10 @@ class RemoteInput:
             if mapped!=-1:
                 vk=mapped&255;bits=(mapped>>8)&255
                 if text.isalpha() and user32.GetKeyState(20)&1:bits^=1
-                self.tap(vk,[value for mask,value in [(1,16),(2,17),(4,18)] if bits&mask]);return
+                with _DISPATCH_LOCK:
+                    self._require_foreground_in_bounds()
+                    self.tap(vk,[value for mask,value in [(1,16),(2,17),(4,18)] if bits&mask])
+                return
         units=self._text_units(text)
         if not units:return
         # Stream one logical character per SendInput call with an explicit
@@ -730,6 +822,8 @@ class RemoteInput:
                 if needed>0:
                     wait=needed-(time.monotonic()-prev_at)
                     if wait>0:time.sleep(wait)
-            emit(batch)
+            with _DISPATCH_LOCK:
+                self._require_foreground_in_bounds()
+                emit(batch)
             last=(unit_key,time.monotonic())
             self._last_text_unit=last

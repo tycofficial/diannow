@@ -29,7 +29,7 @@ from browser_access import BrowserAccess
 SCRIPTS = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(SCRIPTS))
 BROKER = 'wss://0.peerjs.com/peerjs'
-MEDIA_BUILD = 87
+MEDIA_BUILD = 90
 PAGE = 'https://tycofficial.github.io/diannow/'
 STUN = {'urls': 'stun:stun.hitv.com:3478'}
 EXTRA_STUNS = {'urls': [
@@ -270,6 +270,10 @@ class AnswerCopies:
 class Service:
     heartbeat_interval = 5
     desktop_gate_timeout = 6
+    workspace_retry_delays = (.6, 1.5)
+    workspace_attempt_timeout = 15.0
+    workspace_retry_interval = 6.0
+    workspace_max_retries = 8
 
     def __init__(self, state):
         self.state = state
@@ -310,6 +314,10 @@ class Service:
         self.apps = DesktopApps()
         self.pad_prep_job = None
         self.workspace_task = None
+        self._workspace_inflight = None
+        self._session_starting = 0
+        self.workspace_retry_count = 0
+        self.workspace_retry_at = 0
         self.relay_warm_task = None
         self.last_used = time.monotonic()
         self.stats = {'registered': False, 'offers': 0, 'answers': 0, 'nativeErrors': 0, 'framesReceived': 0, 'unpackRejected': 0, 'pid': os.getpid(), 'passwordLogin':bool(self.browsers.password.config), 'mediaBuild':MEDIA_BUILD, 'sharedMicrophone':1,
@@ -643,6 +651,13 @@ class Service:
             await self.close_desktop()
 
     async def create_answer(self, req, desc, accessory_device=None):
+        self._session_starting = getattr(self, '_session_starting', 0) + 1
+        try:
+            return await self._create_answer(req, desc, accessory_device=accessory_device)
+        finally:
+            self._session_starting -= 1
+
+    async def _create_answer(self, req, desc, accessory_device=None):
         if desc.get('mode')=='pad':
             from pad_host import PadHost
             native=await self.warming
@@ -932,12 +947,18 @@ class Service:
                     and now+60>=self.ice_until and now>=getattr(self,'relay_refresh_at',0)):
                 self.relay_refresh_at=now+25
                 self.warm_relay_soon(refresh=True)
-            if (not self.rolling and isinstance(self.stats.get('workspaceStartup'),dict)
-                    and self.stats['workspaceStartup'].get('state')=='unavailable'
-                    and getattr(self,'workspace_retry_count',0)<8
-                    and now-getattr(self,'workspace_retry_at',0)>=6):
-                self.workspace_retry_count=getattr(self,'workspace_retry_count',0)+1
-                self.workspace_retry_at=now
+            workspace_state = (self.stats.get('workspaceStartup', {}).get('state')
+                               if isinstance(self.stats.get('workspaceStartup'), dict) else None)
+            workspace_task = getattr(self, 'workspace_task', None)
+            if (not self.rolling and workspace_state in ('unavailable', 'deferred')
+                    and not self.workspace_topology_busy()
+                    and (workspace_task is None or workspace_task.done())
+                    and getattr(self, 'workspace_retry_count', 0) < self.workspace_max_retries
+                    and (workspace_state == 'deferred'
+                         or now - getattr(self, 'workspace_retry_at', 0) >= self.workspace_retry_interval)):
+                if workspace_state == 'unavailable':
+                    self.workspace_retry_count = getattr(self, 'workspace_retry_count', 0) + 1
+                    self.workspace_retry_at = now
                 self.schedule_workspace_check()
             await ws.send_json({'type':'HEARTBEAT'})
             if now-last_announcement>=2*self.heartbeat_interval:
@@ -949,31 +970,118 @@ class Service:
                 self.media_cleanup_task=asyncio.create_task(self.clean_idle_media())
                 self.media_cleanup_task.add_done_callback(self.media_cleanup_finished)
 
+    def workspace_topology_busy(self):
+        if getattr(self, '_session_starting', 0) > 0:
+            return 'capture-starting'
+        gate = getattr(self, 'gate', None)
+        if gate is not None and gate.locked():
+            return 'gate-locked'
+        if getattr(self, 'media_tasks', None):
+            return 'media-offer'
+        pad = getattr(self, 'pad', None)
+        if getattr(pad, 'sessions', None):
+            return 'pad-session'
+        agent = getattr(self, 'agent', None)
+        if agent is not None and not getattr(agent, 'closed', False):
+            if getattr(agent, 'sessions', None):
+                return 'desktop-session'
+            if getattr(agent, 'capture_job', None) is not None:
+                return 'capture-job'
+            switch = getattr(agent, 'display_switch', None)
+            if getattr(switch, 'pending', None) is not None or getattr(switch, 'restarting', False):
+                return 'display-switch'
+            return 'desktop-agent'
+        return None
+
+    def _workspace_is_ready(self):
+        current = self.stats.get('workspaceStartup') if isinstance(getattr(self, 'stats', None), dict) else None
+        return isinstance(current, dict) and current.get('state') in ('ready', 'restored', 'upgraded', 'not-configured', 'unsupported')
+
+    def _workspace_task_done(self, task):
+        if getattr(self, 'workspace_task', None) is task:
+            self.workspace_task = None
+        if task.cancelled():
+            return
+        error = task.exception()
+        if error is not None:
+            name = type(error).__name__
+            detail = str(error)[:160]
+            self.workspace_retry_at = time.monotonic()
+            self.diag('workspace_task_error', error=name, detail=detail)
+            self.status(workspaceStartup={'state': 'unavailable', 'error': name,
+                                          'detail': detail, 'at': int(time.time())})
+
+    async def _run_workspace_call(self, fn, *args, **kwargs):
+        inflight = getattr(self, '_workspace_inflight', None)
+        if inflight is not None and not inflight.done():
+            raise TimeoutError('previous workspace operation still running')
+        call = asyncio.create_task(asyncio.to_thread(fn, *args, **kwargs))
+        self._workspace_inflight = call
+        call.add_done_callback(lambda t: None if t.cancelled() else t.exception())
+        return await asyncio.wait_for(asyncio.shield(call), self.workspace_attempt_timeout)
+
     def schedule_workspace_check(self):
-        if self.rolling or not getattr(self,'state',None):return
-        task=getattr(self,'workspace_task',None)
-        if task is not None and not task.done():return
-        self.workspace_task=asyncio.create_task(self.prepare_workspace())
+        if self.rolling or not getattr(self, 'state', None):
+            return None
+        task = getattr(self, 'workspace_task', None)
+        if task is not None and not task.done():
+            return task
+        busy = self.workspace_topology_busy()
+        if busy:
+            self.diag('workspace_deferred', reason=busy)
+            if not self._workspace_is_ready():
+                self.status(workspaceStartup={'state': 'deferred', 'reason': busy, 'at': int(time.time())})
+            return None
+        task = asyncio.create_task(self.prepare_workspace())
+        self.workspace_task = task
+        task.add_done_callback(self._workspace_task_done)
+        return task
 
     async def prepare_workspace(self):
         from display_workspace import ensure_workspace_refresh, restore_configured_workspace
-        for attempt in range(3):
+        if not self._workspace_is_ready():
+            self.status(workspaceStartup={'state': 'pending', 'at': int(time.time())})
+        attempts = len(self.workspace_retry_delays) + 1
+        for attempt in range(attempts):
+            busy = self.workspace_topology_busy()
+            if busy:
+                self.diag('workspace_deferred', reason=busy, attempt=attempt + 1)
+                if not self._workspace_is_ready():
+                    self.status(workspaceStartup={'state': 'deferred', 'reason': busy, 'at': int(time.time())})
+                return
             try:
-                result=await asyncio.to_thread(restore_configured_workspace,self.state)
-            except (OSError,RuntimeError,ValueError) as error:
-                if attempt==2:
-                    self.status(workspaceStartup={'state':'unavailable','error':type(error).__name__})
-                else:
-                    await asyncio.sleep((.6,1.5)[attempt])
+                result = await self._run_workspace_call(restore_configured_workspace, self.state)
+            except Exception as error:
+                name = type(error).__name__
+                detail = str(error)[:160]
+                self.diag('workspace_error', attempt=attempt + 1, error=name, detail=detail)
+                inflight = getattr(self, '_workspace_inflight', None)
+                stuck = inflight is not None and not inflight.done()
+                if attempt == attempts - 1 or stuck:
+                    self.workspace_retry_at = time.monotonic()
+                    self.status(workspaceStartup={
+                        'state': 'unavailable', 'error': name, 'detail': detail,
+                        'at': int(time.time()), 'attempts': attempt + 1,
+                        **({'stuck': True} if stuck else {}),
+                    })
+                    return
+                await asyncio.sleep(self.workspace_retry_delays[attempt])
             else:
                 # Keep a restored 60 Hz workspace usable if the driver refuses
                 # its optional 120 Hz mode. Never retry after a capture starts.
-                if result.get('refresh',120)<119 and self.agent is None and not self.gate.locked():
-                    try:
-                        async with self.gate:
-                            result=await asyncio.to_thread(ensure_workspace_refresh,self.state,apply=True)
-                    except (OSError,RuntimeError,ValueError) as error:
-                        result={**result,'refreshError':type(error).__name__}
+                if result.get('refresh', 120) < 119:
+                    busy = self.workspace_topology_busy()
+                    if busy:
+                        self.diag('workspace_refresh_deferred', reason=busy)
+                        result = {**result, 'refreshDeferred': busy}
+                    else:
+                        try:
+                            result = await self._run_workspace_call(ensure_workspace_refresh, self.state, apply=True)
+                        except Exception as error:
+                            self.diag('workspace_refresh_error', error=type(error).__name__, detail=str(error)[:160])
+                            result = {**result, 'refreshError': type(error).__name__}
+                self.workspace_retry_count = 0
+                self.diag('workspace_ready', state=result.get('state'), refresh=result.get('refresh'))
                 self.status(workspaceStartup=result)
                 return
 
@@ -984,87 +1092,95 @@ class Service:
         self.warming=asyncio.create_task(asyncio.to_thread(importlib.import_module,'rtc_agent'))
         self.status(registered=False)
         if not self.rolling:
-            await self.prepare_workspace()
+            self.schedule_workspace_check()
         primed=False
         copies=AnswerCopies(None)
-        async with aiohttp.ClientSession(trust_env=False) as client:
-            while True:
-                client._diannow_broker_proxy = await _local_broker_proxy() if prefer_proxy else None
-                try:
-                    params = {'key':'peerjs','id':self.host+(f'-media{self.rolling_slot}' if self.rolling else ''),'token':self.token,'version':'1.5.5'}
-                    async with registered_socket(client,BROKER,params,registration_seconds) as ws:
-                        delay = .35
-                        registration_seconds = 6.0
-                        self.status(registered=True, lastRegistration=int(time.time()),
-                                    lastBrokerRoute='desktop-proxy' if client._diannow_broker_proxy else 'direct',
-                                    lastTransportError=None)
-                        self.diag('broker_open', route='desktop-proxy' if client._diannow_broker_proxy else 'direct')
-                        if not self.rolling:
-                            if not primed:
-                                self.prime_direct_soon()
-                                self.warm_relay_soon()
-                                primed=True
-                            else:
-                                self.schedule_workspace_check()
-                                self.warm_relay_soon()
-                        ping = asyncio.create_task(self.maintain(ws))
-                        copies.attach(ws)
-                        try:
-                            async for frame in ws:
-                                if frame.type != aiohttp.WSMsgType.TEXT:
-                                    continue
-                                wire = None
-                                try:
-                                    wire = json.loads(frame.data)
-                                    if isinstance(wire, dict) and wire.get('type') == 'OFFER':
-                                        self.stats['framesReceived'] = self.stats.get('framesReceived', 0) + 1
-                                    obj = self.unpack(wire,copies) if isinstance(wire, dict) else None
-                                except Exception as error:
-                                    src = wire.get('src') if isinstance(wire, dict) else None
-                                    meta = wire.get('payload', {}).get('metadata') if isinstance(wire, dict) and isinstance(wire.get('payload'), dict) else None
-                                    handle = meta.get('key') if isinstance(meta, dict) else None
-                                    self._reject_unpack('exc_' + type(error).__name__, src=src, handle=handle)
-                                    continue
-                                if obj:
-                                    # Discovery never allocates media or consumes a negotiation slot.
-                                    if obj[2]['type'] in ('runtime-query','answer-copy','offer-epoch-expired','clock-sync'):
-                                        await self.respond(ws,*obj,copies=copies)
+        try:
+            async with aiohttp.ClientSession(trust_env=False) as client:
+                while True:
+                    client._diannow_broker_proxy = await _local_broker_proxy() if prefer_proxy else None
+                    try:
+                        params = {'key':'peerjs','id':self.host+(f'-media{self.rolling_slot}' if self.rolling else ''),'token':self.token,'version':'1.5.5'}
+                        async with registered_socket(client,BROKER,params,registration_seconds) as ws:
+                            delay = .35
+                            registration_seconds = 6.0
+                            self.status(registered=True, lastRegistration=int(time.time()),
+                                        lastBrokerRoute='desktop-proxy' if client._diannow_broker_proxy else 'direct',
+                                        lastTransportError=None)
+                            self.diag('broker_open', route='desktop-proxy' if client._diannow_broker_proxy else 'direct')
+                            if not self.rolling:
+                                if not primed:
+                                    self.prime_direct_soon()
+                                    self.warm_relay_soon()
+                                    primed=True
+                                else:
+                                    self.schedule_workspace_check()
+                                    self.warm_relay_soon()
+                            ping = asyncio.create_task(self.maintain(ws))
+                            copies.attach(ws)
+                            try:
+                                async for frame in ws:
+                                    if frame.type != aiohttp.WSMsgType.TEXT:
                                         continue
-                                    is_media=obj[2]['type']=='offer'
-                                    # TURN prefetch or enrollment from one tab
-                                    # must not consume another tab's offer slot.
-                                    busy=(len(self.media_tasks)>=4 if is_media else len(self.tasks)-len(self.media_tasks)>=4)
-                                    if busy:
-                                        self.status(skippedOffers=self.stats.get('skippedOffers',0)+int(is_media))
+                                    wire = None
+                                    try:
+                                        wire = json.loads(frame.data)
+                                        if isinstance(wire, dict) and wire.get('type') == 'OFFER':
+                                            self.stats['framesReceived'] = self.stats.get('framesReceived', 0) + 1
+                                        obj = self.unpack(wire,copies) if isinstance(wire, dict) else None
+                                    except Exception as error:
+                                        src = wire.get('src') if isinstance(wire, dict) else None
+                                        meta = wire.get('payload', {}).get('metadata') if isinstance(wire, dict) and isinstance(wire.get('payload'), dict) else None
+                                        handle = meta.get('key') if isinstance(meta, dict) else None
+                                        self._reject_unpack('exc_' + type(error).__name__, src=src, handle=handle)
                                         continue
-                                    task = asyncio.create_task(self.respond(ws,*obj,copies=copies))
-                                    self.tasks.add(task)
-                                    task.add_done_callback(self.tasks.discard)
-                                    if is_media:
-                                        self.media_tasks.add(task)
-                                        task.add_done_callback(self.media_tasks.discard)
-                        finally:
-                            copies.detach(ws)
-                            ping.cancel()
-                            await asyncio.gather(ping, return_exceptions=True)
-                        if not self.drained:
-                            error = ws.exception()
-                            reason = type(error).__name__ if error is not None else None
-                            self.stats['lastBrokerClose'] = {'at': int(time.time()), 'code': ws.close_code, 'error': reason}
-                            self.diag('broker_close', code=ws.close_code, error=reason)
-                            if reason is not None:
-                                self.stats['lastTransportError'] = reason
-                except (aiohttp.ClientError, OSError, ValueError, asyncio.TimeoutError, TypeError) as error:
-                    if isinstance(error,asyncio.TimeoutError):
-                        registration_seconds = min(12,registration_seconds * 1.5)
-                    if not isinstance(error,ValueError):
-                        prefer_proxy = not prefer_proxy
-                    self.diag('broker_error', error=type(error).__name__, nextProxy=prefer_proxy)
-                    self.status(lastTransportError=type(error).__name__)
-                self.status(registered=False)
-                if self.drained:copies.close();return
-                await asyncio.sleep(delay+random.uniform(0,.2))
-                delay = min(3, delay*2)
+                                    if obj:
+                                        # Discovery never allocates media or consumes a negotiation slot.
+                                        if obj[2]['type'] in ('runtime-query','answer-copy','offer-epoch-expired','clock-sync'):
+                                            await self.respond(ws,*obj,copies=copies)
+                                            continue
+                                        is_media=obj[2]['type']=='offer'
+                                        # TURN prefetch or enrollment from one tab
+                                        # must not consume another tab's offer slot.
+                                        busy=(len(self.media_tasks)>=4 if is_media else len(self.tasks)-len(self.media_tasks)>=4)
+                                        if busy:
+                                            self.status(skippedOffers=self.stats.get('skippedOffers',0)+int(is_media))
+                                            continue
+                                        task = asyncio.create_task(self.respond(ws,*obj,copies=copies))
+                                        self.tasks.add(task)
+                                        task.add_done_callback(self.tasks.discard)
+                                        if is_media:
+                                            self.media_tasks.add(task)
+                                            task.add_done_callback(self.media_tasks.discard)
+                            finally:
+                                copies.detach(ws)
+                                ping.cancel()
+                                await asyncio.gather(ping, return_exceptions=True)
+                            if not self.drained:
+                                error = ws.exception()
+                                reason = type(error).__name__ if error is not None else None
+                                self.stats['lastBrokerClose'] = {'at': int(time.time()), 'code': ws.close_code, 'error': reason}
+                                self.diag('broker_close', code=ws.close_code, error=reason)
+                                if reason is not None:
+                                    self.stats['lastTransportError'] = reason
+                    except (aiohttp.ClientError, OSError, ValueError, asyncio.TimeoutError, TypeError) as error:
+                        if isinstance(error,asyncio.TimeoutError):
+                            registration_seconds = min(12,registration_seconds * 1.5)
+                        if not isinstance(error,ValueError):
+                            prefer_proxy = not prefer_proxy
+                        self.diag('broker_error', error=type(error).__name__, nextProxy=prefer_proxy)
+                        self.status(lastTransportError=type(error).__name__)
+                    self.status(registered=False)
+                    if self.drained:
+                        return
+                    await asyncio.sleep(delay+random.uniform(0,.2))
+                    delay = min(3, delay*2)
+        finally:
+            task = getattr(self, 'workspace_task', None)
+            if task is not None and not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+            copies.close()
 
 
 if __name__ == '__main__':
@@ -1077,7 +1193,7 @@ if __name__ == '__main__':
     args.add_argument('--approve-browser',metavar='REQUEST_ID')
     args.add_argument('--password-upgrade',type=int,metavar='PREVIOUS_PID',help='Serve password enrollment while a previous running host drains')
     args.add_argument('--rolling',action='store_true',help='Accept new sessions while the previous host drains')
-    args.add_argument('--rolling-slot',type=int,choices=(41,51,52,54,55,56,57,58,59,60,61,62,63,64,65,67,68,69,70,71,72,73,74,75,76,77,78,79,80,81,82,84,86,MEDIA_BUILD),default=41)
+    args.add_argument('--rolling-slot',type=int,choices=(41,51,52,54,55,56,57,58,59,60,61,62,63,64,65,67,68,69,70,71,72,73,74,75,76,77,78,79,80,81,82,84,86,87,MEDIA_BUILD),default=41)
     opt = args.parse_args()
     if opt.password_upgrade:
         from password_upgrade import serve

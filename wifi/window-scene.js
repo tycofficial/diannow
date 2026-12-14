@@ -258,13 +258,40 @@
     video.setAttribute('aria-label',on&&native?'Windows 应用窗口画面':'远程电脑完整桌面，支持点击和拖动');
     window.diannowSetWindowView(on,native);
   }
+  let endSeq=0;
+  function sendWinEnd(resume,ch){
+    const payload={resume,anchor:window.diannowWindowPadAnchor?.()};
+    const current=window.diannowAppChannel?.();
+    if(current?.readyState==='open'&&(!ch||ch===current)){
+      ui.request('winEnd',payload).catch(()=>{});
+      return true;
+    }
+    const target=ch?.readyState==='open'?ch:current?.readyState==='open'?current:null;
+    if(!target)return false;
+    try{
+      target.send(JSON.stringify({type:'winEnd',id:'win-end-'+(++endSeq),...payload}));
+      return true;
+    }catch{return false;}
+  }
   function desktop(message=''){
+    const activeChannel=connection;
     savedWindow=null;
     ++mutation;clearTimeout(firstFrameTimer);selecting=false;selected=null;token='';connection=null;renderChannel=null;
     $('desktopInput').inert=false;
-    remember(null);mode(false);clear();status(message);
-    ui.request('winEnd',{resume:!document.hidden&&!window.diannowCameraActive,anchor:window.diannowWindowPadAnchor?.()}).catch(()=>{});
+    remember(null);
+    sendWinEnd(!document.hidden&&!window.diannowCameraActive,activeChannel);
+    mode(false);clear();status(message);
     if(!window.diannowCameraActive)$('desktopInput').focus({preventScroll:true});
+  }
+  function leavePage(){
+    const activeChannel=connection,hadWindow=Boolean(selected||token||selecting);
+    savedWindow=null;
+    remember(null);
+    if(!hadWindow)return;
+    ++mutation;clearTimeout(firstFrameTimer);selecting=false;selected=null;token='';connection=null;renderChannel=null;
+    $('desktopInput').inert=false;
+    sendWinEnd(false,activeChannel);
+    clear();mode(false);status('');
   }
   window.diannowReturnToDesktop=(keepCamera=false)=>{
     if(!keepCamera)window.diannowStopHostCamera?.();
@@ -354,7 +381,7 @@
     if(connection?.readyState==='open')connection.send(JSON.stringify({type:'winConsumed',window:token,seq:serial}));
     if(selecting){
       clearTimeout(firstFrameTimer);
-      if(packet.moreTiles){firstFrameTimer=setTimeout(()=>desktop('窗口画面超时，已返回桌面'),10000);return;}
+      if(packet.moreTiles){const active=token;firstFrameTimer=setTimeout(()=>{if(token===active)desktop('窗口画面超时，已返回桌面');},10000);return;}
       selecting=false;$('desktopInput').inert=false;mode(true);fit();viewport.focus({preventScroll:true});
     }
     if(!info.textContent||info.textContent==='正在读取窗口…')status(selected?.name||'应用窗口');
@@ -369,12 +396,12 @@
     ch.addEventListener('message',event=>{
       if(typeof event.data!=='string'||!event.data.includes('"windowDelta"')&&!event.data.includes('"windowIme"'))return;
       let p;try{p=JSON.parse(event.data);}catch{return;}
-      if(p.window!==token||(ch!==connection&&ch!==renderChannel))return;
+      if(!token||p.window!==token||(ch!==connection&&ch!==renderChannel))return;
       if(p.type==='windowIme'){if(ch===connection&&token&&!selecting)showCandidate(p);return;}
       if(p.type!=='windowDelta')return;
       lastSceneAt=performance.now();
       if(p.ended){desktop(typeof p.reason==='string'&&p.reason.length<=160?p.reason:'窗口已关闭，已返回桌面');return;}
-      processing=processing.then(()=>apply(p,ch)).catch(()=>{if(p.window===token)desktop('窗口画面未能显示，已返回桌面');});
+      processing=processing.then(()=>apply(p,ch)).catch(()=>{if(token&&p.window===token&&(ch===connection||ch===renderChannel))desktop('窗口画面未能显示，已返回桌面');});
     });
   }
   function setNativeSize(width,height){
@@ -438,7 +465,7 @@
       const reply=prepared??await ui.request('winSelect',options);
       if(id!==mutation||ch!==connection)return;
       token=reply.window;lastSceneAt=performance.now();item.name=reply.name;remember(item.key);
-      firstFrameTimer=setTimeout(()=>desktop('窗口首帧超时，已返回桌面'),10000);
+      firstFrameTimer=setTimeout(()=>{if(id===mutation)desktop('窗口首帧超时，已返回桌面');},10000);
       if(reply.video==='shared'){
         fitOwner=reply.fitOwner===true;
         updateWorkspace(reply);
@@ -479,7 +506,7 @@
       hint.textContent=reply.items.length?'':'电脑上没有打开的应用窗口';
       for(const item of reply.items){
         const row=make('button','window-option',item.name);row.type='button';
-        row.onclick=()=>{ui.closePanel();select(item,true);};list.append(row);
+        row.onclick=()=>{ui.closePanel();return select(item,true);};list.append(row);
       }
     }catch(e){hint.textContent=e.message;}
   };
@@ -815,10 +842,11 @@
   });
   document.addEventListener('visibilitychange',()=>{
     if(document.hidden&&selected&&connection){
-      ui.request('winEnd',{resume:false,anchor:window.diannowWindowPadAnchor?.()}).catch(()=>{});
+      sendWinEnd(false,connection);
       pauseWindow();
     }
   });
+  window.addEventListener('pagehide',leavePage,{capture:true});
   // A remembered window may no longer exist. Keep the desktop usable while
   // looking it up, and ignore a reply from a replaced session or user choice.
   setInterval(async()=>{

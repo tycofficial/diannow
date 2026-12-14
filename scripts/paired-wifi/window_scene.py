@@ -106,14 +106,17 @@ class WindowSource:
         return pixels
 
     def close(self):
-        self.release_drag()
-        self.closed=True
-        with contextlib.suppress(Exception):self.control.stop()
-        if self.tree:self.tree.entries.clear()
-        with self.lock:
-            self.latest=None
-            self._frame_pool.clear()
-        if self.placement:self.placement.close()
+        placement,self.placement=self.placement,None
+        try:
+            self.release_drag()
+            self.closed=True
+            with contextlib.suppress(Exception):self.control.stop()
+            if self.tree:self.tree.entries.clear()
+            with self.lock:
+                self.latest=None
+                self._frame_pool.clear()
+        finally:
+            if placement:placement.close()
 
     def changes(self):
         if self.closed or identity(self.hwnd)!=self.ident:raise ValueError('应用窗口已关闭')
@@ -486,6 +489,15 @@ class WindowSession:
         target=self.render_target or self.channel
         if target and target.readyState=='open':target.send(json.dumps(value,ensure_ascii=False,separators=(',',':')))
 
+    def _close_source(self,source):
+        if not self.disposed:
+            try:
+                self.pool.submit(source.close)
+                return
+            except RuntimeError:
+                pass
+        threading.Thread(target=source.close,name='WindowClose',daemon=True).start()
+
     def detach(self):
         self.epoch+=1;self.active=False;self.token='';self.render_target=None
         self.ime_enabled=False;self.ime_display=None;self.ime_task=None;self.ime_until=0
@@ -502,9 +514,10 @@ class WindowSession:
         self.hover_received=0
         if self.motion_job:self.motion_job.cancel();self.motion_job=None
         source,self.source=self.source,None
-        if source and not self.disposed:
-            self.reset_keyboard()
-            self.pool.submit(source.close)
+        if source:
+            if not self.disposed:
+                self.reset_keyboard()
+            self._close_source(source)
 
     def close(self):
         if self.disposed:return
@@ -523,10 +536,12 @@ class WindowSession:
         self.desktop.set_video_enabled(True)
 
     async def watch_native(self,epoch):
-        while epoch==self.epoch and self.channel.readyState=='open':
+        while epoch==self.epoch and self.source and self.channel.readyState=='open':
             if self.source.closed:
                 self.ended();return
             await asyncio.sleep(.4)
+        if epoch==self.epoch and self.source is not None:
+            self.detach()
 
     async def apply_motion(self,epoch):
         while epoch==self.epoch and (self.pending_motion is not None or self.pending_scroll is not None):
@@ -696,9 +711,19 @@ class WindowSession:
                                 src.close()
                                 raise
                         return src,name
-                    src,name=await self.run(select)
-                    if epoch!=self.epoch:
-                        self.pool.submit(src.close)
+                    pending=asyncio.ensure_future(self.run(select))
+                    try:
+                        src,name=await asyncio.shield(pending)
+                    except BaseException:
+                        def cleanup_late(fut):
+                            if fut.cancelled():return
+                            try:late_src,_=fut.result()
+                            except BaseException:return
+                            self._close_source(late_src)
+                        pending.add_done_callback(cleanup_late)
+                        raise
+                    if epoch!=self.epoch or self.disposed:
+                        self._close_source(src)
                         return
                     if replacement is not None:
                         self.detach()

@@ -47,29 +47,65 @@ def verify_phone_aspect():
 
 
 class Windows:
-    def __init__(self, work_area=(0, 0, 1920, 1032), actual=(100, 100, 620, 780)):
+    def __init__(self, work_area=(0, 0, 1920, 1032), actual=(100, 100, 620, 780), *,
+                 work_areas=None, zoomed=False, normal=None, alive=True, visible=True):
         self.placed=[]
         self.restored=[]
+        self.shown=[]
         self.monitor_center=None
         self.work_area=work_area
+        self.work_areas=work_areas or {}
         self.actual=actual
+        self.normal=normal or actual
+        self.zoomed=zoomed
+        self.alive=alive
+        self.visible=visible
         self.resize_override=None
 
     def MonitorFromPoint(self,center,mode):
         self.monitor_center=(center.x,center.y)
         assert mode==0
+        if self.work_areas:
+            for handle, area in self.work_areas.items():
+                if area[0] <= center.x < area[2] and area[1] <= center.y < area[3]:
+                    return handle
         return 7
 
     def GetMonitorInfoW(self,monitor,info):
-        assert monitor==7
+        if self.work_areas and monitor in self.work_areas:
+            area = self.work_areas[monitor]
+        else:
+            assert monitor==7
+            area = self.work_area
         work=info._obj.work
-        work.left,work.top,work.right,work.bottom=self.work_area
+        work.left,work.top,work.right,work.bottom=area
         return True
 
+    def IsWindow(self,handle):
+        return self.alive
+
+    def IsWindowVisible(self,handle):
+        return self.visible
+
     def IsZoomed(self,handle):
+        return self.zoomed
+
+    def IsIconic(self,handle):
         return False
 
+    def ShowWindowAsync(self,handle,cmd):
+        self.shown.append((handle,cmd))
+        if cmd==3:
+            self.zoomed=True
+        elif cmd==4:
+            self.zoomed=False
+        return True
+
     def GetWindowPlacement(self,handle,placement):
+        obj=placement._obj
+        obj.show=3 if self.zoomed else 1
+        x,y,width,height=self.normal
+        obj.normal.left,obj.normal.top,obj.normal.right,obj.normal.bottom=x,y,x+width,y+height
         return True
 
     def GetWindowRect(self,handle,pointer):
@@ -80,6 +116,9 @@ class Windows:
 
     def SetWindowPlacement(self,handle,placement):
         self.restored.append(handle)
+        obj=placement._obj
+        self.actual=(obj.normal.left,obj.normal.top,obj.normal.right-obj.normal.left,obj.normal.bottom-obj.normal.top)
+        self.zoomed=obj.show==3
         return True
 
     def SetWindowPos(self,handle,after,x,y,width,height,flags):
@@ -216,11 +255,11 @@ with patch.object(viewport,'user',win),patch.object(viewport,'identity',return_v
     assert second.output==window.output=='desktop'
     assert second.fitted_window_size==(960,1032) and not second.fit_owner and not window.fit_owner
     window.close()
-    assert win.restored==[]
+    assert win.actual==(480,0,960,1032) and len(win.placed)==2 and win.restored==[]
     second.close()
-    assert win.restored==[12]
+    assert win.actual==(100,100,620,780)
 assert win.monitor_center==(960,540)
-assert win.placed==[(480,0,960,1032)]*2
+assert win.placed==[(480,0,960,1032),(480,0,960,1032),(100,100,620,780)]
 assert window.output=='desktop' and window.target_fps==60
 
 
@@ -237,8 +276,8 @@ with patch.object(viewport,'user',win), patch.object(viewport,'identity',return_
     dpi.assert_called_once_with(17)
     window.close()
 assert win.monitor_center == (-960,540)
-assert win.placed == [(-1560,16,1200,1032), (-1660,152,1400,760)]
-assert win.restored == [17]
+assert win.placed == [(-1560,16,1200,1032), (-1660,152,1400,760), (-1820,100,620,780)]
+assert win.actual == (-1820,100,620,780)
 
 
 win = Windows((1920,0,5760,2160))
@@ -255,7 +294,123 @@ with patch.object(viewport,'user',win), patch.object(viewport,'identity',return_
     assert (placed_width,placed_height)==(1616,2160)
     assert abs(placed_width/placed_height - 1636/2186)<.001
     window.close()
-assert win.restored==[18]
+assert win.actual==(3530,690,620,780)
+assert len(win.placed)==3 and win.placed[-1]==(3530,690,620,780)
+
+
+def verify_restore_maximized_origin_and_stale():
+    attached = [
+        {'name': '\\\\.\\DISPLAY1', 'primary': True, 'attached': True, 'bounds': (0, 0, 1920, 1080), 'refresh': 60},
+        {'name': '\\\\.\\DISPLAY2', 'primary': False, 'attached': True, 'bounds': (-1920, 0, 1920, 1080), 'refresh': 60},
+        {'name': '\\\\.\\DISPLAY3', 'primary': False, 'attached': True, 'independent': True, 'virtual': True,
+         'bounds': (1920, 0, 3840, 2160), 'refresh': 120},
+    ]
+    work_areas = {1: (0, 0, 1920, 1040), 2: (-1920, 0, 0, 1040), 3: (1920, 0, 5760, 2160)}
+
+    # Maximized window on secondary physical display restores to original display and re-maximizes.
+    win = Windows(actual=(-1920, 0, 1920, 1040), normal=(-1720, 80, 1200, 800), zoomed=True, work_areas=work_areas)
+    with patch.object(viewport, 'user', win), patch.object(viewport, 'identity', return_value='max-origin'), \
+         patch.object(viewport, 'physical_pixels', nullcontext), patch.object(viewport, 'displays', return_value=attached):
+        window = viewport.WindowPlacement(31, 'max-origin')
+        window.resize(1280, 720, '2k', match_aspect=True)
+        assert window.output == 'virtual' and not win.zoomed and win.actual[0] >= 1920
+        window.close()
+    assert win.actual == (-1720, 80, 1200, 800)
+    assert win.zoomed and win.shown[-1] == (31, 3)
+
+    # Window starting on virtual screen falls back to primary physical screen on close.
+    win = Windows(actual=(2200, 200, 1000, 700), work_areas=work_areas)
+    with patch.object(viewport, 'user', win), patch.object(viewport, 'identity', return_value='from-virtual'), \
+         patch.object(viewport, 'physical_pixels', nullcontext), patch.object(viewport, 'displays', return_value=attached):
+        window = viewport.WindowPlacement(32, 'from-virtual')
+        window.resize(1280, 720, '2k', match_aspect=True)
+        window.close()
+    assert win.actual == (460, 170, 1000, 700)
+
+    # Stale identity, destroyed window, and hidden window must not be moved on close.
+    for reason in ('identity', 'destroyed', 'hidden'):
+        current_id = ['alive-id']
+        win = Windows(actual=(100, 100, 620, 780), work_areas=work_areas)
+        with patch.object(viewport, 'user', win), patch.object(viewport, 'identity', side_effect=lambda _: current_id[0]), \
+             patch.object(viewport, 'physical_pixels', nullcontext), patch.object(viewport, 'displays', return_value=attached):
+            window = viewport.WindowPlacement(33, 'alive-id')
+            window.resize(1280, 720, '2k', match_aspect=True)
+            before_close = (len(win.placed), len(win.restored), len(win.shown), win.actual)
+            if reason == 'identity':
+                current_id[0] = 'reused-hwnd'
+            elif reason == 'destroyed':
+                win.alive = False
+            else:
+                win.visible = False
+            window.close()
+        assert (len(win.placed), len(win.restored), len(win.shown), win.actual) == before_close
+
+
+def verify_extended_pool_isolation():
+    import extended_pool
+
+    attached = [
+        {'name': '\\\\.\\DISPLAY1', 'primary': True, 'attached': True, 'bounds': (0, 0, 1920, 1080), 'refresh': 60},
+        {'name': '\\\\.\\DISPLAY4', 'primary': False, 'attached': True, 'independent': True, 'virtual': True,
+         'bounds': (1920, 0, 2560, 1440), 'refresh': 60},
+    ]
+    work_areas = {1: (0, 0, 1920, 1040), 4: (1920, 0, 4480, 1440)}
+    restore_calls = 0
+
+    def fake_restore():
+        nonlocal restore_calls
+        restore_calls += 1
+        return True
+
+    win = Windows(actual=(100, 100, 620, 780), work_areas=work_areas)
+    with patch.object(viewport, 'user', win), patch.object(viewport, 'identity', return_value='primary-app'), \
+         patch.object(viewport, 'physical_pixels', nullcontext), patch.object(viewport, 'displays', return_value=attached), \
+         patch.object(viewport, '_try_restore_workspace', side_effect=fake_restore), \
+         patch.object(extended_pool, 'reserved_names', return_value={'\\\\.\\DISPLAY4'}):
+        window = viewport.WindowPlacement(34, 'primary-app')
+        try:
+            window.resize(1280, 720, '2k', match_aspect=True)
+            assert restore_calls == 0
+            assert window.output == 'desktop'
+            assert viewport.centered_on(win.actual, (0, 0, 1920, 1080))
+        finally:
+            window.close()
+
+    # Window already on a leased extended display must not be claimed or moved.
+    win = Windows(actual=(2100, 100, 800, 600), work_areas=work_areas)
+    with patch.object(viewport, 'user', win), patch.object(viewport, 'identity', return_value='on-extended'), \
+         patch.object(viewport, 'physical_pixels', nullcontext), patch.object(viewport, 'displays', return_value=attached), \
+         patch.object(viewport, '_try_restore_workspace', side_effect=fake_restore), \
+         patch.object(extended_pool, 'reserved_names', return_value={'\\\\.\\DISPLAY4'}):
+        try:
+            viewport.WindowPlacement(35, 'on-extended')
+        except ValueError:
+            pass
+        else:
+            raise AssertionError('Window on a leased extended screen must not be claimed')
+        assert win.placed == [] and (35, 'on-extended') not in viewport.WindowPlacement.claimed
+
+    # Window moved onto a leased extended display after claim must not be hijacked on resize or close.
+    win = Windows(actual=(100, 100, 620, 780), work_areas=work_areas)
+    with patch.object(viewport, 'user', win), patch.object(viewport, 'identity', return_value='moved-to-ext'), \
+         patch.object(viewport, 'physical_pixels', nullcontext), patch.object(viewport, 'displays', return_value=attached), \
+         patch.object(viewport, '_try_restore_workspace', side_effect=fake_restore), \
+         patch.object(extended_pool, 'reserved_names', return_value={'\\\\.\\DISPLAY4'}):
+        window = viewport.WindowPlacement(36, 'moved-to-ext')
+        win.actual = (2100, 100, 800, 600)
+        try:
+            window.resize(1280, 720, '2k', match_aspect=True)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError('Window moved onto a leased extended screen must not be hijacked')
+        assert restore_calls == 0 and win.placed == []
+        window.close()
+        assert win.actual == (2100, 100, 800, 600) and win.placed == []
+
+
+verify_restore_maximized_origin_and_stale()
+verify_extended_pool_isolation()
 
 
 async def verify_still():

@@ -1,5 +1,6 @@
 """Resize the real selected window and stream only its latest captured frame."""
 import asyncio
+import contextlib
 import ctypes as c
 from ctypes import wintypes as w
 import math
@@ -18,6 +19,8 @@ from window_controls import identity, user
 PORTRAIT_LAYOUT_WIDTH = 960
 WINDOW_RESIZE_TOLERANCE = 6
 WINDOW_RESIZE_TIMEOUT = .18
+MIN_RESTORE_WIDTH = 64
+MIN_RESTORE_HEIGHT = 64
 MAX_CAPTURE_DIMENSION = 3840
 MAX_CAPTURE_PIXELS = 3840 * 2160
 WINDOW_QUALITY = {'2k': (2560, 1440), '4k': (3840, 2160)}
@@ -67,6 +70,17 @@ get_window_dpi = getattr(user, 'GetDpiForWindow', None)
 if get_window_dpi:
     get_window_dpi.argtypes = [w.HWND]
     get_window_dpi.restype = w.UINT
+for _name, _args, _res in (
+    ('IsWindow', [w.HWND], w.BOOL),
+    ('IsWindowVisible', [w.HWND], w.BOOL),
+    ('IsZoomed', [w.HWND], w.BOOL),
+    ('IsIconic', [w.HWND], w.BOOL),
+    ('ShowWindowAsync', [w.HWND, c.c_int], w.BOOL),
+):
+    _fn = getattr(user, _name, None)
+    if _fn is not None:
+        _fn.argtypes = _args
+        _fn.restype = _res
 
 
 def fitted_size(width, height, usable_width=3840, usable_height=3840, *, minimum_width=320, maximize=False):
@@ -135,6 +149,78 @@ def centered_on(geometry, display):
             top <= y + height // 2 < top + screen_height)
 
 
+def _is_virtual_output(display):
+    return bool(display.get('independent') or (display.get('virtual') and not display.get('primary')))
+
+
+def _reserved_extended_names():
+    module = sys.modules.get('extended_pool')
+    if module is None:
+        try:
+            import extended_pool as module
+        except ImportError:
+            return set()
+    fn = getattr(module, 'reserved_names', None)
+    if fn is None:
+        return set()
+    try:
+        return set(fn() or ())
+    except Exception:
+        return set()
+
+
+def _on_reserved_extended(geometry, outputs, reserved):
+    if not reserved or geometry is None:
+        return False
+    return any(
+        display.get('name') in reserved and centered_on(geometry, display['bounds'])
+        for display in outputs
+    )
+
+
+def _valid_geometry(geometry):
+    if geometry is None or len(geometry) != 4:
+        return False
+    x, y, width, height = geometry
+    return (all(isinstance(v, int) and not isinstance(v, bool) for v in (x, y, width, height))
+            and width >= MIN_RESTORE_WIDTH and height >= MIN_RESTORE_HEIGHT)
+
+
+def _usable_on_display(geometry, display_bounds, work):
+    if not _valid_geometry(geometry) or not centered_on(geometry, display_bounds):
+        return False
+    x, y, width, height = geometry
+    wx, wy, ww, wh = work
+    return (width <= ww + 32 and height <= wh + 32
+            and x + width > wx + 40 and x < wx + ww - 40
+            and y >= wy - 16 and y < wy + wh - 40)
+
+
+def _fit_in_work_area(geometry, work):
+    wx, wy, ww, wh = work
+    if _valid_geometry(geometry):
+        width = max(MIN_RESTORE_WIDTH, min(geometry[2], ww))
+        height = max(MIN_RESTORE_HEIGHT, min(geometry[3], wh))
+    else:
+        width = max(MIN_RESTORE_WIDTH, min(ww, max(320, ww * 3 // 4)))
+        height = max(MIN_RESTORE_HEIGHT, min(wh, max(240, wh * 3 // 4)))
+    x = wx + max(0, (ww - width) // 2)
+    y = wy + max(0, (wh - height) // 2)
+    return x, y, width, height
+
+
+def _window_alive(hwnd, ident):
+    if identity(hwnd) != ident:
+        return False
+    is_window = getattr(user, 'IsWindow', None)
+    if is_window and not is_window(hwnd):
+        return False
+    is_visible = getattr(user, 'IsWindowVisible', None)
+    if is_visible and not is_visible(hwnd):
+        return False
+    return True
+
+
 def wait_for_geometry(hwnd, requested, settle=0):
     started = time.monotonic()
     actual = window_geometry(hwnd)
@@ -151,6 +237,103 @@ def wait_for_geometry(hwnd, requested, settle=0):
 class WindowPlacement:
     claimed = {}
     lock = threading.Lock()
+    _window_locks = {}
+
+    @classmethod
+    @contextlib.contextmanager
+    def _lock_window(cls, key):
+        with cls.lock:
+            entry = cls._window_locks.get(key)
+            if entry is None:
+                entry = [threading.Lock(), 0]
+                cls._window_locks[key] = entry
+            entry[1] += 1
+        try:
+            with entry[0]:
+                yield
+        finally:
+            with cls.lock:
+                entry[1] -= 1
+                if entry[1] <= 0 and cls._window_locks.get(key) is entry:
+                    cls._window_locks.pop(key, None)
+
+    @staticmethod
+    def _capture_restore_state(hwnd):
+        previous = Placement(length=c.sizeof(Placement))
+        with physical_pixels():
+            if not user.GetWindowPlacement(hwnd, c.byref(previous)):
+                raise ValueError('Windows 无法读取窗口位置')
+            rect = window_geometry(hwnd)
+            zoomed = bool(getattr(user, 'IsZoomed', lambda _: False)(hwnd))
+            iconic = bool(getattr(user, 'IsIconic', lambda _: False)(hwnd))
+            try:
+                outputs = [d for d in displays() if d.get('attached') and min(d['bounds'][2:]) > 0]
+            except Exception:
+                outputs = []
+        normal_rect = (
+            previous.normal.left,
+            previous.normal.top,
+            previous.normal.right - previous.normal.left,
+            previous.normal.bottom - previous.normal.top,
+        )
+        maximized = zoomed or previous.show == 3 or (previous.show in (2, 6, 7) and bool(previous.flags & 2))
+        live_rect = None if iconic or not _valid_geometry(rect) else rect
+        normal = live_rect if (not maximized and live_rect is not None) else (
+            normal_rect if _valid_geometry(normal_rect) else None
+        )
+        anchor = live_rect or normal
+        reserved = _reserved_extended_names()
+        if _on_reserved_extended(anchor, outputs, reserved):
+            raise ValueError('该窗口位于扩展屏上，不能抢占')
+        origin = next((d for d in outputs if centered_on(anchor, d['bounds'])), None) if anchor is not None else None
+        origin_virtual = bool(origin is not None and _is_virtual_output(origin))
+        display_name = None if (origin is None or origin_virtual) else origin.get('name')
+        return {
+            'placement': previous,
+            'rect': live_rect,
+            'normal': normal,
+            'maximized': maximized,
+            'display_name': display_name,
+            'origin_virtual': origin_virtual,
+        }
+
+    @staticmethod
+    def _restore_target(lease):
+        restore = lease.get('restore')
+        if restore is None:
+            return None, None, False
+        try:
+            outputs = [d for d in displays() if d.get('attached') and min(d['bounds'][2:]) > 0]
+        except Exception:
+            outputs = []
+        if not outputs:
+            return None, None, bool(restore.get('maximized'))
+        physical = [d for d in outputs if not _is_virtual_output(d)]
+        primary = next((d for d in physical if d.get('primary')), None) or (physical[0] if physical else None)
+        if primary is None:
+            reserved = _reserved_extended_names()
+            unreserved = [d for d in outputs if d.get('name') not in reserved]
+            pool = unreserved or outputs
+            primary = next((d for d in pool if d.get('primary')), pool[0])
+        target = None
+        if not restore.get('origin_virtual'):
+            display_name = restore.get('display_name')
+            if display_name:
+                target = next((d for d in physical if d.get('name') == display_name), None)
+            if target is None:
+                anchor = restore.get('rect') or restore.get('normal')
+                if anchor is not None:
+                    target = next((d for d in physical if centered_on(anchor, d['bounds'])), None)
+        fallback = target is None
+        if fallback:
+            target = primary
+        work = monitor_work_area(target['bounds'])
+        normal = restore.get('normal')
+        if not fallback and _usable_on_display(normal, target['bounds'], work):
+            geometry = normal
+        else:
+            geometry = _fit_in_work_area(normal, work)
+        return target, geometry, bool(restore.get('maximized'))
 
     def __init__(self, hwnd, ident):
         self.hwnd, self.ident = hwnd, ident
@@ -159,18 +342,22 @@ class WindowPlacement:
         self.monitor_size = None
         self.quality = DEFAULT_WINDOW_QUALITY
         self.source_fps = self.target_fps = DEFAULT_WINDOW_FPS
-        with self.lock:
-            key = hwnd, ident
-            existing = self.claimed.get(key)
-            if existing is not None:
-                existing['viewers'] += 1
-                self.lease = existing
-                return
-            previous = Placement(length=c.sizeof(Placement))
-            with physical_pixels():
-                if not user.GetWindowPlacement(hwnd, c.byref(previous)):
-                    raise ValueError('Windows 无法读取窗口位置')
-            self.lease = self.claimed[key] = {'viewers': 1, 'saved': previous, 'display': None}
+        key = hwnd, ident
+        with self._lock_window(key):
+            with self.lock:
+                existing = self.claimed.get(key)
+                if existing is not None:
+                    existing['viewers'] += 1
+                    self.lease = existing
+                    return
+            restore = self._capture_restore_state(hwnd)
+            with self.lock:
+                self.lease = self.claimed[key] = {
+                    'viewers': 1,
+                    'saved': restore['placement'],
+                    'restore': restore,
+                    'display': None,
+                }
 
     def resize(self, width, height, quality=DEFAULT_WINDOW_QUALITY, *, fps=DEFAULT_WINDOW_FPS, match_aspect=False):
         if any(type(n) is not int or not 1 <= n <= 16384 for n in (width, height)):
@@ -178,18 +365,21 @@ class WindowPlacement:
         quality = window_quality(quality)
         if type(fps) is not int or fps not in (60, 120):
             raise ValueError('窗口帧率无效')
-        with self.lock:
-            if self.lease is None or identity(self.hwnd) != self.ident:
-                return
-            self.quality = quality
-            if self.lease['viewers'] > 1:
-                mode = self.lease['display']
-                if mode:
-                    self.output, self.source_fps, self.monitor_size = mode
-                self.target_fps = min(fps, self.source_fps)
-                return
+        with self._lock_window((self.hwnd, self.ident)):
+            with self.lock:
+                if self.lease is None or identity(self.hwnd) != self.ident:
+                    return
+                self.quality = quality
+                if self.lease['viewers'] > 1:
+                    mode = self.lease['display']
+                    if mode:
+                        self.output, self.source_fps, self.monitor_size = mode
+                    self.target_fps = min(fps, self.source_fps)
+                    return
             self._resize(width, height, fps=fps, match_aspect=match_aspect)
-            self.lease['display'] = self.output, self.source_fps, self.monitor_size
+            with self.lock:
+                if self.lease is not None:
+                    self.lease['display'] = self.output, self.source_fps, self.monitor_size
 
 
     @property
@@ -205,13 +395,20 @@ class WindowPlacement:
 
     def _resize(self, width, height, *, fps, match_aspect=False):
         with physical_pixels():
+            reserved = _reserved_extended_names()
             outputs = [display for display in displays() if display['attached'] and min(display['bounds'][2:])>0]
-            candidates = [display for display in outputs if display.get('independent') and not display['primary']]
-            if not candidates and _try_restore_workspace():
+            before = window_geometry(self.hwnd)
+            if _on_reserved_extended(before, outputs, reserved):
+                raise ValueError('该窗口位于扩展屏上，不能抢占')
+            independent = [display for display in outputs if display.get('independent') and not display['primary']]
+            candidates = [display for display in independent if display.get('name') not in reserved]
+            if not independent and _try_restore_workspace():
                 for attempt in range(4):
+                    reserved = _reserved_extended_names()
                     outputs = [display for display in displays() if display['attached'] and min(display['bounds'][2:])>0]
-                    candidates = [display for display in outputs if display.get('independent') and not display['primary']]
-                    if candidates or attempt == 3:
+                    independent = [display for display in outputs if display.get('independent') and not display['primary']]
+                    candidates = [display for display in independent if display.get('name') not in reserved]
+                    if candidates or independent or attempt == 3:
                         break
                     time.sleep(.1)
             def fit_rank(display):
@@ -277,20 +474,83 @@ class WindowPlacement:
             self.lease['geometry'] = layout, geometry
             self.lease['actual'] = actual
 
+    def _restore(self, lease):
+        with physical_pixels():
+            if not _window_alive(self.hwnd, self.ident):
+                return
+            target, geometry, maximized = self._restore_target(lease)
+            if target is None or geometry is None:
+                saved = lease['saved']
+                saved.flags |= 4  # WPF_ASYNCWINDOWPLACEMENT
+                user.SetWindowPlacement(self.hwnd, c.byref(saved))
+                return
+            current = window_geometry(self.hwnd)
+            reserved = _reserved_extended_names()
+            if reserved:
+                try:
+                    outputs = [d for d in displays() if d.get('attached') and min(d['bounds'][2:]) > 0]
+                except Exception:
+                    outputs = []
+                if _on_reserved_extended(current, outputs, reserved):
+                    return
+            zoomed = bool(getattr(user, 'IsZoomed', lambda _: False)(self.hwnd))
+            on_target = centered_on(current, target['bounds'])
+            if maximized and zoomed and on_target:
+                return
+            if not maximized and not zoomed and on_target and near_geometry(current, geometry):
+                return
+            if zoomed:
+                if not _window_alive(self.hwnd, self.ident):
+                    return
+                user.ShowWindowAsync(self.hwnd, 4)  # SW_SHOWNOACTIVATE
+                deadline = time.monotonic() + .3
+                while user.IsZoomed(self.hwnd) and time.monotonic() < deadline:
+                    if not _window_alive(self.hwnd, self.ident):
+                        return
+                    time.sleep(.01)
+                current = window_geometry(self.hwnd)
+            if not _window_alive(self.hwnd, self.ident):
+                return
+            crossing_output = current is not None and not centered_on(current, target['bounds'])
+            flags = 0x0004 | 0x0010 | 0x4000  # no z-order, no focus, asynchronous
+            moved = bool(user.SetWindowPos(self.hwnd, None, *geometry, flags))
+            actual = None
+            if moved:
+                actual = wait_for_geometry(self.hwnd, geometry, .06 if crossing_output else 0)
+                if not _window_alive(self.hwnd, self.ident):
+                    return
+                if crossing_output and (not centered_on(actual, target['bounds']) or not near_geometry(actual, geometry)):
+                    if user.SetWindowPos(self.hwnd, None, *geometry, flags):
+                        actual = wait_for_geometry(self.hwnd, geometry)
+                        if not _window_alive(self.hwnd, self.ident):
+                            return
+            if not moved or not centered_on(actual, target['bounds']):
+                if not _window_alive(self.hwnd, self.ident):
+                    return
+                fallback = Placement(length=c.sizeof(Placement))
+                fallback.flags = 4  # WPF_ASYNCWINDOWPLACEMENT
+                fallback.show = 3 if maximized else 4
+                fallback.normal = w.RECT(
+                    geometry[0], geometry[1], geometry[0] + geometry[2], geometry[1] + geometry[3]
+                )
+                user.SetWindowPlacement(self.hwnd, c.byref(fallback))
+                return
+            if maximized and not getattr(user, 'IsZoomed', lambda _: False)(self.hwnd):
+                if not _window_alive(self.hwnd, self.ident):
+                    return
+                user.ShowWindowAsync(self.hwnd, 3)  # SW_SHOWMAXIMIZED
+
     def close(self):
-        with self.lock:
-            lease, self.lease = self.lease, None
-            if lease is None:
-                return
-            lease['viewers'] -= 1
-            if lease['viewers']:
-                return
-            self.claimed.pop((self.hwnd, self.ident), None)
-            with physical_pixels():
-                if identity(self.hwnd) == self.ident:
-                    saved = lease['saved']
-                    saved.flags |= 4  # WPF_ASYNCWINDOWPLACEMENT
-                    user.SetWindowPlacement(self.hwnd, c.byref(saved))
+        with self._lock_window((self.hwnd, self.ident)):
+            with self.lock:
+                lease, self.lease = self.lease, None
+                if lease is None:
+                    return
+                lease['viewers'] -= 1
+                if lease['viewers'] > 0:
+                    return
+                self.claimed.pop((self.hwnd, self.ident), None)
+            self._restore(lease)
 
 
 class NativeWindowFrames:

@@ -50,7 +50,7 @@ once('  const offer=active.localDescription;', r'''  const allowReverse=forceRel
 once("let reply;\n try{reply=await api('/api/ice',{cache:'no-store'})}catch{return}","const reply=await api('/api/ice',{cache:'no-store'});")
 once("viewerRelayTransport:tcpFallback?'tcp':undefined", 'wifiRelay:fullGather')
 once('12.02 · 23</small>','v45 · 远程桌面</small>')
-once('const VIEWER_BUILD=24;','const VIEWER_BUILD=89;')
+once('const VIEWER_BUILD=24;','const VIEWER_BUILD=90;')
 once("const mode=document.getElementById('deviceMode').value;pad.hidden=mode!=='trackpad';",
      """const mode=document.getElementById('deviceMode').value;
  if(mode==='trackpad'){window.diannowRecovery.discard();window.diannowMode.select('pad');return;}
@@ -432,6 +432,7 @@ function syncVideoState(force=false){const enabled=wantsDesktopVideo(),now=Date.
 once("value.videoEnabled!==!document.hidden","value.videoEnabled!==wantsDesktopVideo()")
 once("videoRequestedEnabled:document.hidden?0:1", "videoRequestedEnabled:wantsDesktopVideo()?1:0")
 once("function send(event,fast=false,legacyState=false){","""function send(event,fast=false,legacyState=false){
+ if(window.diannowExtendedBusy?.()&&!['videoState','audioState','microphoneState','ping','disconnect','release','dropPendingInput'].includes(event.type))return false;
  if(window.diannowWindowActive&&['relative','move','release'].includes(event.type)&&window.diannowWindowInput?.(event))
   return event.type==='release'?writeInput(control,event):true;
  if(window.diannowWindowSelecting?.()&&['key','keyState','text'].includes(event.type))return false;
@@ -530,7 +531,7 @@ once("return {fps:change!==null?change/elapsed:null,delta:change,source,age:",
      "const lastFrameAt=windowVideo?lastWindowPresentedFrame:(lastPresentedFrame||videoWatchStarted);\n return {fps:change!==null?change/elapsed:null,delta:change,source,age:")
 once("lastFrame=Date.now();lastPresentedFrame=Date.now();lastReceivedFrame=Date.now();decoderRecoveryAttempts=0;videoWatchStarted=Date.now();observeVideoFrames();",
      "beginVideoWatch();")
-once('async function closeConnection(){resetInputRepair();','async function closeConnection(){window.diannowResetWheelStream?.();if(intentional)window.diannowRecovery.clearStill();else if(lastPresentedFrame&&wantsDesktopVideo())window.diannowRecovery.holdStill(video);window.diannowMediaOfferAbort?.abort();window.diannowMediaOfferAbort=null;discardPreviousInput();resetInputRepair();')
+once('async function closeConnection(){resetInputRepair();','async function closeConnection(){window.diannowCleanupExtendedDesktop?.(intentional?\'exit\':\'disconnect\');window.diannowResetWheelStream?.();if(intentional)window.diannowRecovery.clearStill();else if(lastPresentedFrame&&wantsDesktopVideo())window.diannowRecovery.holdStill(video);window.diannowMediaOfferAbort?.abort();window.diannowMediaOfferAbort=null;discardPreviousInput();resetInputRepair();')
 once("document.getElementById('stop').onclick=async()=>{intentional=true;","document.getElementById('stop').onclick=async()=>{intentional=true;resetRecoveryInterval();window.diannowRecovery.discard();")
 once('function writeInput(channel,event){', "window.diannowAppChannel=()=>control?.readyState==='open'?control:null;\nwindow.diannowDistantRoute=()=>observedRoute||(inputHealth.rtt(control)||0)>120||(pingRtt||0)>150;\nfunction writeInput(channel,event){")
 once("window.diannowAppChannel=()=>control?.readyState==='open'?control:null;", """window.diannowAppChannel=()=>control?.readyState==='open'?control:null;
@@ -661,7 +662,8 @@ once("document.getElementById('audio').textContent=audioEnabled?'等待声音…
 begin=page.index('function updateQualityLabels(){')
 end=page.index('function formatMs(',begin)
 page=page[:begin]+"""function desktopProfile(){
- return {quality:qualitySelect.value==='2160'?'2160':'1440',fps:fpsSelect.value==='60'?60:120,fixedProfile:true};
+ const extQuality=window.diannowExtendedQuality?.();
+ return {quality:extQuality||(qualitySelect.value==='2160'?'2160':'1440'),fps:fpsSelect.value==='60'?60:120,fixedProfile:true};
 }
 function updateQualityLabels(){
  const target=desktopProfile();
@@ -670,13 +672,15 @@ function updateQualityLabels(){
 }
 function applyQuality(){
  const profile=desktopProfile();
+ const extQuality=window.diannowExtendedQuality?.();
  try{
-  sessionStorage.setItem('diannow.wifi.quality',profile.quality);
+  if(!extQuality)sessionStorage.setItem('diannow.wifi.quality',profile.quality);
   sessionStorage.setItem('diannow.wifi.fps',String(profile.fps));
  }catch{}
  send({type:'settings',...profile});updateQualityLabels();
 }
 qualitySelect.onchange=()=>{
+ if(window.diannowExtendedActive?.()||window.diannowExtendedBusy?.()){renderDisplay();return;}
  if(mirrorFitChoice){
   mirrorFitChoice=qualitySelect.value==='2160'?'adaptive4k':'adaptive';
   try{sessionStorage.setItem('diannow.mirror-fit',mirrorFitChoice);}catch{}
@@ -755,7 +759,7 @@ once('pendingWheel=null;motionQueue?.discardPending();', 'pendingWheel=null;wind
 once('motionQueue.flush();if(pendingMove&&send(pendingMove,true))pendingMove=null;if(pendingWheel&&send(pendingWheel))pendingWheel=null;requestAnimationFrame(moveLoop)', 'if(motionQueue.pendingTouch||motionQueue.pendingRelative||motionQueue.pendingMove||pendingMove||pendingWheel)scheduleMotion();requestAnimationFrame(moveLoop)')
 once('const now=performance.now();if(now-lastRelativeCheckpoint>=150)', 'const now=performance.now();if(connected)touchGestures.keepAlive(now);if(now-lastRelativeCheckpoint>=150)')
 once("return value==='original'?'原电脑桌面':'虚拟显示器 · 镜像'", "return ({original:'原电脑桌面',virtual:'虚拟显示器 · 镜像',adaptive:'独立扩展屏 · 2K',adaptive4k:'独立扩展屏 · 4K',virtualCustom:'独立扩展屏 · 自定义尺寸'})[value]||value")
-once("if(!['original','virtual','virtual4k'].includes(value))return;", "if(!['original','virtual','adaptive','adaptive4k'].includes(value))return;")
+once("if(!['original','virtual','virtual4k'].includes(value))return;", "if(!['original','virtual','adaptive','adaptive4k'].includes(value))return;\n if(window.diannowExtendedBusy?.()){notice('正在切换扩展桌面，请稍候');renderDisplay();return;}\n if(window.diannowExtendedActive?.()){notice('请先在“扩展桌面”中返回原桌面，再切换全局显示');renderDisplay();return;}")
 once("function requestDisplay(value,started=Date.now()){", """const portraitQuery=matchMedia('(orientation: portrait)');
 function adaptiveMode(mode){return mode==='adaptive'||mode==='adaptive4k';}
 function fitMode(mode){
@@ -770,12 +774,12 @@ function discardLocalRotation(){
  clearTimeout(orientationTimer);rotationPending=false;observedOrientation=fitMode('adaptive');
 }
 function applyLocalRotation(){
- if(!rotationPending||document.hidden||!connected||displayPending)return;
+ if(!rotationPending||document.hidden||!connected||displayPending||window.diannowExtendedActive?.()||window.diannowExtendedBusy?.())return;
  rotationPending=false;
  if(following&&adaptiveMode(desiredDisplay)&&lastFitMode!==fitMode(desiredDisplay))requestDisplay(desiredDisplay);
 }
 function rotated(){
- if(document.hidden||!connected){discardLocalRotation();return;}
+ if(document.hidden||!connected||window.diannowExtendedActive?.()||window.diannowExtendedBusy?.()){discardLocalRotation();return;}
  clearTimeout(orientationTimer);orientationTimer=setTimeout(()=>{
   const current=fitMode('adaptive');
   if(current!==observedOrientation){observedOrientation=current;rotationPending=following&&connected&&!document.hidden;}
@@ -790,7 +794,14 @@ function requestDisplay(value,started=Date.now()){""")
 once("resolution:value==='virtual4k'?'2160':'1080'", "resolution:adaptiveMode(value)?fitMode(value):qualitySelect.value==='2160'?'2160':'1440'")
 once("function resetDisplayConnection(){displayProtocol=false;", "function resetDisplayConnection(){discardLocalRotation();displayProtocol=false;")
 once("clearDisplayRequest();chosenDisplay=true;desiredDisplay=value;", "clearDisplayRequest();observedOrientation=fitMode('adaptive');rotationPending=false;following=adaptiveMode(value);try{sessionStorage.setItem('diannow.follow-orientation',following?'1':'0')}catch{}chosenDisplay=true;desiredDisplay=value;")
-once("const actual=value.display.virtual?'virtual':'original';", """const w=value.display.width||value.source?.width||0,h=value.display.height||value.source?.height||0;
+once("const actual=value.display.virtual?'virtual':'original';", """window.diannowSyncExtendedPong?.(value);
+ if(window.diannowExtendedActive?.()||window.diannowExtendedBusy?.()){
+  const output=document.getElementById('mirrorInfo');
+  if(output)output.textContent='';
+  renderDisplay();
+  return;
+ }
+ const w=value.display.width||value.source?.width||0,h=value.display.height||value.source?.height||0;
  const shortSide=Math.min(w,h),longSide=Math.max(w,h);
  const fit=shortSide===1440&&longSide===2560?'adaptive':shortSide===2160&&longSide===3840?'adaptive4k':'virtualCustom';
  const actual=value.display.virtual?(value.display.adaptive?fit:'virtual'):'original';
@@ -1063,7 +1074,7 @@ try{
  if(mode==='adaptive'||mode==='adaptive4k')mirrorFitChoice=mode;
 }catch{}
 function updateMirrorFit(){
- if(!mirrorFitChoice||!sourceWidth||!sourceHeight)return;
+ if(!mirrorFitChoice||!sourceWidth||!sourceHeight||window.diannowExtendedActive?.()||window.diannowExtendedBusy?.())return;
  const tag=mirrorFitChoice+':'+sourceWidth+'x'+sourceHeight;
  if(tag===mirrorFitApplied)return;
  mirrorFitApplied=tag;
@@ -1073,6 +1084,8 @@ function updateMirrorFit(){
 function chooseDisplayMode(){
  const choice=document.getElementById('displayMode').value;
  if(!connected){notice('请等待电脑连接后切换屏幕');renderDisplay();return;}
+ if(window.diannowExtendedBusy?.()){notice('正在切换扩展桌面，请稍候');renderDisplay();return;}
+ if(window.diannowExtendedActive?.()){notice('请先在“扩展桌面”中返回原桌面，再切换全局显示');renderDisplay();return;}
  window.diannowStopHostCamera?.();
  if(window.diannowWindowActive)window.diannowReturnToDesktop?.();
  mirrorFitChoice=adaptiveMode(choice)?choice:'';mirrorFitApplied='';
@@ -1083,15 +1096,37 @@ function chooseDisplayMode(){
  if(adaptiveMode(actualDisplay)||actualDisplay==='virtualCustom')requestDisplay('original');
  else{displayError='';renderDisplay();updateMirrorFit();}
 }
+window.diannowDisplayBusy=()=>Boolean(displayPending);
+window.diannowBeforeExtendedSwitch=()=>{clearDisplayRequest();following=false;discardLocalRotation();displayError='';renderDisplay();};
+window.diannowRenderDisplay=()=>renderDisplay();
+window.diannowReleaseInput=()=>{interruptTyping();composing=false;hardwareComposing=false;liveComposingText='';clearModifiers();clearTimeout(motionTimer);motionTimer=0;pendingMove=null;pendingWheel=null;window.diannowDiscardWheelTail?.();motionQueue?.discardPending();resetInputQueue();release();};
+window.diannowResumeDesktopAfterExtended=()=>{if(connected&&wantsDesktopVideo()){send({type:'settings',...desktopProfile()});updateQualityLabels();resumeDesktopView();}else updateQualityLabels();renderDisplay();};
 function renderDisplay(){
  const select=document.getElementById('displayMode'),mode=displayPending?.value||desiredDisplay;
+ const extScreen=window.diannowExtendedScreen?.(),extBusy=Boolean(window.diannowExtendedBusy?.());
+ select.disabled=Boolean(extScreen||extBusy);
+ qualitySelect.disabled=Boolean(extScreen||extBusy);
  select.value=mirrorFitChoice||(mode==='adaptive4k'?'extend4k':mode==='adaptive'?'extend2k':mode);""")
 once("const current=actualDisplay?'当前画面：'+displayName(actualDisplay):'正在确认实际画面';",
-     """const current=mirrorFitChoice&&sourceWidth&&sourceHeight
+     """const current=extBusy?'正在切换扩展桌面…'
+ :extScreen?'当前画面：扩展桌面 · '+(extScreen.label||extScreen.name)+(extScreen.width&&extScreen.height?' · '+extScreen.width+' × '+extScreen.height:'')+(extScreen.refresh?' / '+extScreen.refresh+' Hz':'')
+ :mirrorFitChoice&&sourceWidth&&sourceHeight
  ?'原桌面 · '+sourceWidth+' × '+sourceHeight+' / '+(sourceRefresh||'—')+' Hz · 随网页方向适配'
  :actualDisplay?'当前画面：'+displayName(actualDisplay):'正在确认实际画面';""")
 once("document.getElementById('displayMode').onchange=()=>requestDisplay(document.getElementById('displayMode').value);",
      "document.getElementById('displayMode').onchange=chooseDisplayMode;")
+once("document.getElementById('originalDesktop').onclick=()=>requestDisplay('original');",
+     "document.getElementById('originalDesktop').onclick=()=>{if(window.diannowExtendedActive?.()||window.diannowExtendedBusy?.()){window.diannowEndExtendedDesktop?.();return;}requestDisplay('original');};")
+once("if(!connected||e.isComposing||hardwareComposing||e.key==='Process'||e.key==='Unidentified')return;",
+     "if(!connected||window.diannowExtendedBusy?.()||e.isComposing||hardwareComposing||e.key==='Process'||e.key==='Unidentified')return;")
+once("if(!wheelTail||!connected||window.diannowWindowActive||performance.now()-wheelTail.at>250){discardWheelTail();return;}",
+     "if(!wheelTail||!connected||window.diannowWindowActive||window.diannowExtendedBusy?.()||performance.now()-wheelTail.at>250){discardWheelTail();return;}")
+once("function flushMotion(){\n motionTimer=0;lastMotionFlush=performance.now();",
+     "function flushMotion(){\n motionTimer=0;lastMotionFlush=performance.now();\n if(window.diannowExtendedBusy?.()){pendingMove=null;pendingWheel=null;return;}")
+once("inputSurface.onpointerdown=e=>{\n if(!requireInput())return;",
+     "inputSurface.onpointerdown=e=>{\n if(window.diannowExtendedBusy?.()||!requireInput())return;")
+once("if(!connected||!inputHealth.ready(control)||target===undefined){",
+     "if(window.diannowExtendedBusy?.()){notice('正在切换扩展桌面，请稍后再发送');return;}\n if(!connected||!inputHealth.ready(control)||target===undefined){")
 once("displayPong(value);if(value.inputError)", "displayPong(value);updateMirrorFit();if(value.inputError)")
 once("function fitViewport(){if(window.visualViewport&&document.documentElement?.style)document.documentElement.style.setProperty('--app-height',window.visualViewport.height+'px')}",
      """function fitViewport(){
@@ -1116,12 +1151,12 @@ typing.addEventListener('input',event=>{
  if(composing||event.isComposing)return;
  if(typing.value){liveComposingText=typing.value;sendLiveTyping(typing.value);}
 });""")
-once('</head>','<meta name="apple-mobile-web-app-capable" content="yes"><meta name="mobile-web-app-capable" content="yes"><link rel="stylesheet" href="./glass.css?v=89"><script defer src="./glass.js?v=89"></script><script defer src="./window-scene.js?v=89"></script><script src="./accessory-lock.js" defer></script><script src="./files.js" defer></script><script src="./camera.js" defer></script><script src="./speaker.js" defer></script></head>')
-page=re.sub(r'(<script src="\./[a-z-]+\.js)"',r'\1?v=89"',page)
+once('</head>','<meta name="apple-mobile-web-app-capable" content="yes"><meta name="mobile-web-app-capable" content="yes"><link rel="stylesheet" href="./glass.css?v=90"><script defer src="./glass.js?v=90"></script><script defer src="./window-scene.js?v=90"></script><script src="./accessory-lock.js" defer></script><script src="./files.js" defer></script><script src="./camera.js" defer></script><script src="./speaker.js" defer></script></head>')
+page=re.sub(r'(<script src="\./[a-z-]+\.js)"',r'\1?v=90"',page)
 for folder in (root/'wifi',root/'docs'/'wifi'):
     folder.mkdir(parents=True,exist_ok=True)
     (folder/'index.html').write_text(page,encoding='utf8',newline='\n')
-    (folder/'version.json').write_text('{"build":89}\n',encoding='utf8',newline='\n')
+    (folder/'version.json').write_text('{"build":90}\n',encoding='utf8',newline='\n')
     if folder != root/'wifi':
         for asset in ('signal.js','access.js','input-health.js','recovery.js','mode.js','pad.js','pad-gestures.js','host-directory.json','glass.js','glass.css','window-scene.js'):
             (folder/asset).write_bytes((root/'wifi'/asset).read_bytes())

@@ -498,9 +498,276 @@ async def verify_coalesced_scroll_session():
         assert posted==[960,240] and replies[-1]=={'type':'appsReply','id':'stale','ok':True}
 
 
+def verify_window_placement_restore():
+    import contextlib
+    import window_viewport as vp
+
+    primary = {'name': 'PHYS1', 'attached': True, 'primary': True, 'virtual': False, 'independent': False,
+               'bounds': (0, 0, 1920, 1080), 'work': (0, 0, 1920, 1040)}
+    secondary = {'name': 'PHYS2', 'attached': True, 'primary': False, 'virtual': False, 'independent': False,
+                 'bounds': (1920, 0, 2560, 1440), 'work': (1920, 0, 2560, 1400)}
+    virtual = {'name': 'VIRT1', 'attached': True, 'primary': False, 'virtual': True, 'independent': True,
+               'bounds': (4480, 0, 3840, 2160), 'work': (4480, 0, 3840, 2160)}
+    active_displays = [primary, secondary, virtual]
+
+    state = {}
+    calls = []
+    now = [100.0]
+
+    def fake_monotonic():
+        return now[0]
+
+    def fake_sleep(dt):
+        now[0] += max(dt, .01)
+
+    def fake_work_area(bounds):
+        for d in active_displays:
+            if tuple(d['bounds']) == tuple(bounds):
+                return d['work']
+        return bounds
+
+    class FakeUser:
+        def GetWindowPlacement(self, hwnd, ptr):
+            st = state[hwnd]
+            p = ptr._obj
+            p.show = st['show']
+            p.flags = st.get('flags', 0)
+            nx, ny, nw, nh = st['normal']
+            p.normal.left, p.normal.top, p.normal.right, p.normal.bottom = nx, ny, nx + nw, ny + nh
+            return 1
+
+        def SetWindowPlacement(self, hwnd, ptr):
+            p = ptr._obj
+            rect = (p.normal.left, p.normal.top, p.normal.right - p.normal.left, p.normal.bottom - p.normal.top)
+            calls.append(('SetWindowPlacement', hwnd, p.show, rect))
+            state[hwnd]['rect'] = rect
+            state[hwnd]['zoomed'] = (p.show == 3)
+            return 1
+
+        def GetWindowRect(self, hwnd, ptr):
+            st = state[hwnd]
+            if st['rect'] is None:
+                return 0
+            x, y, width, height = st['rect']
+            r = ptr._obj
+            r.left, r.top, r.right, r.bottom = x, y, x + width, y + height
+            return 1
+
+        def SetWindowPos(self, hwnd, _after, x, y, width, height, flags):
+            st = state[hwnd]
+            calls.append(('SetWindowPos', hwnd, (x, y, width, height), flags))
+            hook = st.get('on_move')
+            if hook:
+                hook(hwnd, (x, y, width, height))
+            if st.get('dpi_mismatch_once'):
+                st['dpi_mismatch_once'] = False
+                st['rect'] = (x, y, width + 80, height + 40)
+            else:
+                st['rect'] = (x, y, width, height)
+            return 1
+
+        def IsZoomed(self, hwnd):
+            return 1 if state[hwnd]['zoomed'] else 0
+
+        def IsIconic(self, hwnd):
+            return 1 if state[hwnd].get('iconic') else 0
+
+        def IsWindow(self, hwnd):
+            return 1 if state[hwnd].get('alive', True) else 0
+
+        def IsWindowVisible(self, hwnd):
+            return 1 if state[hwnd].get('visible', True) else 0
+
+        def ShowWindowAsync(self, hwnd, cmd):
+            calls.append(('ShowWindowAsync', hwnd, cmd))
+            if cmd == 4:
+                state[hwnd]['zoomed'] = False
+            elif cmd == 3:
+                state[hwnd]['zoomed'] = True
+            return 1
+
+    fake_user = FakeUser()
+    ident_map = {}
+
+    def fake_identity(hwnd):
+        return ident_map.get(hwnd, (0, 0))
+
+    vp.WindowPlacement.claimed.clear()
+    vp.WindowPlacement._window_locks.clear()
+    try:
+        with patch.object(vp, 'user', fake_user), \
+             patch.object(vp, 'identity', side_effect=fake_identity), \
+             patch.object(vp, 'displays', side_effect=lambda: list(active_displays)), \
+             patch.object(vp, 'monitor_work_area', side_effect=fake_work_area), \
+             patch.object(vp, 'physical_pixels', contextlib.nullcontext), \
+             patch.object(vp.time, 'monotonic', side_effect=fake_monotonic), \
+             patch.object(vp.time, 'sleep', side_effect=fake_sleep):
+            # 1. Normal window on secondary physical desktop + DPI reapply on return.
+            ident_map[1] = (10, 1)
+            state[1] = {'rect': (2100, 120, 1200, 800), 'normal': (2100, 120, 1200, 800),
+                        'show': 1, 'zoomed': False, 'dpi_mismatch_once': True}
+            p1 = vp.WindowPlacement(1, (10, 1))
+            state[1]['rect'] = (4600, 100, 2560, 1440)  # moved to virtual screen
+            calls.clear()
+            p1.close()
+            assert state[1]['rect'] == (2100, 120, 1200, 800) and not state[1]['zoomed']
+            assert [c[0] for c in calls] == ['SetWindowPos', 'SetWindowPos']
+
+            # 2. Maximized window on secondary physical desktop restores normal size then maximizes.
+            ident_map[2] = (20, 2)
+            state[2] = {'rect': (1912, -8, 2576, 1416), 'normal': (2050, 100, 1100, 750),
+                        'show': 3, 'zoomed': True}
+            p2 = vp.WindowPlacement(2, (20, 2))
+            state[2]['rect'] = (4600, 100, 2560, 1440)
+            state[2]['zoomed'] = False
+            calls.clear()
+            p2.close()
+            assert state[2]['rect'] == (2050, 100, 1100, 750) and state[2]['zoomed'] is True
+            assert [c[:2] for c in calls] == [('SetWindowPos', 2), ('ShowWindowAsync', 2)]
+            assert calls[-1][2] == 3
+
+            # 3. Window originally on virtual display falls back to primary work area.
+            ident_map[3] = (30, 3)
+            state[3] = {'rect': (4700, 200, 1400, 900), 'normal': (4700, 200, 1400, 900),
+                        'show': 1, 'zoomed': False}
+            p3 = vp.WindowPlacement(3, (30, 3))
+            calls.clear()
+            p3.close()
+            assert vp.centered_on(state[3]['rect'], primary['bounds'])
+            assert state[3]['rect'] == (260, 70, 1400, 900)
+
+            # 4. Disconnected original physical display falls back to primary work area.
+            ident_map[4] = (40, 4)
+            state[4] = {'rect': (2200, 150, 1000, 700), 'normal': (2200, 150, 1000, 700),
+                        'show': 1, 'zoomed': False}
+            p4 = vp.WindowPlacement(4, (40, 4))
+            state[4]['rect'] = (4600, 100, 2560, 1440)
+            active_displays[:] = [primary, virtual]
+            calls.clear()
+            p4.close()
+            assert state[4]['rect'] == (460, 170, 1000, 700)
+            active_displays[:] = [primary, secondary, virtual]
+
+            # 5. Multi-viewer lease keeps window on virtual screen until the last viewer exits.
+            ident_map[5] = (50, 5)
+            state[5] = {'rect': (100, 80, 1000, 700), 'normal': (100, 80, 1000, 700),
+                        'show': 1, 'zoomed': False}
+            v1 = vp.WindowPlacement(5, (50, 5))
+            v2 = vp.WindowPlacement(5, (50, 5))
+            state[5]['rect'] = (4600, 100, 2560, 1440)
+            calls.clear()
+            v1.close()
+            assert not calls and state[5]['rect'] == (4600, 100, 2560, 1440)
+            v2.close()
+            assert state[5]['rect'] == (100, 80, 1000, 700) and (5, (50, 5)) not in vp.WindowPlacement.claimed
+
+            # 6. Closed/hidden-to-tray or recycled HWND is never resurrected or moved.
+            ident_map[6] = (60, 6)
+            state[6] = {'rect': (120, 90, 900, 600), 'normal': (120, 90, 900, 600),
+                        'show': 1, 'zoomed': False, 'visible': True}
+            p6 = vp.WindowPlacement(6, (60, 6))
+            state[6]['rect'] = (4600, 100, 2560, 1440)
+            state[6]['visible'] = False
+            calls.clear()
+            p6.close()
+            assert not calls
+
+            ident_map[7] = (70, 7)
+            state[7] = {'rect': (120, 90, 900, 600), 'normal': (120, 90, 900, 600),
+                        'show': 1, 'zoomed': False}
+            p7 = vp.WindowPlacement(7, (70, 7))
+            ident_map[7] = (999, 9)  # recycled HWND
+            calls.clear()
+            p7.close()
+            assert not calls
+
+            # 7. Restoring one window does not block another session's window.
+            entered, release = threading.Event(), threading.Event()
+            ident_map[8] = (80, 8)
+            ident_map[9] = (90, 9)
+            state[8] = {'rect': (100, 100, 800, 600), 'normal': (100, 100, 800, 600),
+                        'show': 1, 'zoomed': False,
+                        'on_move': lambda *_: (entered.set(), release.wait(2))}
+            state[9] = {'rect': (150, 120, 800, 600), 'normal': (150, 120, 800, 600),
+                        'show': 1, 'zoomed': False}
+            p8 = vp.WindowPlacement(8, (80, 8))
+            state[8]['rect'] = (4600, 100, 2560, 1440)
+            worker = threading.Thread(target=p8.close)
+            worker.start()
+            assert entered.wait(1)
+            p9 = vp.WindowPlacement(9, (90, 9))
+            p9.close()
+            release.set()
+            worker.join(2)
+            assert not worker.is_alive() and state[8]['rect'] == (100, 100, 800, 600)
+    finally:
+        vp.WindowPlacement.claimed.clear()
+        vp.WindowPlacement._window_locks.clear()
+    print('WindowPlacement restore (normal, maximized, virtual/invalid fallback, leases, identity/visibility, non-blocking) verified.')
+
+
+async def verify_disconnect_cleanup_closes_placement():
+    import asyncio
+    import json
+
+    # 1. WindowSource.close() still closes placement even if control.stop() raises, and is idempotent.
+    closed_placements = []
+    fake_placement = SimpleNamespace(close=lambda: closed_placements.append(1))
+    broken_source = scene.WindowSource.__new__(scene.WindowSource)
+    broken_source.hwnd = 1; broken_source.ident = (1, 1); broken_source.closed = False
+    broken_source.lock = threading.Lock(); broken_source.latest = None; broken_source._frame_pool = []
+    broken_source.tree = None; broken_source.drag = None; broken_source.box = None
+    broken_source.placement = fake_placement
+    broken_source.control = SimpleNamespace(stop=lambda: (_ for _ in ()).throw(RuntimeError('stop failed')))
+    broken_source.close()
+    broken_source.close()
+    assert closed_placements == [1]
+
+    # 2. Closing a session while winSelect is in-flight still closes the late WindowSource.
+    late_closed = threading.Event()
+    started = threading.Event()
+    proceed = threading.Event()
+    late_source = SimpleNamespace(close=late_closed.set, placement=None)
+    channel = SimpleNamespace(label='input', readyState='open', send=lambda _: None)
+    desktop = SimpleNamespace(track=None, session_id='disc', input=SimpleNamespace(release_owner=lambda *_: None),
+                              set_video_enabled=lambda *_: None)
+    session = scene.WindowSession(desktop)
+
+    def slow_open(*_):
+        started.set()
+        assert proceed.wait(2)
+        return late_source
+
+    try:
+        with patch.object(scene, 'windows', return_value={'k': (10, (10, 1), 'App')}), \
+             patch.object(scene, 'restore_if_minimized'), \
+             patch.object(scene, 'open_selected_window', side_effect=slow_open):
+            assert session.dispatch({'type': 'winSelect', 'id': 's1', 'key': 'k', 'renderProtocol': 2}, channel)
+            assert await asyncio.to_thread(started.wait, 1)
+            session.close()
+            proceed.set()
+            assert await asyncio.to_thread(late_closed.wait, 2)
+    finally:
+        proceed.set()
+        session.close()
+
+    # 3. watch_native detaches when channel closes without explicit winEnd.
+    detached = []
+    watch_session = scene.WindowSession.__new__(scene.WindowSession)
+    watch_session.epoch = 3
+    watch_session.source = SimpleNamespace(closed=False)
+    watch_session.channel = SimpleNamespace(readyState='closed')
+    watch_session.detach = lambda: detached.append(True)
+    await watch_session.watch_native(3)
+    assert detached == [True]
+    print('Disconnect, in-flight winSelect cancellation, and capture cleanup placement release verified.')
+
+
 if __name__=='__main__':
     import asyncio
+    verify_window_placement_restore()
     asyncio.run(verify_stale_terminal_scroll_and_ended_track())
     asyncio.run(verify_coalesced_scroll_session())
     asyncio.run(verify_transactional_app_switch())
+    asyncio.run(verify_disconnect_cleanup_closes_placement())
     print('Late reliable scroll tails are discarded and a stopped native track can safely return to desktop.')
