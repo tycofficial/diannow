@@ -160,11 +160,58 @@
     if(displayStatusEl?.parentNode===settings)displayStatusEl.after(extCard);
     else settings.append(extCard);
     let extScreens=[],extSelectedId='',extActiveScreen=null,extActiveQuality='',extActivatedAt=0,extChannel=null,extBusy=false,extLoading=false;
+    let extPendingMode='',extListPromise=null;
     let extSessionGen=0,extListGen=0,extOpGen=0;
     let extStatusText='未启用 · 可自动分配或按空闲屏幕启用',extStatusTone='';
     const extObserved=new WeakSet();
     const extNow=()=>typeof performance!=='undefined'&&typeof performance.now==='function'?performance.now():0;
     const normalizeDisplayName=name=>typeof name==='string'?name.trim().replace(/^\\\\\.\\/,'').toLowerCase():'';
+    function extResolutionTier(s){
+      if(!s||!s.width||!s.height)return '';
+      const longSide=Math.max(s.width,s.height),shortSide=Math.min(s.width,s.height);
+      if(longSide===3840&&shortSide===2160)return '4k';
+      if(longSide===2560&&shortSide===1440)return '2k';
+      return '';
+    }
+    function inferExtQuality(s,fallback){
+      const exact=extResolutionTier(s);
+      if(exact)return exact;
+      if(s?.width&&s?.height){
+        const longSide=Math.max(s.width,s.height),shortSide=Math.min(s.width,s.height);
+        if(longSide>=3840&&shortSide>=2160)return '4k';
+        if(longSide>=2560&&shortSide>=1440)return '2k';
+      }
+      return fallback==='4k'?'4k':'2k';
+    }
+    function pickExtScreen(quality,explicitId=''){
+      if(explicitId){
+        const chosen=extScreens.find(s=>s.id===explicitId);
+        if(chosen&&chosen.used&&!chosen.mine){
+          return {error:'该屏幕正在被占用，请选择空闲屏幕或自动分配'};
+        }
+        return {screenId:explicitId};
+      }
+      if(!extScreens.length)return {screenId:''};
+      const available=extScreens.filter(s=>!s.used||s.mine);
+      if(!available.length){
+        return {error:'当前没有空闲扩展屏幕，请稍后刷新重试'};
+      }
+      const exactAll=extScreens.filter(s=>extResolutionTier(s)===quality);
+      const exactAvail=available.filter(s=>extResolutionTier(s)===quality);
+      if(exactAvail.length){
+        exactAvail.sort((a,b)=>(b.mine?1:0)-(a.mine?1:0)||(b.refresh-a.refresh));
+        return {screenId:exactAvail[0].id,screen:exactAvail[0]};
+      }
+      if(exactAll.length){
+        return {error:'对应 '+quality.toUpperCase()+' 扩展屏正在被占用，请选择其他空闲屏幕或稍后重试'};
+      }
+      const ranked=[...available].sort((a,b)=>{
+        const areaA=a.width*a.height,areaB=b.width*b.height;
+        const pref=quality==='4k'?(areaB-areaA):(Math.abs(areaA-2560*1440)-Math.abs(areaB-2560*1440));
+        return pref||(b.refresh-a.refresh)||(b.mine?1:0)-(a.mine?1:0);
+      });
+      return {screenId:ranked[0].id,screen:ranked[0]};
+    }
     function normalizeExtScreen(raw){
       if(!raw||typeof raw!=='object')return null;
       const id=typeof raw.id==='string'?raw.id.trim():'';
@@ -194,11 +241,12 @@
       if(msg&&/[\u4e00-\u9fff]/.test(msg))return msg;
       return fallback;
     }
+    let lastExtListError='';
     function syncExtendedFault(message,{ended=false}={}){
       if(!extActiveScreen&&!extBusy)return false;
       const prevId=extActiveScreen?.id;
       extOpGen++;extListGen++;
-      extActiveScreen=null;extActiveQuality='';extActivatedAt=0;extChannel=null;extBusy=false;extLoading=false;
+      extActiveScreen=null;extActiveQuality='';extActivatedAt=0;extChannel=null;extBusy=false;extPendingMode='';extLoading=false;extListPromise=null;
       if(prevId)extScreens=extScreens.map(s=>s.id===prevId?{...s,mine:false,used:false}:s);
       extStatusText=(typeof message==='string'&&message.trim())||(ended?'已返回原电脑桌面':'扩展屏画面异常，已返回原桌面');
       extStatusTone=ended?'':'error';
@@ -278,7 +326,7 @@
       }
       extSessionGen++;extListGen++;extOpGen++;
       const hadState=Boolean(extActiveScreen||extBusy||extScreens.length);
-      extActiveScreen=null;extActiveQuality='';extActivatedAt=0;extChannel=null;extBusy=false;extLoading=false;extScreens=[];extSelectedId='';
+      extActiveScreen=null;extActiveQuality='';extActivatedAt=0;extChannel=null;extBusy=false;extPendingMode='';extLoading=false;extListPromise=null;extScreens=[];extSelectedId='';lastExtListError='';
       extStatusText=reason==='exit'||reason==='pagehide'?'已退出扩展桌面':'连接已断开，扩展桌面状态已重置';
       extStatusTone='';
       renderExt();
@@ -287,69 +335,115 @@
     async function refreshExtScreens({quiet=false}={}){
       const ch=window.diannowAppChannel?.();
       if(!ch||ch.readyState!=='open'){
-        if(!quiet){extStatusText='请等待电脑连接后再刷新空闲屏幕';extStatusTone='error';renderExt();}
+        lastExtListError='请等待电脑连接后再刷新空闲屏幕';
+        if(!quiet){extStatusText=lastExtListError;extStatusTone='error';renderExt();}
         return false;
       }
       watchExtChannel(ch);
       const gen=++extListGen,sGen=extSessionGen;
-      extLoading=true;
-      if(!quiet&&!extActiveScreen){extStatusText='正在读取空闲扩展屏幕…';extStatusTone='busy';}
+      extLoading=true;lastExtListError='';
+      if(!quiet&&!extActiveScreen&&!extBusy){extStatusText='正在读取空闲扩展屏幕…';extStatusTone='busy';}
       renderExt();
-      try{
-        const reply=await request('extList');
-        if(gen!==extListGen||sGen!==extSessionGen||ch!==window.diannowAppChannel?.())return false;
-        if(!Array.isArray(reply?.screens))throw Error('电脑端尚未升级，暂不支持扩展桌面');
-        const list=reply.screens.map(normalizeExtScreen).filter(Boolean);
-        extScreens=list;
-        const mine=list.find(s=>s.mine);
-        if(mine){
-          extActiveScreen=mine;extChannel=ch;
-          if(!extActiveQuality)extActiveQuality=mine.width>=3840||mine.height>=2160?'4k':extQualitySelect.value==='4k'?'4k':'2k';
-          if(!extActivatedAt)extActivatedAt=extNow();
-        }else if(extActiveScreen&&!extBusy){extActiveScreen=null;extActiveQuality='';extActivatedAt=0;extChannel=null;}
-        if(extSelectedId&&!list.some(s=>s.id===extSelectedId&&(!s.used||s.mine)))extSelectedId=extActiveScreen?.id||'';
-        if(extActiveScreen){
-          extStatusText='当前使用：'+extActiveScreen.label+'（'+formatExtMeta(extActiveScreen)+'）';extStatusTone='active';
-        }else{
-          const freeCount=list.filter(s=>!s.used).length;
-          extStatusText=list.length?'空闲屏幕 '+freeCount+' / '+list.length+' 台，可自动分配或按屏选择':'电脑暂未检测到可用扩展屏幕';
-          extStatusTone='';
+      const task=(async()=>{
+        try{
+          const reply=await request('extList');
+          if(gen!==extListGen||sGen!==extSessionGen||ch!==window.diannowAppChannel?.())return false;
+          if(!Array.isArray(reply?.screens))throw Error('电脑端尚未升级，暂不支持扩展桌面');
+          const list=reply.screens.map(normalizeExtScreen).filter(Boolean);
+          extScreens=list;
+          const mine=list.find(s=>s.mine);
+          if(mine){
+            extActiveScreen=mine;extChannel=ch;
+            if(!extActiveQuality)extActiveQuality=inferExtQuality(mine,extQualitySelect.value);
+            extQualitySelect.value=extActiveQuality;
+            if(!extActivatedAt)extActivatedAt=extNow();
+          }else if(extActiveScreen&&!extBusy){extActiveScreen=null;extActiveQuality='';extActivatedAt=0;extChannel=null;}
+          if(extSelectedId&&!list.some(s=>s.id===extSelectedId&&(!s.used||s.mine)))extSelectedId=extActiveScreen?.id||'';
+          if(!extBusy){
+            if(extActiveScreen){
+              extStatusText='当前使用：'+extActiveScreen.label+'（'+formatExtMeta(extActiveScreen)+'）';extStatusTone='active';
+            }else{
+              const freeCount=list.filter(s=>!s.used).length;
+              extStatusText=list.length?'空闲屏幕 '+freeCount+' / '+list.length+' 台，可自动分配或按屏选择':'电脑暂未检测到可用扩展屏幕';
+              extStatusTone='';
+            }
+          }
+          extLoading=false;renderExt();window.diannowRenderDisplay?.();
+          return true;
+        }catch(e){
+          if(gen!==extListGen||sGen!==extSessionGen||ch!==window.diannowAppChannel?.())return false;
+          extLoading=false;
+          lastExtListError=extErrorText(e,'读取扩展屏幕失败，请重试');
+          if(!quiet){extStatusText=lastExtListError;extStatusTone='error';}
+          renderExt();
+          return false;
+        }finally{
+          if(extListPromise===task)extListPromise=null;
         }
-        extLoading=false;renderExt();window.diannowRenderDisplay?.();
-        return true;
-      }catch(e){
-        if(gen!==extListGen||sGen!==extSessionGen||ch!==window.diannowAppChannel?.())return false;
-        extLoading=false;
-        if(!quiet){extStatusText=extErrorText(e,'读取扩展屏幕失败，请重试');extStatusTone='error';}
-        renderExt();
+      })();
+      extListPromise=task;
+      return task;
+    }
+    async function startExtendedDesktop(opts={}){
+      if(extBusy){
+        window.diannowNotice?.('正在切换扩展桌面，请稍候');
+        window.diannowRenderDisplay?.();
         return false;
       }
-    }
-    async function startExtendedDesktop(){
-      if(extBusy)return false;
       if(window.diannowDisplayBusy?.()){
         extStatusText='正在切换全局显示，请等待完成后再启用扩展桌面';extStatusTone='error';
-        renderExt();window.diannowNotice?.(extStatusText);return false;
+        renderExt();window.diannowRenderDisplay?.();window.diannowNotice?.(extStatusText);return false;
       }
       const ch=window.diannowAppChannel?.();
       if(!ch||ch.readyState!=='open'){
         extStatusText='请等待电脑连接后再启用扩展桌面';extStatusTone='error';
-        renderExt();window.diannowNotice?.(extStatusText);return false;
+        renderExt();window.diannowRenderDisplay?.();window.diannowNotice?.(extStatusText);return false;
       }
-      const chosen=extSelectedId?extScreens.find(s=>s.id===extSelectedId):null;
-      if(chosen&&chosen.used&&!chosen.mine){
-        extStatusText='该屏幕正在被占用，请选择空闲屏幕或自动分配';extStatusTone='error';
-        renderExt();return false;
+      const autoMatch=Boolean(opts.autoMatch),ensureList=Boolean(opts.ensureList);
+      const quality=opts.quality==='4k'?'4k':opts.quality==='2k'?'2k':(extQualitySelect.value==='4k'?'4k':'2k');
+      let gen=0,sGen=extSessionGen;
+      if(ensureList&&!extScreens.length){
+        gen=++extOpGen;
+        extBusy=true;extPendingMode=quality;
+        extStatusText='正在读取空闲扩展屏幕…';extStatusTone='busy';
+        renderExt();window.diannowRenderDisplay?.();
+        const ok=await (extListPromise||refreshExtScreens({quiet:false}));
+        if(gen!==extOpGen||sGen!==extSessionGen||ch!==window.diannowAppChannel?.())return false;
+        if(!ok){
+          extBusy=false;extPendingMode='';
+          extStatusText=lastExtListError||'读取扩展屏幕失败，请重试';extStatusTone='error';
+          renderExt();window.diannowRenderDisplay?.();window.diannowNotice?.(extStatusText);
+          return false;
+        }
+        if(!extScreens.length){
+          extBusy=false;extPendingMode='';
+          extStatusText='电脑暂未检测到可用扩展屏幕';extStatusTone='error';
+          renderExt();window.diannowRenderDisplay?.();window.diannowNotice?.(extStatusText);
+          return false;
+        }
+        extBusy=false;extPendingMode='';
+      }
+      if(autoMatch&&extActiveScreen&&extActiveQuality===quality&&(!extResolutionTier(extActiveScreen)||extResolutionTier(extActiveScreen)===quality)){
+        renderExt();window.diannowRenderDisplay?.();
+        return true;
+      }
+      const sameActiveMismatch=!autoMatch&&extSelectedId&&extSelectedId===extActiveScreen?.id&&extResolutionTier(extActiveScreen)&&extResolutionTier(extActiveScreen)!==quality;
+      const explicitId=autoMatch||sameActiveMismatch?'':(extSelectedId||'');
+      const pick=pickExtScreen(quality,explicitId);
+      if(pick.error){
+        extStatusText=pick.error;extStatusTone='error';
+        renderExt();window.diannowRenderDisplay?.();window.diannowNotice?.(extStatusText);
+        return false;
       }
       window.diannowStopHostCamera?.();
       if(window.diannowWindowActive||window.diannowWindowSelecting?.())window.diannowReturnToDesktop?.(true);
       window.diannowReleaseInput?.();
       window.diannowBeforeExtendedSwitch?.();
       watchExtChannel(ch);
-      const gen=++extOpGen,sGen=extSessionGen;extListGen++;
-      extBusy=true;extLoading=false;
-      const quality=extQualitySelect.value==='4k'?'4k':'2k';
-      const screenId=extSelectedId||'';
+      if(!gen)gen=++extOpGen;
+      extListGen++;
+      extBusy=true;extPendingMode=quality;extLoading=false;
+      const screenId=pick.screenId||'';
       extStatusText='正在启用扩展桌面（'+quality.toUpperCase()+'）…';extStatusTone='busy';
       renderExt();window.diannowRenderDisplay?.();
       try{
@@ -358,7 +452,10 @@
         const screen=normalizeExtScreen(reply?.screen);
         if(!screen)throw Error('电脑端尚未升级或未返回扩展屏信息');
         screen.mine=true;screen.used=true;
-        extActiveScreen=screen;extActiveQuality=reply?.quality==='4k'||reply?.quality==='2k'?reply.quality:quality;
+        extActiveScreen=screen;
+        extActiveQuality=reply?.quality==='4k'||reply?.quality==='2k'?reply.quality:inferExtQuality(screen,quality);
+        extQualitySelect.value=extActiveQuality;
+        try{sessionStorage.setItem(extQualityKey,extActiveQuality);}catch{}
         extActivatedAt=extNow();extChannel=ch;extSelectedId=screen.id;
         let updated=false;
         extScreens=extScreens.map(s=>{
@@ -366,7 +463,7 @@
           return s.mine?{...s,mine:false,used:false}:s;
         });
         if(!updated)extScreens=[...extScreens,screen];
-        extBusy=false;
+        extBusy=false;extPendingMode='';
         extStatusText='已启用：'+screen.label+'（'+formatExtMeta(screen)+'）';extStatusTone='active';
         renderExt();
         window.diannowResumeDesktopAfterExtended?.();
@@ -374,7 +471,7 @@
         return true;
       }catch(e){
         if(gen!==extOpGen||sGen!==extSessionGen||ch!==window.diannowAppChannel?.())return false;
-        extBusy=false;
+        extBusy=false;extPendingMode='';
         extStatusText=extErrorText(e,'启用扩展桌面失败，请重试');extStatusTone='error';
         renderExt();
         if(extActiveScreen)window.diannowRenderDisplay?.();
@@ -384,7 +481,11 @@
       }
     }
     async function endExtendedDesktop(){
-      if(extBusy)return false;
+      if(extBusy){
+        window.diannowNotice?.('正在切换扩展桌面，请稍候');
+        window.diannowRenderDisplay?.();
+        return false;
+      }
       const ch=window.diannowAppChannel?.();
       if(!ch||ch.readyState!=='open'){cleanupExtended('disconnect');return false;}
       window.diannowStopHostCamera?.();
@@ -392,7 +493,7 @@
       window.diannowReleaseInput?.();
       watchExtChannel(ch);
       const gen=++extOpGen,sGen=extSessionGen;extListGen++;
-      extBusy=true;extLoading=false;
+      extBusy=true;extPendingMode='original';extLoading=false;
       extStatusText='正在返回原电脑桌面…';extStatusTone='busy';
       renderExt();window.diannowRenderDisplay?.();
       try{
@@ -400,8 +501,11 @@
         if(gen!==extOpGen||sGen!==extSessionGen||ch!==window.diannowAppChannel?.())return false;
         if(reply?.ended!==true)throw Error('电脑端未确认返回原桌面，请确认电脑端已升级');
         const endedId=extActiveScreen?.id;
-        extActiveScreen=null;extActiveQuality='';extActivatedAt=0;extChannel=null;extBusy=false;
-        if(endedId)extScreens=extScreens.map(s=>s.id===endedId?{...s,mine:false,used:false}:s);
+        extActiveScreen=null;extActiveQuality='';extActivatedAt=0;extChannel=null;extBusy=false;extPendingMode='';
+        if(endedId){
+          extScreens=extScreens.map(s=>s.id===endedId?{...s,mine:false,used:false}:s);
+          if(extSelectedId===endedId)extSelectedId='';
+        }
         extStatusText='已返回原电脑桌面';extStatusTone='';
         renderExt();
         window.diannowResumeDesktopAfterExtended?.();
@@ -409,7 +513,7 @@
         return true;
       }catch(e){
         if(gen!==extOpGen||sGen!==extSessionGen||ch!==window.diannowAppChannel?.())return false;
-        extBusy=false;
+        extBusy=false;extPendingMode='';
         extStatusText=extErrorText(e,'返回原桌面失败，请重试');extStatusTone='error';
         renderExt();window.diannowRenderDisplay?.();
         window.diannowNotice?.(extStatusText);
@@ -431,6 +535,8 @@
     window.diannowExtendedBusy=()=>extBusy;
     window.diannowExtendedScreen=()=>extActiveScreen?{...extActiveScreen}:null;
     window.diannowExtendedQuality=()=>extActiveScreen?(extActiveQuality==='4k'?'2160':'1440'):null;
+    window.diannowExtendedPendingQuality=()=>extBusy?(extPendingMode==='4k'?'2160':extPendingMode==='2k'?'1440':extPendingMode||null):null;
+    window.diannowStartExtendedDesktop=quality=>startExtendedDesktop({quality:quality==='4k'?'4k':'2k',autoMatch:true,ensureList:true});
     window.diannowSyncExtendedPong=value=>{
       if(!extActiveScreen||extBusy||!value||typeof value!=='object')return false;
       if(value.extended&&typeof value.extended==='object'){

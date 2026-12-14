@@ -50,7 +50,7 @@ once('  const offer=active.localDescription;', r'''  const allowReverse=forceRel
 once("let reply;\n try{reply=await api('/api/ice',{cache:'no-store'})}catch{return}","const reply=await api('/api/ice',{cache:'no-store'});")
 once("viewerRelayTransport:tcpFallback?'tcp':undefined", 'wifiRelay:fullGather')
 once('12.02 · 23</small>','v45 · 远程桌面</small>')
-once('const VIEWER_BUILD=24;','const VIEWER_BUILD=90;')
+once('const VIEWER_BUILD=24;','const VIEWER_BUILD=91;')
 once("const mode=document.getElementById('deviceMode').value;pad.hidden=mode!=='trackpad';",
      """const mode=document.getElementById('deviceMode').value;
  if(mode==='trackpad'){window.diannowRecovery.discard();window.diannowMode.select('pad');return;}
@@ -1085,12 +1085,26 @@ function chooseDisplayMode(){
  const choice=document.getElementById('displayMode').value;
  if(!connected){notice('请等待电脑连接后切换屏幕');renderDisplay();return;}
  if(window.diannowExtendedBusy?.()){notice('正在切换扩展桌面，请稍候');renderDisplay();return;}
- if(window.diannowExtendedActive?.()){notice('请先在“扩展桌面”中返回原桌面，再切换全局显示');renderDisplay();return;}
+ if(choice==='extend2k'||choice==='extend4k'){
+  const quality=choice==='extend4k'?'4k':'2k';
+  if(typeof window.diannowStartExtendedDesktop!=='function'){
+   notice('扩展桌面模块未就绪，请刷新页面后重试');renderDisplay();return;
+  }
+  void window.diannowStartExtendedDesktop(quality);
+  return;
+ }
+ if(window.diannowExtendedActive?.()){
+  if(choice==='original'){
+   if(typeof window.diannowEndExtendedDesktop==='function')void window.diannowEndExtendedDesktop();
+   else{notice('扩展桌面模块未就绪，请刷新页面后重试');renderDisplay();}
+   return;
+  }
+  notice('请先返回原桌面，再切换全局显示');renderDisplay();return;
+ }
  window.diannowStopHostCamera?.();
  if(window.diannowWindowActive)window.diannowReturnToDesktop?.();
  mirrorFitChoice=adaptiveMode(choice)?choice:'';mirrorFitApplied='';
  try{sessionStorage.setItem('diannow.mirror-fit',mirrorFitChoice);}catch{}
- if(choice==='extend2k'||choice==='extend4k'){requestDisplay(choice==='extend4k'?'adaptive4k':'adaptive');return;}
  if(!mirrorFitChoice){requestDisplay(choice);return;}
  following=false;discardLocalRotation();
  if(adaptiveMode(actualDisplay)||actualDisplay==='virtualCustom')requestDisplay('original');
@@ -1100,15 +1114,16 @@ window.diannowDisplayBusy=()=>Boolean(displayPending);
 window.diannowBeforeExtendedSwitch=()=>{clearDisplayRequest();following=false;discardLocalRotation();displayError='';renderDisplay();};
 window.diannowRenderDisplay=()=>renderDisplay();
 window.diannowReleaseInput=()=>{interruptTyping();composing=false;hardwareComposing=false;liveComposingText='';clearModifiers();clearTimeout(motionTimer);motionTimer=0;pendingMove=null;pendingWheel=null;window.diannowDiscardWheelTail?.();motionQueue?.discardPending();resetInputQueue();release();};
-window.diannowResumeDesktopAfterExtended=()=>{if(connected&&wantsDesktopVideo()){send({type:'settings',...desktopProfile()});updateQualityLabels();resumeDesktopView();}else updateQualityLabels();renderDisplay();};
+window.diannowResumeDesktopAfterExtended=()=>{if(window.diannowExtendedActive?.()){mirrorFitChoice='';mirrorFitApplied='';try{sessionStorage.setItem('diannow.mirror-fit','');}catch{}}if(connected&&wantsDesktopVideo()){send({type:'settings',...desktopProfile()});updateQualityLabels();resumeDesktopView();}else updateQualityLabels();renderDisplay();};
 function renderDisplay(){
  const select=document.getElementById('displayMode'),mode=displayPending?.value||desiredDisplay;
  const extScreen=window.diannowExtendedScreen?.(),extBusy=Boolean(window.diannowExtendedBusy?.());
- select.disabled=Boolean(extScreen||extBusy);
+ const extQuality=window.diannowExtendedQuality?.(),extPending=window.diannowExtendedPendingQuality?.();
+ select.disabled=extBusy;
  qualitySelect.disabled=Boolean(extScreen||extBusy);
- select.value=mirrorFitChoice||(mode==='adaptive4k'?'extend4k':mode==='adaptive'?'extend2k':mode);""")
+ select.value=extBusy&&extPending?(extPending==='original'?'original':extPending==='2160'?'extend4k':'extend2k'):extScreen?(extQuality==='2160'?'extend4k':'extend2k'):mirrorFitChoice||(mode==='adaptive4k'?'extend4k':mode==='adaptive'?'extend2k':mode);""")
 once("const current=actualDisplay?'当前画面：'+displayName(actualDisplay):'正在确认实际画面';",
-     """const current=extBusy?'正在切换扩展桌面…'
+     """const current=extBusy?(extPending==='original'?'正在返回原电脑桌面…':'正在切换扩展桌面…')
  :extScreen?'当前画面：扩展桌面 · '+(extScreen.label||extScreen.name)+(extScreen.width&&extScreen.height?' · '+extScreen.width+' × '+extScreen.height:'')+(extScreen.refresh?' / '+extScreen.refresh+' Hz':'')
  :mirrorFitChoice&&sourceWidth&&sourceHeight
  ?'原桌面 · '+sourceWidth+' × '+sourceHeight+' / '+(sourceRefresh||'—')+' Hz · 随网页方向适配'
@@ -1151,12 +1166,12 @@ typing.addEventListener('input',event=>{
  if(composing||event.isComposing)return;
  if(typing.value){liveComposingText=typing.value;sendLiveTyping(typing.value);}
 });""")
-once('</head>','<meta name="apple-mobile-web-app-capable" content="yes"><meta name="mobile-web-app-capable" content="yes"><link rel="stylesheet" href="./glass.css?v=90"><script defer src="./glass.js?v=90"></script><script defer src="./window-scene.js?v=90"></script><script src="./accessory-lock.js" defer></script><script src="./files.js" defer></script><script src="./camera.js" defer></script><script src="./speaker.js" defer></script></head>')
-page=re.sub(r'(<script src="\./[a-z-]+\.js)"',r'\1?v=90"',page)
+once('</head>','<meta name="apple-mobile-web-app-capable" content="yes"><meta name="mobile-web-app-capable" content="yes"><link rel="stylesheet" href="./glass.css?v=91"><script defer src="./glass.js?v=91"></script><script defer src="./window-scene.js?v=91"></script><script src="./accessory-lock.js" defer></script><script src="./files.js" defer></script><script src="./camera.js" defer></script><script src="./speaker.js" defer></script></head>')
+page=re.sub(r'(<script src="\./[a-z-]+\.js)"',r'\1?v=91"',page)
 for folder in (root/'wifi',root/'docs'/'wifi'):
     folder.mkdir(parents=True,exist_ok=True)
     (folder/'index.html').write_text(page,encoding='utf8',newline='\n')
-    (folder/'version.json').write_text('{"build":90}\n',encoding='utf8',newline='\n')
+    (folder/'version.json').write_text('{"build":91}\n',encoding='utf8',newline='\n')
     if folder != root/'wifi':
         for asset in ('signal.js','access.js','input-health.js','recovery.js','mode.js','pad.js','pad-gestures.js','host-directory.json','glass.js','glass.css','window-scene.js'):
             (folder/asset).write_bytes((root/'wifi'/asset).read_bytes())

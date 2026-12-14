@@ -90,15 +90,51 @@ for (const [requested,w,h] of [['adaptive',1280,720],['adaptive4k',4096,2160]]) 
   assert.equal(exact.scope.displayPending,null);
 }
 const legacy=client('landscape-primary');
-for(const [mode,resolution] of [['extend2k','fit1440p'],['extend4k','fit2160p']]){
+{
   const view=client('portrait-primary');
   const selector=view.scope.document.getElementById('displayMode');
-  selector.value=mode;view.scope.chooseDisplayMode();
-  assert.equal(view.requests().at(-1).resolution,resolution);
-  assert.equal(selector.value,mode);
+  const extStarts=[];
+  let extEnds=0,extActive=null,extQuality=null;
+  view.scope.window.diannowExtendedActive=()=>Boolean(extActive);
+  view.scope.window.diannowExtendedBusy=()=>false;
+  view.scope.window.diannowExtendedScreen=()=>extActive;
+  view.scope.window.diannowExtendedQuality=()=>extQuality;
+  view.scope.window.diannowExtendedPendingQuality=()=>null;
+  view.scope.window.diannowStartExtendedDesktop=quality=>{
+    extStarts.push(quality);
+    extQuality=quality==='4k'?'2160':'1440';
+    extActive={id:quality==='4k'?'ext-4k':'ext-2k',label:quality==='4k'?'扩展屏 4K':'扩展屏 2K',width:quality==='4k'?3840:2560,height:quality==='4k'?2160:1440,refresh:60};
+    view.scope.renderDisplay();
+    return true;
+  };
+  view.scope.window.diannowEndExtendedDesktop=()=>{
+    extEnds++;extActive=null;extQuality=null;
+    view.scope.renderDisplay();
+    return true;
+  };
+  selector.value='extend2k';view.scope.chooseDisplayMode();
+  assert.deepEqual(extStarts,['2k'],'extend2k dropdown must delegate to per-session extended flow');
+  assert.equal(view.requests().length,0,'extend2k must never send a global fit display request');
+  assert.equal(selector.value,'extend2k');
+  assert.equal(selector.disabled,false);
+  selector.value='extend4k';view.scope.chooseDisplayMode();
+  assert.deepEqual(extStarts,['2k','4k'],'switching extend2k -> extend4k must use per-session extended flow');
+  assert.equal(view.requests().length,0,'extend4k must never send a global fit display request');
+  assert.equal(selector.value,'extend4k');
+  selector.value='virtual';view.scope.chooseDisplayMode();
+  assert.equal(view.requests().length,0,'global display switch must be blocked while extended desktop is active');
+  assert.equal(selector.value,'extend4k');
   selector.value='original';view.scope.chooseDisplayMode();
-  assert.equal(view.requests().at(-1).mode,'original');
+  assert.equal(extEnds,1,'selecting original while extended active must call extEnd');
+  assert.equal(view.requests().length,0,'exiting extended desktop must never send a global display request');
+  assert.equal(selector.value,'original');
+
+  const noExt=client('portrait-primary');
+  const noExtSelector=noExt.scope.document.getElementById('displayMode');
+  noExtSelector.value='extend2k';noExt.scope.chooseDisplayMode();
+  assert.equal(noExt.requests().length,0,'missing extended module must not fall back to global fit');
+  assert.equal(noExtSelector.value,'original');
 }
 legacy.scope.displayPong({display:{virtual:true},source:{width:1280,height:720}});
 assert.equal(legacy.scope.actualDisplay,'virtual','Legacy hosts without an adaptive flag keep their reported mode.');
-console.log('Verified independent follow-mode devices, passive reports, rotation during a switch, and persistent driver errors.');
+console.log('Verified independent follow-mode devices, passive reports, rotation during a switch, persistent driver errors, and per-session extended dropdown routing.');

@@ -16,17 +16,20 @@ function read(relPath) {
   assert.match(signal, /const\s+rotatedHostBuild\s*=\s*65\s*;/, 'signal.js must keep rotatedHostBuild=65');
   assert.match(signal, /const\s+previousHostBuild\s*=\s*87\s*;/, 'signal.js must set previousHostBuild=87');
   assert.match(signal, /const\s+currentHostBuild\s*=\s*90\s*;/, 'signal.js must set currentHostBuild=90');
-  assert.match(signal, /const\s+viewerBuild\s*=\s*90\s*;/, 'signal.js must keep viewerBuild=90');
+  assert.match(signal, /const\s+viewerBuild\s*=\s*91\s*;/, 'signal.js must set viewerBuild=91');
   assert.match(signal, /rotatedHost\s*\(/, 'signal.js must retain rotatedHost fallback for older hosts');
 
   const buildPy = read('scripts/paired-wifi/build.py');
-  assert.match(buildPy, /VIEWER_BUILD=90/, 'build.py must keep VIEWER_BUILD=90');
-  assert.match(buildPy, /\?v=90/, 'build.py must keep ?v=90 asset version');
+  assert.match(buildPy, /VIEWER_BUILD=91/, 'build.py must set VIEWER_BUILD=91');
+  assert.match(buildPy, /\?v=91/, 'build.py must set ?v=91 asset version');
+  assert.match(buildPy, /\{"build":91\}/, 'build.py must write version.json build 91');
   for (const symbol of [
     'diannowExtendedActive',
     'diannowExtendedBusy',
     'diannowExtendedScreen',
     'diannowExtendedQuality',
+    'diannowExtendedPendingQuality',
+    'diannowStartExtendedDesktop',
     'diannowSyncExtendedPong',
     'diannowEndExtendedDesktop',
     'diannowCleanupExtendedDesktop',
@@ -1015,6 +1018,256 @@ function createHarness() {
   assert.equal(h.document.getElementById('extEnd').hidden, true);
   assert.equal(h.document.getElementById('extStatus').dataset.tone, 'error');
   assert.equal(h.calls.resumeDesktop, resumeBeforeFail + 1);
+}
+
+// Test 13: Display dropdown extend2k/extend4k/original reuses per-session extended flow and matches physical resolution
+{
+  const buildPy = read('wifi/index.html');
+  const chooseMatch = buildPy.match(/function chooseDisplayMode\(\)\{[\s\S]*?\n\}/);
+  const renderHeadMatch = buildPy.match(/function renderDisplay\(\)\{[\s\S]*?select\.value=[^;]+;/);
+  const resumeMatch = buildPy.match(/window\.diannowResumeDesktopAfterExtended\s*=\s*\(\)\s*=>\s*\{[^\r\n]+\};/);
+  assert.ok(chooseMatch && renderHeadMatch && resumeMatch, 'build.py must define chooseDisplayMode, renderDisplay, and resume helper');
+
+  const h = createHarness();
+  const displayMode = h.document.getElementById('displayMode');
+  for (const value of ['original', 'virtual', 'adaptive', 'adaptive4k', 'extend2k', 'extend4k']) {
+    const opt = new FakeElement('option');
+    opt.value = value;
+    displayMode.append(opt);
+  }
+  displayMode.value = 'original';
+
+  const qualitySelect = new FakeElement('select');
+  qualitySelect.value = '1440';
+  const storage = makeStorage();
+  const globalDisplayCalls = [];
+  const dCtx = {
+    window: h.window,
+    document: h.document,
+    sessionStorage: storage,
+    qualitySelect,
+    connected: true,
+    displayPending: null,
+    desiredDisplay: 'original',
+    actualDisplay: 'original',
+    displayError: '',
+    mirrorFitChoice: '',
+    mirrorFitApplied: '',
+    following: false,
+    adaptiveMode: m => m === 'adaptive' || m === 'adaptive4k',
+    discardLocalRotation() {},
+    updateMirrorFit() {},
+    wantsDesktopVideo: () => true,
+    desktopProfile: () => ({ quality: h.window.diannowExtendedQuality?.() || qualitySelect.value, fps: 120, fixedProfile: true }),
+    updateQualityLabels() {},
+    resumeDesktopView() {},
+    send() { return true; },
+    notice: msg => { h.calls.notices.push(msg); },
+    requestDisplay: value => { globalDisplayCalls.push(value); },
+  };
+  vm.runInNewContext(`${chooseMatch[0]}\n${renderHeadMatch[0]}\n}\n${resumeMatch[0]}`, dCtx, { filename: 'build.py:displayMode' });
+  h.window.diannowRenderDisplay = dCtx.renderDisplay;
+
+  // Choose extend2k from dropdown: fetches extList, picks free 2K even when 4K is listed first, never sends global fit
+  displayMode.value = 'extend2k';
+  dCtx.chooseDisplayMode();
+  assert.equal(globalDisplayCalls.length, 0, 'extend2k must never call global requestDisplay');
+  assert.equal(displayMode.disabled, true, 'displayMode must be disabled while switching');
+  assert.equal(displayMode.value, 'extend2k');
+
+  const listReq = h.channel.sent.at(-1);
+  assert.equal(listReq.type, 'extList');
+  h.channel.emitMessage({
+    type: 'appsReply',
+    id: listReq.id,
+    screens: [
+      { id: 'ext-4k', name: 'DISPLAY3', label: '扩展屏 4K', width: 3840, height: 2160, refresh: 60, used: false, mine: false },
+      { id: 'ext-2k', name: 'DISPLAY4', label: '扩展屏 2K', width: 2560, height: 1440, refresh: 120, used: false, mine: false },
+    ],
+  });
+  await h.flush();
+
+  const start2k = h.channel.sent.at(-1);
+  assert.equal(start2k.type, 'extStart');
+  assert.equal(start2k.screenId, 'ext-2k', 'extend2k must match free physical 2K screen');
+  assert.equal(start2k.quality, '2k');
+  assert.equal(h.channel.sent.some(m => m.type === 'display'), false);
+
+  h.channel.emitMessage({
+    type: 'appsReply',
+    id: start2k.id,
+    screen: { id: 'ext-2k', name: 'DISPLAY4', label: '扩展屏 2K', width: 2560, height: 1440, refresh: 120, used: true, mine: true },
+  });
+  await h.flush();
+
+  assert.equal(h.window.diannowExtendedActive(), true);
+  assert.equal(h.window.diannowExtendedScreen().id, 'ext-2k');
+  assert.equal(h.document.getElementById('extQuality').value, '2k');
+  assert.equal(displayMode.disabled, false, 'displayMode must stay enabled when extended desktop is active');
+  assert.equal(displayMode.value, 'extend2k');
+  assert.equal(qualitySelect.disabled, true);
+
+  // Switch 2K -> 4K directly from dropdown
+  displayMode.value = 'extend4k';
+  dCtx.chooseDisplayMode();
+  const start4k = h.channel.sent.at(-1);
+  assert.equal(start4k.type, 'extStart');
+  assert.equal(start4k.screenId, 'ext-4k', 'switching to extend4k must match free physical 4K screen');
+  assert.equal(start4k.quality, '4k');
+  assert.equal(globalDisplayCalls.length, 0);
+
+  h.channel.emitMessage({
+    type: 'appsReply',
+    id: start4k.id,
+    screen: { id: 'ext-4k', name: 'DISPLAY3', label: '扩展屏 4K', width: 3840, height: 2160, refresh: 60, used: true, mine: true },
+  });
+  await h.flush();
+
+  assert.equal(h.window.diannowExtendedScreen().id, 'ext-4k');
+  assert.equal(h.document.getElementById('extQuality').value, '4k');
+  assert.equal(displayMode.value, 'extend4k');
+
+  // Selecting global virtual while extended active must be blocked and restore selection
+  const sentBeforeBlocked = h.channel.sent.length;
+  displayMode.value = 'virtual';
+  dCtx.chooseDisplayMode();
+  assert.equal(globalDisplayCalls.length, 0);
+  assert.equal(h.channel.sent.length, sentBeforeBlocked);
+  assert.equal(displayMode.value, 'extend4k', 'blocked global switch must keep displayMode synced to extend4k');
+
+  // Return to original desktop directly from dropdown
+  displayMode.value = 'original';
+  dCtx.chooseDisplayMode();
+  assert.equal(globalDisplayCalls.length, 0, 'returning to original from extended mode must use extEnd, not global display');
+  assert.equal(displayMode.disabled, true);
+  const endReq = h.channel.sent.at(-1);
+  assert.equal(endReq.type, 'extEnd');
+
+  h.channel.emitMessage({ type: 'appsReply', id: endReq.id, ended: true });
+  await h.flush();
+
+  assert.equal(h.window.diannowExtendedActive(), false);
+  assert.equal(displayMode.disabled, false);
+  assert.equal(displayMode.value, 'original');
+  assert.equal(qualitySelect.disabled, false);
+}
+
+// Test 14: Occupied screen feedback, failure state restoration (including mirrorFitChoice), and card/dropdown consistency
+{
+  const buildPy = read('wifi/index.html');
+  const chooseMatch = buildPy.match(/function chooseDisplayMode\(\)\{[\s\S]*?\n\}/);
+  const renderHeadMatch = buildPy.match(/function renderDisplay\(\)\{[\s\S]*?select\.value=[^;]+;/);
+  const resumeMatch = buildPy.match(/window\.diannowResumeDesktopAfterExtended\s*=\s*\(\)\s*=>\s*\{[^\r\n]+\};/);
+
+  const h = createHarness();
+  const displayMode = h.document.getElementById('displayMode');
+  for (const value of ['original', 'virtual', 'adaptive', 'adaptive4k', 'extend2k', 'extend4k']) {
+    const opt = new FakeElement('option');
+    opt.value = value;
+    displayMode.append(opt);
+  }
+  displayMode.value = 'original';
+
+  const qualitySelect = new FakeElement('select');
+  qualitySelect.value = '1440';
+  const storage = makeStorage();
+  const globalDisplayCalls = [];
+  const dCtx = {
+    window: h.window,
+    document: h.document,
+    sessionStorage: storage,
+    qualitySelect,
+    connected: true,
+    displayPending: null,
+    desiredDisplay: 'original',
+    actualDisplay: 'original',
+    displayError: '',
+    mirrorFitChoice: '',
+    mirrorFitApplied: '',
+    following: false,
+    adaptiveMode: m => m === 'adaptive' || m === 'adaptive4k',
+    discardLocalRotation() {},
+    updateMirrorFit() {},
+    wantsDesktopVideo: () => true,
+    desktopProfile: () => ({ quality: h.window.diannowExtendedQuality?.() || qualitySelect.value, fps: 120, fixedProfile: true }),
+    updateQualityLabels() {},
+    resumeDesktopView() {},
+    send() { return true; },
+    notice: msg => { h.calls.notices.push(msg); },
+    requestDisplay: value => { globalDisplayCalls.push(value); },
+  };
+  vm.runInNewContext(`${chooseMatch[0]}\n${renderHeadMatch[0]}\n}\n${resumeMatch[0]}`, dCtx, { filename: 'build.py:displayMode-faults' });
+  h.window.diannowRenderDisplay = dCtx.renderDisplay;
+
+  // Populate screens where 4K is occupied by another user and 2K is free
+  h.document.getElementById('extRefresh').click();
+  const listReq = h.channel.sent.at(-1);
+  h.channel.emitMessage({
+    type: 'appsReply',
+    id: listReq.id,
+    screens: [
+      { id: 'ext-4k', name: 'DISPLAY3', label: '扩展屏 4K', width: 3840, height: 2160, refresh: 60, used: true, mine: false },
+      { id: 'ext-2k', name: 'DISPLAY4', label: '扩展屏 2K', width: 2560, height: 1440, refresh: 120, used: false, mine: false },
+    ],
+  });
+  await h.flush();
+
+  // Selecting occupied 4K must report occupied error, send nothing, and revert dropdown to original
+  const sentBeforeOccupied = h.channel.sent.length;
+  displayMode.value = 'extend4k';
+  dCtx.chooseDisplayMode();
+  assert.equal(h.channel.sent.length, sentBeforeOccupied, 'occupied 4K must not send extStart');
+  assert.equal(globalDisplayCalls.length, 0);
+  assert.equal(displayMode.value, 'original', 'failed occupied 4K must revert displayMode to original');
+  assert.equal(h.document.getElementById('extStatus').dataset.tone, 'error');
+  assert.ok(h.document.getElementById('extStatus').textContent.includes('占用'));
+
+  // Card auto-assign with 2K picks the free 2K screen consistently
+  h.document.getElementById('extQuality').value = '2k';
+  h.document.getElementById('extStart').click();
+  const cardStart = h.channel.sent.at(-1);
+  assert.equal(cardStart.type, 'extStart');
+  assert.equal(cardStart.screenId, 'ext-2k');
+  assert.equal(cardStart.quality, '2k');
+  h.channel.emitMessage({
+    type: 'appsReply',
+    id: cardStart.id,
+    screen: { id: 'ext-2k', name: 'DISPLAY4', label: '扩展屏 2K', width: 2560, height: 1440, refresh: 120, used: true, mine: true },
+  });
+  await h.flush();
+  assert.equal(displayMode.value, 'extend2k');
+
+  // Trying to switch to occupied 4K while on 2K must stay on 2K
+  const sentBeforeSwitchOccupied = h.channel.sent.length;
+  displayMode.value = 'extend4k';
+  dCtx.chooseDisplayMode();
+  assert.equal(h.channel.sent.length, sentBeforeSwitchOccupied);
+  assert.equal(displayMode.value, 'extend2k');
+  assert.equal(h.window.diannowExtendedScreen().id, 'ext-2k');
+
+  // Exit extended desktop back to original, then test host failure preserving adaptive mirrorFitChoice
+  displayMode.value = 'original';
+  dCtx.chooseDisplayMode();
+  const endReq = h.channel.sent.at(-1);
+  h.channel.emitMessage({ type: 'appsReply', id: endReq.id, ended: true });
+  await h.flush();
+
+  displayMode.value = 'adaptive';
+  dCtx.chooseDisplayMode();
+  assert.equal(dCtx.mirrorFitChoice, 'adaptive');
+  assert.equal(displayMode.value, 'adaptive');
+
+  displayMode.value = 'extend2k';
+  dCtx.chooseDisplayMode();
+  const failStart = h.channel.sent.at(-1);
+  assert.equal(failStart.type, 'extStart');
+  h.channel.emitMessage({ type: 'appsReply', id: failStart.id, error: '该屏幕已被其他设备占用' });
+  await h.flush();
+
+  assert.equal(h.window.diannowExtendedActive(), false);
+  assert.equal(displayMode.value, 'adaptive', 'failed extStart must preserve prior adaptive selection');
+  assert.equal(h.document.getElementById('extStatus').dataset.tone, 'error');
+  assert.equal(globalDisplayCalls.length, 0);
 }
 
 console.log('verify-extended-viewer: all checks passed');

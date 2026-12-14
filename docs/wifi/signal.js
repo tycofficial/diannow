@@ -7,7 +7,7 @@
   const rotatedHostBuild = 65;
   const previousHostBuild = 87;
   const currentHostBuild = 90;
-  const viewerBuild = 90;
+  const viewerBuild = 91;
   const ice = {iceServers:window.diannowRoute.stun,relayAvailable:true};
   const clockOffsetKey = 'diannow.host-clock-offset';
   let clockOffsetMs = 0;
