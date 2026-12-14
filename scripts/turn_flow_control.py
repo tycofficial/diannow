@@ -13,6 +13,9 @@ ROUTED_VIDEO_HIGH = 6 * 1024
 ROUTED_VIDEO_LOW = 2 * 1024
 CAMERA_AUDIO_HIGH = 6 * 1024
 CAMERA_AUDIO_LOW = 2 * 1024
+# Short cooperative yields before the timed datagram-room backoff.
+DATAGRAM_YIELD_LIMIT = 20
+DATAGRAM_YIELD_SECONDS = .0015
 
 
 def nominated_datagram_writer(connection):
@@ -50,7 +53,20 @@ def routed_direct_pair(pair):
 class DirectQueuePacing:
     """Make bursts unpaced unless fresh feedback shows active buffer growth."""
 
-    feedback_lifetime = 6
+    feedback_lifetime = 5.0
+    recovery_delay = 2.2
+    recovery_step_seconds = 0.5
+    recovery_factor = 1.5
+    recovery_cap = 24_000_000
+    min_budget = 1_000_000
+    low_rate_floor = 250_000
+    reliable_received = 500_000
+    # A near-zero sample taken behind a deep queue says nothing about capacity.
+    # Pace it only as a short probe that ramps back up quickly.
+    probe_received = 250_000
+    probe_step_seconds = .25
+    probe_factor = 1.5
+    max_recovery_steps = 64
 
     def __init__(self):
         self.reset()
@@ -59,52 +75,116 @@ class DirectQueuePacing:
         self.budget = 0
         self.previous = None
         self.minimum_rtt = None
+        self.last_rtt = None
+        self.budget_updated_at = None
+        self.probing = False
+        self.congested = 0
+        self.clear = 0
+
+    def _expire_feedback(self):
+        # Silence expires the temporary cap without forgetting this path's
+        # baseline minimum RTT. Only an ICE pair switch calls reset().
+        self.budget = 0
+        self.previous = None
+        self.last_rtt = None
+        self.budget_updated_at = None
+        self.probing = False
         self.congested = 0
         self.clear = 0
 
     def active_budget(self, now):
-        if self.previous is not None and now-self.previous[0] >= self.feedback_lifetime:
-            self.reset()
-        return self.budget
+        if self.previous is not None and now - self.previous[0] >= self.feedback_lifetime:
+            self._expire_feedback()
+        if not self.budget:
+            return 0
+        if self.budget_updated_at is None:
+            return self.budget
+        elapsed = now - self.budget_updated_at
+        if self.probing:
+            delay, step_seconds, factor = 0.0, self.probe_step_seconds, self.probe_factor
+        else:
+            delay, step_seconds, factor = self.recovery_delay, self.recovery_step_seconds, self.recovery_factor
+        if elapsed <= delay:
+            return self.budget
+        # Bound the exponent so long fresh feedback can never overflow.
+        steps = min((elapsed - delay) / step_seconds, self.max_recovery_steps)
+        recovered = round(self.budget * (factor ** steps))
+        return min(self.recovery_cap, max(self.budget, recovered))
 
     def feedback(self, now, offered_bytes, rtt, received_mbps, capacity, sample):
-        if type(rtt) not in (float,int) or not math.isfinite(rtt) or not 0 < rtt < 60000:
+        if type(rtt) not in (float, int) or not math.isfinite(rtt) or not 0 < rtt < 60000:
             return
-        if type(received_mbps) not in (float,int) or not math.isfinite(received_mbps) or not 0 <= received_mbps <= 10000:
+        if type(received_mbps) not in (float, int) or not math.isfinite(received_mbps) or not 0 <= received_mbps <= 10000:
             return
-        self.active_budget(now)
+        effective_budget = self.active_budget(now)
         previous = self.previous
         if previous is not None:
             last_time, last_bytes, last_sample = previous
             repeated = sample is not None and sample == last_sample
-            reordered = type(sample) in (int,float) and type(last_sample) in (int,float) and sample < last_sample
-            if now-last_time < .35 or repeated or reordered:
+            reordered = type(sample) in (int, float) and type(last_sample) in (int, float) and sample < last_sample
+            if now - last_time < .35 or repeated or reordered:
                 return
+        previous_rtt = self.last_rtt
         self.previous = (now, offered_bytes, sample)
+        self.last_rtt = rtt
         self.minimum_rtt = min(self.minimum_rtt or rtt, rtt)
         if previous is None:
             return
 
-        offered = (offered_bytes-last_bytes)*8/(now-last_time)
-        received = received_mbps*1_000_000
-        has_capacity = type(capacity) in (float,int) and math.isfinite(capacity) and 96000 <= capacity <= 10_000_000_000
-        active = offered >= 250000 and received >= 100000
-        inflated = rtt-self.minimum_rtt
-        threshold = max(8, min(25, .20*self.minimum_rtt))
+        offered = max(0, offered_bytes - last_bytes) * 8 / (now - last_time)
+        received = received_mbps * 1_000_000
+        has_capacity = type(capacity) in (float, int) and math.isfinite(capacity) and 96000 <= capacity <= 10_000_000_000
+        active = offered >= 250000
+        inflated = rtt - self.minimum_rtt
+        threshold = max(8, min(25, .20 * self.minimum_rtt))
+        severe = inflated >= max(60, 4 * threshold)
         # Throughput by itself is not capacity on a mostly static desktop.
         # Require both RTT inflation and load pressure before pacing.
-        pressure = offered > 1.15*received or has_capacity and offered > .95*capacity
+        pressure = offered > 1.15 * received or has_capacity and offered > .95 * capacity
         if active and inflated >= threshold and pressure:
             self.congested += 1
             self.clear = 0
-            if self.congested >= 2:
-                measured = capacity*.95 if has_capacity else received*1.04
-                self.budget = max(96000, round(min(measured, offered*.96)))
+            if self.congested >= 2 or severe:
+                draining = (self.budget > 0 and previous_rtt is not None
+                            and rtt <= previous_rtt * .75 and previous_rtt - rtt >= threshold)
+                if draining:
+                    self.budget = effective_budget or self.budget
+                    self.budget_updated_at = now
+                    return
+                probe = received < self.probe_received and not (has_capacity and capacity >= self.min_budget)
+                if received >= self.reliable_received:
+                    if not severe and has_capacity and received * .5 <= capacity <= received * 1.5:
+                        measured = capacity * .95
+                    elif not severe and not has_capacity:
+                        measured = received * 1.04
+                    else:
+                        measured = received * .95
+                elif has_capacity and capacity >= self.min_budget:
+                    measured = capacity * .95
+                else:
+                    measured = self.min_budget
+                floor = self.min_budget if offered >= self.min_budget else max(self.low_rate_floor, round(offered * .85))
+                target = max(floor, round(min(measured, offered * .96)))
+                if self.budget > 0 and received < self.reliable_received and not probe:
+                    target = max(floor, round(self.budget * .70), target)
+                self.budget = target
+                self.probing = probe
+                self.budget_updated_at = now
         else:
             self.congested = 0
-            self.clear = self.clear+1 if not active or inflated < threshold/2 else 0
+            self.clear = self.clear + 1 if not active or inflated < threshold / 2 else 0
             if self.clear >= 2:
                 self.budget = 0
+                self.budget_updated_at = None
+                self.probing = False
+            elif self.clear == 1 and self.budget > 0:
+                base = effective_budget or self.budget
+                self.budget = min(self.recovery_cap, round(base * 1.35))
+                self.probing = False
+                self.budget_updated_at = now
+            elif self.budget > 0:
+                self.budget = effective_budget or self.budget
+                self.budget_updated_at = now
 
 
 def install_turn_flow_control(dtls,video_payload_types,high_water=8192,video_sender=None,*,camera=False):
@@ -119,7 +199,7 @@ def install_turn_flow_control(dtls,video_payload_types,high_water=8192,video_sen
     # append a second ten-second hold after that window in the repair policy.
     dtls._turn_video_flow=state;original=dtls._send_rtp;pacer=PacketPacer();direct_pacer=PacketPacer();headroom=RepairHeadroom(clock=time.monotonic,hold_seconds=0)
     state.update(primaryWireBytes=0,repairWireBytes=0,repairBlockReason='no-feedback',
-                 udpWaits=0,udpWaitMs=0.0,maxUdpQueuedBytes=0,routedDirect=False)
+                 udpWaits=0,udpWaitMs=0.0,maxUdpQueuedBytes=0,routedDirect=False,udpYields=0,udpBackoffs=0)
     state['cameraSender']=video_sender if camera else None
     camera_path={'minimumRtt':None,'congestedUntil':0.0}
     direct_pair=None
@@ -151,6 +231,7 @@ def install_turn_flow_control(dtls,video_payload_types,high_water=8192,video_sen
         writer = nominated_datagram_writer(connection)
         waiting_on = None
         began = None
+        yields = 0
         if audio_priority:
             high,low=CAMERA_AUDIO_HIGH,CAMERA_AUDIO_LOW
         elif routed:
@@ -174,7 +255,18 @@ def install_turn_flow_control(dtls,video_payload_types,high_water=8192,video_sen
                 if began is None:
                     state['udpWaits'] += 1
                     began = time.perf_counter()
-                await asyncio.sleep(.002)
+                # A Windows Proactor WSASendTo normally completes within a few
+                # loop turns, while sleep(.002) really costs 9-15ms. Yield
+                # cooperatively first, bounded by count and elapsed time, then
+                # fall back to the timed backoff for a stuck queue. State and
+                # writer are fully re-evaluated after every wake-up.
+                if yields < DATAGRAM_YIELD_LIMIT and time.perf_counter() - began < DATAGRAM_YIELD_SECONDS:
+                    yields += 1
+                    state['udpYields'] += 1
+                    await asyncio.sleep(0)
+                else:
+                    state['udpBackoffs'] += 1
+                    await asyncio.sleep(.002)
                 writer = nominated_datagram_writer(connection)
             if dtls.state in ('closed', 'failed') or connection._closed:
                 raise ConnectionError('ICE transport closed')
@@ -271,8 +363,8 @@ def install_turn_flow_control(dtls,video_payload_types,high_water=8192,video_sen
                 await pacer.wait(len(data)+64,budget)
                 state['nextPacketAt']=pacer.next_at
             elif primary or repair:
-                routed=state['routedDirect']
                 budget=0 if camera_video else direct_queue.active_budget(time.monotonic())
+                routed=state['routedDirect'] or bool(budget)
                 state['pacingBitsPerSecond']=budget
                 if budget:
                     direct_pacer.burst_seconds=.0015
@@ -289,7 +381,7 @@ def install_turn_flow_control(dtls,video_payload_types,high_water=8192,video_sen
         if is_video:
             wire_bytes=len(data)+64
             state['repairWireBytes' if repair else 'primaryWireBytes']+=wire_bytes
-            if primary and not camera_video and not state['relayed']:direct_wire_bytes+=wire_bytes
+            if (primary or repair) and not camera_video and not state['relayed']:direct_wire_bytes+=wire_bytes
             if repair:headroom.record_repair(wire_bytes)
     dtls._send_rtp=send
     return state

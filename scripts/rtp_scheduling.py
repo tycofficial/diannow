@@ -21,8 +21,15 @@ class PacketPacer:
         # timer overshoot on every RTP packet and throttle even an idle link.
         # Reserve before suspension, so the original sender and repair worker
         # cannot wake on the same slot or overwrite each other's deadlines.
-        self.next_at=deadline+8*byte_count/bits_per_second
-        if deadline>now:await self.sleep(deadline-now)
+        reserved_end=deadline+8*byte_count/bits_per_second
+        self.next_at=reserved_end
+        if deadline>now:
+            try:
+                await self.sleep(deadline-now)
+            except BaseException:
+                if self.next_at==reserved_end:
+                    self.next_at=deadline
+                raise
 
 
 def install_cooperative_rtp_send(transport,packet_limit=16,burst_seconds=.002,*,clock=None,yield_now=None):

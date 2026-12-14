@@ -50,7 +50,7 @@ once('  const offer=active.localDescription;', r'''  const allowReverse=forceRel
 once("let reply;\n try{reply=await api('/api/ice',{cache:'no-store'})}catch{return}","const reply=await api('/api/ice',{cache:'no-store'});")
 once("viewerRelayTransport:tcpFallback?'tcp':undefined", 'wifiRelay:fullGather')
 once('12.02 · 23</small>','v45 · 远程桌面</small>')
-once('const VIEWER_BUILD=24;','const VIEWER_BUILD=91;')
+once('const VIEWER_BUILD=24;','const VIEWER_BUILD=92;')
 once("const mode=document.getElementById('deviceMode').value;pad.hidden=mode!=='trackpad';",
      """const mode=document.getElementById('deviceMode').value;
  if(mode==='trackpad'){window.diannowRecovery.discard();window.diannowMode.select('pad');return;}
@@ -374,6 +374,10 @@ document.getElementById('connect').onclick=async()=>{
    }
    if(wantsDesktopVideo()&&(video.paused||desktopFrameAge(Date.now())>=1800)){
     writeInput(channel,{type:'video-recover'});resumeVideoPlayback();
+   }else if(wantsWindowVideo()&&(video.paused||Date.now()-(lastWindowPresentedFrame||windowVideoStartedAt||Date.now())>=1800)){
+    const token=windowRefreshTarget();
+    if(!sendWindowRefresh(token,false))writeInput(channel,{type:'video-recover'});
+    resumeVideoPlayback();
    }
    checkInput();return;
   }
@@ -402,9 +406,15 @@ once("function syncVideoState(force=false){const enabled=!document.hidden,now=Da
  window.diannowWindowActive=active;
  window.diannowWindowVideoActive=windowVideo;
  if(switchedVideo){
-  lastWindowPresentedFrame=windowVideo?Date.now():0;previousPresentation=null;previousStats=null;
+  const now=Date.now();
+  windowVideoStartedAt=windowVideo?now:0;
+  lastWindowPresentedFrame=windowVideo?now:0;previousPresentation=null;previousStats=null;
   resetPresentationSamples();
   window.diannowRecovery.resetReceiverDelay?.(pc,video.srcObject?.getVideoTracks?.()[0]);
+  if(windowVideo){
+   windowStallGuard.enter(now,{width:video.videoWidth||0,height:video.videoHeight||0});
+   if(!document.hidden){observeVideoFrames();if(video.paused&&!videoPlaybackBlocked)resumeVideoPlayback();}
+  }else windowStallGuard.reset();
  }
  if(active){window.diannowRecovery.discard();window.diannowRecovery.clearStill();}
  syncVideoState(true);
@@ -437,6 +447,7 @@ once("function send(event,fast=false,legacyState=false){","""function send(event
   return event.type==='release'?writeInput(control,event):true;
  if(window.diannowWindowSelecting?.()&&['key','keyState','text'].includes(event.type))return false;
  if(window.diannowWindowActive&&['key','keyState','text','button','wheel'].includes(event.type)){
+  if(wantsWindowVideo())windowStallGuard.noteInteraction(Date.now());
   if(!event.id)event.id=++inputId;
   return !!window.diannowWindowInput?.(event,error=>typingAck({id:event.id,error:error?'Windows 未执行此操作':null}));
  }
@@ -464,13 +475,14 @@ once("if(!event.id&&(['key','text','button','wheel','keyState'].includes(event.t
 once("if(event.type==='move'||event.type==='button'&&event.x!==undefined){cursorMovedAt",
      "if(event.type==='move'||event.type==='touch'&&event.phase!=='cancel'||event.type==='button'&&event.x!==undefined){cursorMovedAt")
 once("function resetVideoProgress(){frameObserverGeneration++;try{if(frameObserverId!==null)video.cancelVideoFrameCallback?.(frameObserverId)}catch{}frameObserverId=null;frameObserverActive=false;compositorFrames=0;",
-     """let lastDecodedFrame=0,videoRebound=false,lastWindowPresentedFrame=0;
+     """let lastDecodedFrame=0,videoRebound=false,lastWindowPresentedFrame=0,windowVideoStartedAt=0,windowRefreshSeq=0;
+const windowStallGuard=window.diannowRecovery.createWindowStallGuard();
 function resetFrameObserver(){
  frameObserverGeneration++;try{if(frameObserverId!==null)video.cancelVideoFrameCallback?.(frameObserverId)}catch{}
  frameObserverId=null;frameObserverActive=false;compositorFrames=0;previousPresentation=null;
  resetPresentationSamples();
 }
-function resetVideoProgress(){resetFrameObserver();lastDecodedFrame=0;videoRebound=false;lastVideoRecovery=0;lastWindowPresentedFrame=0;""")
+function resetVideoProgress(){resetFrameObserver();lastDecodedFrame=0;videoRebound=false;lastVideoRecovery=0;lastWindowPresentedFrame=0;if(wantsWindowVideo()){const now=Date.now();windowVideoStartedAt=now;windowStallGuard.enter(now,{width:video.videoWidth||0,height:video.videoHeight||0});}else{windowVideoStartedAt=0;windowStallGuard.reset();}""")
 once("function observeVideoFrames(){", '''function recordFirstDesktopFrame(metadata){
  if(firstFrameMs!==null||frameTimingStart===null)return;
  const width=metadata?.width??video.videoWidth,height=metadata?.height??video.videoHeight;
@@ -508,7 +520,14 @@ function visibleVideoFramePresented(metadata,now){
   if(presentationSamples.length>=1024)presentationSamples.splice(0,128);
   presentationSamples.push(now);
  }
- if(wantsWindowVideo()){lastWindowPresentedFrame=Date.now();return;}
+ if(wantsWindowVideo()){
+  const at=Date.now();
+  lastWindowPresentedFrame=at;
+  windowStallGuard.notePresented(at,width,height);
+  window.diannowRecovery.clearStill();
+  if(overlay.textContent)overlay.textContent='';
+  return;
+ }
  recordFirstDesktopFrame(metadata);
  window.diannowRecovery.clearStill();
  lastPresentedFrame=Date.now();videoRebound=false;decoderRecoveryAttempts=0;
@@ -544,6 +563,7 @@ window.diannowWindowHover=()=>backendFeatures.includes('windowHover');
 window.diannowWindowHardwareKeys=()=>backendFeatures.includes('windowHardwareKeys');
 window.diannowSupportsWindowIme=()=>backendFeatures.includes('windowIme');
 window.diannowWindowMotion=event=>{
+ if(wantsWindowVideo()&&event?.kind!=='hover')windowStallGuard.noteInteraction(Date.now());
  if(event.kind==='scrollBy')return inputHealth.ready(motion)&&motion.bufferedAmount<512&&writeInput(motion,event);
  const ch=motion?.readyState==='open'?motion:control;
  return ch?.readyState==='open'&&ch.bufferedAmount<2048&&writeInput(ch,event);
@@ -821,7 +841,80 @@ function beginVideoWatch(){
  if(firstFrameMs===null&&frameTimingStart===null)frameTimingStart=performance.now();
  observeVideoFrames();
 }
-function recoverVideo(){
+function windowRefreshTarget(){
+ const token=window.diannowWindowTypingTarget?.();
+ if(!token)return null;
+ const picker=document.getElementById('windowPicker');
+ const buttons=picker?.querySelectorAll?.('button.window-return')||[];
+ for(const btn of buttons){
+  if(btn.textContent==='刷新窗口画面')return btn.hidden?null:token;
+ }
+ return null;
+}
+function sendWindowRefresh(token,reveal=false){
+ const ch=window.diannowAppChannel?.();
+ if(!ch||ch.readyState!=='open'||ch.bufferedAmount>=4096||!token)return false;
+ const payload={type:'winRefresh',id:'win-stall-'+(++windowRefreshSeq),window:token};
+ if(reveal)payload.reveal=true;
+ try{ch.send(JSON.stringify(payload));return true;}catch{return false;}
+}
+for(const type of ['pointerdown','pointerup','wheel','keydown']){
+ document.addEventListener(type,e=>{
+  if(wantsWindowVideo()&&e.target?.closest?.('#windowSurface'))windowStallGuard.noteInteraction(Date.now());
+ },{capture:true,passive:true});
+}
+function recoverWindowVideo(sample){
+ if(!connected||!primed||intentional||!wantsWindowVideo())return 'none';
+ const now=Date.now();
+ const tracks=video.srcObject?.getVideoTracks?.();
+ const token=windowRefreshTarget();
+ const decision=windowStallGuard.evaluate({
+  now,
+  paused:video.paused===true,
+  playbackBlocked:videoPlaybackBlocked===true,
+  hasTrack:Boolean(tracks?.length),
+  canWinRefresh:Boolean(token),
+  relayed:observedRoute===true,
+  receivedDelta:sample?.receivedDelta??null,
+  decodedDelta:sample?.decodedDelta??null,
+  presentedDelta:sample?.presentedDelta??null,
+  keyFramesDelta:sample?.keyFramesDelta??null,
+  pliDelta:sample?.pliDelta??null,
+  freezeDelta:sample?.freezeDelta??null,
+  droppedDelta:sample?.droppedDelta??null,
+  presentationKnown,
+  frameObserverActive,
+  inboundMissing:sample?.inboundMissing===true,
+ });
+ if(decision.action==='none')return decision.action;
+ if(decision.action==='play'){
+  resumeVideoPlayback();
+  window.desktopBoot.stage('window-video-playback-recover');
+  return decision.action;
+ }
+ if(decision.action==='rebind'&&tracks?.length){
+  resetFrameObserver();
+  remoteStream=new MediaStream(tracks);video.srcObject=remoteStream;
+  observeVideoFrames();resumeVideoPlayback();
+  window.desktopBoot.stage('window-video-rebind');
+  return decision.action;
+ }
+ if(decision.action==='win-refresh'||decision.action==='win-refresh-reveal'){
+  if(!sendWindowRefresh(token,decision.action==='win-refresh-reveal'))send({type:'video-recover'});
+  if(video.paused)resumeVideoPlayback();
+  window.desktopBoot.stage(decision.action);
+  return decision.action;
+ }
+ if(decision.action==='keyframe'){
+  send({type:'video-recover'});
+  if(video.paused)resumeVideoPlayback();
+  window.desktopBoot.stage('window-video-recover');
+  return decision.action;
+ }
+ return 'none';
+}
+function recoverVideo(sample){
+ if(wantsWindowVideo()){recoverWindowVideo(sample);return;}
  if(!connected||!primed||intentional||!wantsDesktopVideo()||lastVideoStateSent!==true)return;
  const now=Date.now(),age=desktopFrameAge(now);
  if(videoPlaybackBlocked)return;
@@ -867,7 +960,8 @@ once("if(audioEnabled)enableAudio(false)}};",
      "if(audioEnabled)enableAudio(false,previousCameraSound===false)}};")
 once("  if(previousStats){", """  window.diannowRecovery.tuneAudioReceiver?.(statsPeer,remoteAudioStream?.getAudioTracks?.()[0],audioInbound,window.diannowCameraActive,observedRoute);
   const presentation=presentationMetrics(playbackQuality);
-  if(!inbound&&!window.diannowCameraActive){previousStats=null;recoverVideo();return;}
+  if(!inbound&&!window.diannowCameraActive){previousStats=null;recoverVideo({inboundMissing:true});return;}
+  let windowStatsSample=null;
   if(previousStats||window.diannowCameraActive){""")
 once("const videoReceived=validInterval?delta(inbound,previousStats,'framesReceived'):null,presentation=presentationMetrics(playbackQuality);",
      "const videoReceived=validInterval?delta(inbound,previousStats,'framesReceived'):null;")
@@ -1013,7 +1107,8 @@ once(" const stale=Date.now()-Math.max(lastPong||0,lastPresentedFrame||0)>5500;\
   if(pc===peer&&!connecting&&(ok||!silent()))window.diannowRecovery.cancelReconnect?.(peer);
   if(!ok&&pc===peer&&control===ch&&connected&&!connecting&&!document.hidden&&silent())queueReconnect(()=>control===ch&&silent());
  });''')
-once("}previousStats=inbound;", """if(!document.hidden&&Number.isFinite(firstFrameMs)&&Number.isFinite(sessionConnectMs)){
+once("}previousStats=inbound;", """windowStatsSample={inboundMissing:false,receivedDelta:videoReceived,decodedDelta:decoded,presentedDelta:presentation.delta,keyFramesDelta:receiverReport.videoKeyFramesDelta,pliDelta:receiverReport.videoPliDelta,freezeDelta:receiverReport.videoFreezeDelta,droppedDelta:receiverReport.videoDroppedDelta};
+   if(!document.hidden&&Number.isFinite(firstFrameMs)&&Number.isFinite(sessionConnectMs)){
     const seconds=ms=>(ms/1000).toFixed(2)+' 秒';
     statsEl.textContent+=' · 本次连接：首帧 '+seconds(firstFrameMs)+'，操作就绪 '+seconds(sessionConnectMs);
     const gap=inputHealth.recovery.duration;
@@ -1023,6 +1118,8 @@ once("}previousStats=inbound;", """if(!document.hidden&&Number.isFinite(firstFra
     }
    }
   }previousStats=inbound;""")
+once("if(document.hidden)statsEl.textContent='后台画面已暂停 · 声音与操作连接保留';recoverVideo();",
+     "if(document.hidden)statsEl.textContent='后台画面已暂停 · 声音与操作连接保留';recoverVideo(windowStatsSample);")
 if 'chatgpt.site' in page:
     raise ValueError('Legacy signaling origin is present')
 pad=(root/'web'/'trackpad.html').read_text(encoding='utf8')
@@ -1166,12 +1263,12 @@ typing.addEventListener('input',event=>{
  if(composing||event.isComposing)return;
  if(typing.value){liveComposingText=typing.value;sendLiveTyping(typing.value);}
 });""")
-once('</head>','<meta name="apple-mobile-web-app-capable" content="yes"><meta name="mobile-web-app-capable" content="yes"><link rel="stylesheet" href="./glass.css?v=91"><script defer src="./glass.js?v=91"></script><script defer src="./window-scene.js?v=91"></script><script src="./accessory-lock.js" defer></script><script src="./files.js" defer></script><script src="./camera.js" defer></script><script src="./speaker.js" defer></script></head>')
-page=re.sub(r'(<script src="\./[a-z-]+\.js)"',r'\1?v=91"',page)
+once('</head>','<meta name="apple-mobile-web-app-capable" content="yes"><meta name="mobile-web-app-capable" content="yes"><link rel="stylesheet" href="./glass.css?v=92"><script defer src="./glass.js?v=92"></script><script defer src="./window-scene.js?v=92"></script><script src="./accessory-lock.js" defer></script><script src="./files.js" defer></script><script src="./camera.js" defer></script><script src="./speaker.js" defer></script></head>')
+page=re.sub(r'(<script src="\./[a-z-]+\.js)"',r'\1?v=92"',page)
 for folder in (root/'wifi',root/'docs'/'wifi'):
     folder.mkdir(parents=True,exist_ok=True)
     (folder/'index.html').write_text(page,encoding='utf8',newline='\n')
-    (folder/'version.json').write_text('{"build":91}\n',encoding='utf8',newline='\n')
+    (folder/'version.json').write_text('{"build":92}\n',encoding='utf8',newline='\n')
     if folder != root/'wifi':
         for asset in ('signal.js','access.js','input-health.js','recovery.js','mode.js','pad.js','pad-gestures.js','host-directory.json','glass.js','glass.css','window-scene.js'):
             (folder/asset).write_bytes((root/'wifi'/asset).read_bytes())

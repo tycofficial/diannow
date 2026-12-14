@@ -579,6 +579,7 @@ class NativeWindowFrames:
         self.scaled = None
         self.quality = None
         self.fps = None
+        self.encode_size = None
         self.next_sample = -math.inf
         self._scale_pool = []
         self._scale_shape = None
@@ -590,7 +591,7 @@ class NativeWindowFrames:
     def attach(self, source):
         self.source = source
         self.previous, self.serial = None, -1
-        self.scaled = self.quality = self.fps = None
+        self.scaled = self.quality = self.fps = self.encode_size = None
         self.next_sample = -math.inf
         self.refresh_requested = False
         self.last_refresh = self.last_sent = -math.inf
@@ -600,6 +601,29 @@ class NativeWindowFrames:
         self.settle_at = math.inf
         self.next_refresh = self.clock() + (self.settle_refresh if math.isfinite(self.settle_refresh) else self.refresh_interval)
         self.changed.set()
+
+    def mark_delivered(self, now=None):
+        if self.source is None or self.previous is not self.source:
+            return
+        current = self.clock() if now is None else now
+        if current > self.last_sent:
+            self.last_sent = current
+
+    def expected_profile(self):
+        source = self.source
+        if source is None or source.closed:
+            return None
+        with source.lock:
+            pixels = source.latest
+        if pixels is None:
+            return None
+        height, width = pixels.shape[:2]
+        if min(width, height) < 2:
+            return None
+        quality = window_quality(getattr(source.placement, 'quality', DEFAULT_WINDOW_QUALITY))
+        encode_width, encode_height = rendition_size(width, height, quality)
+        fps = int(source.placement.target_fps)
+        return (encode_width, encode_height, fps, not self.relayed)
 
     def request_refresh(self, source):
         if source is not self.source or source.closed:
@@ -614,12 +638,18 @@ class NativeWindowFrames:
             if not source.closed:
                 with source.lock:
                     pixels, serial, captured = source.latest, source.serial, source.captured
+                if pixels is None or min(pixels.shape[:2]) < 2:
+                    await self.changed.wait()
+                    continue
                 now = self.clock()
                 changed = source is not self.previous or serial != self.serial
                 quality = window_quality(getattr(source.placement, 'quality', DEFAULT_WINDOW_QUALITY))
                 quality_changed = self.quality is not None and quality != self.quality
                 fps = source.placement.target_fps
                 fps_changed = self.fps is not None and fps != self.fps
+                height, width = pixels.shape[:2]
+                encode_width, encode_height = rendition_size(width, height, quality)
+                size_changed = self.encode_size is not None and (encode_width, encode_height) != self.encode_size
                 # Only pace when a higher-refresh source feeds a lower target.
                 # Keep reading the newest WGC slot while waiting, including
                 # the final update if scrolling stops between two samples.
@@ -637,75 +667,73 @@ class NativeWindowFrames:
                     idle_at = self.last_sent + flush_step
                 else:
                     idle_at = math.inf if self.relayed else self.last_sent + self.idle_interval
-                refresh = now >= refresh_at or quality_changed or fps_changed
+                refresh = now >= refresh_at or quality_changed or fps_changed or size_changed
                 ready = now + SAMPLE_TOLERANCE >= fresh_at if changed else now >= idle_at
-                if pixels is not None and (ready or refresh):
-                    height, width = pixels.shape[:2]
-                    if min(width, height) >= 2:
-                        encode_width, encode_height = rendition_size(width,height,quality)
-                        if (encode_width,encode_height)!=(width & ~1,height & ~1):
-                            if changed or self.scaled is None or quality_changed:
-                                import cv2
-                                target_shape = (encode_height, encode_width, pixels.shape[2])
-                                if self._scale_shape != target_shape:
-                                    self._scale_shape = target_shape
-                                    self._scale_pool = []
-                                dst = None
-                                for candidate in self._scale_pool:
-                                    if candidate is not self.scaled and sys.getrefcount(candidate) <= 3:
-                                        dst = candidate
-                                        break
-                                if dst is None:
-                                    dst = np.empty(target_shape, dtype=pixels.dtype)
-                                    if len(self._scale_pool) < 3:
-                                        self._scale_pool.append(dst)
-                                else:
-                                    dst.setflags(write=True)
-                                scaled=await asyncio.to_thread(cv2.resize,pixels,(encode_width,encode_height),
-                                                               dst=dst,interpolation=cv2.INTER_LINEAR)
-                                if source is not self.source:
-                                    return None
-                                scaled.setflags(write=False)
-                                self.scaled=scaled
-                            pixels=self.scaled
-                        else:
-                            self.scaled=None
-                        frame = VideoFrame.from_numpy_buffer(pixels[:encode_height], format='bgra', width=encode_width)
-                        self.previous, self.serial = source, serial
-                        self.quality, self.fps = quality, fps
-                        self.last_sent = self.clock()
-                        if changed and paced:
-                            # Anchor to sample starts. A late encode does not
-                            # incur another full frame delay or a catch-up burst.
-                            period = 1 / fps
-                            slot = self.next_sample
-                            if fps_changed or refresh or now - slot >= period:
-                                slot = now
-                            self.next_sample = slot + period
-                        if changed:
-                            self.fresh_frames += 1
-                            if self.last_capture is not None:
-                                self.capture_interval = captured - self.last_capture
-                                self.flush_remaining = 1 if self.relayed else 2
-                            self.last_capture = captured
-                        else:
-                            self.repeated_frames += 1
-                            if self.flush_remaining > 0:
-                                self.flush_remaining -= 1
-                        if refresh:
-                            self.refresh_requested = False
-                            self.last_refresh = now
-                            self.next_refresh = now + self.refresh_interval
-                            self.settle_at = math.inf
-                        elif changed:
-                            self.settle_at = now + self.settle_refresh if math.isfinite(self.settle_refresh) else math.inf
-                        frame.opaque = {'fps': fps, 'capturedAt': captured,
-                                        'preparedAt': time.perf_counter(), 'wifiRelayVideo': self.relayed,
-                                        'windowVideo': True, 'sessionId': self.session_id,
-                                        'windowRefresh': refresh, 'windowFresh': changed}
-                        return frame
+                if ready or refresh:
+                    if (encode_width,encode_height)!=(width & ~1,height & ~1):
+                        if changed or self.scaled is None or quality_changed or size_changed:
+                            import cv2
+                            target_shape = (encode_height, encode_width, pixels.shape[2])
+                            if self._scale_shape != target_shape:
+                                self._scale_shape = target_shape
+                                self._scale_pool = []
+                            dst = None
+                            for candidate in self._scale_pool:
+                                if candidate is not self.scaled and sys.getrefcount(candidate) <= 3:
+                                    dst = candidate
+                                    break
+                            if dst is None:
+                                dst = np.empty(target_shape, dtype=pixels.dtype)
+                                if len(self._scale_pool) < 3:
+                                    self._scale_pool.append(dst)
+                            else:
+                                dst.setflags(write=True)
+                            scaled=await asyncio.to_thread(cv2.resize,pixels,(encode_width,encode_height),
+                                                           dst=dst,interpolation=cv2.INTER_LINEAR)
+                            if source is not self.source:
+                                return None
+                            scaled.setflags(write=False)
+                            self.scaled=scaled
+                        pixels=self.scaled
+                    else:
+                        self.scaled=None
+                    frame = VideoFrame.from_numpy_buffer(pixels[:encode_height], format='bgra', width=encode_width)
+                    self.previous, self.serial = source, serial
+                    self.quality, self.fps = quality, fps
+                    self.encode_size = (encode_width, encode_height)
+                    self.last_sent = self.clock()
+                    if changed and paced:
+                        # Anchor to sample starts. A late encode does not
+                        # incur another full frame delay or a catch-up burst.
+                        period = 1 / fps
+                        slot = self.next_sample
+                        if fps_changed or refresh or now - slot >= period:
+                            slot = now
+                        self.next_sample = slot + period
+                    if changed:
+                        self.fresh_frames += 1
+                        if self.last_capture is not None:
+                            self.capture_interval = captured - self.last_capture
+                            self.flush_remaining = 1 if self.relayed else 2
+                        self.last_capture = captured
+                    else:
+                        self.repeated_frames += 1
+                        if self.flush_remaining > 0:
+                            self.flush_remaining -= 1
+                    if refresh:
+                        self.refresh_requested = False
+                        self.last_refresh = now
+                        self.next_refresh = now + self.refresh_interval
+                        self.settle_at = math.inf
+                    elif changed:
+                        self.settle_at = now + self.settle_refresh if math.isfinite(self.settle_refresh) else math.inf
+                    frame.opaque = {'fps': fps, 'capturedAt': captured,
+                                    'preparedAt': time.perf_counter(), 'wifiRelayVideo': self.relayed,
+                                    'windowVideo': True, 'sessionId': self.session_id,
+                                    'windowRefresh': refresh, 'windowFresh': changed}
+                    return frame
                 deadline = min(refresh_at, fresh_at + SAMPLE_TOLERANCE if changed else idle_at)
-                if pixels is not None and deadline > now:
+                if deadline > now:
                     try:
                         await asyncio.wait_for(self.changed.wait(), deadline - now)
                     except TimeoutError:

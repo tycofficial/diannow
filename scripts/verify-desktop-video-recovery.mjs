@@ -50,15 +50,23 @@ class MediaStream {
 const originalStream=new MediaStream([desktop]);
 const video={videoWidth:1920,videoHeight:1080,srcObject:originalStream,readyState:2,paused:false,
   requestVideoFrameCallback(fn){callback=fn;return ++token;},cancelVideoFrameCallback(){}};
-const scope={Date:{now:()=>now},performance:{now:()=>now},video,MediaStream,pc:peer,document:{hidden:false},overlay:{textContent:''},
-  window:{diannowRecovery:{holdStill(){held++;},clearStill(){cleared++;},discard(){},
-    resetReceiverDelay:helpers.resetReceiverDelay},desktopBoot:{stage(value){stages.push(value);}}},
-  connected:true,primed:true,intentional:false,lastVideoStateSent:true,lastVideoRecovery:0,
+const docListeners=new Map();
+const scope={Date:{now:()=>now},performance:{now:()=>now},video,MediaStream,pc:peer,
+  document:{hidden:false,getElementById(){return null;},
+    addEventListener(type,fn){if(!docListeners.has(type))docListeners.set(type,new Set());docListeners.get(type).add(fn);},
+    removeEventListener(type,fn){docListeners.get(type)?.delete(fn);}},
+  overlay:{textContent:''},
+  window:{diannowWindowActive:false,diannowWindowVideoActive:false,diannowCameraActive:false,
+    diannowRecovery:{holdStill(){held++;},clearStill(){cleared++;},discard(){},
+      resetReceiverDelay:helpers.resetReceiverDelay,
+      createWindowStallGuard:helpers.createWindowStallGuard},
+    desktopBoot:{stage(value){stages.push(value);}}},
+  connected:true,primed:true,intentional:false,observedRoute:false,lastVideoStateSent:true,lastVideoRecovery:0,
   frameObserverGeneration:0,frameObserverId:null,frameObserverActive:false,compositorFrames:0,
   lastPresentedFrame:0,lastReceivedFrame:0,decoderRecoveryAttempts:0,videoWatchStarted:0,
   previousPresentation:null,presentationKnown:false,videoPlaybackBlocked:false,
   firstFrameMs:null,frameTimingStart:1000,remoteStream:originalStream,previousStats:null,
-  wantsDesktopVideo:()=>true,resumeVideoPlayback(){plays++;},send(event){sent.push(event);return true;},
+  wantsDesktopVideo:()=>true,resumeVideoPlayback(){plays++;},resumeDesktopView(){},send(event){sent.push(event);return true;},
   syncVideoState(){},
   connect(){assert.fail('A video-only failure closed the current WebRTC peer');},
 };

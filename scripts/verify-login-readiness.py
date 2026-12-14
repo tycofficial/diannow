@@ -166,7 +166,7 @@ def read_diag_events(state: Path):
 
 
 def test_media_build_and_rolling_slot_choices():
-    assert host.MEDIA_BUILD == 90, f'Expected MEDIA_BUILD=90, got {host.MEDIA_BUILD}'
+    assert host.MEDIA_BUILD == 92, f'Expected MEDIA_BUILD=92, got {host.MEDIA_BUILD}'
     tree = ast.parse((PAIRED_WIFI / 'host.py').read_text(encoding='utf8'))
     choices = None
     for node in ast.walk(tree):
@@ -185,8 +185,8 @@ def test_media_build_and_rolling_slot_choices():
                             raise AssertionError(f'Unexpected choices element: {ast.dump(elt)}')
                     choices = tuple(resolved)
     assert choices is not None, 'Could not find --rolling-slot choices in host.py'
-    assert 87 in choices, f'87 rolling option missing from choices: {choices}'
-    assert 90 in choices, f'90 (MEDIA_BUILD) missing from choices: {choices}'
+    assert 90 in choices, f'90 rolling option missing from choices: {choices}'
+    assert 92 in choices, f'92 (MEDIA_BUILD) missing from choices: {choices}'
 
 
 async def test_slow_display_does_not_block_initial_registration():
@@ -225,7 +225,7 @@ async def test_slow_display_does_not_block_initial_registration():
                 assert not release_display.is_set(), 'Registration must complete before slow display finishes'
                 status_disk = json.loads((state / 'status.json').read_text(encoding='utf8'))
                 assert status_disk['registered'] is True
-                assert status_disk['mediaBuild'] == 90
+                assert status_disk['mediaBuild'] == 92
                 assert status_disk['workspaceStartup']['state'] == 'pending'
 
                 # Singleton check: rescheduling while running must return the same task.

@@ -5,9 +5,9 @@
   const decoder = new TextDecoder();
   const endpoint = 'wss://0.peerjs.com/peerjs';
   const rotatedHostBuild = 65;
-  const previousHostBuild = 87;
-  const currentHostBuild = 90;
-  const viewerBuild = 91;
+  const previousHostBuild = 90;
+  const currentHostBuild = 92;
+  const viewerBuild = 92;
   const ice = {iceServers:window.diannowRoute.stun,relayAvailable:true};
   const clockOffsetKey = 'diannow.host-clock-offset';
   let clockOffsetMs = 0;

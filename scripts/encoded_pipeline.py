@@ -6,24 +6,89 @@ No second call to the same encoder starts before the first one has finished.
 import asyncio
 import time
 from aiortc import MediaStreamError
+from aiortc.rtcrtpsender import RTCEncodedFrame
 
 
 class EncodedPipeline:
+    # A direct window frame this large (IDR / medium-to-heavy scroll) takes long
+    # to send. 8KiB (was 48KiB, which serialized medium scroll frames) overlaps
+    # exactly one newer frame's preparation with it; smaller frames stay
+    # strictly serial so nothing stale can queue behind them.
+    large_frame_bytes=8*1024
+
     def __init__(self,sender,clock=time.perf_counter,maximum_age=.1,*,direct_zero_queue=False):
+        self.last_frame_bytes=0
         self.sender=sender;self.original=sender._next_encoded_frame
         self.clock=clock;self.maximum_age=maximum_age;self.direct_zero_queue=bool(direct_zero_queue)
         self.pending=None;self.closed=False;self.tasks=set();self.invalidated=False
-        self.stats={'prepared':0,'returned':0,'agedReturned':0,'staleDiscarded':0,'invalidatedDiscarded':0,'profileDiscarded':0,'keyframeRefreshes':0,'maximumPreparing':0}
+        self.stats={'prepared':0,'returned':0,'agedReturned':0,'staleDiscarded':0,'invalidatedDiscarded':0,'profileDiscarded':0,'keyframeRefreshes':0,'drainedReady':0,'maximumPreparing':0}
         self.preparing=0
 
     def _observe(self,task):
         self.tasks.discard(task)
         if not task.cancelled():task.exception()
 
+    def _expected_profile(self):
+        track=self.sender.track
+        if track is None:return None
+        window_frames=getattr(track,'window_frames',None)
+        if getattr(window_frames,'source',None) is not None:
+            getter=getattr(window_frames,'expected_profile',None)
+            return getter() if getter is not None else None
+        return (getattr(track,'width',None),getattr(track,'height',None),getattr(track,'fps',None),getattr(track,'fixed_profile',False))
+
+    def _profile_changed(self,profile):
+        if profile is None:return False
+        expected=self._expected_profile()
+        return expected is not None and profile!=expected
+
+    def _should_prearm(self):
+        track=self.sender.track
+        if getattr(track,'wifi_relay_video',False):return True
+        if self.direct_zero_queue:return False
+        window_frames=getattr(track,'window_frames',None)
+        if getattr(window_frames,'source',None) is not None:
+            # _arm() never holds more than one pending task, so this bounds
+            # the overlap to a single prepared frame.
+            return not self.invalidated and self.last_frame_bytes>=self.large_frame_bytes
+        return True
+
+    async def _drain_ready(self):
+        encoder=getattr(self.sender,'_RTCRtpSender__encoder',None)
+        if encoder is None or not getattr(encoder,'has_ready_picture',lambda:False)():
+            return None
+        if self.invalidated or getattr(self.sender,'_RTCRtpSender__force_keyframe',False):
+            return None
+        if not getattr(self.sender,'_enabled',True):
+            return None
+        track=self.sender.track
+        if track is None or getattr(track,'readyState','live')!='live':
+            return None
+        streaming=getattr(track,'streaming',None)
+        if streaming is not None and not streaming.is_set():
+            return None
+        profile=getattr(encoder,'applied_profile',None)
+        if self._profile_changed(profile):
+            return None
+        loop=getattr(self.sender,'_RTCRtpSender__loop',None)
+        if getattr(self.sender,'_media_encoder_worker',None) is not None and loop is not None:
+            result=await loop.run_in_executor(None,encoder.drain_ready_picture)
+        else:
+            result=encoder.drain_ready_picture()
+        if not result:
+            return None
+        payloads,timestamp=result
+        if not payloads:
+            return None
+        self.stats['drainedReady']+=1
+        return RTCEncodedFrame(payloads,timestamp,None)
+
     async def _prepare(self,codec):
         self.preparing+=1;self.stats['maximumPreparing']=max(self.stats['maximumPreparing'],self.preparing)
         try:
-            frame=await self.original(codec)
+            frame=await self._drain_ready()
+            if frame is None:
+                frame=await self.original(codec)
             encoder=getattr(self.sender,'_RTCRtpSender__encoder',None)
             self.stats['prepared']+=int(frame is not None)
             return frame,self.clock(),getattr(encoder,'applied_profile',None)
@@ -42,19 +107,14 @@ class EncodedPipeline:
         finally:
             if self.pending is task:self.pending=None
 
-    def _profile_changed(self,profile):
-        track=self.sender.track
-        if profile is None or track is None:return False
-        if getattr(getattr(track,'window_frames',None),'source',None) is not None:return False
-        expected=(getattr(track,'width',None),getattr(track,'height',None),getattr(track,'fps',None),getattr(track,'fixed_profile',False))
-        return profile!=expected
-
     def _refresh(self):
         # A discarded encoded P-frame may be referenced by the next P-frame.
         # Force a fresh IDR instead; merely skipping its packets breaks H264.
         encoder=getattr(self.sender,'_RTCRtpSender__encoder',None)
         if hasattr(encoder,'require_keyframe'):encoder.require_keyframe()
         elif hasattr(encoder,'last_keyframe_seconds'):encoder.last_keyframe_seconds=None
+        # One IDR request is enough; do not stack another on a pending one.
+        if getattr(self.sender,'_RTCRtpSender__force_keyframe',False):return
         self.sender._send_keyframe();self.stats['keyframeRefreshes']+=1
 
     def invalidate(self):
@@ -81,10 +141,16 @@ class EncodedPipeline:
                 # The next raw read already refreshes stale pixels upstream.
                 self.stats['agedReturned']+=1
         self.stats['returned']+=int(frame is not None)
-        # On direct low-latency links, sending a frame takes <1 ms; skip
-        # pre-arming the next encode so zero extra frames queue behind the
+        try:self.last_frame_bytes=sum(len(p) for p in frame.payloads) if frame is not None else 0
+        except (AttributeError,TypeError):self.last_frame_bytes=0
+        if frame is not None and getattr(frame,'payloads',True):
+            window_frames=getattr(getattr(self.sender,'track',None),'window_frames',None)
+            if getattr(window_frames,'source',None) is not None and hasattr(window_frames,'mark_delivered'):
+                window_frames.mark_delivered()
+        # On direct low-latency links (including direct single-window streams),
+        # skip pre-arming the next encode so zero stale frames queue behind the
         # active frame. Relayed paths still overlap encode with slow TCP send.
-        if not self.direct_zero_queue or getattr(self.sender.track,'wifi_relay_video',False):
+        if self._should_prearm():
             self._arm(codec)
         return frame
 

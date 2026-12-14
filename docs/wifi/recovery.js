@@ -448,7 +448,124 @@
       }catch{/* A browser without pair statistics uses the normal ICE deadline. */}
     },empty?1200:2200);
   }
-  window.diannowRecovery={take,canTake,prime,gather,gatherPad,newPeer,localOffer,nextRoute,iceDiagnostic,rememberDirectPath,hasRecentDirectPath,desktopInbound,tuneReceiver,tuneAudioReceiver,resetReceiverDelay,discard,healthy,holdStill,clearStill,watchHandshake,afterProof,prepareReconnect,preparedFor,cancelReconnect};
+  function createWindowStallGuard(options={}){
+    const maxAttempts=options.maxAttempts??3;
+    const cooldownMs=options.cooldownMs??4500;
+    const playCooldownMs=options.playCooldownMs??2000;
+    const transitionWaitMs=options.transitionWaitMs??2500;
+    const interactWaitMs=options.interactWaitMs??2000;
+    const sustainedInteractWaitMs=options.sustainedInteractWaitMs??1400;
+    const rebindWaitMs=options.rebindWaitMs??4500;
+    const pausedRebindWaitMs=options.pausedRebindWaitMs??7000;
+    let active=false,enteredAt=0,lastPresentedAt=0,presentedCount=0,lastWidth=0,lastHeight=0;
+    let lastInteractionAt=0,unansweredInteractions=0;
+    let zeroReceivedStreak=0,zeroDecodedStreak=0,decodeWithoutPresentStreak=0;
+    let recoveryAttempts=0,lastRecoveryAt=0,lastPlayResumeAt=0,rebound=false,revealUsed=false;
+    function clearEpisode(){
+      unansweredInteractions=0;zeroReceivedStreak=0;zeroDecodedStreak=0;decodeWithoutPresentStreak=0;
+      recoveryAttempts=0;rebound=false;revealUsed=false;
+    }
+    function reset(){
+      active=false;enteredAt=0;lastPresentedAt=0;presentedCount=0;lastWidth=0;lastHeight=0;
+      lastInteractionAt=0;lastRecoveryAt=0;lastPlayResumeAt=0;
+      clearEpisode();
+    }
+    function enter(now,size){
+      reset();
+      active=true;enteredAt=now;
+      lastWidth=size?.width>0?size.width:0;
+      lastHeight=size?.height>0?size.height:0;
+    }
+    function notePresented(now,width=0,height=0){
+      if(!active)return;
+      const resized=width>0&&height>0&&lastWidth>0&&lastHeight>0&&(width!==lastWidth||height!==lastHeight);
+      lastPresentedAt=now;presentedCount++;
+      if(width>0&&height>0){lastWidth=width;lastHeight=height;}
+      clearEpisode();
+      if(resized)enteredAt=now;
+    }
+    function noteInteraction(now){
+      if(!active)return;
+      lastInteractionAt=now;
+      if(lastInteractionAt>lastPresentedAt)unansweredInteractions++;
+    }
+    function evaluate(sample){
+      if(!active||!sample||sample.playbackBlocked)return {action:'none',reason:'inactive',attempts:recoveryAttempts};
+      const now=sample.now;
+      const presented=Number.isFinite(sample.presentedDelta)&&sample.presentedDelta>0;
+      const received=Number.isFinite(sample.receivedDelta)&&sample.receivedDelta>0;
+      const decoded=Number.isFinite(sample.decodedDelta)&&sample.decodedDelta>0;
+      const keyFrameArrived=Number.isFinite(sample.keyFramesDelta)&&sample.keyFramesDelta>0;
+      if(presented){
+        notePresented(now);
+        return {action:'none',reason:'presenting',attempts:0};
+      }
+      if(received)zeroReceivedStreak=0;
+      else if(sample.receivedDelta===0||sample.inboundMissing)zeroReceivedStreak++;
+      if(decoded)zeroDecodedStreak=0;
+      else if(sample.decodedDelta===0||sample.inboundMissing)zeroDecodedStreak++;
+      if(decoded)decodeWithoutPresentStreak++;
+      else decodeWithoutPresentStreak=0;
+      if(keyFrameArrived)lastRecoveryAt=Math.max(lastRecoveryAt,now);
+      const presentationAge=Math.max(0,now-(lastPresentedAt||enteredAt));
+      if(sample.paused){
+        if(!rebound&&sample.hasTrack&&presentationAge>=pausedRebindWaitMs){
+          rebound=true;lastRecoveryAt=now;lastPlayResumeAt=now;
+          return {action:'rebind',reason:'paused-stuck',attempts:recoveryAttempts};
+        }
+        if(!lastPlayResumeAt||now-lastPlayResumeAt>=playCooldownMs){
+          lastPlayResumeAt=now;
+          return {action:'play',reason:'video-paused',attempts:recoveryAttempts};
+        }
+        return {action:'none',reason:'play-cooldown',attempts:recoveryAttempts};
+      }
+      if(decodeWithoutPresentStreak>=4&&presentationAge>=rebindWaitMs&&(sample.presentationKnown||sample.frameObserverActive)){
+        if(decodeWithoutPresentStreak>=6){
+          if(!rebound&&sample.hasTrack){
+            rebound=true;lastRecoveryAt=now;lastPlayResumeAt=now;
+            return {action:'rebind',reason:'renderer-stuck',attempts:recoveryAttempts};
+          }
+          return {action:'none',reason:'rebind-exhausted',attempts:recoveryAttempts};
+        }
+        if(!lastPlayResumeAt||now-lastPlayResumeAt>=playCooldownMs){
+          lastPlayResumeAt=now;
+          return {action:'play',reason:'decoder-active-presentation-stuck',attempts:recoveryAttempts};
+        }
+        return {action:'none',reason:'play-cooldown',attempts:recoveryAttempts};
+      }
+      const hasUnansweredInteraction=lastInteractionAt>lastPresentedAt&&unansweredInteractions>0;
+      const interactionAge=hasUnansweredInteraction?now-lastInteractionAt:0;
+      const interactionReady=hasUnansweredInteraction&&
+        (unansweredInteractions>=2?interactionAge>=sustainedInteractWaitMs:interactionAge>=interactWaitMs);
+      const interactionStall=interactionReady&&(zeroReceivedStreak>=2||zeroDecodedStreak>=2||sample.inboundMissing===true);
+      const transitionStall=presentedCount===0&&presentationAge>=transitionWaitMs&&
+        (zeroReceivedStreak>=2||zeroDecodedStreak>=2||sample.inboundMissing===true);
+      const faultSignal=(sample.freezeDelta>0||sample.pliDelta>0||sample.droppedDelta>0);
+      const decoderFault=(received&&!decoded)||(faultSignal&&!decoded&&zeroDecodedStreak>=2);
+      if(!interactionStall&&!transitionStall&&!decoderFault){
+        return {action:'none',reason:'static-idle',attempts:recoveryAttempts};
+      }
+      if(recoveryAttempts>=maxAttempts){
+        return {action:'none',reason:'attempts-exhausted',attempts:recoveryAttempts};
+      }
+      if(lastRecoveryAt&&now-lastRecoveryAt<cooldownMs){
+        return {action:'none',reason:'cooldown',attempts:recoveryAttempts};
+      }
+      const reason=interactionStall?'interaction-stall':decoderFault?'decoder-fault':'transition-stall';
+      recoveryAttempts++;lastRecoveryAt=now;
+      if(sample.canWinRefresh){
+        if(recoveryAttempts===1)return {action:'win-refresh',reason,attempts:recoveryAttempts};
+        if(recoveryAttempts===2&&!revealUsed){revealUsed=true;return {action:'win-refresh-reveal',reason,attempts:recoveryAttempts};}
+      }
+      return {action:'keyframe',reason,attempts:recoveryAttempts};
+    }
+    return {
+      reset,enter,notePresented,noteInteraction,evaluate,
+      state:()=>({active,enteredAt,lastPresentedAt,presentedCount,unansweredInteractions,
+        zeroReceivedStreak,zeroDecodedStreak,decodeWithoutPresentStreak,recoveryAttempts,rebound,revealUsed})
+    };
+  }
+  window.diannowRecovery={take,canTake,prime,gather,gatherPad,newPeer,localOffer,nextRoute,iceDiagnostic,rememberDirectPath,hasRecentDirectPath,desktopInbound,tuneReceiver,tuneAudioReceiver,resetReceiverDelay,createWindowStallGuard,discard,healthy,holdStill,clearStill,watchHandshake,afterProof,prepareReconnect,preparedFor,cancelReconnect};
   window.addEventListener('pagehide',()=>{discard();clearStill();});
   window.addEventListener('offline',()=>{emptyUntil=0;rememberDirectPath(false);discard();});
   window.addEventListener('diannow-network-change',event=>{

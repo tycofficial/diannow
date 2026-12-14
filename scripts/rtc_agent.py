@@ -242,6 +242,43 @@ class FastH264Encoder(H264Encoder):
         self.last_picture_stamp = None
         self.single_refresh_from = None
         self.strict_refresh = False
+        self.refresh_attempts = 0
+        self.pruned_pictures = 0
+
+    def _close_codec(self):
+        codec, self.codec = self.codec, None
+        if codec is not None:
+            try:
+                codec.close()
+            except Exception:
+                pass
+
+    def prune_ready_pictures(self):
+        if len(self.ready_pictures) <= 1:
+            return 0
+        latest_idr = None
+        for index, (_, _, is_idr) in enumerate(self.ready_pictures):
+            if is_idr:
+                latest_idr = index
+        if not latest_idr:
+            return 0
+        for _ in range(latest_idr):
+            self.ready_pictures.popleft()
+        self.pruned_pictures += latest_idr
+        return latest_idr
+
+    def has_ready_picture(self):
+        return (
+            bool(self.ready_pictures)
+            and self.single_refresh_from is None
+            and getattr(self, 'shared_stream', None) is None
+        )
+
+    def drain_ready_picture(self):
+        if not self.has_ready_picture():
+            return None
+        self.prune_ready_pictures()
+        return self.take_picture() if self.ready_pictures else None
 
     def require_keyframe(self):
         # A source switch or deliberate playback resume invalidates pixels
@@ -277,6 +314,7 @@ class FastH264Encoder(H264Encoder):
 
     def encode_native(self, frame, force_keyframe=False):
         self._submit(frame, force_keyframe)
+        self.prune_ready_pictures()
         return self.take_picture() if self.ready_pictures else ([], 0)
 
     def shared_delivery(self,entry):
@@ -305,6 +343,16 @@ class FastH264Encoder(H264Encoder):
             # while the prior IDR is still in flight. A deliberate source
             # change still calls require_keyframe() and clears the timer.
             self.minimum_idr_interval=1.5
+        elif meta.get('windowVideo') is True:
+            # High-resolution window IDRs are large and slow on AMF.
+            # Cooldown repeated RTCP PLI requests to prevent an IDR storm,
+            # while deliberate refreshes/resizes still bypass via strict_refresh.
+            pixels=frame.width*frame.height
+            recent_ms=getattr(self,'recent_encode_ms',0) or 0
+            if pixels>1920*1080 or recent_ms>=40:
+                self.minimum_idr_interval=1.5 if recent_ms>=40 else 1.0
+            else:
+                self.minimum_idr_interval=.5
         else:
             self.minimum_idr_interval=type(self).minimum_idr_interval
         profile=(frame.width,frame.height,meta.get('fps'),bool(meta.get('wifiRelayVideo')),frame.format.name)
@@ -312,9 +360,10 @@ class FastH264Encoder(H264Encoder):
             if getattr(self,'shared_key',None)!=profile or getattr(self,'shared_pool',None) is not pool:
                 self.shared_stream=pool.join(profile,FastH264Encoder)
                 self.shared_pool,self.shared_key,self.shared_serial=pool,profile,0
-                self.codec=None
+                self._close_codec()
                 self.ready_pictures.clear()
                 self.single_refresh_from = None
+                self.refresh_attempts = 0
                 self.wait_shared_idr=True
                 self.shared_origin=meta['capturedAt']-float(frame.pts*frame.time_base)
                 self.shared_pts=round(frame.pts*frame.time_base*90000)-1
@@ -337,17 +386,30 @@ class FastH264Encoder(H264Encoder):
         if force_keyframe and self.single_refresh_from is None and (strict_refresh or self.may_refresh(frame)):
             self.ready_pictures.clear()
             self.single_refresh_from = self.input_stamp(frame)
+            self.refresh_attempts = 0
         if self.single_refresh_from is None:
             return self.encode_native(frame)
         # A hardware submission can return older P pictures, or even a
         # previously requested IDR, before this recovery picture appears.
+        before_gen = getattr(self, 'codec_generations', 0)
         self._submit(frame, True)
+        if getattr(self, 'codec_generations', 0) != before_gen:
+            self.single_refresh_from = self.input_stamp(frame)
+            self.refresh_attempts = 0
+        self.prune_ready_pictures()
+        missed_target = False
         while self.ready_pictures:
             _, stamp, keyframe = self.ready_pictures[0]
             if keyframe and stamp >= self.single_refresh_from:
                 self.single_refresh_from = None
+                self.refresh_attempts = 0
                 return self.take_picture()
+            if not keyframe and stamp >= self.single_refresh_from:
+                missed_target = True
             self.ready_pictures.popleft()
+        if missed_target and self.refresh_attempts < 2:
+            self.refresh_attempts += 1
+            self.last_keyframe_seconds = None
         return [], 0
     @property
     def target_bitrate(self):
@@ -379,7 +441,7 @@ class FastH264Encoder(H264Encoder):
         try:
             self._submit_picture(frame,force_keyframe)
         except MemoryError:
-            self.codec=None
+            self._close_codec()
             self.ready_pictures.clear()
             self.submitted_stamps.clear()
             self.last_keyframe_seconds=None
@@ -403,7 +465,7 @@ class FastH264Encoder(H264Encoder):
             self.profile_bitrate=min(self.profile_bitrate,rescue)
         if rescue!=getattr(self,'active_relay_rescue',None):
             self.active_relay_rescue=rescue
-            self.codec=None;force_keyframe=True;self.last_keyframe_seconds=None
+            self._close_codec();force_keyframe=True;self.last_keyframe_seconds=None
         if self.camera_video:
             self.profile_bitrate=camera_bitrate(frame.width,frame.height,metadata['fps'],relayed)
         if relay_window and not getattr(self,'relay_window_video',False):
@@ -416,12 +478,12 @@ class FastH264Encoder(H264Encoder):
         if self.delivery:self.delivery.bandwidth=self.target_bitrate
         profile=(frame.width,frame.height,int(metadata['fps']),self.fixed_profile)
         if self.codec and getattr(self,'applied_profile',None)!=profile:
-            self.codec=None;force_keyframe=True;self.last_keyframe_seconds=None
+            self._close_codec();force_keyframe=True;self.last_keyframe_seconds=None
         if self.codec and self.codec.name=='h264_amf' and not self.fixed_profile:
             applied=getattr(self,'applied_bitrate',self.codec.bit_rate)
             if not getattr(self,'rate_stability',None):self.rate_stability=BitrateStability()
             if self.rate_stability.should_change(applied,self.target_bitrate,time.monotonic(),self.created):
-                self.codec=None;force_keyframe=True;self.last_keyframe_seconds=None
+                self._close_codec();force_keyframe=True;self.last_keyframe_seconds=None
         frame_seconds=self.input_stamp(frame)/90000
         last_refresh=getattr(self,'last_keyframe_seconds',None)
         force_keyframe=last_refresh is None or frame_seconds-last_refresh>=30 or (force_keyframe and frame_seconds-last_refresh>=self.minimum_idr_interval)
@@ -1188,7 +1250,10 @@ class DesktopSession:
         capture=getattr(frame_source,'camera_diagnostics',None)
         if isinstance(capture,dict):result['capture']=capture
         producer=getattr(getattr(encoder,'shared_stream',None),'encoder',encoder)
-        if producer is not None:result['encoderMemoryRetries']=getattr(producer,'memory_retries',0)
+        if producer is not None:
+            result['encoderMemoryRetries']=getattr(producer,'memory_retries',0)
+            result['encoderReadyPictures']=len(getattr(producer,'ready_pictures',()))
+            result['encoderPrunedPictures']=getattr(producer,'pruned_pictures',0)
         connection=getattr(getattr(getattr(sender,'transport',None),'transport',None),'_connection',None)
         if connection is not None:
             result['turnClientTransport']=getattr(connection,'turn_transport',None)

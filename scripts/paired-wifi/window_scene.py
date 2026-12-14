@@ -15,6 +15,9 @@ import cv2
 import numpy as np
 from draft_input import DraftInput
 from window_controls import ControlTree, bounds, focus_window, identity, pixel_action, restore_if_minimized, reveal_window, scroll_steps, window_keyboard_target, window_key, windows
+try:from window_controls import clear_scroll_target_cache
+except ImportError:
+    def clear_scroll_target_cache():pass
 
 def flat_label(region,name):
     """Describe ordinary monochrome text if its original backdrop is flat."""
@@ -48,6 +51,8 @@ class WindowSource:
         self.drag=None
         self.scroll_progress=(0,0)
         self._box_at=0.0
+        self._scroll_at=-10.0;self._scan_done=0.0
+        clear_scroll_target_cache()
         self._frame_pool=[]
         self._frame_shape=None
         self.tree=None if placement else ControlTree()
@@ -110,6 +115,7 @@ class WindowSource:
         try:
             self.release_drag()
             self.closed=True
+            clear_scroll_target_cache()
             with contextlib.suppress(Exception):self.control.stop()
             if self.tree:self.tree.entries.clear()
             with self.lock:
@@ -128,8 +134,11 @@ class WindowSource:
         size=(max(1,round(w*scale)),max(1,round(h*scale)));new_size=self.size!=size or self.box is None or self.box[2:]!=box[2:]
         self.box=box;now=time.monotonic();scan=new_size or now-self.scanned>1.1
         previous=self.nodes
+        # Keep slow UIA walks off the single worker while a finger is still
+        # scrolling; the pending refresh runs as soon as input pauses.
+        if scan and not new_size and now-getattr(self,'_scroll_at',-10.0)<.3 and now-getattr(self,'_scan_done',0.0)<2:scan=False
         if scan:
-            self.scanned=now
+            self.scanned=now;self._scan_done=now
             try:self.nodes=self.tree.scan(self.hwnd,box)
             except (OSError,ValueError):self.nodes={};self.tree.entries.clear()
         if new_size:self.size=size;self.hashes.clear();self.sent_nodes={};self.pending=[]
@@ -278,7 +287,7 @@ class WindowSource:
             finally:
                 self.scroll_progress=(seq,applied+delta if completed else applied+delivered)
                 if delivered:
-                    self.scanned=0
+                    self.scanned=0;self._scroll_at=time.monotonic()
             return
         if kind=='insert' and 'draft' in event:
             draft=getattr(self,'draft_input',None)
@@ -405,6 +414,8 @@ class WindowSession:
         if event.get('kind')=='imeClick':
             self.click_candidate(source,event,current)
             return
+        # scrollBy totals are merged to the newest one while queued, but an
+        # already expired gesture must not be replayed after a slow worker.
         if '_arrived' in event and time.monotonic()-event['_arrived']>(.45 if event.get('kind')=='move' else .25):return
         kind=event.get('kind')
         if kind in ('click','right'):
@@ -485,6 +496,18 @@ class WindowSession:
         if self.keyboard_reset is None or self.keyboard_reset.done():
             self.keyboard_reset=self.pool.submit(self.desktop.input.release_owner,self.keyboard_owner,False)
 
+    def queue_scroll(self,event):
+        """Keep only the newest cumulative scroll total; False when it is invalid."""
+        seq,total=event.get('seq'),event.get('total')
+        if type(seq) is not int or not getattr(self,'scroll_received',0)<seq<=2**53-1:return True
+        if type(total) not in (int,float) or not math.isfinite(total) or abs(total)>=10**9:return False
+        self.scroll_received=seq
+        self.pending_scroll={**event,'_arrived':time.monotonic()}
+        job=getattr(self,'motion_job',None)
+        if job is None or job.done():
+            self.motion_job=asyncio.create_task(self.apply_motion(self.epoch))
+        return True
+
     def send(self,value):
         target=self.render_target or self.channel
         if target and target.readyState=='open':target.send(json.dumps(value,ensure_ascii=False,separators=(',',':')))
@@ -512,6 +535,7 @@ class WindowSession:
         self.pending_scroll=None
         self.scroll_received=0
         self.hover_received=0
+        clear_scroll_target_cache()
         if self.motion_job:self.motion_job.cancel();self.motion_job=None
         source,self.source=self.source,None
         if source:
@@ -544,11 +568,14 @@ class WindowSession:
             self.detach()
 
     async def apply_motion(self,epoch):
-        while epoch==self.epoch and (self.pending_motion is not None or self.pending_scroll is not None):
-            move,self.pending_motion=self.pending_motion,None
-            scroll,self.pending_scroll=self.pending_scroll,None
+        while epoch==self.epoch and (getattr(self,'pending_motion',None) is not None or getattr(self,'pending_scroll',None) is not None):
+            move,self.pending_motion=getattr(self,'pending_motion',None),None
+            scroll,self.pending_scroll=getattr(self,'pending_scroll',None),None
             for event in (move,scroll):
                 if event is None or epoch!=self.epoch:continue
+                # Age is measured from dispatch to the worker, so the newest
+                # merged total survives queue time but a slow worker drops it.
+                if event is scroll:event={**event,'_arrived':time.monotonic()}
                 try:await self.run(self.act_current,self.source,epoch,event)
                 except (OSError,ValueError):continue
 
@@ -580,11 +607,7 @@ class WindowSession:
         if verb=='winMotion':
             if not self.disposed and self.source and event.get('window')==self.token and channel.label in ('input','pointer'):
                 if event.get('kind')=='scrollBy':
-                    seq,total=event.get('seq'),event.get('total')
-                    if type(seq) is not int or not self.scroll_received<seq<=2**53-1:return True
-                    if type(total) not in (int,float) or not math.isfinite(total) or abs(total)>=10**9:return True
-                    self.scroll_received=seq
-                    self.pending_scroll={**event,'_arrived':time.monotonic()}
+                    self.queue_scroll(event)
                 elif event.get('kind')=='hover':
                     seq=event.get('seq')
                     if type(seq) is not int or not self.hover_received<seq<=2**53-1:return True
@@ -633,6 +656,20 @@ class WindowSession:
                 reply(ok=True)
             return True
         kind=event.get('kind') if verb=='winAct' else None
+        if kind=='scrollBy':
+            # The final cumulative total must never be refused because older
+            # window jobs are queued: coalesce it with the newest pending total.
+            if channel is not self.channel or event.get('window')!=self.token or self.source is None:
+                reply(error='应用窗口已经变化')
+            elif self.queue_scroll(event):
+                # Reliable totals must be awaitable by callers gathering self.jobs,
+                # whether motion_job was just created or already running.
+                job=self.motion_job
+                if job is not None and job not in self.jobs:
+                    self.jobs.add(job);job.add_done_callback(self.jobs.discard)
+                reply(ok=True)
+            else:reply(error='滚动量无效')
+            return True
         keyboard=kind in ('keyState','releaseKeys')
         jobs=self.keyboard_jobs if keyboard else self.jobs
         if keyboard:

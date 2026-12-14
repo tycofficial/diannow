@@ -165,7 +165,13 @@ class ControlTree:
 WHEEL_STEP_LIMIT=960
 SCROLL_BURST_STEPS=4
 SCROLL_BURST_LIMIT=WHEEL_STEP_LIMIT*SCROLL_BURST_STEPS
+SCROLL_TARGET_TTL=.5
 _SCROLL_TARGET_CACHE=(0,0,0,0,False,0.0)
+
+
+def clear_scroll_target_cache():
+    global _SCROLL_TARGET_CACHE
+    _SCROLL_TARGET_CACHE=(0,0,0,0,False,0.0)
 
 
 def scroll_steps(delta):
@@ -186,9 +192,12 @@ def pixel_action(hwnd,box,event,held=None,click_visible=None):
     sx=box[0]+round(x*(box[2]-1));sy=box[1]+round(y*(box[3]-1))
     if click_visible and click_visible(sx,sy):return
     now=time.monotonic()
+    if kind in ('click','right','down'):clear_scroll_target_cache()
     cached_hwnd,cached_sx,cached_sy,cached_target,cached_post,cached_at=_SCROLL_TARGET_CACHE
     if (kind=='scroll' and held is None and cached_hwnd==hwnd and abs(sx-cached_sx)<=4 and abs(sy-cached_sy)<=4
-            and now-cached_at<.15 and cached_target):
+            and 0<=now-cached_at<SCROLL_TARGET_TTL and cached_target):
+        # The lookup time is absolute: a long gesture re-resolves the child
+        # at least every TTL, so a replaced child can never keep receiving.
         target,use_post=cached_target,cached_post
     else:
         target=held or user.WindowFromPoint(w.POINT(sx,sy))
@@ -210,10 +219,9 @@ def pixel_action(hwnd,box,event,held=None,click_visible=None):
         # mouse messages. Posting directly to the top-level Chrome_WidgetWin_*
         # delivers scroll/click/drag without moving the physical mouse cursor.
         top_class=classname(hwnd)
-        target_class=classname(target)
         use_post=False
         if top_class.startswith('Chrome_WidgetWin_') and (
-                target==hwnd or target_class in ('Chrome_RenderWidgetHostHWND','Intermediate D3D Window')):
+                target==hwnd or classname(target) in ('Chrome_RenderWidgetHostHWND','Intermediate D3D Window')):
             target=hwnd
             use_post=hasattr(user,'PostMessageW')
         elif kind=='scroll' and hasattr(user,'PostMessageW'):

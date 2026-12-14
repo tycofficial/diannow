@@ -21,6 +21,8 @@ const window={addEventListener(){},diannowWindowScrollV2:()=>true,diannowAppChan
 const padGestures=new TrackpadGestures({emit:e=>window.diannowWindowInput(e),clock:()=>tick});
 const env={window,control,motion,padGestures,relativeMode:false,relativeSurface:null,
   inputHealth:{ready:ch=>ch===motion&&healthy},
+  wantsWindowVideo:()=>true,
+  windowStallGuard:{noteInteraction(){}},
   writeInput(ch,event){assert.equal(ch,motion);fast.push(event);return true;},
   act(event){reliable.push(event);return new Promise(resolve=>confirm.push(resolve));},
   performance:{now:()=>tick},
