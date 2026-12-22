@@ -2,7 +2,7 @@
   'use strict';
   if (window.diannowMode?.alias || window.diannowQuiet) return;
   const key = 'diannow.quiet.standby';
-  const names = {normal:'正常', fake_off:'伪关机', light_sleep:'轻休眠'};
+  const names = {normal:'正常', fake_off:'伪关机', light_sleep:'深度伪关机'};
   const pageId = Array.from(crypto.getRandomValues(new Uint8Array(16)), v => v.toString(16).padStart(2,'0')).join('');
   let parked = false, pending = '', state = null, problem = '', unsupported = false, entry, entryState;
   try { parked = sessionStorage.getItem(key) === '1'; } catch {}
@@ -45,7 +45,7 @@
   const choices = make('div','qp-choices');
   const options = [
     ['fake_off','伪关机','关屏并静音，桌面降至 480p、15 帧，合盖后仍可远控'],
-    ['light_sleep','轻休眠','暂停所有设备的画面和声音，保留远程唤醒'],
+    ['light_sleep','深度伪关机','暂停所有设备的画面和声音，保留远程唤醒'],
     ['normal','恢复正常','退出节能控制，恢复之前的电源和音频设置']
   ].map(([mode,label,detail])=>{
     const row = button('qp-option','',()=>request(mode)), copy=make('span','qp-copy');
@@ -73,6 +73,8 @@
   }
   function draw() {
     const mode=state?.mode;
+    quick.disabled=!!pending;
+    quick.style.setProperty('display',parked?'none':'inline-flex','important');
     panel.dataset.parked=String(parked);
     title.textContent=parked?'远程唤醒':'电源与休眠';
     badge.textContent=pending?'请稍候':unsupported?'需更新':problem?'待确认':names[mode]||'待确认';
@@ -97,8 +99,8 @@
     notice.textContent=problem||({
       status:'正在读取电脑状态…',wake:'正在唤醒电脑…',normal:'正在恢复原设置…',
       fake_off:'正在应用节能设置…',light_sleep:'正在暂停画面和音频…'
-    }[pending])||(parked?(mode==='light_sleep'?'电脑已暂停传输。唤醒后仍保持伪关机和静音。':'正在确认电脑是否仍在轻休眠…'):
-      mode==='fake_off'?'远控仍可用。需要暂停画面时，请选择轻休眠。':'选择这台电脑的运行方式。');
+    }[pending])||(parked?(mode==='light_sleep'?'电脑已暂停传输。唤醒后仍保持伪关机和静音。':'正在确认电脑是否仍在深度伪关机…'):
+      mode==='fake_off'?'远控仍可用。需要暂停画面时，请选择深度伪关机。':'选择这台电脑的运行方式。');
   }
   function leave() {
     try { sessionStorage.removeItem(key); } catch {}
@@ -146,7 +148,15 @@
     }
   }
   window.diannowQuiet=Object.freeze({pageId,receive,standby:()=>parked||pending==='light_sleep'});
+  const quick=button('','☾ 深度伪关机',e=>{
+    e.stopPropagation();show();if(!parked)request('light_sleep');
+  });
+  quick.id='quietSleepNow';
+  quick.title='立即暂停画面和声音，每 10 秒检查唤醒请求';
+  quick.setAttribute('aria-haspopup','dialog');
+  quick.style.cssText='position:fixed!important;top:max(7px,env(safe-area-inset-top))!important;right:max(9px,env(safe-area-inset-right))!important;z-index:79!important;display:inline-flex!important;align-items:center;height:36px!important;min-height:36px!important;padding:0 13px!important;border-radius:20px!important;border:1px solid #a3ddff!important;background:#143e64!important;color:white!important;font:600 13px system-ui!important;box-shadow:0 2px 9px #08192955;pointer-events:auto!important;touch-action:manipulation';
   function mount(){
+    document.body.append(quick);
     const isPad=window.diannowMode?.isPad;
     const anchor=isPad?document.getElementById('status'):document.querySelector('#settingsPanel .panelTitle');
     if(!anchor)return;
