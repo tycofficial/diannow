@@ -131,6 +131,7 @@ class FileChannel:
         self.channel=channel
         self.files=files
         self.speaker=speaker
+        self.transfer_active=False
         self.authorize=authorize
         self.player=None
         self.messages=asyncio.Queue(maxsize=WINDOW//CHUNK+12)
@@ -189,11 +190,16 @@ class FileChannel:
                 elif kind=='list':
                     self.available=await asyncio.to_thread(self.files.items)
                     self.send('list',files=[value for _,value in self.available.values()])
-                elif kind=='upload':
-                    await self.upload(item)
-                elif kind=='download':
-                    path,meta=self.available[item.get('id')]
-                    await self.download(path,meta)
+                elif kind in ('upload','download'):
+                    self.transfer_active=True
+                    try:
+                        if kind=='upload':
+                            await self.upload(item)
+                        else:
+                            path,meta=self.available[item.get('id')]
+                            await self.download(path,meta)
+                    finally:
+                        self.transfer_active=False
                 else:
                     raise ValueError('无效的文件命令')
         except asyncio.CancelledError:

@@ -45,7 +45,7 @@ async function fixture(scenario='primary'){
       }
       let outcome;
       if(value.type==='runtime-query'){
-        outcome={value:scenario==='old'?{type:'runtime',build:92}:{type:'runtime',build:94,quietPower:1}};
+        outcome={value:scenario==='old'?{type:'runtime',build:92}:{type:'runtime',build:95,quietPower:1}};
       }else if(value.type==='offer'){
         assert.equal(value.autoReconnect,true);
         assert.equal(value.pageId,pageId);
@@ -114,7 +114,7 @@ async function verify(){
     assert.equal(reply.ok,scenario==='rolling',scenario);
     assert.equal(reply.supported,scenario!=='old',scenario);
     assert.equal(g.events.filter(e=>e.type==='power-set').length,scenario==='old'?0:1,scenario);
-    if(scenario==='rolling')assert.equal(g.events.at(-1).dst,host+'-media94');
+    if(scenario==='rolling')assert.equal(g.events.at(-1).dst,host+'-media95');
     if(scenario==='timeout')assert.match(reply.error,/操作确认/);
     if(scenario==='failure')assert.equal(reply.error,'电源方案切换失败');
     g.close();

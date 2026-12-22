@@ -57,7 +57,7 @@ async def check(folder):
         job.assert_awaited_once()
     assert service.agent is None
     assert (await send({'type': 'runtime-query'}))['value']['quietPower'] == 1
-    assert (await send({'type': 'power-state'}))['value']['state']['standbyCheckSeconds'] == 10
+    assert (await send({'type': 'power-state'}))['value']['state']['standbyCheckSeconds'] == 60
     service.prime_direct_soon.assert_not_called()
     offer = fixtures['OFFER']
     assert (await send(offer))['error'] == 'host-in-light-sleep'

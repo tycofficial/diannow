@@ -160,7 +160,7 @@ async def transitions(state):
     assert backend.calls.count(('off',)) == 1 and events == ['guard']
     assert ('duplicate', BASE) in backend.calls
     assert len([call for call in backend.calls if call[0] == 'configure']) == len(power.QUIET_PLAN_SETTINGS)
-    assert manager.snapshot()['standbyCheckSeconds'] == 10
+    assert manager.snapshot()['standbyCheckSeconds'] == 60
     backend.outputs['local-speaker'] = False  # Remote input changed volume.
     assert (await manager.apply_action('light_sleep', actor_handle=OWNER))['ok']
     assert backend.calls[-2:] == [('mute',), ('off',)] and all(backend.outputs.values())

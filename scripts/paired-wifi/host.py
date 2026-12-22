@@ -26,11 +26,12 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from access_grants import Grants
 from browser_access import BrowserAccess
 from quiet_power import QuietPowerManager, STANDBY_CHECK_SECONDS
+from night_power import NightPower, check_delay
 
 SCRIPTS = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(SCRIPTS))
 BROKER = 'wss://0.peerjs.com/peerjs'
-MEDIA_BUILD = 94
+MEDIA_BUILD = 95
 PAGE = 'https://tycofficial.github.io/diannow/'
 STUN = {'urls': 'stun:stun.hitv.com:3478'}
 EXTRA_STUNS = {'urls': [
@@ -271,6 +272,7 @@ class AnswerCopies:
 class Service:
     heartbeat_interval = 5
     standby_check_interval = STANDBY_CHECK_SECONDS
+    standby_heartbeat_interval = 10.0  # Transport keepalive, independent of the minute check.
     desktop_gate_timeout = 6
     workspace_retry_delays = (.6, 1.5)
     workspace_attempt_timeout = 15.0
@@ -330,6 +332,9 @@ class Service:
             on_enter_standby=self._enter_standby,
             on_mode_change=self._on_power_change,
         )
+        self.night_power = NightPower(state)
+        self.quiet_power.night = self.night_power
+        self._broker_socket = None
         self.stats = {'registered': False, 'offers': 0, 'answers': 0, 'nativeErrors': 0, 'framesReceived': 0, 'unpackRejected': 0, 'pid': os.getpid(), 'passwordLogin':bool(self.browsers.password.config), 'mediaBuild':MEDIA_BUILD, 'sharedMicrophone':1,
                       'accessoryProtection':bool(self.accessory_password and self.accessory_password.configured),
                       'quietPower':self.quiet_power.compact_snapshot()}
@@ -449,8 +454,9 @@ class Service:
         from shared_microphone import primary_process_alive
         try:
             primary=json.loads((self.state/'status.json').read_text(encoding='utf8'))
+            max_age = STANDBY_CHECK_SECONDS + 10 if primary.get('quietPower', {}).get('standby') else 25
             return (primary.get('registered') is True and primary.get('mediaBuild',0)>=MEDIA_BUILD
-                    and 0<=time.time()-primary.get('updated',0)<25
+                    and 0<=time.time()-primary.get('updated',0)<max_age
                     and primary_process_alive(self.state,primary.get('pid')))
         except (ValueError,OSError,TypeError,AttributeError):
             return False
@@ -1067,12 +1073,47 @@ class Service:
         if not task.cancelled() and (error := task.exception()) is not None:
             print(json.dumps({'mediaCleanupError':type(error).__name__}),flush=True)
 
+    def _night_busy(self):
+        if getattr(self, 'media_tasks', None) or getattr(self, '_session_starting', 0):
+            return True
+        for session in getattr(getattr(self, 'agent', None), 'sessions', ()):
+            channel = getattr(session, 'file_channel', None)
+            if getattr(channel, 'transfer_active', False):
+                return True
+        return False
+
+    async def _power_tick(self):
+        if self.rolling:
+            return
+        qp = self.quiet_power
+        previous = self.night_power.error
+        entered = await self.night_power.check(qp, busy=self._night_busy)
+        if entered:
+            # A pre-hibernation TCP session must never be reused after S4.
+            socket = getattr(self, '_broker_socket', None)
+            if socket is not None and not socket.closed:
+                with contextlib.suppress(aiohttp.ClientError, OSError, RuntimeError, asyncio.TimeoutError):
+                    await asyncio.wait_for(socket.close(), 4)
+        if qp.is_light_sleep or entered or previous != self.night_power.error:
+            self.status(quietPower=qp.compact_snapshot(), lastStandbyCheck=int(time.time()))
+
+    async def _power_checks(self):
+        # Keep the clock local to this host, including while Wi-Fi is offline.
+        # No power transition is permitted from a rolling/secondary instance.
+        while not self.rolling:
+            try:
+                await self._power_tick()
+            except (OSError, ValueError, RuntimeError):
+                self.night_power.error = 'night-unavailable'
+            delay = check_delay(time.time(), self.standby_check_interval)
+            await asyncio.sleep(delay)
+
     async def maintain(self, ws):
         last_announcement=time.monotonic()
         while not ws.closed:
             before_sleep=time.monotonic()
             sleeping=self.is_light_sleep()
-            interval=getattr(self,'standby_check_interval',STANDBY_CHECK_SECONDS) if sleeping else self.heartbeat_interval
+            interval=self.standby_heartbeat_interval if sleeping else self.heartbeat_interval
             if sleeping:
                 await self.quiet_power.wait_standby(interval)
             else:
@@ -1107,8 +1148,13 @@ class Service:
                         self.workspace_retry_count = getattr(self, 'workspace_retry_count', 0) + 1
                         self.workspace_retry_at = now
                     self.schedule_workspace_check()
-            await ws.send_json({'type':'HEARTBEAT'})
-            if now-last_announcement>=2*interval:
+            try:
+                await asyncio.wait_for(ws.send_json({'type':'HEARTBEAT'}), 6)
+            except (aiohttp.ClientError, OSError, RuntimeError, asyncio.TimeoutError):
+                with contextlib.suppress(aiohttp.ClientError, OSError, RuntimeError, asyncio.TimeoutError):
+                    await asyncio.wait_for(ws.close(), 4)
+                return
+            if (not self.is_light_sleep() or self.rolling) and now-last_announcement>=2*interval:
                 last_announcement=now
                 with contextlib.suppress(OSError):self.status()
             if not self.is_light_sleep() and (self.media_cleanup_task is None or self.media_cleanup_task.done()):
@@ -1245,6 +1291,9 @@ class Service:
             self.schedule_workspace_check()
         primed=False
         copies=AnswerCopies(None)
+        power_checks = None
+        if not self.rolling and getattr(self, 'night_power', None) is not None:
+            power_checks = asyncio.create_task(self._power_checks())
         try:
             async with aiohttp.ClientSession(trust_env=False) as client:
                 while True:
@@ -1266,6 +1315,7 @@ class Service:
                                 else:
                                     self.schedule_workspace_check()
                                     self.warm_relay_soon()
+                            self._broker_socket = ws
                             ping = asyncio.create_task(self.maintain(ws))
                             copies.attach(ws)
                             try:
@@ -1303,6 +1353,7 @@ class Service:
                                             self.media_tasks.add(task)
                                             task.add_done_callback(self.media_tasks.discard)
                             finally:
+                                self._broker_socket = None
                                 copies.detach(ws)
                                 ping.cancel()
                                 await asyncio.gather(ping, return_exceptions=True)
@@ -1326,6 +1377,11 @@ class Service:
                     await asyncio.sleep(delay+random.uniform(0,.2))
                     delay = min(3, delay*2)
         finally:
+            if power_checks is not None:
+                power_checks.cancel()
+                await asyncio.gather(power_checks, return_exceptions=True)
+                with contextlib.suppress(OSError):
+                    self.night_power.close()
             qp = getattr(self, 'quiet_power', None)
             if qp is not None:
                 with contextlib.suppress(Exception):
@@ -1347,7 +1403,7 @@ if __name__ == '__main__':
     args.add_argument('--approve-browser',metavar='REQUEST_ID')
     args.add_argument('--password-upgrade',type=int,metavar='PREVIOUS_PID',help='Serve password enrollment while a previous running host drains')
     args.add_argument('--rolling',action='store_true',help='Accept new sessions while the previous host drains')
-    args.add_argument('--rolling-slot',type=int,choices=(41,51,52,54,55,56,57,58,59,60,61,62,63,64,65,67,68,69,70,71,72,73,74,75,76,77,78,79,80,81,82,84,86,87,90,92,MEDIA_BUILD),default=41)
+    args.add_argument('--rolling-slot',type=int,choices=(41,51,52,54,55,56,57,58,59,60,61,62,63,64,65,67,68,69,70,71,72,73,74,75,76,77,78,79,80,81,82,84,86,87,90,92,94,MEDIA_BUILD),default=41)
     opt = args.parse_args()
     if opt.password_upgrade:
         from password_upgrade import serve

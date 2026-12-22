@@ -69,7 +69,7 @@ MONITOR_POWER_OFF = 2
 
 MODES = ('normal', 'fake_off', 'light_sleep')
 ACTIONS = ('normal', 'fake_off', 'light_sleep', 'wake')
-STANDBY_CHECK_SECONDS = 10.0
+STANDBY_CHECK_SECONDS = 60.0
 
 _GUID_RE = re.compile(r'[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}')
 _PLAN_LINE_RE = re.compile(r'([0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12})\s+\(([^)]+)\)')
@@ -282,7 +282,7 @@ class QuietPowerManager:
         *,
         backend=None,
         state_dir=None,
-        build=94,
+        build=95,
         standby_check_seconds=STANDBY_CHECK_SECONDS,
         before_enter_quiet=None,
         on_enter_standby=None,
@@ -310,6 +310,7 @@ class QuietPowerManager:
         self._sleep_initiator_handle = None
         self._last_wake_reason = None
         self._last_error = None
+        self.night = None
         self._started = False
         self._configured_here = False
         self._updated_at = int(time.time())
@@ -333,7 +334,7 @@ class QuietPowerManager:
         return self.is_quiet or self._entering_quiet
 
     async def wait_standby(self, timeout=None):
-        """Wait for an immediate wake event or the ~10s standby check interval."""
+        """Wait for an immediate wake event or the requested timeout."""
         limit = self.standby_check_seconds if timeout is None else timeout
         if self._wake_event.is_set() or not self.is_light_sleep:
             self._wake_event.clear()
@@ -369,6 +370,7 @@ class QuietPowerManager:
             'blocksSpeakerPlayback': self.blocks_speaker_playback(),
             'standby': self.is_light_sleep,
             'standbyCheckSeconds': self.standby_check_seconds,
+            **(self.night.info() if self.night is not None else {}),
             'updatedAt': self._updated_at,
             'lastWakeReason': self._last_wake_reason,
             'error': self._last_error,
@@ -388,6 +390,7 @@ class QuietPowerManager:
             'blocksSpeakerPlayback': self.blocks_speaker_playback(),
             'standby': self.is_light_sleep,
             'standbyCheckSeconds': self.standby_check_seconds,
+            **(self.night.info() if self.night is not None else {}),
             'lastWakeReason': self._last_wake_reason,
             'error': self._last_error,
         }
@@ -691,6 +694,20 @@ class QuietPowerManager:
                 await self._notify_change()
                 return {**reply, 'ok': False, 'error': self._last_error, 'state': self.snapshot()}
             return {**reply, 'ok': True, 'state': self.snapshot()}
+
+    async def enter_night(self, plan_guid, commit, busy=None):
+        """Local policy only. Hold the same lock as wake, normal and new offers."""
+        async with self._lock:
+            if not self.is_quiet or not self._plan_active or self._quiet_plan_guid != plan_guid:
+                return False
+            await self._refresh_quiet_outputs()
+            if busy is not None and busy():
+                return False
+            if not self.is_light_sleep:
+                await self._standby(_fingerprint('local-night'))
+                await self._notify_change()
+            commit()
+            return True
 
     async def restore_on_shutdown(self):
         """State is persisted on each transition. A host restart must stay silent."""

@@ -43,13 +43,15 @@
   const notice = make('p','qp-message');
   notice.setAttribute('role','status'); notice.setAttribute('aria-live','polite');
   const choices = make('div','qp-choices');
+  const optionDetails = {};
   const options = [
     ['fake_off','伪关机','关屏并静音，桌面降至 480p、15 帧，合盖后仍可远控'],
-    ['light_sleep','深度伪关机','暂停所有设备的画面和声音，保留远程唤醒'],
-    ['normal','恢复正常','退出节能控制，恢复之前的电源和音频设置']
+    ['light_sleep','深度伪关机','暂停所有设备的画面和声音'],
+    ['normal','恢复正常','恢复之前的电源和音频设置']
   ].map(([mode,label,detail])=>{
     const row = button('qp-option','',()=>request(mode)), copy=make('span','qp-copy');
-    row.dataset.mode=mode; copy.append(make('strong','',label),make('span','',detail));
+    optionDetails[mode]=make('span','',detail);
+    row.dataset.mode=mode; copy.append(make('strong','',label),optionDetails[mode]);
     row.append(icon(mode),copy,icon('next')); choices.append(row); return row;
   });
   const wake = button('qp-wake','唤醒并恢复远控',()=>request('wake'));
@@ -73,6 +75,17 @@
   }
   function draw() {
     const mode=state?.mode;
+    const night=state?.nightEnabled===true;
+    const seconds=Number(state?.standbyCheckSeconds);
+    const cadence=Number.isInteger(seconds)&&seconds>0&&seconds<=86400
+      ? (seconds===60?'每分钟检查一次':'每 '+seconds+' 秒检查一次')
+      : state&&!night?'每 10 秒检查一次':'定期检查';
+    const standby=(night?'白天':'')+cadence+'，收到请求即可唤醒';
+    const schedule='按电脑本地时间，23:00–08:00 系统休眠。期间暂停检测，无法远程唤醒。08:00 尝试自动恢复。';
+    const warning=state?.nightError?'夜间休眠计划异常，请刷新状态。':'';
+    optionDetails.light_sleep.textContent='暂停所有画面和声音。'+standby+'。';
+    optionDetails.normal.textContent='恢复原电源和音频设置'+(night?'，退出夜间休眠计划':'');
+    quick.title='暂停画面和声音。'+standby+'。'+(night?schedule:'');
     quick.disabled=!!pending;
     quick.style.setProperty('display',parked?'none':'inline-flex','important');
     panel.dataset.parked=String(parked);
@@ -94,12 +107,14 @@
     wake.disabled=!!pending||unsupported;
     refresh.disabled=!!pending;
     refresh.textContent=problem?'重新检查':'刷新状态';
-    note.textContent=parked?'电脑每 10 秒检查一次，收到唤醒请求也可立即响应。':'散热和电源指示灯由电脑硬件控制。';
-    notice.dataset.error=String(!!problem);
+    note.textContent=night?schedule:'散热和电源指示灯由电脑硬件控制。';
+    notice.dataset.error=String(!!problem||!!warning);
     notice.textContent=problem||({
       status:'正在读取电脑状态…',wake:'正在唤醒电脑…',normal:'正在恢复原设置…',
       fake_off:'正在应用节能设置…',light_sleep:'正在暂停画面和音频…'
-    }[pending])||(parked?(mode==='light_sleep'?'电脑已暂停传输。唤醒后仍保持伪关机和静音。':'正在确认电脑是否仍在深度伪关机…'):
+    }[pending])||warning||(parked?(mode==='light_sleep'?standby+'。恢复远控后仍保持伪关机和静音。':'正在确认电脑是否仍在深度伪关机…'):
+      night&&mode==='fake_off'?'现在可继续远控。伪关机和深度伪关机均会按时休眠。':
+      night&&mode==='normal'?'正常模式不执行夜间休眠。选择伪关机或深度伪关机即可启用。':
       mode==='fake_off'?'远控仍可用。需要暂停画面时，请选择深度伪关机。':'选择这台电脑的运行方式。');
   }
   function leave() {
@@ -112,9 +127,16 @@
     // Late pongs from the retiring transport must not undo confirmed standby.
     if (parked && current.mode!=='light_sleep' && !fromReply)return false;
     // A compact heartbeat for the same mode carries no replacement diagnostics.
-    if (!fromReply && state?.mode===current.mode && !current.updatedAt) return true;
+    const scheduleKeys=['standbyCheckSeconds','nightEnabled','nightError'];
+    if (!fromReply && state?.mode===current.mode && !current.updatedAt &&
+        !scheduleKeys.some(k=>Object.hasOwn(current,k)&&current[k]!==state[k]))return true;
     if(state?.updatedAt && current.updatedAt && current.updatedAt<state.updatedAt)return false;
-    state=state?.mode===current.mode?{...state,...current}:current;
+    // A mode-only standby push can precede the full response on the signaling socket.
+    const kept=state?.mode===current.mode?state:{};
+    if (state && !fromReply && kept!==state) {
+      for(const k of scheduleKeys)if(Object.hasOwn(state,k))kept[k]=state[k];
+    }
+    state={...kept,...current};
     unsupported=false; problem='';
     if(current.mode==='light_sleep'){
       const entered=!parked;
@@ -139,7 +161,8 @@
       if(reply?.state)accept(reply.state,reply.ok===true);
       if(!reply?.ok||!reply.state||!Object.hasOwn(names,reply.state.mode)){
         unsupported=reply?.supported===false;
-        problem=String(reply?.error||(unsupported?'请更新电脑端至 v94 或更高版本。':'未能确认电脑状态，请检查网络后重试。')).slice(0,150);
+        problem=reply?.state?.nightError?'夜间休眠计划异常，请刷新状态。':
+          String(reply?.error||(unsupported?'请更新电脑端至 v94 或更高版本。':'未能确认电脑状态，请检查网络后重试。')).slice(0,150);
       }
     }catch{
       problem='暂时无法连接电脑，请检查网络后重试。';
@@ -152,7 +175,7 @@
     e.stopPropagation();show();if(!parked)request('light_sleep');
   });
   quick.id='quietSleepNow';
-  quick.title='立即暂停画面和声音，每 10 秒检查唤醒请求';
+  quick.title='立即暂停所有画面和声音';
   quick.setAttribute('aria-haspopup','dialog');
   quick.style.cssText='position:fixed!important;top:max(7px,env(safe-area-inset-top))!important;right:max(9px,env(safe-area-inset-right))!important;z-index:79!important;display:inline-flex!important;align-items:center;height:36px!important;min-height:36px!important;padding:0 13px!important;border-radius:20px!important;border:1px solid #a3ddff!important;background:#143e64!important;color:white!important;font:600 13px system-ui!important;box-shadow:0 2px 9px #08192955;pointer-events:auto!important;touch-action:manipulation';
   function mount(){
