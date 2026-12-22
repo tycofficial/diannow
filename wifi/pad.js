@@ -118,12 +118,18 @@
   el('left').onclick=()=>gestures.click(0);el('right').onclick=()=>gestures.click(2);el('drag').onclick=()=>el('drag').setAttribute('aria-pressed',String(gestures.toggleDrag()));
   try{const s=localStorage.getItem('diannow.pad.speed');if(['1','1.5','2','3'].includes(s))el('speed').value=s;usedRelay=Number(localStorage.getItem('diannow.pad.relay'))>Date.now();}catch{}
   el('speed').onchange=()=>{try{localStorage.setItem('diannow.pad.speed',el('speed').value);}catch{}};
+  window.addEventListener('diannow-quiet-sleep',()=>{
+    stopped=true;generation++;cleanup();
+    el('status').textContent='电脑正在轻休眠';
+  });
   function reconnect(immediate=false){
+    if(window.diannowQuiet?.standby?.())return;
     if(stopped||navigator.onLine===false)return;
     if(outageAt===null)outageAt=performance.now();
     clearTimeout(retry);retry=setTimeout(start,immediate?50:350);
   }
   async function start(routePreference){
+    if(window.diannowQuiet?.standby?.())return;
     if(document.hidden||navigator.onLine===false)return;
     if(outageAt===null)outageAt=performance.now();
     const {directOnly:strict,relayOnly:manualRelay}=window.diannowRoute;
@@ -189,7 +195,12 @@
       window.diannowAppChannel=()=>ch.readyState==='open'?ch:null;
       window.diannowDistantRoute=()=>usedRelay||(heart||0)>120||(applied||0)>150;
       ch.onbufferedamountlow=()=>{flush();if(manualProbe&&!manualProbe.seq)manualProbe.seq=checkWindowsInput();};
-      ch.onmessage=e=>{if(!current()||!(e.data instanceof ArrayBuffer)||e.data.byteLength!==8)return;const v=new DataView(e.data),kind=v.getUint8(0),seq=v.getUint32(4),now=performance.now(),map=kind===33?pings:acks;
+      ch.onmessage=e=>{
+        if(current()&&typeof e.data==='string'){
+          try{const msg=JSON.parse(e.data);if(msg.type==='powerState')window.diannowQuiet?.receive?.(msg.state);}catch{}
+          return;
+        }
+        if(!current()||!(e.data instanceof ArrayBuffer)||e.data.byteLength!==8)return;const v=new DataView(e.data),kind=v.getUint8(0),seq=v.getUint32(4),now=performance.now(),map=kind===33?pings:acks;
         if(((kind===32||kind===34||kind===35)&&motionInFlight.has(seq))||(kind===32&&seq===lastActionSeq)){
           for(const old of motionInFlight)if(old<=seq)motionInFlight.delete(old);
           flush();

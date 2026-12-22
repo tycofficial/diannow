@@ -143,7 +143,43 @@ class PadHost:
         self.apps=apps
         self.input=None
         self.sessions={}
+        self.channels={}
         self.prepared=None
+
+    def notify_power_state(self, state):
+        if not isinstance(state, dict):
+            return False
+        payload = json.dumps({'type': 'powerState', 'state': state}, ensure_ascii=False, separators=(',', ':'))
+        delivered = False
+        for ch in list(self.channels.values()):
+            if getattr(ch, 'readyState', None) == 'open':
+                try:
+                    ch.send(payload)
+                    delivered = True
+                except Exception:
+                    pass
+        return delivered
+
+    async def close_prepared(self):
+        item = self.prepared
+        if item is None:
+            return
+        self.prepared = None
+        pc, _, gathering, expiry, _ = item
+        expiry.cancel()
+        if not gathering.done():
+            gathering.cancel()
+        await asyncio.gather(expiry, gathering, return_exceptions=True)
+        await pc.close()
+
+    async def close_all(self, notify_state=None):
+        if notify_state is not None and self.notify_power_state(notify_state):
+            await asyncio.sleep(.02)
+        for owner in list(self.sessions):
+            await self.close(owner)
+        if self.input is not None:
+            self.input.disable()
+        await self.close_prepared()
 
     def prepare(self, servers):
         if self.prepared is not None:return
@@ -181,6 +217,7 @@ class PadHost:
         return pc,pc.createDataChannel('pad',ordered=False,negotiated=True,id=0)
 
     async def close(self, owner):
+        self.channels.pop(owner,None)
         pc=self.sessions.pop(owner,None)
         if pc:
             if self.input is not None:
@@ -205,6 +242,7 @@ class PadHost:
             if channel_seen or ch.label!='pad' or (ch is not fixed and (fast or not ch.ordered)):
                 ch.close();return
             channel_seen=True
+            self.channels[req]=ch
             if self.input is None:self.input=RemoteInput()
             def enable():self.input.enabled=True
             if ch.readyState=='open':enable()

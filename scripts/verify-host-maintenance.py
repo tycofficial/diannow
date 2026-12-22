@@ -102,6 +102,7 @@ async def verify_teardown_does_not_block_offer():
 async def verify_workspace_startup():
     service = Service.__new__(Service)
     service.agent, service.gate, service.state = None, asyncio.Lock(), object()
+    service.diag = lambda *args, **kwargs: None  # Keep the mock state out of filesystem diagnostics.
     reports = []
     service.status = lambda workspaceStartup: reports.append(workspaceStartup)
     with patch('display_workspace.restore_configured_workspace',return_value={'state':'ready','refresh':60}) as restore, \

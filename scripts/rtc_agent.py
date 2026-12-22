@@ -975,6 +975,26 @@ class DesktopSession:
         self.accessory_access=accessory_password.new_session(accessory_device) if accessory_password is not None else None
         self.accessory_unlock_task=None
 
+    def quiet_blocks_fill_light(self):
+        qp=getattr(self.owner,'quiet_power',None)
+        return bool(qp is not None and qp.blocks_fill_light())
+
+    def quiet_blocks_speaker(self):
+        qp=getattr(self.owner,'quiet_power',None)
+        return bool(qp is not None and qp.blocks_speaker_playback())
+
+    def notify_power_state(self,state):
+        if self.closed or not isinstance(state,dict):
+            return False
+        ch=getattr(self,'primary_input',None)
+        if ch is None or getattr(ch,'readyState',None)!='open':
+            return False
+        try:
+            ch.send(json.dumps({'type':'powerState','state':state},ensure_ascii=False,separators=(',',':')))
+            return True
+        except Exception:
+            return False
+
     @property
     def extended_active(self):
         ext=getattr(self,'extended_session',None)
@@ -1036,6 +1056,9 @@ class DesktopSession:
             return
         if light:
             if request is None or request!=getattr(self,'camera_request',None):return
+            if enabled and self.quiet_blocks_fill_light():
+                reply('light','error','伪关机模式已开启，禁止开启屏幕补光。')
+                return
             camera.source.set_light(camera,enabled,lambda *args:reply('light',*args))
             return
         if direction=='viewer':
@@ -1134,6 +1157,8 @@ class DesktopSession:
         if getattr(getattr(getattr(self,'camera_send',None),'source',None),'light',None):features.append('cameraLight')
         if getattr(self,'camera_send',None) and getattr(self,'wifi_audio',None):features.append('cameraAudio')
         if getattr(track,'window_frames',None):features.append('sharedWindowVideo')
+        quiet_power=getattr(self.owner,'quiet_power',None)
+        if quiet_power is not None:features.append('quietPower')
         encoder=getattr(getattr(self,'video_sender',None),'_RTCRtpSender__encoder',None)
         recent_encode=getattr(encoder,'recent_encode_ms',None)
         if recent_encode is None and getattr(encoder,'shared_stream',None) is not None:
@@ -1164,6 +1189,8 @@ class DesktopSession:
                'microphoneReady':bool((getattr(self,'wifi_audio',None) or self.mic_sink and self.mic_sink.device) and self.owner.audio_router.microphone_ready)}
         if active_display.get('mirrored'):
             value['display'].update(mirrored=True,mirrorHz=active_display['mirrorHz'],sourceHz=active_display['sourceHz'])
+        if quiet_power is not None:
+            value['power']={'mode':quiet_power.mode,'supported':True}
         if event.get('diagnostics') is True:
             value.update(videoDiagnostics=self.video_diagnostics(),display={**active_display,**value['display']},displays=displays(),
                          audioCaptureRecoveries=getattr(self.audio_track,'recoveries',0),
@@ -1308,11 +1335,19 @@ class DesktopSession:
             owner.update_capture_demand()
         elif track is not None:
             track.set_streaming(enabled and pc is not None and pc.connectionState=='connected')
+    def paired_video_profile(self, settings):
+        profile = monitor_profile(settings)
+        # Keep the viewer choice separate so normal mode can restore it immediately.
+        self.normal_video = {k: profile[k] for k in ('quality', 'fps', 'fixedProfile')}
+        if getattr(getattr(self.owner, 'quiet_power', None), 'is_quiet', False):
+            profile.update(quality='480', fps=15, fixedProfile=True)
+        return profile
+
     def apply_state(self,event):
         kind=event['type']
         if kind=='settings':
             track=self.track
-            if getattr(self,'wifi_monitor',False):event=monitor_profile(event)
+            if getattr(self,'wifi_monitor',False):event=self.paired_video_profile(event)
             self.requested_quality=event.get('quality','480')
             self.requested_fps=int(event.get('fps',60))
             width,height=stream_dimensions(self.source_width,self.source_height,self.requested_quality)
@@ -1455,7 +1490,7 @@ class DesktopSession:
         print(json.dumps({'sessionId':self.session_id,'offerVersion':str(offer.get('viewerVersion','legacy'))[:32],'separateControlRequested':bool(offer.get('separateControl')),'offeredMedia':[{'kind':media.kind,'mid':media.rtp.muxId,'port':media.port,'candidateTypes':sorted({candidate.type for candidate in media.ice_candidates})} for media in offered.media]}),flush=True)
         preferences=offer.get('preferences',{})
         self.wifi_monitor=bool(offer.get('wifiFast'))
-        if self.wifi_monitor:preferences=monitor_profile(preferences)
+        if self.wifi_monitor:preferences=self.paired_video_profile(preferences)
         self.video_enabled=preferences.get('videoEnabled') is not False
         self.requested_fps=int(preferences.get('fps',60))
         self.requested_quality=preferences.get('quality','1080' if offer.get('wifiFast') else '480')
@@ -1545,8 +1580,21 @@ class DesktopSession:
                 existing=getattr(self,slot,None)
                 if not factory or not channel.ordered or channel.maxRetransmits is not None or channel.maxPacketLifeTime is not None or (existing and existing.channel.readyState!='closed'):
                     channel.close();return
+                if speaker and self.quiet_blocks_speaker():
+                    def reject_speaker():
+                        if channel.readyState=='open':
+                            try:
+                                channel.send(json.dumps({'type':'error','message':'伪关机静音模式已开启，禁止使用电脑扬声器播放。'},ensure_ascii=False,separators=(',',':')))
+                            except Exception:
+                                pass
+                            channel.close()
+                    if channel.readyState=='open':
+                        reject_speaker()
+                    else:
+                        channel.on('open',reject_speaker)
+                    return
                 from file_transfer import FileChannel
-                try:setattr(self,slot,FileChannel(channel,speaker=True,authorize=lambda:self.accessory_allowed('speaker')) if speaker else FileChannel(channel,factory()))
+                try:setattr(self,slot,FileChannel(channel,speaker=True,authorize=lambda:not self.quiet_blocks_speaker() and self.accessory_allowed('speaker')) if speaker else FileChannel(channel,factory()))
                 except OSError:channel.close()
                 return
             if channel.label=='window-render':
@@ -1920,6 +1968,50 @@ class DesktopAgent:
         self.capture_job=None
         self.capture_idle_timer=None
 
+    def notify_power_state(self,state):
+        delivered=False
+        for session in list(getattr(self,'sessions',())):
+            if getattr(session,'closed',False):continue
+            if session.notify_power_state(state):delivered=True
+            if state.get('mode')!='light_sleep' and getattr(session,'normal_video',None) and session.track is not None:
+                session.apply_state({'type':'settings', **session.normal_video})
+        return delivered
+
+    async def enforce_quiet_guards(self):
+        camera=getattr(self,'wifi_camera',None)
+        if camera is not None:
+            owner=getattr(camera,'light_owner',None)
+            if owner is not None:
+                try:
+                    camera.stop_light(owner)
+                except Exception:
+                    pass
+        tasks=[]
+        for session in list(getattr(self,'sessions',())):
+            if getattr(session,'closed',False):
+                continue
+            speaker=getattr(session,'speaker_channel',None)
+            if speaker is None:
+                continue
+            ch=getattr(speaker,'channel',None)
+            if ch is not None and getattr(ch,'readyState',None)=='open':
+                try:
+                    ch.send(json.dumps({'type':'error','message':'已进入伪关机静音模式，已停止电脑扬声器播放。'},ensure_ascii=False,separators=(',',':')))
+                except Exception:
+                    pass
+                try:
+                    ch.close()
+                except Exception:
+                    pass
+            task=getattr(speaker,'task',None)
+            if task is not None and not task.done():
+                tasks.append(task)
+        if tasks:
+            try:
+                await asyncio.wait_for(asyncio.gather(*tasks,return_exceptions=True),3.0)
+            except asyncio.TimeoutError:
+                pass
+
     def has_extended_sessions(self):
         return any(not s.closed and getattr(getattr(s,'extended_session',None),'blocks_display_switch',False) for s in self.sessions)
 
@@ -2014,7 +2106,9 @@ class DesktopAgent:
         self.update_capture_tracks()
         if self.closed or getattr(self, 'display_changing', False) or self.capture_job is not None:
             return self.capture_job
-        if (wanted and wanted <= self.capture_ready_rate) or (not wanted and not self.capture_ready_rate):
+        lower_for_quiet = (0 < wanted <= 15 < self.capture_ready_rate and
+                           getattr(getattr(self, 'quiet_power', None), 'is_quiet', False))
+        if (wanted and wanted <= self.capture_ready_rate and not lower_for_quiet) or (not wanted and not self.capture_ready_rate):
             return None
         if not wanted and not immediate:
             # Avoid restarting DXGI during a quick switch between Safari tabs.
@@ -2029,7 +2123,13 @@ class DesktopAgent:
         try:
             while not self.closed and not getattr(self, 'display_changing', False):
                 wanted = self.wanted_capture_rate()
-                if wanted > self.capture_ready_rate:
+                if (0 < wanted <= 15 < self.capture_ready_rate and
+                        getattr(getattr(self, 'quiet_power', None), 'is_quiet', False)):
+                    # Only an explicit low-power mode change can lower a live producer.
+                    self.capture_ready_rate = self.capture_rate = 0
+                    self.update_capture_tracks()
+                    await asyncio.to_thread(self.frame_source.stop_capture)
+                elif wanted > self.capture_ready_rate:
                     await asyncio.to_thread(self.ensure_capture_rate, wanted)
                     self.capture_ready_rate = self.capture_rate
                 elif not wanted and self.capture_ready_rate:

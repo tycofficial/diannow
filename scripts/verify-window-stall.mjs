@@ -54,22 +54,22 @@ function loadRecovery() {
   return windowObj.diannowRecovery;
 }
 
-// 1. Static version & wiring checks (v92, rolling-slot 90, extended desktop preserved)
+// 1. Static version & wiring checks (v94, rolling-slot 92, extended desktop preserved)
 {
   const signal = read('wifi/signal.js');
   assert.match(signal, /const\s+rotatedHostBuild\s*=\s*65\s*;/);
-  assert.match(signal, /const\s+previousHostBuild\s*=\s*90\s*;/);
-  assert.match(signal, /const\s+currentHostBuild\s*=\s*92\s*;/);
-  assert.match(signal, /const\s+viewerBuild\s*=\s*92\s*;/);
+  assert.match(signal, /const\s+previousHostBuild\s*=\s*92\s*;/);
+  assert.match(signal, /const\s+currentHostBuild\s*=\s*94\s*;/);
+  assert.match(signal, /const\s+viewerBuild\s*=\s*94\s*;/);
 
   const hostPy = read('scripts/paired-wifi/host.py');
-  assert.match(hostPy, /MEDIA_BUILD\s*=\s*92\b/);
-  assert.match(hostPy, /--rolling-slot[\s\S]*?\b90,MEDIA_BUILD\b/);
+  assert.match(hostPy, /MEDIA_BUILD\s*=\s*94\b/);
+  assert.match(hostPy, /--rolling-slot[\s\S]*?\b92,MEDIA_BUILD\b/);
 
   const buildPy = read('scripts/paired-wifi/build.py');
-  assert.match(buildPy, /VIEWER_BUILD=92/);
-  assert.match(buildPy, /\?v=92/);
-  assert.match(buildPy, /\{"build":92\}/);
+  assert.match(buildPy, /VIEWER_BUILD=94/);
+  assert.match(buildPy, /\?v=94/);
+  assert.match(buildPy, /\{"build":94\}/);
   assert.ok(buildPy.includes('createWindowStallGuard'), 'build.py must wire createWindowStallGuard');
   assert.ok(buildPy.includes('recoverWindowVideo'), 'build.py must wire recoverWindowVideo');
   assert.ok(buildPy.includes('recoverVideo(windowStatsSample)'), 'stats loop must pass windowStatsSample to recoverVideo');

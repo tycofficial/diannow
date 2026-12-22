@@ -5,9 +5,9 @@
   const decoder = new TextDecoder();
   const endpoint = 'wss://0.peerjs.com/peerjs';
   const rotatedHostBuild = 65;
-  const previousHostBuild = 90;
-  const currentHostBuild = 92;
-  const viewerBuild = 92;
+  const previousHostBuild = 92;
+  const currentHostBuild = 94;
+  const viewerBuild = 94;
   const ice = {iceServers:window.diannowRoute.stun,relayAvailable:true};
   const clockOffsetKey = 'diannow.host-clock-offset';
   let clockOffsetMs = 0;
@@ -289,7 +289,14 @@
         }
         if(!Number.isFinite(value.at)||Math.abs(hostNow()-value.at)>120000)return;
         if(clockBaseHostMs===null||value.at>clockBaseHostMs)updateClockOffset(value.at);
+        if(entry.expect==='answer'&&value.error==='host-in-light-sleep'){
+          try{window.diannowQuiet?.receive?.(value.power||{mode:'light_sleep'});}catch{}
+          entry.reject(Error('电脑正在轻休眠，请选择唤醒远控'));return;
+        }
         if(value.error){entry.reject(Error('电脑端暂时无法建立视频连接，请稍后重试'));return;}
+        if(entry.expect==='power-state'&&value.value?.type==='power-state'){
+          entry.resolve(value.value);return;
+        }
         if(entry.expect==='answer'&&!viaInbox&&value.value?.type==='offer-missing'){
           entry.redeliver?.(value.value);return;
         }
@@ -580,7 +587,43 @@
       .finally(()=>idleClose(state));
     return entry;
   }
+  // Power control lives on the authenticated signaling socket, independent
+  // of video, audio and input channels. Only discovery may try another host.
+  async function quietPower(action,pageId){
+    const fail=(error,supported=true)=>({ok:false,supported,state:null,error});
+    if(!['status','normal','fake_off','light_sleep','wake'].includes(action)||
+       (pageId!=null&&(typeof pageId!=='string'||!/^[A-Za-z0-9_-]{1,64}$/.test(pageId)))){
+      return fail('电源操作或页面标识无效');
+    }
+    let state,submitted=false;
+    try{
+      const secret=await window.diannowAccess.get();
+      if(!secret||secret.handle&&!secret.handle.startsWith('d-'))return fail('请先完成设备授权',false);
+      state=open(secret);
+      const {host}=await state.keyset;
+      const probe=address=>exchange(state,{type:'runtime-query'},'registration',address,3500);
+      let address=host,registration;
+      try{registration=await probe(address);}
+      catch(error){
+        if(state.closed)throw error;
+        address=host+'-media'+currentHostBuild;
+        registration=await probe(address);
+      }
+      if(registration.quietPower!==1)return fail('当前电脑端不支持伪关机和轻休眠，请更新电脑端',false);
+      const read=action==='status';
+      const reply=await exchange(state,{type:read?'power-state':'power-set',action,pageId},
+        'power-state',address,read?6000:50000,{onSent:()=>{submitted=!read;}});
+      if(reply.supported===false)return fail(reply.error||'当前电脑端不支持电源控制',false);
+      if(reply.supported!==true||typeof reply.ok!=='boolean'||
+         !['normal','fake_off','light_sleep'].includes(reply.state?.mode)||
+         (reply.action!==undefined&&reply.action!==action))return fail('未能确认电脑的电源状态，请刷新状态');
+      return {ok:reply.ok,supported:true,state:reply.state,...(reply.error?{error:reply.error}:{})};
+    }catch{
+      return fail(submitted?'未收到操作确认，请先刷新电源状态':'暂时无法连接电脑，请检查网络后重试');
+    }finally{if(state)idleClose(state);}
+  }
   window.diannowWifi={
+    quietPower,
     preconnect(){
       if(active||document.hidden||navigator.onLine===false||window.diannowMode?.alias)return;
       const state=open(null);

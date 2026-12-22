@@ -11,7 +11,7 @@ def once(old, new):
     if page.count(old) != 1:
         raise ValueError('Viewer source changed: ' + old[:50])
     page = page.replace(old,new)
-once('<head>', '<head><meta name="referrer" content="no-referrer"><script src="./mode.js"></script><script src="./signal.js"></script><script src="./access.js"></script><script src="./input-health.js"></script><script src="./recovery.js"></script><script src="./pad-gestures.js" defer></script><script src="./pad.js" defer></script>')
+once('<head>', '<head><meta name="referrer" content="no-referrer"><script src="./mode.js"></script><script src="./signal.js"></script><script src="./access.js"></script><script src="./input-health.js"></script><script src="./recovery.js"></script><script src="./pad-gestures.js" defer></script><script src="./quiet-power.js" defer></script><script src="./pad.js" defer></script>')
 begin = page.index("  var stage='boot',origin=")
 end = page.index('  function fail(', begin)
 page = page[:begin] + "  var stage='boot';\n  function report(next){stage=next;}\n" + page[end:]
@@ -49,8 +49,8 @@ once('  const offer=active.localDescription;', r'''  const allowReverse=forceRel
   }''')
 once("let reply;\n try{reply=await api('/api/ice',{cache:'no-store'})}catch{return}","const reply=await api('/api/ice',{cache:'no-store'});")
 once("viewerRelayTransport:tcpFallback?'tcp':undefined", 'wifiRelay:fullGather')
-once('12.02 · 23</small>','v45 · 远程桌面</small>')
-once('const VIEWER_BUILD=24;','const VIEWER_BUILD=92;')
+once('12.02 · 23</small>','v94 · 远程桌面</small>')
+once('const VIEWER_BUILD=24;','const VIEWER_BUILD=94;')
 once("const mode=document.getElementById('deviceMode').value;pad.hidden=mode!=='trackpad';",
      """const mode=document.getElementById('deviceMode').value;
  if(mode==='trackpad'){window.diannowRecovery.discard();window.diannowMode.select('pad');return;}
@@ -1263,13 +1263,37 @@ typing.addEventListener('input',event=>{
  if(composing||event.isComposing)return;
  if(typing.value){liveComposingText=typing.value;sendLiveTyping(typing.value);}
 });""")
-once('</head>','<meta name="apple-mobile-web-app-capable" content="yes"><meta name="mobile-web-app-capable" content="yes"><link rel="stylesheet" href="./glass.css?v=92"><script defer src="./glass.js?v=92"></script><script defer src="./window-scene.js?v=92"></script><script src="./accessory-lock.js" defer></script><script src="./files.js" defer></script><script src="./camera.js" defer></script><script src="./speaker.js" defer></script></head>')
-page=re.sub(r'(<script src="\./[a-z-]+\.js)"',r'\1?v=92"',page)
+# Keep the initial desktop boot asleep even before deferred scripts run.
+once('async function connect(){', """let quietHadDesktop=false;
+function quietPaused(){
+ if(window.diannowQuiet)return window.diannowQuiet.standby();
+ try{return sessionStorage.getItem('diannow.quiet.standby')==='1';}catch{return false;}
+}
+window.addEventListener('diannow-quiet-sleep',()=>{
+ intentional=true;connecting=false;connectionGeneration++;
+ clearTimeout(autoRetry);clearTimeout(recoveryTimer);clearTimeout(connectionDeadline);
+ resumeDesktopOnShow=false;resetRecoveryInterval();window.diannowRecovery.discard();
+ closeConnection().catch(()=>{});
+});
+async function connect(){
+ if(quietPaused())return;""")
+once("const value=JSON.parse(event.data);if(value.type==='displayAck')", """const value=JSON.parse(event.data);
+ if(value.type==='powerState'){window.diannowQuiet?.receive?.(value.state);return;}
+ if(value.type==='pong'&&channel===control){
+   quietHadDesktop=true;
+   if(value.power)window.diannowQuiet?.receive?.(value.power);
+ }
+ if(value.type==='displayAck')""")
+once("viewerId,viewerVersion:'12.02.'+VIEWER_BUILD,", "viewerId,autoReconnect:quietHadDesktop,pageId:window.diannowQuiet?.pageId,viewerVersion:'12.02.'+VIEWER_BUILD,")
+once("viewerId:id,viewerVersion:'wifi-'+VIEWER_BUILD,", "viewerId:id,autoReconnect:true,viewerVersion:'wifi-'+VIEWER_BUILD,")
+once("window.desktopBoot.stage('ready');if(stoppedHistoryReturn())", "window.desktopBoot.stage('ready');if(quietPaused()){intentional=true;}else if(stoppedHistoryReturn())")
+once('</head>','<meta name="apple-mobile-web-app-capable" content="yes"><meta name="mobile-web-app-capable" content="yes"><link rel="stylesheet" href="./glass.css?v=94"><script defer src="./glass.js?v=94"></script><script defer src="./window-scene.js?v=94"></script><script src="./accessory-lock.js" defer></script><script src="./files.js" defer></script><script src="./camera.js" defer></script><script src="./speaker.js" defer></script></head>')
+page=re.sub(r'(<script src="\./[a-z-]+\.js)"',r'\1?v=94"',page)
 for folder in (root/'wifi',root/'docs'/'wifi'):
     folder.mkdir(parents=True,exist_ok=True)
     (folder/'index.html').write_text(page,encoding='utf8',newline='\n')
-    (folder/'version.json').write_text('{"build":92}\n',encoding='utf8',newline='\n')
+    (folder/'version.json').write_text('{"build":94}\n',encoding='utf8',newline='\n')
     if folder != root/'wifi':
-        for asset in ('signal.js','access.js','input-health.js','recovery.js','mode.js','pad.js','pad-gestures.js','host-directory.json','glass.js','glass.css','window-scene.js'):
+        for asset in ('signal.js','access.js','input-health.js','recovery.js','mode.js','quiet-power.js','pad.js','pad-gestures.js','host-directory.json','glass.js','glass.css','window-scene.js'):
             (folder/asset).write_bytes((root/'wifi'/asset).read_bytes())
 subprocess.run(['node','scripts/publish-viewer.mjs'],cwd=root,check=True)

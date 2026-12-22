@@ -25,11 +25,12 @@ import aiohttp
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from access_grants import Grants
 from browser_access import BrowserAccess
+from quiet_power import QuietPowerManager, STANDBY_CHECK_SECONDS
 
 SCRIPTS = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(SCRIPTS))
 BROKER = 'wss://0.peerjs.com/peerjs'
-MEDIA_BUILD = 92
+MEDIA_BUILD = 94
 PAGE = 'https://tycofficial.github.io/diannow/'
 STUN = {'urls': 'stun:stun.hitv.com:3478'}
 EXTRA_STUNS = {'urls': [
@@ -269,6 +270,7 @@ class AnswerCopies:
 
 class Service:
     heartbeat_interval = 5
+    standby_check_interval = STANDBY_CHECK_SECONDS
     desktop_gate_timeout = 6
     workspace_retry_delays = (.6, 1.5)
     workspace_attempt_timeout = 15.0
@@ -320,8 +322,93 @@ class Service:
         self.workspace_retry_at = 0
         self.relay_warm_task = None
         self.last_used = time.monotonic()
+        self.quiet_power = QuietPowerManager(
+            state_dir=state,
+            build=MEDIA_BUILD,
+            standby_check_seconds=self.standby_check_interval,
+            before_enter_quiet=self._before_enter_quiet,
+            on_enter_standby=self._enter_standby,
+            on_mode_change=self._on_power_change,
+        )
         self.stats = {'registered': False, 'offers': 0, 'answers': 0, 'nativeErrors': 0, 'framesReceived': 0, 'unpackRejected': 0, 'pid': os.getpid(), 'passwordLogin':bool(self.browsers.password.config), 'mediaBuild':MEDIA_BUILD, 'sharedMicrophone':1,
-                      'accessoryProtection':bool(self.accessory_password and self.accessory_password.configured)}
+                      'accessoryProtection':bool(self.accessory_password and self.accessory_password.configured),
+                      'quietPower':self.quiet_power.compact_snapshot()}
+
+    def is_light_sleep(self):
+        qp = getattr(self, 'quiet_power', None)
+        return bool(qp is not None and qp.is_light_sleep)
+
+    async def _before_enter_quiet(self):
+        agent = getattr(self, 'agent', None)
+        if agent is not None and not getattr(agent, 'closed', False):
+            enforce = getattr(agent, 'enforce_quiet_guards', None)
+            if enforce is not None:
+                await enforce()
+
+    def _broadcast_power_state(self, state):
+        delivered = False
+        agent = getattr(self, 'agent', None)
+        if agent is not None and not getattr(agent, 'closed', False):
+            notify = getattr(agent, 'notify_power_state', None)
+            if notify is not None and notify(state):
+                delivered = True
+        pad = getattr(self, 'pad', None)
+        if pad is not None:
+            notify = getattr(pad, 'notify_power_state', None)
+            if notify is not None and notify(state):
+                delivered = True
+        return delivered
+
+    def _on_power_change(self, state):
+        stats = getattr(self, 'stats', None)
+        if isinstance(stats, dict):
+            qp = getattr(self, 'quiet_power', None)
+            stats['quietPower'] = qp.compact_snapshot() if qp is not None else state
+            with contextlib.suppress(OSError):
+                self.status()
+        if isinstance(state, dict) and state.get('mode') != 'light_sleep':
+            self._broadcast_power_state(state)
+
+    async def _cancel_task_attr(self, attr):
+        task = getattr(self, attr, None)
+        if task is not None:
+            setattr(self, attr, None)
+            if not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+
+    async def _enter_standby(self, state):
+        # Notify live desktop/pad sessions first so clients enter standby instead
+        # of auto-reconnecting when transports tear down.
+        notified = self._broadcast_power_state(state)
+        if notified:
+            await asyncio.sleep(.2)
+        # No incomplete negotiation may recreate media behind the standby screen.
+        pending = [t for t in getattr(self, 'media_tasks', ()) if not t.done() and t is not asyncio.current_task()]
+        for t in pending:
+            t.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+        for attr in ('warm_job', 'direct_job', 'pad_prep_job', 'relay_warm_task', 'workspace_task'):
+            await self._cancel_task_attr(attr)
+        for attr in ('warm', 'direct_warm'):
+            transport = getattr(self, attr, None)
+            if transport is not None:
+                with contextlib.suppress(Exception):
+                    await transport.close()
+        pad = getattr(self, 'pad', None)
+        if pad is not None:
+            close_all = getattr(pad, 'close_all', None)
+            if close_all is not None:
+                await close_all(notify_state=None)
+        if getattr(self, 'agent', None) is not None:
+            gate = getattr(self, 'gate', None)
+            if gate is not None:
+                async with gate:
+                    if getattr(self, 'agent', None) is not None:
+                        await self.close_desktop()
+            else:
+                await self.close_desktop()
 
     def diag(self, event, **fields):
         # Non-secret connection trace for diagnosing failed client attempts.
@@ -451,7 +538,7 @@ class Service:
         if handle and handle.startswith('r-'):
             allowed=('request-access',)
         else:
-            allowed=('enroll',) if handle and handle.startswith('i-') else ('offer','epoch-offer','ice-config','pad-config','runtime-query','answer-copy')
+            allowed=('enroll',) if handle and handle.startswith('i-') else ('offer','epoch-offer','ice-config','pad-config','runtime-query','answer-copy','power-state','power-set')
         if not isinstance(desc, dict) or desc.get('type') not in allowed:
             return self._reject_unpack('disallowed_type', src=src, req=req, handle=handle, got=desc.get('type') if isinstance(desc, dict) else None)
         epoch_offer=desc['type']=='epoch-offer'
@@ -565,7 +652,7 @@ class Service:
         return config if isinstance(config,dict) else getattr(self,'ice',{'iceServers':[STUN]})
 
     def warm_relay_soon(self, *, refresh=False):
-        if self.rolling or not getattr(self,'state',None) or getattr(self,'ice_lock',None) is None:return
+        if self.rolling or self.is_light_sleep() or not getattr(self,'state',None) or getattr(self,'ice_lock',None) is None:return
         task=getattr(self,'relay_warm_task',None)
         if task is not None and not task.done():return
         async def warm():
@@ -576,6 +663,7 @@ class Service:
         self.relay_warm_task=asyncio.create_task(warm())
 
     async def prime(self):
+        if self.is_light_sleep():return
         from warm_transport import WarmTransport
         if self.warm is None:self.warm=WarmTransport()
         await self.relay_configuration()
@@ -586,11 +674,13 @@ class Service:
         self.warm.start(native.desktop_ice_servers(config))
 
     def prime_soon(self):
+        if self.is_light_sleep():return
         if self.warm_job is None or self.warm_job.done():
             self.warm_job=asyncio.create_task(self.prime())
             self.warm_job.add_done_callback(lambda task: None if task.cancelled() else task.exception())
 
     def prime_direct_soon(self):
+        if self.is_light_sleep():return
         self.direct_last_used=time.monotonic()
         if self.direct_job is not None and not self.direct_job.done():return
         async def prepare():
@@ -620,6 +710,7 @@ class Service:
         return peer
 
     def prepare_pad(self):
+        if self.is_light_sleep():return
         if self.pad_prep_job is not None and not self.pad_prep_job.done():return
         async def prepare():
             from pad_host import PadHost
@@ -658,6 +749,7 @@ class Service:
             self._session_starting -= 1
 
     async def _create_answer(self, req, desc, accessory_device=None):
+        if self.is_light_sleep():raise RuntimeError('host-in-light-sleep')
         if desc.get('mode')=='pad':
             from pad_host import PadHost
             native=await self.warming
@@ -666,7 +758,7 @@ class Service:
                 config=await self.resolved_relay_configuration()
             if self.pad is None:self.pad=PadHost(self.input_timing,self.apps)
             answer=await self.pad.answer(req,desc,native.desktop_ice_servers(config))
-            if desc.get('padProtocol')==2 and desc.get('preferences',{}).get('wifiRelay'):
+            if desc.get('padProtocol')==2 and desc.get('preferences',{}).get('wifiRelay') and not self.is_light_sleep():
                 self.prepare_pad()
             return answer
         from stream_profile import monitor_profile
@@ -705,6 +797,7 @@ class Service:
                 self.agent.wifi_camera=CameraSource(diag=self.diag,light=CameraLight())
                 self.agent.wifi_files=DesktopFiles
                 self.agent.accessory_password=self.accessory_password
+                self.agent.quiet_power=getattr(self,'quiet_power',None)
                 self.clock=self.native.WindowsTimerResolution()
                 self.clock.__enter__()
                 self.desktop_watcher=asyncio.create_task(watch_desktop(self.agent,self.state))
@@ -834,13 +927,43 @@ class Service:
                     outcome['value']['answerInbox']=1
                     if copies and copies.ws is ws and not ws.closed:
                         outcome['value']['offerReplayEpoch']=copies.epoch
-                    self.prime_direct_soon()
+                    if getattr(self,'quiet_power',None) is not None:
+                        outcome['value']['quietPower']=1
+                        outcome['value']['power']=self.quiet_power.compact_snapshot()
+                    if not self.is_light_sleep():
+                        self.prime_direct_soon()
             elif desc['type']=='runtime-query':
                 self.last_used=time.monotonic()
-                if not enrollment_only:self.prime_direct_soon()
+                if not enrollment_only and not self.is_light_sleep():self.prime_direct_soon()
                 outcome['value']={'type':'runtime','build':MEDIA_BUILD,'answerCopy':1,'answerInbox':1,'answerAcrossRegistration':1}
                 if not enrollment_only and handle and handle.startswith('d-') and copies and copies.ws is ws and not ws.closed:
                     outcome['value']['offerReplayEpoch']=copies.epoch
+                if not enrollment_only and getattr(self,'quiet_power',None) is not None:
+                    outcome['value']['quietPower']=1
+                    outcome['value']['power']=self.quiet_power.compact_snapshot()
+            elif desc['type']=='power-state':
+                if enrollment_only:
+                    outcome['value']={'type':'power-state','ok':False,'supported':False,'error':'当前会话仅用于设备验证，无法读取电源状态。'}
+                elif getattr(self,'quiet_power',None) is None:
+                    outcome['value']={'type':'power-state','ok':False,'supported':False,'error':'当前电脑端不支持伪关机与轻休眠。'}
+                else:
+                    self.last_used=time.monotonic()
+                    outcome['value']={'type':'power-state','ok':True,'supported':True,'state':self.quiet_power.snapshot()}
+            elif desc['type']=='power-set':
+                if enrollment_only:
+                    outcome['value']={'type':'power-state','ok':False,'supported':False,'error':'当前会话仅用于设备验证，无法控制电源模式。'}
+                elif getattr(self,'quiet_power',None) is None:
+                    outcome['value']={'type':'power-state','ok':False,'supported':False,'error':'当前电脑端不支持伪关机与轻休眠。'}
+                else:
+                    self.last_used=time.monotonic()
+                    action=desc.get('action')
+                    if action not in ('normal','fake_off','light_sleep','wake'):action=None
+                    page_id=desc.get('pageId')
+                    if page_id is not None and (not isinstance(page_id,str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,64}',page_id)):
+                        page_id=None
+                    device=handle if isinstance(handle,str) and handle.startswith('d-') else None
+                    result=await self.quiet_power.apply_action(action,actor_handle=device,page_id=page_id)
+                    outcome['value']={'type':'power-state',**result}
             elif desc['type']=='enroll':
                 outcome['value']=self.grants.enroll(handle,desc.get('device'))
             elif desc['type'] in ('ice-config','pad-config'):
@@ -851,7 +974,7 @@ class Service:
                     # Send the usable server list promptly. Picking the fastest
                     # local allocation can continue while the browser gathers.
                     config=await self.resolved_relay_configuration(wait_selected=0)
-                if desc['type']=='ice-config' and not desc.get('directOnly'):
+                if desc['type']=='ice-config' and not desc.get('directOnly') and not self.is_light_sleep():
                     self.relay_last_used=self.last_used
                     self.prime_soon()
                 outcome['value']={'type':'ice-config',**config,'padProtocol':2}
@@ -862,10 +985,27 @@ class Service:
                     outcome['value'].update(build=MEDIA_BUILD,answerCopy=1,answerInbox=1,answerAcrossRegistration=1)
                     if copies and copies.ws is ws and not ws.closed:
                         outcome['value']['offerReplayEpoch']=copies.epoch
-                if desc['type']=='pad-config' and not desc.get('directOnly'):self.prepare_pad()
+                    if getattr(self,'quiet_power',None) is not None:
+                        outcome['value']['quietPower']=1
+                        outcome['value']['power']=self.quiet_power.compact_snapshot()
+                if desc['type']=='pad-config' and not desc.get('directOnly') and not self.is_light_sleep():self.prepare_pad()
             else:
-                self.status(offers=self.stats['offers']+1)
                 device=handle if isinstance(handle,str) and handle.startswith('d-') else None
+                qp=getattr(self,'quiet_power',None)
+                if qp is not None and qp.is_light_sleep:
+                    woke=await qp.wake_for_offer(device,desc)
+                    if not woke.get('ok'):
+                        if access_epoch!=self.grants.generation():return
+                        outcome['error']='host-in-light-sleep'
+                        outcome['power']=woke['state']
+                        self.diag('offer_rejected_light_sleep',mode=desc.get('mode'),req=req[:12],handle=(handle[:10] if isinstance(handle,str) else None))
+                        frame=self.answer_frame(src,req,answer_key,outcome,desc.get('acceptGzip') is True)
+                        transport=copies.ws if copies and copies.ws is not None else ws
+                        if not transport.closed:
+                            with contextlib.suppress(aiohttp.ClientError,OSError,RuntimeError):
+                                await transport.send_json(frame)
+                        return
+                self.status(offers=self.stats['offers']+1)
                 outcome['value']=await self.create_answer(req,desc,accessory_device=device)
                 # Observability cannot be allowed to turn a valid answer into a failure.
                 with contextlib.suppress(Exception):self.observe_handshake(req,desc,outcome['value'])
@@ -902,9 +1042,9 @@ class Service:
         elif desc['type']=='offer':self.record_answer_write('originalSocketClosed')
 
     async def clean_idle_media(self):
-        if self.direct_warm is not None and self.direct_warm.peer is not None and time.monotonic()-self.direct_last_used>90:
+        if self.direct_warm is not None and self.direct_warm.peer is not None and (self.is_light_sleep() or time.monotonic()-self.direct_last_used>90):
             await self.direct_warm.close()
-        if time.monotonic()-self.relay_last_used < 90:
+        if not self.is_light_sleep() and time.monotonic()-self.relay_last_used < 90:
             self.prime_soon()
         elif self.warm is not None and self.warm.peer is not None and not self.gate.locked():
             await self.warm.close()
@@ -931,40 +1071,47 @@ class Service:
         last_announcement=time.monotonic()
         while not ws.closed:
             before_sleep=time.monotonic()
-            await asyncio.sleep(self.heartbeat_interval)
+            sleeping=self.is_light_sleep()
+            interval=getattr(self,'standby_check_interval',STANDBY_CHECK_SECONDS) if sleeping else self.heartbeat_interval
+            if sleeping:
+                await self.quiet_power.wait_standby(interval)
+            else:
+                await asyncio.sleep(interval)
             if ws.closed:return
             now=time.monotonic()
-            if now-before_sleep>self.heartbeat_interval+8:
+            if now-before_sleep>interval+8:
                 # Windows just resumed from sleep or hibernation: the pre-sleep
                 # broker TCP connection is stale on PeerServer, so reset it now.
                 self.workspace_retry_count=0
-                self.schedule_workspace_check()
+                if not self.is_light_sleep():
+                    self.schedule_workspace_check()
                 await ws.close()
                 return
             if self.rolling_can_retire():
                 self.drained=True;await ws.close();return
-            if (not self.rolling and getattr(self,'ice',None) is not None
-                    and now+60>=self.ice_until and now>=getattr(self,'relay_refresh_at',0)):
-                self.relay_refresh_at=now+25
-                self.warm_relay_soon(refresh=True)
-            workspace_state = (self.stats.get('workspaceStartup', {}).get('state')
-                               if isinstance(self.stats.get('workspaceStartup'), dict) else None)
-            workspace_task = getattr(self, 'workspace_task', None)
-            if (not self.rolling and workspace_state in ('unavailable', 'deferred')
-                    and not self.workspace_topology_busy()
-                    and (workspace_task is None or workspace_task.done())
-                    and getattr(self, 'workspace_retry_count', 0) < self.workspace_max_retries
-                    and (workspace_state == 'deferred'
-                         or now - getattr(self, 'workspace_retry_at', 0) >= self.workspace_retry_interval)):
-                if workspace_state == 'unavailable':
-                    self.workspace_retry_count = getattr(self, 'workspace_retry_count', 0) + 1
-                    self.workspace_retry_at = now
-                self.schedule_workspace_check()
+            if not self.is_light_sleep():
+                if (not self.rolling and getattr(self,'ice',None) is not None
+                        and now+60>=self.ice_until and now>=getattr(self,'relay_refresh_at',0)):
+                    self.relay_refresh_at=now+25
+                    self.warm_relay_soon(refresh=True)
+                workspace_state = (self.stats.get('workspaceStartup', {}).get('state')
+                                   if isinstance(self.stats.get('workspaceStartup'), dict) else None)
+                workspace_task = getattr(self, 'workspace_task', None)
+                if (not self.rolling and workspace_state in ('unavailable', 'deferred')
+                        and not self.workspace_topology_busy()
+                        and (workspace_task is None or workspace_task.done())
+                        and getattr(self, 'workspace_retry_count', 0) < self.workspace_max_retries
+                        and (workspace_state == 'deferred'
+                             or now - getattr(self, 'workspace_retry_at', 0) >= self.workspace_retry_interval)):
+                    if workspace_state == 'unavailable':
+                        self.workspace_retry_count = getattr(self, 'workspace_retry_count', 0) + 1
+                        self.workspace_retry_at = now
+                    self.schedule_workspace_check()
             await ws.send_json({'type':'HEARTBEAT'})
-            if now-last_announcement>=2*self.heartbeat_interval:
+            if now-last_announcement>=2*interval:
                 last_announcement=now
                 with contextlib.suppress(OSError):self.status()
-            if self.media_cleanup_task is None or self.media_cleanup_task.done():
+            if not self.is_light_sleep() and (self.media_cleanup_task is None or self.media_cleanup_task.done()):
                 # One service-owned cleanup survives broker reconnects. A
                 # slow TURN or Windows teardown cannot stall socket heartbeats.
                 self.media_cleanup_task=asyncio.create_task(self.clean_idle_media())
@@ -1021,7 +1168,7 @@ class Service:
         return await asyncio.wait_for(asyncio.shield(call), self.workspace_attempt_timeout)
 
     def schedule_workspace_check(self):
-        if self.rolling or not getattr(self, 'state', None):
+        if self.rolling or self.is_light_sleep() or not getattr(self, 'state', None):
             return None
         task = getattr(self, 'workspace_task', None)
         if task is not None and not task.done():
@@ -1089,9 +1236,12 @@ class Service:
         delay = .35
         registration_seconds = 6.0
         prefer_proxy = False
+        # Adopt a pre-existing quiet plan before registering or warming media.
+        if getattr(self, 'quiet_power', None) is not None:
+            await self.quiet_power.startup()
         self.warming=asyncio.create_task(asyncio.to_thread(importlib.import_module,'rtc_agent'))
         self.status(registered=False)
-        if not self.rolling:
+        if not self.rolling and not self.is_light_sleep():
             self.schedule_workspace_check()
         primed=False
         copies=AnswerCopies(None)
@@ -1108,7 +1258,7 @@ class Service:
                                         lastBrokerRoute='desktop-proxy' if client._diannow_broker_proxy else 'direct',
                                         lastTransportError=None)
                             self.diag('broker_open', route='desktop-proxy' if client._diannow_broker_proxy else 'direct')
-                            if not self.rolling:
+                            if not self.rolling and not self.is_light_sleep():
                                 if not primed:
                                     self.prime_direct_soon()
                                     self.warm_relay_soon()
@@ -1136,7 +1286,7 @@ class Service:
                                         continue
                                     if obj:
                                         # Discovery never allocates media or consumes a negotiation slot.
-                                        if obj[2]['type'] in ('runtime-query','answer-copy','offer-epoch-expired','clock-sync'):
+                                        if obj[2]['type'] in ('runtime-query','answer-copy','offer-epoch-expired','clock-sync','power-state'):
                                             await self.respond(ws,*obj,copies=copies)
                                             continue
                                         is_media=obj[2]['type']=='offer'
@@ -1176,6 +1326,10 @@ class Service:
                     await asyncio.sleep(delay+random.uniform(0,.2))
                     delay = min(3, delay*2)
         finally:
+            qp = getattr(self, 'quiet_power', None)
+            if qp is not None:
+                with contextlib.suppress(Exception):
+                    await qp.restore_on_shutdown()
             task = getattr(self, 'workspace_task', None)
             if task is not None and not task.done():
                 task.cancel()
@@ -1193,7 +1347,7 @@ if __name__ == '__main__':
     args.add_argument('--approve-browser',metavar='REQUEST_ID')
     args.add_argument('--password-upgrade',type=int,metavar='PREVIOUS_PID',help='Serve password enrollment while a previous running host drains')
     args.add_argument('--rolling',action='store_true',help='Accept new sessions while the previous host drains')
-    args.add_argument('--rolling-slot',type=int,choices=(41,51,52,54,55,56,57,58,59,60,61,62,63,64,65,67,68,69,70,71,72,73,74,75,76,77,78,79,80,81,82,84,86,87,90,MEDIA_BUILD),default=41)
+    args.add_argument('--rolling-slot',type=int,choices=(41,51,52,54,55,56,57,58,59,60,61,62,63,64,65,67,68,69,70,71,72,73,74,75,76,77,78,79,80,81,82,84,86,87,90,92,MEDIA_BUILD),default=41)
     opt = args.parse_args()
     if opt.password_upgrade:
         from password_upgrade import serve

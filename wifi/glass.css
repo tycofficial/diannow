@@ -394,3 +394,62 @@ body.glass-pad{display:flex!important;flex-direction:column;gap:8px;height:100dv
 .glass-pane #settingsPanel .ext-status[data-tone=error]{color:#ffc6b3}
 .glass-pane #settingsPanel .ext-status[data-tone=busy]{color:#ffe0a8}
 .glass-pane #settingsPanel .ext-hint{margin:0;font-size:11px;line-height:1.45;color:var(--muted)}
+
+/* Power controls stay available even when the video and input transports close. */
+.qp-pad-line{display:flex;align-items:center;justify-content:space-between;gap:8px;min-width:0}
+.qp-pad-line #status{flex:1;min-width:0;overflow-wrap:anywhere}
+#quietPower,#quietPowerPanel button{font:inherit;color:inherit;margin:0;cursor:pointer;touch-action:manipulation;white-space:normal;letter-spacing:normal;line-height:1.4}
+#quietPower svg,#quietPowerPanel svg{display:block;width:20px;height:20px;fill:none;stroke:currentColor;stroke-width:1.75;stroke-linecap:round;stroke-linejoin:round;flex:none;pointer-events:none}
+#quietPower{display:flex;align-items:center;gap:9px;padding:10px 12px;width:100%;min-height:44px;border-radius:15px;border:1px solid #b5e0ff59;background:linear-gradient(115deg,#a5d5fb24,#9aaaff14);font-size:14px;font-weight:600;box-shadow:inset 0 1px #ffffff22}
+#quietPower>svg:first-child{color:#ace2ff}
+#quietPower>svg:last-child{width:15px;height:15px;color:#c2d0e2}
+#quietPower .qp-current{font-size:12px;font-weight:500;color:#c4e8ff;margin-left:auto}
+#quietPower .qp-current:empty{display:block}
+.qp-pad-line #quietPower{width:auto;flex:none;min-height:38px;padding:6px 11px;font-size:13px;gap:6px}
+.qp-pad-line #quietPower .qp-current:empty,.qp-pad-line #quietPower svg:last-child{display:none}
+.qp-pad-line #quietPower svg{width:17px;height:17px}
+#quietPowerPanel{position:fixed;inset:0;z-index:21000;box-sizing:border-box;margin:auto;width:min(414px,calc(100vw - 24px));max-width:calc(100vw - 24px);height:fit-content;max-height:calc(100vh - 24px);max-height:calc(100dvh - max(14px,env(safe-area-inset-top)) - max(14px,env(safe-area-inset-bottom)));overflow-y:auto;overscroll-behavior:contain;touch-action:pan-y;padding:19px 18px 14px;color:#f5f9ff;color-scheme:dark;border:1px solid #c5e2ff54;border-radius:24px;background:radial-gradient(ellipse at 0 0,#334c67,transparent 70%),linear-gradient(158deg,#202c43,#101827 82%);box-shadow:0 28px 90px #02071782,inset 0 1px #ffffff29;text-align:left;font:14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft YaHei UI",sans-serif}
+#quietPowerPanel[open]{display:block}
+#quietPowerPanel:not([open]),#quietPowerPanel [hidden]{display:none!important}
+#quietPowerPanel::backdrop{background:#050b18a6}
+#quietPowerPanel[data-parked=true]::backdrop{background:#080f1bfa}
+#quietPowerPanel .qp-head,#quietPowerPanel .qp-foot{display:flex;align-items:center;gap:10px}
+#quietPowerPanel .qp-head h2{margin:0;font-size:19px;letter-spacing:.015em;font-weight:650;color:#fff}
+#quietPowerPanel .qp-badge{font-size:11px;border-radius:20px;padding:3px 9px;border:1px solid #d0e5ff30;background:#ffffff12;color:#e3eefc}
+#quietPowerPanel .qp-badge[data-active=true]{background:#36bf921f;color:#aff7db;border-color:#68e0bb5e}
+#quietPowerPanel .qp-close{display:grid;place-items:center;margin-left:auto;min-height:36px;min-width:36px;width:36px;padding:0;border-radius:50%;border:1px solid #e2efff33;background:#ffffff0d}
+#quietPowerPanel .qp-close svg{width:16px;height:16px}
+#quietPowerPanel .qp-message{font-size:13px;line-height:1.6;margin:10px 0 14px;color:#dae8fa;overflow-wrap:anywhere}
+#quietPowerPanel .qp-message[data-error=true]{color:#ffccae}
+#quietPowerPanel .qp-choices{display:grid;gap:8px}
+#quietPowerPanel .qp-option{display:flex;align-items:center;width:100%;padding:12px;gap:12px;min-height:66px;text-align:left;border:1px solid #b9ddff36;border-radius:15px;background:#f3f9ff0a;box-shadow:none}
+#quietPowerPanel .qp-option>svg:first-child{width:23px;height:23px;color:#b4e6ff}
+#quietPowerPanel .qp-option[data-mode=light_sleep]>svg:first-child{color:#cdc8ff}
+#quietPowerPanel .qp-option[data-mode=normal]>svg:first-child{color:#f5d5a6}
+#quietPowerPanel .qp-option>svg:last-child{height:17px;width:17px;opacity:.74;margin-left:auto}
+#quietPowerPanel .qp-copy{display:grid;gap:3px;min-width:0}
+#quietPowerPanel .qp-copy strong{font-size:15px;font-weight:600}
+#quietPowerPanel .qp-copy span,#quietPowerPanel small{font-size:12px;line-height:1.55;color:#bfcddd}
+#quietPowerPanel .qp-option[aria-pressed=true]{border-color:#90e6c27a!important;background:#65dbb717!important;box-shadow:none!important}
+#quietPowerPanel .qp-option[aria-pressed=true]>svg:last-child{color:#9df2cb;opacity:1}
+#quietPowerPanel .qp-foot{justify-content:space-between;margin-top:12px}
+#quietPowerPanel .qp-refresh{flex:none;min-height:39px;padding:7px 8px;border-radius:12px;border:0;color:#a7dcff;font-size:13px;font-weight:600;background:transparent}
+#quietPowerPanel .qp-wake{display:flex;gap:8px;align-items:center;justify-content:center;width:100%;min-height:50px;border-radius:16px;border:1px solid #ffffff80;color:#0e263b;background:linear-gradient(115deg,#d7f1ff,#a5d9fc);font-size:15px;font-weight:650}
+#quietPowerPanel button:disabled{cursor:default}
+#quietPowerPanel button:disabled:not([aria-pressed=true]){opacity:.55}
+#quietPower:focus-visible,#quietPowerPanel button:focus-visible{outline:2px solid #95d8ff;outline-offset:1px}
+@media(hover:hover){
+ #quietPower:hover,#quietPowerPanel :is(.qp-close,.qp-refresh,.qp-option):not(:disabled):hover{background:#c6e7ff20}
+ #quietPowerPanel .qp-wake:not(:disabled):hover{background:#d2f1ff}
+}
+@media(max-height:460px){
+ #quietPowerPanel{padding:12px 14px;border-radius:19px}
+ #quietPowerPanel .qp-option{min-height:54px;padding:8px 12px}
+ #quietPowerPanel .qp-message{margin:4px 0 8px}
+ #quietPowerPanel .qp-foot{margin-top:6px}
+}
+@media(max-width:360px){
+ #quietPowerPanel{padding-inline:13px}
+ #quietPowerPanel .qp-option{padding:10px;gap:8px}
+ .qp-pad-line #quietPower .qp-current{display:none}
+}
