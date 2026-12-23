@@ -133,7 +133,28 @@ async def verify_workspace_startup():
         assert not service.gate.locked()
 
 
+async def verify_sleep_during_media_import():
+    service = Service.__new__(Service)
+    loop = asyncio.get_running_loop()
+    shared = service.warming = loop.create_future()
+    first = asyncio.create_task(service._media_module())
+    service.media_tasks = {first}
+    service.direct_job = asyncio.create_task(service._media_module())
+    await asyncio.sleep(0)
+    await service._enter_standby({'mode': 'light_sleep'})
+    assert first.cancelled() and not shared.done()
+    module = object()
+    shared.set_result(module)
+    assert await service._media_module() is module
+    broken = service.warming = loop.create_future()
+    broken.cancel()
+    with patch('host.asyncio.to_thread', return_value=module) as load:
+        a, b = await asyncio.gather(service._media_module(), service._media_module())
+        assert a is b is module and load.call_count == 1
+
+
 async def verify():
+    await verify_sleep_during_media_import()
     await verify_workspace_startup()
     await verify_teardown_does_not_block_offer()
     service = Service.__new__(Service)

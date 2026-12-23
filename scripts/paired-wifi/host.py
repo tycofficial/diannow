@@ -339,6 +339,15 @@ class Service:
                       'accessoryProtection':bool(self.accessory_password and self.accessory_password.configured),
                       'quietPower':self.quiet_power.compact_snapshot()}
 
+    async def _media_module(self):
+        # The import belongs to the service, not to a single viewer or prefetch.
+        # Closing one while the laptop is slow must not cancel all future offers.
+        job = self.warming
+        if job is None or job.cancelled():
+            job = self.warming = asyncio.create_task(
+                asyncio.to_thread(importlib.import_module, 'rtc_agent'))
+        return await asyncio.shield(job)
+
     def is_light_sleep(self):
         qp = getattr(self, 'quiet_power', None)
         return bool(qp is not None and qp.is_light_sleep)
@@ -638,7 +647,7 @@ class Service:
 
     async def prepare_route(self, config):
         try:
-            native=await self.warming
+            native=await self._media_module()
             native.install_turn_proxy(native.signaling_proxy())
             # WarmTransport measures the actual sockets for each peer. A
             # previous UDP probe is not proof a later allocation will work.
@@ -674,7 +683,7 @@ class Service:
         if self.warm is None:self.warm=WarmTransport()
         await self.relay_configuration()
         config=self.selected_ice.result() if self.selected_ice.done() else self.ice
-        native=await self.warming
+        native=await self._media_module()
         if self.warm.peer is not None and time.monotonic()-self.warm.created>100:
             await self.warm.close()
         self.warm.start(native.desktop_ice_servers(config))
@@ -690,7 +699,7 @@ class Service:
         self.direct_last_used=time.monotonic()
         if self.direct_job is not None and not self.direct_job.done():return
         async def prepare():
-            native=await self.warming
+            native=await self._media_module()
             from warm_transport import WarmTransport
             if self.direct_warm is None:self.direct_warm=WarmTransport()
             if self.direct_warm.peer is not None and time.monotonic()-self.direct_warm.created>100:
@@ -720,7 +729,7 @@ class Service:
         if self.pad_prep_job is not None and not self.pad_prep_job.done():return
         async def prepare():
             from pad_host import PadHost
-            native=await self.warming
+            native=await self._media_module()
             config=await self.selected_ice
             if self.pad is None:self.pad=PadHost(self.input_timing,self.apps)
             self.pad.prepare(native.desktop_ice_servers(config))
@@ -758,7 +767,7 @@ class Service:
         if self.is_light_sleep():raise RuntimeError('host-in-light-sleep')
         if desc.get('mode')=='pad':
             from pad_host import PadHost
-            native=await self.warming
+            native=await self._media_module()
             config={'iceServers':DIRECT_ICE}
             if desc.get('preferences',{}).get('wifiRelay') and not desc.get('preferences',{}).get('directOnly'):
                 config=await self.resolved_relay_configuration()
@@ -783,7 +792,7 @@ class Service:
             await self.gate.acquire()
         try:
             self.last_used=time.monotonic()
-            if self.native is None:self.native=await self.warming
+            if self.native is None:self.native=await self._media_module()
             if self.agent is not None and self.agent.closed:
                 await self.close_desktop()
             if self.agent is None:
