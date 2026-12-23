@@ -377,7 +377,7 @@
       const abort=()=>finish(reject,cancel.reason);
       cancel?.addEventListener('abort',abort,{once:true});
       const entry={host:destination||k.host,identity:k.host,expect,onPreparing:canCopy?hooks.onAnswerPreparing:null,
-        onClockSync:hooks._clockSynced?null:()=>finish(resolve,exchange(state,offer,expect,destination,timeoutMs,{...hooks,_clockSynced:true})),
+        onClockSync:hooks._clockSynced||hooks.noResubmit?null:()=>finish(resolve,exchange(state,offer,expect,destination,timeoutMs,{...hooks,_clockSynced:true})),
         resolve:v=>{
         if(['runtime','access','ice-config'].includes(expect)){
           const elapsed=performance.now()-sentAt;
@@ -589,36 +589,61 @@
   }
   // Power control lives on the authenticated signaling socket, independent
   // of video, audio and input channels. Only discovery may try another host.
-  async function quietPower(action,pageId){
+  const validConfirmation=value=>typeof value==='string'&&/^[A-Za-z0-9_-]{32}$/.test(value);
+  async function quietPower(action,pageId,confirmation){
     const fail=(error,supported=true)=>({ok:false,supported,state:null,error});
-    if(!['status','normal','fake_off','light_sleep','wake'].includes(action)||
-       (pageId!=null&&(typeof pageId!=='string'||!/^[A-Za-z0-9_-]{1,64}$/.test(pageId)))){
+    const prepare=action==='shutdown_prepare',confirm=action==='shutdown_confirm',shutdown=prepare||confirm;
+    const unknown=()=>fail('关机请求已发送，但结果未知，请先核实电脑状态，切勿重复提交。');
+    if((!shutdown&&!['status','normal','fake_off','light_sleep','wake'].includes(action))||
+       ((shutdown||pageId!=null)&&(typeof pageId!=='string'||!/^[A-Za-z0-9_-]{1,64}$/.test(pageId)))){
       return fail('电源操作或页面标识无效');
     }
+    if(confirm&&!validConfirmation(confirmation))return fail('关机确认无效，请重新发起关机确认。');
     let state,submitted=false;
     try{
       const secret=await window.diannowAccess.get();
-      if(!secret||secret.handle&&!secret.handle.startsWith('d-'))return fail('请先完成设备授权',false);
+      if(!secret||secret.handle&&(typeof secret.handle!=='string'||!secret.handle.startsWith('d-')))return fail('请先完成设备授权',false);
+      if(shutdown&&(!secret.key||!secret.host||!/^d-[A-Za-z0-9_-]+$/.test(secret.handle||''))){
+        return fail('请先完成设备授权',false);
+      }
       state=open(secret);
       const {host}=await state.keyset;
       const probe=address=>exchange(state,{type:'runtime-query'},'registration',address,3500);
       let address=host,registration;
       try{registration=await probe(address);}
       catch(error){
-        if(state.closed)throw error;
+        if(shutdown||state.closed)throw error;
         address=host+'-media'+currentHostBuild;
         registration=await probe(address);
       }
-      if(registration.quietPower!==1)return fail('当前电脑端不支持伪关机和轻休眠，请更新电脑端',false);
+      if(registration.quietPower!==1)return fail(shutdown?'当前电脑端不支持远程关机，请更新电脑端。':'当前电脑端不支持伪关机和轻休眠，请更新电脑端',false);
       const read=action==='status';
-      const reply=await exchange(state,{type:read?'power-state':'power-set',action,pageId},
-        'power-state',address,read?6000:50000,{onSent:()=>{submitted=!read;}});
+      const request={type:read?'power-state':'power-set',action,pageId};
+      if(confirm)request.confirmation=confirmation;
+      // A shutdown request must never move to a rolling host or replay on clock sync.
+      const reply=await exchange(state,request,'power-state',address,read?6000:shutdown?10000:50000,
+        {noResubmit:shutdown,onSent:()=>{submitted=!read;}});
+      if(shutdown&&reply.action!==action)return confirm?unknown():fail('未收到有效的关机确认请求，请检查电脑端版本。');
+      if(shutdown&&reply.supported===false)return fail('当前电脑端不支持远程关机，请更新电脑端。',false);
       if(reply.supported===false)return fail(reply.error||'当前电脑端不支持电源控制',false);
       if(reply.supported!==true||typeof reply.ok!=='boolean'||
          !['normal','fake_off','light_sleep'].includes(reply.state?.mode)||
-         (reply.action!==undefined&&reply.action!==action))return fail('未能确认电脑的电源状态，请刷新状态');
+         (reply.action!==undefined&&reply.action!==action))return confirm?unknown():fail('未能确认电脑的电源状态，请刷新状态');
+      if(shutdown){
+        if(reply.uncertain===true)return confirm?unknown():fail('未收到关机确认信息，尚未发送关机指令。');
+        if(!reply.ok){
+          const error=typeof reply.error==='string'&&reply.error&&!/[A-Za-z0-9_-]{32}/.test(reply.error)
+            ?reply.error:'电脑端拒绝关机请求，请检查授权或确认是否过期。';
+          return {ok:false,supported:true,action,state:reply.state,error};
+        }
+        if(prepare&&(!validConfirmation(reply.confirmation)||reply.expiresIn!==60))return fail('电脑端返回的关机确认信息无效。');
+        return {ok:true,supported:true,action,state:reply.state,
+          ...(prepare?{confirmation:reply.confirmation,expiresIn:reply.expiresIn}:{})};
+      }
       return {ok:reply.ok,supported:true,state:reply.state,...(reply.error?{error:reply.error}:{})};
     }catch{
+      if(shutdown&&submitted)return confirm?unknown():fail('未收到关机确认信息，尚未发送关机指令。');
+      if(shutdown)return fail('无法连接电脑主实例，未发送关机指令。');
       return fail(submitted?'未收到操作确认，请先刷新电源状态':'暂时无法连接电脑，请检查网络后重试');
     }finally{if(state)idleClose(state);}
   }

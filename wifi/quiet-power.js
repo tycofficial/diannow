@@ -42,6 +42,7 @@
   const head = make('div','qp-head'), title = make('h2'), badge = make('span','qp-badge');
   title.id = 'quietPowerTitle';
   const close = button('qp-close','',()=>{
+    discard();
     if (parked) leave();
     else if (typeof panel.close==='function') panel.close();
     else panel.removeAttribute('open');
@@ -65,14 +66,134 @@
   const wake = button('qp-wake','唤醒并恢复远控',()=>request('wake'));
   wake.prepend(icon('power'));
   const foot = make('div','qp-foot'), note=make('small'), refresh=button('qp-refresh','刷新状态',()=>request('status'));
-  foot.append(note,refresh); panel.append(head,notice,choices,wake,foot);
+  // Authorization comes only from a fresh, paired status response. No shutdown
+  // credential is ever written to the DOM, storage or a page-level property.
+  let pairedPower=false, statusEpoch=0, phase='', generation=0, deadline=0;
+  let secret='', expiryTimer, armTimer, armed=false;
+  const emergency=button('qp-emergency','紧急关机',prepareShutdown);
+  emergency.prepend(icon('power'));
+  emergency.append(make('span','','需再次确认'));
+  emergency.hidden=true;
+  const review=make('section','qp-review'), warningBox=make('p','qp-warning');
+  review.hidden=true;
+  warningBox.id='qp-shutdown-warning';
+  warningBox.textContent='请先保存工作。关机后远程连接会中断，定时唤醒将失效。需要到电脑旁手动开机，才能再次远控。';
+  const actions=make('div','qp-actions');
+  const abort=button('qp-abort','取消',cancelShutdown);
+  const confirm=button('qp-confirm','确认关机',submitShutdown);
+  confirm.setAttribute('aria-describedby',warningBox.id);
+  actions.append(abort,confirm);
+  review.append(warningBox,actions);
+  foot.append(note,refresh); panel.append(head,notice,choices,wake,emergency,review,foot);
   document.body.append(panel);
-  panel.addEventListener('cancel',e=>{ if (parked) e.preventDefault(); });
-  for (const name of ['keydown','keyup','keypress']) panel.addEventListener(name,e=>e.stopPropagation());
+  function revoke(){
+    generation++;
+    secret=''; deadline=0; armed=false;
+    clearTimeout(expiryTimer); clearTimeout(armTimer);
+  }
+  function discard(){
+    pairedPower=false; statusEpoch++;
+    if(phase==='preparing'||phase==='review'){
+      revoke(); phase='';
+    }
+  }
+  function cancelShutdown(){
+    if(!phase||phase==='submitting')return;
+    revoke(); phase='';
+    draw();
+    (emergency.hidden?refresh:emergency).focus();
+  }
+  function showStep(next){
+    phase=next;
+    draw();
+    panel.scrollTop=0;
+    if(phase!=='submitting'&&panel.open&&!document.hidden)abort.focus();
+  }
+  function expire(){
+    revoke();
+    showStep('expired');
+  }
+  async function prepareShutdown(){
+    if(!pairedPower||phase||pending||!panel.open||document.hidden)return;
+    const id=++generation, start=Date.now();
+    showStep('preparing');
+    let reply;
+    try {reply=await window.diannowWifi.quietPower('shutdown_prepare',pageId);}catch{}
+    if(id!==generation||phase!=='preparing')return;
+    if(!panel.open||document.hidden){discard();draw();return;}
+    if(reply?.ok!==true||reply.supported!==true||reply.state?.emergencyShutdown!==true||
+       reply.state.mode!==state?.mode||typeof reply.confirmation!=='string'||
+       !/^[A-Za-z0-9_-]{32}$/.test(reply.confirmation)||
+       reply.expiresIn!==60){
+      pairedPower=false;
+      showStep('unavailable');
+      return;
+    }
+    deadline=start+reply.expiresIn*1000;
+    const remaining=deadline-Date.now();
+    if(remaining<=0){expire();return;}
+    secret=reply.confirmation;
+    showStep('review');
+    // Ignore a second tap carried over from opening the confirmation.
+    armTimer=setTimeout(()=>{if(id===generation&&phase==='review'){armed=true;draw();}},650);
+    expiryTimer=setTimeout(()=>{if(id===generation&&phase==='review')expire();},remaining);
+  }
+  async function submitShutdown(){
+    if(!pairedPower||phase!=='review'||!armed||!secret||!panel.open||document.hidden)return;
+    if(Date.now()>=deadline){expire();return;}
+    let request;
+    try {
+      const value=secret;
+      revoke(); pairedPower=false;
+      showStep('submitting');
+      request=window.diannowWifi.quietPower('shutdown_confirm',pageId,value);
+    }catch{showStep('unknown');return;}
+    let reply;
+    try {reply=await request;}catch{}
+    showStep(reply?.ok===true&&reply.supported===true?'submitted':
+      reply?.ok===false&&reply.state?'declined':'unknown');
+  }
+  function drawShutdown(){
+    const confirmable=phase==='review';
+    emergency.hidden=!!phase||!pairedPower||!!problem||unsupported;
+    emergency.disabled=!!pending;
+    review.hidden=!phase;
+    warningBox.hidden=!confirmable;
+    abort.textContent=confirmable||phase==='preparing'?'取消':'返回电源面板';
+    abort.hidden=phase==='submitting';
+    confirm.hidden=!confirmable;
+    confirm.disabled=!confirmable||!armed;
+    if(!phase)return;
+    title.textContent=confirmable?'确认紧急关机？':'紧急关机';
+    badge.hidden=close.hidden=foot.hidden=choices.hidden=wake.hidden=true;
+    panel.setAttribute('aria-busy',String(phase==='preparing'||phase==='submitting'));
+    notice.dataset.error=String(['unavailable','expired','declined','unknown'].includes(phase));
+    notice.textContent={
+      preparing:'正在向电脑申请关机确认…',
+      review:'此操作将关闭电脑。请在申请后 60 秒内确认。',
+      submitting:'正在提交关机请求，请勿重复操作…',
+      submitted:'已提交关机请求。',
+      expired:'确认已过期，未提交关机请求。',
+      unavailable:'未能取得关机确认。请刷新电源状态。',
+      declined:'电脑未接受关机请求。请核对电源状态。',
+      unknown:'未收到明确确认，关机结果未知。请求不会自动重发，请先核实电脑状态。'
+    }[phase];
+  }
+  panel.addEventListener('close',()=>{discard();draw();});
+  panel.addEventListener('cancel',e=>{
+    if(phase){e.preventDefault();cancelShutdown();}
+    else if(parked)e.preventDefault();
+  });
+  for (const name of ['keydown','keyup','keypress']) panel.addEventListener(name,e=>{
+    e.stopPropagation();
+    if(e.key==='Enter'&&(e.target===confirm||e.target===emergency))e.preventDefault();
+  });
   panel.addEventListener('click',e=>{
-    if(e.target===panel&&!parked){
+    if(e.target===panel&&(!parked||phase)){
       const r=panel.getBoundingClientRect();
-      if(e.clientX<r.left||e.clientX>r.right||e.clientY<r.top||e.clientY>r.bottom)close.click();
+      if(e.clientX<r.left||e.clientX>r.right||e.clientY<r.top||e.clientY>r.bottom){
+        if(phase)cancelShutdown();else close.click();
+      }
     }
   });
   function show() {
@@ -98,10 +219,11 @@
     quick.title='暂停画面和声音。'+standby+'。'+(night?'系统休眠期间无法远程唤醒。':'');
     quick.textContent=resuming?resumingLabel:pending==='light_sleep'?'正在进入深度伪关机…':pending?'请稍候…':sleepLabel;
     if (resuming) quick.title=resumingLabel;
-    quick.disabled=!!pending||resuming;
+    quick.disabled=!!pending||resuming||!!phase;
     quick.style.setProperty('display',parked?'none':'inline-flex','important');
     panel.dataset.parked=String(parked);
     title.textContent=parked?'远程唤醒':'电源与休眠';
+    badge.hidden=foot.hidden=false;
     badge.textContent=pending?'请稍候':unsupported?'需更新':problem?'待确认':names[mode]||'待确认';
     badge.dataset.active=String(!problem&&!pending&&!!mode&&mode!=='normal');
     if (entryState) entryState.textContent=problem?'待确认':names[mode]||'';
@@ -128,8 +250,10 @@
       night&&mode==='fake_off'?'现在可继续远控。伪关机和深度伪关机均会按时休眠。':
       night&&mode==='normal'?'正常模式不执行定时休眠。选择伪关机或深度伪关机即可启用。':
       mode==='fake_off'?'远控仍可用。需要暂停画面时，请选择深度伪关机。':'选择这台电脑的运行方式。');
+    drawShutdown();
   }
   function leave(waking=false) {
+    discard();
     try {
       sessionStorage.removeItem(key);
       if (waking) sessionStorage.setItem(wakeKey,String(Date.now()+30000));
@@ -143,7 +267,7 @@
     if (parked && current.mode!=='light_sleep' && !fromReply)return false;
     // A compact heartbeat for the same mode carries no replacement diagnostics.
     const scheduleKeys=['standbyCheckSeconds','nightEnabled','nightWeekly','nightSchedule','nightError'];
-    if (!fromReply && state?.mode===current.mode && !current.updatedAt &&
+    if (!fromReply && state?.mode===current.mode && !current.updatedAt && current.emergencyShutdown!==false &&
         !scheduleKeys.some(k=>Object.hasOwn(current,k)&&current[k]!==state[k]))return true;
     if(state?.updatedAt && current.updatedAt && current.updatedAt<state.updatedAt)return false;
     // A mode-only standby push can precede the full response on the signaling socket.
@@ -152,6 +276,7 @@
       for(const k of scheduleKeys)if(Object.hasOwn(state,k))kept[k]=state[k];
     }
     const changed=state?.mode!==current.mode;
+    if((changed||current.emergencyShutdown===false)&&pairedPower)discard();
     state={...kept,...current};
     if(changed)window.dispatchEvent(new Event('diannow-quiet-mode'));
     unsupported=false; problem='';
@@ -161,7 +286,10 @@
       parked=true;
       try {sessionStorage.setItem(key,'1');} catch {}
       draw(); show();
-      if(entered)window.dispatchEvent(new Event('diannow-quiet-sleep'));
+      if(entered){
+        window.dispatchEvent(new Event('diannow-quiet-sleep'));
+        if(!pending&&!phase&&!document.hidden)request('status');
+      }
     }else if(parked){
       leave(true);
     }else draw();
@@ -169,14 +297,18 @@
   }
   function receive(value) {return accept(value,false);}
   async function request(action){
-    if(pending || (action==='wake' && !parked))return;
+    if(pending||phase||(action==='wake'&&!parked))return;
+    const epoch=++statusEpoch;
+    pairedPower=false;
     pending=action;problem='';draw();
     try{
       if(typeof window.diannowWifi?.quietPower!=='function'){
         unsupported=true;problem='当前网页不支持电源控制，请刷新后重试。'; return;
       }
       const reply=await window.diannowWifi.quietPower(action,pageId);
-      if(reply?.state)accept(reply.state,reply.ok===true);
+      const accepted=reply?.state&&accept(reply.state,reply.ok===true);
+      if(action==='status'&&epoch===statusEpoch&&panel.open&&!document.hidden&&accepted&&
+         reply.ok===true&&reply.supported===true&&reply.state.emergencyShutdown===true)pairedPower=true;
       if(!reply?.ok||!reply.state||!Object.hasOwn(names,reply.state.mode)){
         unsupported=reply?.supported===false;
         problem=reply?.state?.nightError?'休眠计划异常，请刷新状态。':
@@ -186,6 +318,7 @@
       problem='暂时无法连接电脑，请检查网络后重试。';
     }finally{
       pending='';draw();
+      if(action!=='status'&&action!=='wake'&&!phase&&!problem&&panel.open&&!document.hidden&&epoch===statusEpoch)request('status');
     }
   }
   function connected(){
@@ -228,5 +361,9 @@
     document.addEventListener('DOMContentLoaded',()=>{window.dispatchEvent(new Event('diannow-quiet-sleep'));request('status');},{once:true});
   }
   window.addEventListener('pageshow',e=>{if(e.persisted&&parked)request('status');});
-  document.addEventListener('visibilitychange',()=>{if(!document.hidden&&parked)request('status');});
+  window.addEventListener('pagehide',()=>{discard();draw();});
+  document.addEventListener('visibilitychange',()=>{
+    if(document.hidden){discard();draw();}
+    else if(panel.open&&!phase)request('status');
+  });
 })();

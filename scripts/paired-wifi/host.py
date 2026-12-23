@@ -27,6 +27,7 @@ from access_grants import Grants
 from browser_access import BrowserAccess
 from quiet_power import QuietPowerManager, STANDBY_CHECK_SECONDS
 from night_power import NightPower, check_delay
+from emergency_shutdown import ACTIONS as SHUTDOWN_ACTIONS, EmergencyShutdown
 
 SCRIPTS = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(SCRIPTS))
@@ -332,6 +333,7 @@ class Service:
             on_enter_standby=self._enter_standby,
             on_mode_change=self._on_power_change,
         )
+        self.emergency_shutdown = EmergencyShutdown(state)
         self.night_power = NightPower(state)
         self.quiet_power.night = self.night_power
         self._broker_socket = None
@@ -358,6 +360,27 @@ class Service:
             enforce = getattr(agent, 'enforce_quiet_guards', None)
             if enforce is not None:
                 await enforce()
+
+    def _power_panel_state(self, device):
+        state = dict(self.quiet_power.snapshot())
+        emergency = getattr(self, 'emergency_shutdown', None)
+        state['emergencyShutdown'] = bool(not getattr(self, 'rolling', True)
+                                          and emergency and emergency.enabled(device))
+        if not isinstance(device, str) or not device.startswith('d-'):
+            state.pop('nightSchedule', None)
+        return state
+
+    def _request_shutdown(self, action, device, page_id, access_epoch, confirmation):
+        # Device authentication and epoch checks have already run in unpack/respond.
+        # No worker, enrollment-only or legacy connection may commit a shutdown.
+        state = self._power_panel_state(device)
+        result = {'ok': False, 'error': '此设备未获紧急关机授权。'}
+        if state['emergencyShutdown'] and self.grants.generation() == access_epoch:
+            if getattr(getattr(self, 'night_power', None), 'in_progress', False):
+                result = {'ok': False, 'error': '电脑正在进入系统休眠。'}
+            else:
+                result = self.emergency_shutdown.request(action, device, page_id, access_epoch, confirmation)
+        return {'type': 'power-state', 'supported': True, 'action': action, 'state': state, **result}
 
     def _broadcast_power_state(self, state):
         delivered = False
@@ -963,7 +986,7 @@ class Service:
                     outcome['value']={'type':'power-state','ok':False,'supported':False,'error':'当前电脑端不支持伪关机与轻休眠。'}
                 else:
                     self.last_used=time.monotonic()
-                    outcome['value']={'type':'power-state','ok':True,'supported':True,'state':self.quiet_power.snapshot()}
+                    outcome['value']={'type':'power-state','ok':True,'supported':True,'state':self._power_panel_state(handle)}
             elif desc['type']=='power-set':
                 if enrollment_only:
                     outcome['value']={'type':'power-state','ok':False,'supported':False,'error':'当前会话仅用于设备验证，无法控制电源模式。'}
@@ -972,13 +995,17 @@ class Service:
                 else:
                     self.last_used=time.monotonic()
                     action=desc.get('action')
-                    if action not in ('normal','fake_off','light_sleep','wake'):action=None
                     page_id=desc.get('pageId')
                     if page_id is not None and (not isinstance(page_id,str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,64}',page_id)):
                         page_id=None
                     device=handle if isinstance(handle,str) and handle.startswith('d-') else None
-                    result=await self.quiet_power.apply_action(action,actor_handle=device,page_id=page_id)
-                    outcome['value']={'type':'power-state',**result}
+                    if action in SHUTDOWN_ACTIONS:
+                        outcome['value'] = self._request_shutdown(
+                            action, device, page_id, access_epoch, desc.get('confirmation'))
+                    else:
+                        if action not in ('normal','fake_off','light_sleep','wake'):action=None
+                        result=await self.quiet_power.apply_action(action,actor_handle=device,page_id=page_id)
+                        outcome['value']={'type':'power-state',**result,'state':self._power_panel_state(device)}
             elif desc['type']=='enroll':
                 outcome['value']=self.grants.enroll(handle,desc.get('device'))
             elif desc['type'] in ('ice-config','pad-config'):
@@ -1083,6 +1110,9 @@ class Service:
             print(json.dumps({'mediaCleanupError':type(error).__name__}),flush=True)
 
     def _night_busy(self):
+        emergency = getattr(self, 'emergency_shutdown', None)
+        if emergency is not None and emergency.submitting:
+            return True
         if getattr(self, 'media_tasks', None) or getattr(self, '_session_starting', 0):
             return True
         for session in getattr(getattr(self, 'agent', None), 'sessions', ()):
