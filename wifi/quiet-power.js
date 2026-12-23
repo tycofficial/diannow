@@ -2,10 +2,18 @@
   'use strict';
   if (window.diannowMode?.alias || window.diannowQuiet) return;
   const key = 'diannow.quiet.standby';
+  const wakeKey = 'diannow.quiet.resuming';
+  const sleepLabel = '☾ 进入深度伪关机';
+  const resumingLabel = '恢复连接中，请勿再次休眠';
+  let resuming = false;
   const names = {normal:'正常', fake_off:'伪关机', light_sleep:'深度伪关机'};
   const pageId = Array.from(crypto.getRandomValues(new Uint8Array(16)), v => v.toString(16).padStart(2,'0')).join('');
   let parked = false, pending = '', state = null, problem = '', unsupported = false, entry, entryState;
-  try { parked = sessionStorage.getItem(key) === '1'; } catch {}
+  try {
+    parked = sessionStorage.getItem(key) === '1';
+    resuming = !parked && Number(sessionStorage.getItem(wakeKey)) > Date.now();
+    sessionStorage.removeItem(wakeKey);
+  } catch {}
   const make = (tag, cls, text) => {
     const el = document.createElement(tag);
     if (cls) el.className = cls;
@@ -86,7 +94,9 @@
     optionDetails.light_sleep.textContent='暂停所有画面和声音。'+standby+'。';
     optionDetails.normal.textContent='恢复原电源和音频设置'+(night?'，退出夜间休眠计划':'');
     quick.title='暂停画面和声音。'+standby+'。'+(night?schedule:'');
-    quick.disabled=!!pending;
+    quick.textContent=resuming?resumingLabel:pending==='light_sleep'?'正在进入深度伪关机…':pending?'请稍候…':sleepLabel;
+    if (resuming) quick.title=resumingLabel;
+    quick.disabled=!!pending||resuming;
     quick.style.setProperty('display',parked?'none':'inline-flex','important');
     panel.dataset.parked=String(parked);
     title.textContent=parked?'远程唤醒':'电源与休眠';
@@ -100,7 +110,7 @@
     for(const row of options){
       const selected=row.dataset.mode===mode;
       row.setAttribute('aria-pressed',String(selected));
-      row.disabled=!!pending||selected||unsupported||!mode||!!problem;
+      row.disabled=!!pending||selected||unsupported||!mode||!!problem||(resuming&&row.dataset.mode==='light_sleep');
       const mark=selected?'selected':'next';
       if(row.dataset.mark!==mark){ row.lastElementChild.replaceWith(icon(mark)); row.dataset.mark=mark; }
     }
@@ -110,15 +120,18 @@
     note.textContent=night?schedule:'散热和电源指示灯由电脑硬件控制。';
     notice.dataset.error=String(!!problem||!!warning);
     notice.textContent=problem||({
-      status:'正在读取电脑状态…',wake:'正在唤醒电脑…',normal:'正在恢复原设置…',
+      status:'正在读取电脑状态…',wake:'正在唤醒电脑，请等待连接恢复，勿再次点休眠。',normal:'正在恢复原设置…',
       fake_off:'正在应用节能设置…',light_sleep:'正在暂停画面和音频…'
-    }[pending])||warning||(parked?(mode==='light_sleep'?standby+'。恢复远控后仍保持伪关机和静音。':'正在确认电脑是否仍在深度伪关机…'):
+    }[pending])||warning||(resuming?resumingLabel:'')||(parked?(mode==='light_sleep'?standby+'。恢复远控后仍保持伪关机和静音。':'正在确认电脑是否仍在深度伪关机…'):
       night&&mode==='fake_off'?'现在可继续远控。伪关机和深度伪关机均会按时休眠。':
       night&&mode==='normal'?'正常模式不执行夜间休眠。选择伪关机或深度伪关机即可启用。':
       mode==='fake_off'?'远控仍可用。需要暂停画面时，请选择深度伪关机。':'选择这台电脑的运行方式。');
   }
-  function leave() {
-    try { sessionStorage.removeItem(key); } catch {}
+  function leave(waking=false) {
+    try {
+      sessionStorage.removeItem(key);
+      if (waking) sessionStorage.setItem(wakeKey,String(Date.now()+30000));
+    } catch {}
     location.reload();
   }
   function accept(value, fromReply) {
@@ -136,16 +149,19 @@
     if (state && !fromReply && kept!==state) {
       for(const k of scheduleKeys)if(Object.hasOwn(state,k))kept[k]=state[k];
     }
+    const changed=state?.mode!==current.mode;
     state={...kept,...current};
+    if(changed)window.dispatchEvent(new Event('diannow-quiet-mode'));
     unsupported=false; problem='';
     if(current.mode==='light_sleep'){
+      resuming=false;
       const entered=!parked;
       parked=true;
       try {sessionStorage.setItem(key,'1');} catch {}
       draw(); show();
       if(entered)window.dispatchEvent(new Event('diannow-quiet-sleep'));
     }else if(parked){
-      leave();
+      leave(true);
     }else draw();
     return true;
   }
@@ -170,8 +186,13 @@
       pending='';draw();
     }
   }
-  window.diannowQuiet=Object.freeze({pageId,receive,standby:()=>parked||pending==='light_sleep'});
-  const quick=button('','☾ 深度伪关机',e=>{
+  function connected(){
+    if(!resuming)return;
+    resuming=false;
+    draw();
+  }
+  window.diannowQuiet=Object.freeze({pageId,receive,connected,mode:()=>state?.mode,standby:()=>parked||pending==='light_sleep'});
+  const quick=button('',sleepLabel,e=>{
     e.stopPropagation();show();if(!parked)request('light_sleep');
   });
   quick.id='quietSleepNow';
@@ -180,6 +201,11 @@
   quick.style.cssText='position:fixed!important;top:max(7px,env(safe-area-inset-top))!important;right:max(9px,env(safe-area-inset-right))!important;z-index:79!important;display:inline-flex!important;align-items:center;height:36px!important;min-height:36px!important;padding:0 13px!important;border-radius:20px!important;border:1px solid #a3ddff!important;background:#143e64!important;color:white!important;font:600 13px system-ui!important;box-shadow:0 2px 9px #08192955;pointer-events:auto!important;touch-action:manipulation';
   function mount(){
     document.body.append(quick);
+    if(resuming){
+      draw();
+      // Older pages and touchpads may not report a desktop control pong.
+      setTimeout(connected,15000);
+    }
     const isPad=window.diannowMode?.isPad;
     const anchor=isPad?document.getElementById('status'):document.querySelector('#settingsPanel .panelTitle');
     if(!anchor)return;

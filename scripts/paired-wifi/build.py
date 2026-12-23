@@ -688,6 +688,10 @@ page=page[:begin]+"""function desktopProfile(){
 function updateQualityLabels(){
  const target=desktopProfile();
  const source=sourceHeight&&sourceWidth?'源屏 '+sourceWidth+' × '+sourceHeight+(sourceRefresh?' · '+sourceRefresh+' Hz':'')+'。':'';
+ if(window.diannowQuiet?.mode?.()==='fake_off'){
+  document.getElementById('qualityhint').textContent='静音模式 · 当前传输上限 480p、15 帧/秒。'+source+'恢复正常后使用所选画质。';
+  return;
+ }
  document.getElementById('qualityhint').textContent='桌面目标 '+(target.quality==='2160'?'4K':'2K')+' · '+target.fps+' fps。'+source+'实际画质和帧率受源屏与浏览器限制。';
 }
 function applyQuality(){
@@ -712,6 +716,7 @@ qualitySelect.onchange=()=>{
  applyQuality();
 };
 fpsSelect.onchange=applyQuality;
+window.addEventListener('diannow-quiet-mode',updateQualityLabels);
 updateQualityLabels();
 """+page[end:]
 begin=page.index('function recordQuality(')
@@ -1281,6 +1286,7 @@ once("const value=JSON.parse(event.data);if(value.type==='displayAck')", """cons
  if(value.type==='powerState'){window.diannowQuiet?.receive?.(value.state);return;}
  if(value.type==='pong'&&channel===control){
    quietHadDesktop=true;
+   window.diannowQuiet?.connected?.();
    if(value.power)window.diannowQuiet?.receive?.(value.power);
  }
  if(value.type==='displayAck')""")
@@ -1289,6 +1295,7 @@ once("viewerId:id,viewerVersion:'wifi-'+VIEWER_BUILD,", "viewerId:id,autoReconne
 once("window.desktopBoot.stage('ready');if(stoppedHistoryReturn())", "window.desktopBoot.stage('ready');if(quietPaused()){intentional=true;}else if(stoppedHistoryReturn())")
 once('</head>','<meta name="apple-mobile-web-app-capable" content="yes"><meta name="mobile-web-app-capable" content="yes"><link rel="stylesheet" href="./glass.css?v=95"><script defer src="./glass.js?v=95"></script><script defer src="./window-scene.js?v=95"></script><script src="./accessory-lock.js" defer></script><script src="./files.js" defer></script><script src="./camera.js" defer></script><script src="./speaker.js" defer></script></head>')
 page=re.sub(r'(<script src="\./[a-z-]+\.js)"',r'\1?v=95"',page)
+page=page.replace('quiet-power.js?v=95"','quiet-power.js?v=95.1"')
 for folder in (root/'wifi',root/'docs'/'wifi'):
     folder.mkdir(parents=True,exist_ok=True)
     (folder/'index.html').write_text(page,encoding='utf8',newline='\n')
