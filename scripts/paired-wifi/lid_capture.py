@@ -6,6 +6,7 @@ preference, and never redirect a desktop viewer to the separate app workspace.
 import asyncio
 import json
 from pathlib import Path
+import time
 
 import display_target as outputs
 import display_workspace as ccd
@@ -28,7 +29,9 @@ def primary_vdd(state, active):
             or not parts[1].startswith('mtt') or not parts[2]):
         raise ValueError('Invalid workspace identity')
     snapshot = ccd.paths()
-    candidates = []
+    # Windows can map several cloned VDD targets to one desktop source.
+    # Count distinct main desktops, never the number of monitor plugs.
+    candidates = {}
     for path in ccd.active_paths(snapshot).values():
         virtual, model, *_ = ccd.target_model(path.target)
         if not virtual:
@@ -37,14 +40,15 @@ def primary_vdd(state, active):
             continue
         bounds = ccd.source_bounds(snapshot, path)
         source = ccd.name(path.source, False).name
-        candidates.extend(item for item in active if item['name'] == source and item['primary']
-                          and item.get('independent') and item['virtual']
-                          and bounds[:2] == (0, 0) and tuple(item['bounds']) == bounds)
+        for item in active:
+            if (item['name'] == source and item['primary'] and item.get('independent')
+                    and item['virtual'] and bounds[:2] == (0, 0) and tuple(item['bounds']) == bounds):
+                candidates.setdefault((source, tuple(bounds)), item)
     if len(candidates) != 1:
         raise RuntimeError('No verified primary mirror VDD is active')
     if not outputs.interactive_desktop():
         raise PermissionError('The Windows user desktop is unavailable')
-    return dict(candidates[0], headless=True)
+    return dict(next(iter(candidates.values())), headless=True)
 
 
 def graphics_target(target):
@@ -78,8 +82,20 @@ def desktop_target(state, *, stalled=False):
 
 
 def create_desktop_agent(native, state):
-    signature = topology()
-    agent = native.DesktopAgent(desktop_target=desktop_target(state))
+    # QueryDisplayConfig and EnumDisplayDevices can settle on different ticks.
+    # Retry only this known transitional condition, never permission failures.
+    for delay in (0, .12, .24, .48, .8):
+        if delay:
+            time.sleep(delay)
+        try:
+            signature = topology()
+            target = desktop_target(state)
+            break
+        except RuntimeError as error:
+            if (delay == .8 or str(error) not in ('The panel is still transitioning',
+                    'No verified primary mirror VDD is active')):
+                raise
+    agent = native.DesktopAgent(desktop_target=target)
     agent.desktop_topology = signature
     return agent
 

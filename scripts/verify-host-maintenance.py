@@ -123,6 +123,13 @@ async def verify_workspace_startup():
         promote.side_effect=RuntimeError('Driver rejected change')
         await service.prepare_workspace()
         assert reports[-1]=={'state':'restored','refresh':60,'refreshError':'RuntimeError'}
+        service.quiet_power = SimpleNamespace(is_quiet=True)
+        promote.reset_mock()
+        restore.reset_mock()
+        assert service.schedule_workspace_check() is None
+        restore.assert_not_called()
+        await service.prepare_workspace()
+        promote.assert_not_called()
         assert not service.gate.locked()
 
 

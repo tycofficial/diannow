@@ -1214,6 +1214,9 @@ class Service:
         return await asyncio.wait_for(asyncio.shield(call), self.workspace_attempt_timeout)
 
     def schedule_workspace_check(self):
+        # Do not activate dormant 4K workspaces or promote to 120 Hz in quiet mode.
+        if getattr(getattr(self, 'quiet_power', None), 'is_quiet', False):
+            return None
         if self.rolling or self.is_light_sleep() or not getattr(self, 'state', None):
             return None
         task = getattr(self, 'workspace_task', None)
@@ -1262,7 +1265,8 @@ class Service:
             else:
                 # Keep a restored 60 Hz workspace usable if the driver refuses
                 # its optional 120 Hz mode. Never retry after a capture starts.
-                if result.get('refresh', 120) < 119:
+                if (result.get('refresh', 120) < 119 and
+                        not getattr(getattr(self, 'quiet_power', None), 'is_quiet', False)):
                     busy = self.workspace_topology_busy()
                     if busy:
                         self.diag('workspace_refresh_deferred', reason=busy)

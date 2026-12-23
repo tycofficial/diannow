@@ -97,6 +97,30 @@ async def verify():
         unlocked.return_value = True
         assert lid.create_desktop_agent(SimpleNamespace(DesktopAgent=lambda desktop_target:
                    SimpleNamespace(display=desktop_target[0])), state).display['name'] == 'vdd'
+        # Multiple clones can share exactly one source after the lid closes.
+        clones = {k: SimpleNamespace(source='vdd', target=k, bounds=tuple(primary['bounds']))
+                  for k in ('mirror', 'extra', 'app')}
+        with patch.object(lid.ccd, 'active_paths', return_value=clones):
+            assert lid.primary_vdd(state, devices)['name'] == 'vdd'
+            with patch.object(lid.outputs, 'interactive_desktop', return_value=False):
+                rejected(lambda: lid.primary_vdd(state, devices), PermissionError)
+        with patch.object(lid.ccd, 'active_paths', return_value={'app': clones['app']}):
+            rejected(lambda: lid.primary_vdd(state, devices))
+        other = dict(primary, name='other')
+        devices.append(other)
+        rejected(lambda: lid.primary_vdd(state, devices))
+        devices.pop()
+        fake_native = SimpleNamespace(DesktopAgent=lambda desktop_target:
+                                      SimpleNamespace(display=desktop_target[0]))
+        target = (primary, 0, 0)
+        with patch.object(lid.time, 'sleep') as pause, patch.object(lid, 'desktop_target',
+                side_effect=[RuntimeError('No verified primary mirror VDD is active'), target]):
+            assert lid.create_desktop_agent(fake_native, state).display is primary
+            pause.assert_called_once_with(.12)
+        with patch.object(lid.time, 'sleep') as pause, patch.object(lid, 'desktop_target',
+                side_effect=PermissionError()):
+            rejected(lambda: lid.create_desktop_agent(fake_native, state), PermissionError)
+            pause.assert_not_called()
         agent.display_switch.pending = {'key': 'manual-switch'}
         await lid.refresh_desktop(agent, state)
         assert agent.camera.get_latest_frame() == 'panel'
