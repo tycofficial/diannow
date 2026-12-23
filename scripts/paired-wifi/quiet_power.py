@@ -370,7 +370,7 @@ class QuietPowerManager:
             'blocksSpeakerPlayback': self.blocks_speaker_playback(),
             'standby': self.is_light_sleep,
             'standbyCheckSeconds': self.standby_check_seconds,
-            **(self.night.info() if self.night is not None else {}),
+            **(self.night.info(details=True) if self.night is not None else {}),
             'updatedAt': self._updated_at,
             'lastWakeReason': self._last_wake_reason,
             'error': self._last_error,

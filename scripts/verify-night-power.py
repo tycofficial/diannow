@@ -12,6 +12,7 @@ from unittest.mock import AsyncMock, Mock, patch
 scripts = Path(__file__).resolve().parent
 sys.path.insert(0, str(scripts / 'paired-wifi'))
 from host import Service
+from power_week import parse_week, sleep_window
 from night_power import NightPower, check_delay, night_window
 from quiet_power import QuietPowerManager, STANDBY_CHECK_SECONDS
 
@@ -80,7 +81,74 @@ async def with_host(root, fail=None, *, enabled=True, normal=False, hour='22 23:
     return service, mgr, night, fake, now
 
 
+async def check_week():
+    # Deliberately synthetic hours. Monday and Tuesday have two awake ranges.
+    days = {str(i): [['18:15', '22:30']] for i in range(1, 6)}
+    days['1'].insert(0, ['12:10', '12:40'])
+    days['2'].insert(0, ['09:15', '09:45'])
+    for i in ('6', '7'):
+        days[i] = [['00:00', '24:00']]
+    week = parse_week(days)
+    assert check_delay(stamp('21 12:39:57'), 60, week) == 3
+    assert check_delay(stamp('20 23:59:59'), 60, week) == 1
+    assert check_delay(stamp('21 12:39:00'), 60, week) == 60
+    for instant in ('19 00:00', '20 23:59:59', '21 12:10', '21 12:39:59',
+                    '21 18:15', '22 09:15', '22 09:44:59', '22 18:15'):
+        assert sleep_window(week, stamp(instant)) is None
+    periods = [('18 22:30', '19 00:00'), ('21 00:00', '21 12:10'),
+               ('21 12:40', '21 18:15'), ('21 22:30', '22 09:15'),
+               ('22 09:45', '22 18:15'), ('22 22:30', '23 18:15')]
+    for start, end in periods:
+        expected = '2026-12-' + start.replace(' ', 'T'), stamp(end)
+        assert sleep_window(week, stamp(start)) == expected
+        assert sleep_window(week, stamp(end) - 1) == expected
+        assert sleep_window(week, stamp(end)) is None
+    empty = {k: [] for k in days}
+    sparse = parse_week({**empty, '1': [['08:00', '08:30'], ['08:30', '13:00']]})
+    assert sleep_window(sparse, stamp('21 13:00')) == ('2026-12-21T13:00', stamp('28 08:00'))
+    assert sleep_window(sparse, stamp('27 23:59')) == ('2026-12-21T13:00', stamp('28 08:00'))
+    assert sleep_window(sparse, stamp('21 08:30')) is None
+    config = dict(enabled=True, version=2, planGuid=PLAN, awakeWindows=days)
+    with TemporaryDirectory() as folder:
+        root = Path(folder)
+        path = root / 'night-power.json'
+        for raw in (empty, {}, None, {**days, '1': [['24:00','24:00']]},
+                    {**days, '2': [['00:00','24:01']]}, {**days, '3': [['5:00','08:30']]},
+                    {**days, '4': [['14:30','13:00']]}, {**days, '6': [['05:30', '05:30']]},
+                    {**days, '7': [['08:00','09:00'], ['08:30','09:45']]}):
+            path.write_text(json.dumps({**config, 'awakeWindows': raw}), encoding='utf8')
+            bad = NightPower(root)
+            assert bad.plan is None and bad.error == 'invalid-night-config'
+        path.write_text(json.dumps(config), encoding='utf8')
+        (root / 'night-power-last.json').write_text('{"evening":"2026-12-18","failed":false}')
+        service, mgr, night, fake, now = await with_host(root, enabled=False, hour='18 22:30')
+        assert night.last == '2026-12-18' and night.week == week
+        assert mgr.compact_snapshot()['nightWeekly']
+        assert 'nightSchedule' not in mgr.compact_snapshot()
+        assert '12:10' in mgr.snapshot()['nightSchedule'] and '09:15' in mgr.snapshot()['nightSchedule']
+        for start, end in periods:
+            now[0] = stamp(start)
+            await service._power_tick()
+            assert fake.calls[-3:] == [('arm',stamp(end)), ('S4',), ('closed',)]
+            assert now[0] == stamp(end)
+            await service._power_tick()
+        assert len(fake.calls) == len(periods) * 3
+        # An early manual resume followed by a host restart must not loop.
+        now[0] = stamp('23 07:00')
+        reloaded = NightPower(root, backend=fake, clock=lambda: now[0])
+        assert not reloaded.error and reloaded.last == '2026-12-22T22:30'
+        assert not await reloaded.check(mgr)
+        now[0] = stamp('23 22:30')
+        assert await reloaded.check(mgr) and now[0] == stamp('24 18:15')
+        now[0] = stamp('24 22:30')
+        path.write_text(json.dumps({**config, 'awakeWindows': {**days, '2': []}}), encoding='utf8')
+        count = len(fake.calls)
+        assert not await reloaded.check(mgr) and len(fake.calls) == count
+        assert reloaded.error and not fake.held
+
+
 async def check():
+    await check_week()
     assert STANDBY_CHECK_SECONDS == 60
     assert night_window(stamp('22 22:59:59')) is None
     assert check_delay(stamp('22 22:59:56'), 60) == 4
@@ -193,4 +261,4 @@ if __name__ == '__main__':
         asyncio.run(check())
         forbidden.assert_not_called()
         no_timer.assert_not_called()
-    print('PASS: 60s checks, transport heartbeat, scheduled S4 boundaries, busy work, failures, restart, resume and opt-out')
+    print('PASS: 60s checks, transport heartbeat, daily and weekly S4 boundaries, busy work, failures, restart, resume and opt-out')

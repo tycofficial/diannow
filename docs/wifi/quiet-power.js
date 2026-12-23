@@ -88,12 +88,14 @@
     const cadence=Number.isInteger(seconds)&&seconds>0&&seconds<=86400
       ? (seconds===60?'每分钟检查一次':'每 '+seconds+' 秒检查一次')
       : state&&!night?'每 10 秒检查一次':'定期检查';
-    const standby=(night?'白天':'')+cadence+'，收到请求即可唤醒';
-    const schedule='按电脑本地时间，23:00–08:00 系统休眠。期间暂停检测，无法远程唤醒。08:00 尝试自动恢复。';
-    const warning=state?.nightError?'夜间休眠计划异常，请刷新状态。':'';
+    const standby=(night?'在线待机时':'')+cadence+'，收到请求即可唤醒';
+    const details=typeof state?.nightSchedule==='string'?state.nightSchedule.trim():'';
+    const hours=details||(state?.nightWeekly===true?'按每周计划休眠':'23:00–08:00 系统休眠');
+    const schedule='主机当地时间 · '+hours.replace(/[。．.]+$/u,'')+'。系统休眠期间暂停检测，无法远程唤醒。能否按时恢复取决于设备。';
+    const warning=state?.nightError?'休眠计划异常，请刷新状态。':'';
     optionDetails.light_sleep.textContent='暂停所有画面和声音。'+standby+'。';
-    optionDetails.normal.textContent='恢复原电源和音频设置'+(night?'，退出夜间休眠计划':'');
-    quick.title='暂停画面和声音。'+standby+'。'+(night?schedule:'');
+    optionDetails.normal.textContent='恢复原电源和音频设置'+(night?'，退出定时休眠':'');
+    quick.title='暂停画面和声音。'+standby+'。'+(night?'系统休眠期间无法远程唤醒。':'');
     quick.textContent=resuming?resumingLabel:pending==='light_sleep'?'正在进入深度伪关机…':pending?'请稍候…':sleepLabel;
     if (resuming) quick.title=resumingLabel;
     quick.disabled=!!pending||resuming;
@@ -124,7 +126,7 @@
       fake_off:'正在应用节能设置…',light_sleep:'正在暂停画面和音频…'
     }[pending])||warning||(resuming?resumingLabel:'')||(parked?(mode==='light_sleep'?standby+'。恢复远控后仍保持伪关机和静音。':'正在确认电脑是否仍在深度伪关机…'):
       night&&mode==='fake_off'?'现在可继续远控。伪关机和深度伪关机均会按时休眠。':
-      night&&mode==='normal'?'正常模式不执行夜间休眠。选择伪关机或深度伪关机即可启用。':
+      night&&mode==='normal'?'正常模式不执行定时休眠。选择伪关机或深度伪关机即可启用。':
       mode==='fake_off'?'远控仍可用。需要暂停画面时，请选择深度伪关机。':'选择这台电脑的运行方式。');
   }
   function leave(waking=false) {
@@ -140,7 +142,7 @@
     // Late pongs from the retiring transport must not undo confirmed standby.
     if (parked && current.mode!=='light_sleep' && !fromReply)return false;
     // A compact heartbeat for the same mode carries no replacement diagnostics.
-    const scheduleKeys=['standbyCheckSeconds','nightEnabled','nightError'];
+    const scheduleKeys=['standbyCheckSeconds','nightEnabled','nightWeekly','nightSchedule','nightError'];
     if (!fromReply && state?.mode===current.mode && !current.updatedAt &&
         !scheduleKeys.some(k=>Object.hasOwn(current,k)&&current[k]!==state[k]))return true;
     if(state?.updatedAt && current.updatedAt && current.updatedAt<state.updatedAt)return false;
@@ -177,7 +179,7 @@
       if(reply?.state)accept(reply.state,reply.ok===true);
       if(!reply?.ok||!reply.state||!Object.hasOwn(names,reply.state.mode)){
         unsupported=reply?.supported===false;
-        problem=reply?.state?.nightError?'夜间休眠计划异常，请刷新状态。':
+        problem=reply?.state?.nightError?'休眠计划异常，请刷新状态。':
           String(reply?.error||(unsupported?'请更新电脑端至 v94 或更高版本。':'未能确认电脑状态，请检查网络后重试。')).slice(0,150);
       }
     }catch{

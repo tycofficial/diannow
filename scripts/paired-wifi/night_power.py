@@ -1,4 +1,4 @@
-"""Local-only overnight power policy for the paired DIANNOW host.
+"""Local-only scheduled power policy for the paired DIANNOW host.
 
 The running primary host owns the single wake timer. There is no scheduled
 task, extra service, new remote command or change to Windows' other plans.
@@ -9,6 +9,8 @@ import time
 from datetime import datetime, time as wall_time, timedelta
 from pathlib import Path
 from uuid import UUID
+
+from power_week import describe_week, parse_week, sleep_window
 
 
 def night_window(timestamp):
@@ -21,8 +23,10 @@ def night_window(timestamp):
     return evening.isoformat(), wake
 
 
-def check_delay(timestamp, period):
-    """Check at most once a minute, aligned to a pending 23:00 boundary."""
+def check_delay(timestamp, period, week=None):
+    """Align weekly checks to the local minute, including midnight."""
+    if week is not None:
+        return min(period, 60 - timestamp % 60)
     local = datetime.fromtimestamp(timestamp)
     start = datetime.combine(local.date(), wall_time(23)).timestamp()
     if 0 < start - timestamp < period:
@@ -35,7 +39,7 @@ class NightPower:
         self.root = Path(directory)
         self.clock = clock
         self.backend = backend
-        self.plan = None
+        self.plan = self.week = None
         self.error = None
         self.last = None
         self.alarm = None
@@ -44,42 +48,66 @@ class NightPower:
         self.path = self.root / 'night-power.json'
         self.record = self.root / 'night-power-last.json'
         try:
-            self.plan = self._read_plan()
+            self.plan, self.week = self._read_plan()
             if self.plan and self.record.exists():
                 previous = json.loads(self.record.read_text(encoding='utf8'))
-                self.last = datetime.strptime(previous['evening'], '%Y-%m-%d').date().isoformat()
-                if previous.get('failed') and self.last == (night_window(self.clock()) or (None,))[0]:
+                day = datetime.strptime(previous['evening'], '%Y-%m-%d').date().isoformat()
+                self.last = previous.get('period', day)
+                if self.last != day:
+                    start = datetime.strptime(self.last, '%Y-%m-%dT%H:%M')
+                    if start.date().isoformat() != day or start.isoformat(timespec='minutes') != self.last:
+                        raise ValueError('invalid sleep period')
+                if previous.get('failed') and self.last == (self.window(self.clock()) or (None,))[0]:
                     self.error = 'night-unavailable'
         except (ValueError, OSError, TypeError, AttributeError, KeyError):
-            self.plan = None
+            self.plan = self.week = None
             self.error = 'invalid-night-config'
 
     def _read_plan(self):
         if not self.path.is_file():
-            return None
+            return None, None
         cfg = json.loads(self.path.read_text(encoding='utf8'))
-        if cfg.get('enabled') is not True or cfg.get('version') != 1:
-            return None
-        return str(UUID(cfg['planGuid']))
+        if cfg.get('enabled') is not True:
+            return None, None
+        if cfg.get('version') == 2:
+            week = parse_week(cfg['awakeWindows'])
+        elif cfg.get('version') == 1 and 'awakeWindows' not in cfg:
+            week = None
+        else:
+            raise ValueError('unknown sleep policy')
+        return str(UUID(cfg['planGuid'])), week
 
-    def info(self):
-        return {'nightEnabled': bool(self.plan), 'nightError': self.error}
+    def window(self, timestamp):
+        if self.week is not None:
+            return sleep_window(self.week, timestamp)
+        return night_window(timestamp)
 
-    def _remember(self, evening, failed=False):
+    def info(self, *, details=False):
+        state = {'nightEnabled': bool(self.plan), 'nightError': self.error}
+        if self.week is not None:
+            state['nightWeekly'] = True
+            if details:
+                state['nightSchedule'] = describe_week(self.week)
+        return state
+
+    def _remember(self, period, failed=False):
         tmp = self.record.with_suffix('.%d.tmp' % os.getpid())
         try:
-            tmp.write_text(json.dumps({'evening': evening, 'failed': failed}), encoding='utf8')
+            record = {'evening': period[:10], 'failed': failed}
+            if self.week is not None:
+                record['period'] = period
+            tmp.write_text(json.dumps(record), encoding='utf8')
             os.replace(tmp, self.record)
         finally:
             try:
                 tmp.unlink(missing_ok=True)
             except OSError:
                 pass
-        self.last = evening
+        self.last = period
 
     def _confirm(self, window, manager):
-        if (not manager.is_quiet or self._read_plan() != self.plan
-                or night_window(self.clock()) != window or window[1] - self.clock() < 60):
+        if (not manager.is_quiet or self._read_plan() != (self.plan, self.week)
+                or self.window(self.clock()) != window or window[1] - self.clock() < 60):
             raise RuntimeError('night-conditions-changed')
         caps = self.backend.probe_capabilities()
         if not caps.get('supported') or caps.get('activePlanGuid') != self.plan:
@@ -102,11 +130,11 @@ class NightPower:
             self.close()
         if not self.plan or not manager.is_quiet or self.in_progress:
             return False
-        window = night_window(now)
+        window = self.window(now)
         if window is None or (busy is not None and busy()):
             return False
-        evening, wake = window
-        if evening == self.last or wake - now < 60:
+        period, wake = window
+        if period == self.last or wake - now < 60:
             return False
         self.in_progress = True
         self.error = None
@@ -122,7 +150,7 @@ class NightPower:
             # all captures before S4. There is no await between final check and S4.
             def enter():
                 self._confirm(window, manager)
-                self._remember(evening)
+                self._remember(period)
                 if self.backend.hibernate() is not True:
                     raise RuntimeError('suspend-declined')
 
@@ -132,9 +160,9 @@ class NightPower:
             return applied
         except Exception:
             self.error = 'night-unavailable'
-            self.last = evening
+            self.last = period
             try:
-                self._remember(evening, failed=True)
+                self._remember(period, failed=True)
             except OSError:
                 pass
             self.close()

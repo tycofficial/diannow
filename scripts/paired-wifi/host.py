@@ -1114,7 +1114,7 @@ class Service:
                 await self._power_tick()
             except (OSError, ValueError, RuntimeError):
                 self.night_power.error = 'night-unavailable'
-            delay = check_delay(time.time(), self.standby_check_interval)
+            delay = check_delay(time.time(), self.standby_check_interval, self.night_power.week)
             await asyncio.sleep(delay)
 
     async def maintain(self, ws):
