@@ -49,6 +49,10 @@ body.glass-desktop,body.glass-pad{
 #glassWorkspace #status{color:#eef8ff}
 #glassWorkspace #status:before{content:"";display:inline-block;width:6px;height:6px;vertical-align:2px;border-radius:50%;margin-right:6px;background:#f5c184}
 #glassWorkspace #status[data-ready=true]:before{background:#75e1ad}
+.lid-status{min-width:0;max-width:100%;color:#ffe2a9;font-size:12px;font-weight:600;line-height:1.4;overflow-wrap:anywhere}
+.lid-status small{display:block;color:#d4e8f7;font-size:11px;font-weight:400}
+.lid-status:empty,#glassWorkspace .glass-summary>.lid-status:not(:empty)+#status,.glass-pad .lid-status:not(:empty)+#status{display:none!important}
+.glass-pad .lid-status{flex:1}
 #glassWorkspace #leftRail,#glassWorkspace #glassFooter{z-index:1;position:static!important;inset:auto!important;align-self:center;display:block!important;min-width:0;max-height:100%;height:auto!important;width:100%!important;overflow:auto;overscroll-behavior:contain;scrollbar-width:none;padding:0!important;margin:0;border:0!important;background:transparent!important}
 #glassWorkspace #leftRail{grid-area:left}#glassWorkspace #glassFooter{grid-area:right}
 #glassWorkspace .glass-rail,#glassWorkspace #tools{display:flex!important;flex-direction:column!important;align-items:stretch;justify-content:flex-start;gap:1px;width:100%;padding:4px!important;overflow:hidden;border-radius:26px}

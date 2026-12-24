@@ -145,6 +145,14 @@ class PadHost:
         self.sessions={}
         self.channels={}
         self.prepared=None
+        self.access_allowed=lambda: True
+
+    def _allowed(self):
+        try:return self.access_allowed() is True
+        except Exception:return False
+
+    def _require_access(self):
+        if not self._allowed():raise PermissionError('host-pad-readonly')
 
     def notify_power_state(self, state):
         if not isinstance(state, dict):
@@ -178,11 +186,12 @@ class PadHost:
         for owner in list(self.sessions):
             await self.close(owner)
         if self.input is not None:
-            self.input.disable()
+            self.input.close()
+            self.input=None
         await self.close_prepared()
 
     def prepare(self, servers):
-        if self.prepared is not None:return
+        if not self._allowed() or self.prepared is not None:return
         pc=new_peer(servers, RTCBundlePolicy.MAX_BUNDLE)
         channel=pc.createDataChannel('pad',ordered=False,negotiated=True,id=0)
         if isinstance(pc, DirectPeer):
@@ -200,6 +209,7 @@ class PadHost:
         gathering.add_done_callback(lambda t: None if t.cancelled() else t.exception())
 
     async def take(self, servers):
+        self._require_access()
         item=self.prepared
         if item is not None and item[4]==tuple(servers):
             self.prepared=None
@@ -213,6 +223,7 @@ class PadHost:
                 raise
             except Exception:
                 await pc.close()
+        self._require_access()
         pc=new_peer(servers, RTCBundlePolicy.MAX_BUNDLE)
         return pc,pc.createDataChannel('pad',ordered=False,negotiated=True,id=0)
 
@@ -221,41 +232,61 @@ class PadHost:
         pc=self.sessions.pop(owner,None)
         if pc:
             if self.input is not None:
-                self.input.release_owner(owner)
-                if not self.sessions:self.input.disable()
+                try:
+                    self.input.release_owner(owner)
+                    if not self.sessions:self.input.disable()
+                except OSError as error:
+                    # Windows may already have switched to the lock screen.
+                    self.input.error=str(error)
+                    if not self.sessions:
+                        self.input.close()
+                        self.input=None
             await pc.close()
 
     async def answer(self, req, desc, servers):
+        self._require_access()
         if len(self.sessions)>=5:raise RuntimeError('Touchpad session limit')
         media=[line.split(' ',1)[0] for line in desc['sdp'].splitlines() if line.startswith('m=')]
         if media!=['m=application']:raise ValueError('Expected a single data transport')
         fast=desc.get('padProtocol')==2
         if fast:pc,fixed=await self.take(servers)
         else:pc,fixed=new_peer(servers, RTCBundlePolicy.MAX_BUNDLE),None
-        if len(self.sessions)>=5:
+        if not self._allowed() or len(self.sessions)>=5:
             await pc.close()
+            self._require_access()
             raise RuntimeError('Touchpad session limit')
         self.sessions[req]=pc
         channel_seen=False
+        def current():
+            return self.sessions.get(req) is pc and self._allowed()
+        def require_current():
+            if not current():raise PermissionError('host-pad-readonly')
         def bind(ch):
             nonlocal channel_seen
-            if channel_seen or ch.label!='pad' or (ch is not fixed and (fast or not ch.ordered)):
+            if not current() or channel_seen or ch.label!='pad' or (ch is not fixed and (fast or not ch.ordered)):
                 ch.close();return
             channel_seen=True
             self.channels[req]=ch
-            if self.input is None:self.input=RemoteInput()
-            def enable():self.input.enabled=True
+            if self.input is None:
+                self.input=RemoteInput()
+                self.input.access_allowed=self._allowed
+            def connected():
+                return current() and self.channels.get(req) is ch
+            def enable():
+                if connected():self.input.enabled=True
+                else:ch.close()
             if ch.readyState=='open':enable()
             else:ch.on('open',enable)
             def reply(data):
-                if ch.readyState=='open':ch.send(data)
+                if connected() and ch.readyState=='open':ch.send(data)
             protocol=UnorderedPadInput(self.input,req,reply,ch.close) if fast else PadInput(self.input,req,reply)
             def receive(packet):
+                if not connected():return
                 if isinstance(packet,str):
                     if self.apps is not None and len(packet)<512:
                         try:event=json.loads(packet)
                         except ValueError:return
-                        if isinstance(event,dict):self.apps.dispatch(event,req,lambda value:reply(json.dumps(value,separators=(',',':'))))
+                        if isinstance(event,dict) and connected():self.apps.dispatch(event,req,lambda value:reply(json.dumps(value,separators=(',',':'))))
                     return
                 if fast and isinstance(packet,bytes) and len(packet)==TIMING.size and packet[0]==7:
                     _,elapsed,heartbeat,applied=TIMING.unpack(packet)
@@ -265,26 +296,31 @@ class PadHost:
             ch.on('message',receive)
             @ch.on('close')
             def closed():
-                asyncio.create_task(self.close(req))
+                if self.channels.get(req) is ch:asyncio.create_task(self.close(req))
         pc.on('datachannel',bind)
         if fixed is not None:bind(fixed)
         @pc.on('connectionstatechange')
         def state():
-            if pc.connectionState in ('failed','closed'):asyncio.create_task(self.close(req))
+            if self.sessions.get(req) is pc and pc.connectionState in ('failed','closed'):asyncio.create_task(self.close(req))
         async def expire():
             await asyncio.sleep(32)
-            if req in self.sessions and (not channel_seen or fixed is not None and fixed.readyState!='open'):
+            if self.sessions.get(req) is pc and (not channel_seen or fixed is not None and fixed.readyState!='open'):
                 await self.close(req)
         timeout=asyncio.create_task(expire())
         @pc.on('connectionstatechange')
         def stop_timer():
             if pc.connectionState in ('closed','failed'):timeout.cancel()
         try:
+            require_current()
             enable_deferred_mdns(pc)
             await pc.setRemoteDescription(RTCSessionDescription(sdp=desc['sdp'],type='offer'))
-            await pc.setLocalDescription(await pc.createAnswer())
+            require_current()
+            answer=await pc.createAnswer()
+            require_current()
+            await pc.setLocalDescription(answer)
+            require_current()
             install_turn_fast_path(pc)
             return {'type':'answer','sdp':pc.localDescription.sdp,'padProtocol':2}
         except BaseException:
-            await self.close(req)
+            if self.sessions.get(req) is pc:await self.close(req)
             raise

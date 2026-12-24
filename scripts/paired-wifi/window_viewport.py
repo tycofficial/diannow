@@ -12,6 +12,7 @@ import time
 from av import VideoFrame
 import numpy as np
 
+from desktop_apps import access_permitted
 from display_target import displays, physical_pixels
 from window_controls import identity, user
 
@@ -345,7 +346,8 @@ class WindowPlacement:
             geometry = _fit_in_work_area(normal, work)
         return target, geometry, bool(restore.get('maximized'))
 
-    def __init__(self, hwnd, ident):
+    def __init__(self, hwnd, ident, *, access_allowed=None):
+        self.access_allowed = access_allowed
         self.hwnd, self.ident = hwnd, ident
         self.lease = None
         self.output = None
@@ -403,6 +405,10 @@ class WindowPlacement:
         lease = self.lease
         return lease is not None and lease['viewers'] == 1
 
+    def _check_access(self):
+        if not access_permitted(self.access_allowed):
+            raise ValueError('远控权限已变化，取消调整窗口')
+
     def _resize(self, width, height, *, fps, match_aspect=False):
         with physical_pixels():
             reserved = _reserved_extended_names()
@@ -412,6 +418,7 @@ class WindowPlacement:
                 raise ValueError('该窗口位于扩展屏上，不能抢占')
             independent = [display for display in outputs if display.get('independent') and not display['primary']]
             candidates = [display for display in independent if display.get('name') not in reserved]
+            self._check_access()
             if not independent and _try_restore_workspace():
                 for attempt in range(4):
                     reserved = _reserved_extended_names()
@@ -467,11 +474,13 @@ class WindowPlacement:
                     near_geometry(before, self.lease.get('actual'))):
                 return
             if zoomed:
+                self._check_access()
                 user.ShowWindowAsync(self.hwnd, 4)  # SW_SHOWNOACTIVATE
                 deadline = time.monotonic()+.3
                 while user.IsZoomed(self.hwnd) and time.monotonic()<deadline:
                     time.sleep(.01)
             flags = 0x0004 | 0x0010 | 0x4000  # no z-order, no focus, asynchronous
+            self._check_access()
             if not user.SetWindowPos(self.hwnd, None, *geometry, flags):
                 raise ValueError('此应用不允许调整窗口大小')
             crossing_output = before is not None and not centered_on(before, screen['bounds'])
@@ -479,19 +488,25 @@ class WindowPlacement:
             if crossing_output and centered_on(actual, screen['bounds']) and not near_geometry(actual, geometry):
                 # A per-monitor DPI change can replace the first asynchronous
                 # resize. Reapply once after the window is on the chosen output.
+                self._check_access()
                 if user.SetWindowPos(self.hwnd, None, *geometry, flags):
                     actual = wait_for_geometry(self.hwnd, geometry)
             self.lease['geometry'] = layout, geometry
             self.lease['actual'] = actual
 
+    def _can_restore(self):
+        return _window_alive(self.hwnd, self.ident) and access_permitted(self.access_allowed)
+
     def _restore(self, lease):
         with physical_pixels():
-            if not _window_alive(self.hwnd, self.ident):
+            if not self._can_restore():
                 return
             target, geometry, maximized = self._restore_target(lease)
             if target is None or geometry is None:
                 saved = lease['saved']
                 saved.flags |= 4  # WPF_ASYNCWINDOWPLACEMENT
+                if not self._can_restore():
+                    return
                 user.SetWindowPlacement(self.hwnd, c.byref(saved))
                 return
             current = window_geometry(self.hwnd)
@@ -510,16 +525,16 @@ class WindowPlacement:
             if not maximized and not zoomed and on_target and near_geometry(current, geometry):
                 return
             if zoomed:
-                if not _window_alive(self.hwnd, self.ident):
+                if not self._can_restore():
                     return
                 user.ShowWindowAsync(self.hwnd, 4)  # SW_SHOWNOACTIVATE
                 deadline = time.monotonic() + .3
                 while user.IsZoomed(self.hwnd) and time.monotonic() < deadline:
-                    if not _window_alive(self.hwnd, self.ident):
+                    if not self._can_restore():
                         return
                     time.sleep(.01)
                 current = window_geometry(self.hwnd)
-            if not _window_alive(self.hwnd, self.ident):
+            if not self._can_restore():
                 return
             crossing_output = current is not None and not centered_on(current, target['bounds'])
             flags = 0x0004 | 0x0010 | 0x4000  # no z-order, no focus, asynchronous
@@ -527,15 +542,15 @@ class WindowPlacement:
             actual = None
             if moved:
                 actual = wait_for_geometry(self.hwnd, geometry, .06 if crossing_output else 0)
-                if not _window_alive(self.hwnd, self.ident):
+                if not self._can_restore():
                     return
                 if crossing_output and (not centered_on(actual, target['bounds']) or not near_geometry(actual, geometry)):
                     if user.SetWindowPos(self.hwnd, None, *geometry, flags):
                         actual = wait_for_geometry(self.hwnd, geometry)
-                        if not _window_alive(self.hwnd, self.ident):
+                        if not self._can_restore():
                             return
             if not moved or not centered_on(actual, target['bounds']):
-                if not _window_alive(self.hwnd, self.ident):
+                if not self._can_restore():
                     return
                 fallback = Placement(length=c.sizeof(Placement))
                 fallback.flags = 4  # WPF_ASYNCWINDOWPLACEMENT
@@ -546,7 +561,7 @@ class WindowPlacement:
                 user.SetWindowPlacement(self.hwnd, c.byref(fallback))
                 return
             if maximized and not getattr(user, 'IsZoomed', lambda _: False)(self.hwnd):
-                if not _window_alive(self.hwnd, self.ident):
+                if not self._can_restore():
                     return
                 user.ShowWindowAsync(self.hwnd, 3)  # SW_SHOWMAXIMIZED
 

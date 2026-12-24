@@ -13,7 +13,7 @@ const host='synthetic-host',pageId='page_1234567890abcdef';
 const confirmation=base64(webcrypto.getRandomValues(new Uint8Array(24)));
 const prepare='shutdown_prepare',confirm='shutdown_confirm';
 
-async function fixture(scenario='primary'){
+async function fixture(scenario='primary',lid={}){
   const key=await webcrypto.subtle.generateKey({name:'HMAC',hash:'SHA-256'},false,['sign']);
   const device={host,key,handle:'d-synthetic',authEpoch:'a'.repeat(32)};
   const derive=async(label,usage)=>webcrypto.subtle.importKey('raw',
@@ -48,11 +48,13 @@ async function fixture(scenario='primary'){
       }
       let outcome;
       if(value.type==='runtime-query'){
-        outcome={value:scenario==='old'?{type:'runtime',build:92}:{type:'runtime',build:95,quietPower:1}};
+        outcome={value:scenario==='old'?{type:'runtime',build:92}:{type:'runtime',build:95,quietPower:1,lidAccess:lid.runtime}};
+      }else if(value.type==='pad-config'||value.type==='ice-config'){
+        outcome={value:{type:'ice-config',build:95,iceServers:[],lidAccess:lid.ice}};
       }else if(value.type==='offer'){
         assert.equal(value.autoReconnect,true);
         assert.equal(value.pageId,pageId);
-        outcome={error:'host-in-light-sleep',power:{mode:'light_sleep'}};
+        outcome=lid.error?{error:lid.error}:{error:'host-in-light-sleep',power:{mode:'light_sleep'}};
       }else{
         assert.equal(value.pageId,pageId);
         assert.equal(value.type,value.action==='status'?'power-state':'power-set');
@@ -67,7 +69,7 @@ async function fixture(scenario='primary'){
         }
         if(scenario==='disconnect'){this.close();return;}
         if(!shutdown&&value.type==='power-set')mode=value.action==='wake'?'fake_off':value.action;
-        const reply={type:'power-state',supported:true,ok:true,state:{mode}};
+        const reply={type:'power-state',supported:true,ok:true,state:{mode,lidAccess:lid.power}};
         if(value.type==='power-set')reply.action=value.action;
         if(value.action===prepare)Object.assign(reply,{confirmation,expiresIn:60});
         if(scenario==='missingAction')delete reply.action;
@@ -89,6 +91,7 @@ async function fixture(scenario='primary'){
     }
   }
   const window={
+    diannowMode:{isPad:Boolean(lid.pad)},
     diannowAccess:{get:async()=>device},diannowQuiet:{receive:state=>notices.push(state.mode)},
     diannowRoute:{stun:[],directOnly:true,description:value=>value},addEventListener(){}
   };
@@ -104,7 +107,7 @@ async function fixture(scenario='primary'){
     clearTimeout(timer){timers.delete(timer);},setInterval(){},clearInterval(){}
   },{filename:'wifi/signal.js'});
   const api=window.diannowWifi;
-  return {api,events,notices,sockets,device,close(){
+  return {api,events,notices,sockets,device,lid:window.diannowLid,close(){
     api.resetTransport(device);
     assert(!storedConfirmation,'Confirmation persisted to browser storage');
   }};
@@ -131,7 +134,38 @@ async function verify(){
   const body=JSON.stringify({type:'offer',sdp:'v=0',pageId,autoReconnect:true});
   await assert.rejects(f.api.api('/api/offer',{method:'POST',body},f.device),/轻休眠/);
   assert.deepEqual(f.notices,['light_sleep']);
+  assert.equal(f.lid.message(),'','Version 96 does not send lid metadata');
   f.close();
+
+  // Use the real paired envelope with synthetic credentials. Runtime and ICE
+  // are advisory, only the foreground offer rejection requests a slow retry.
+  const hints={runtime:'locked',ice:'readonly',power:'control'};
+  const view=await fixture('primary',hints);
+  await view.api.padServers(view.device);
+  assert.equal(view.lid.readonly(),true);
+  assert.equal(view.lid.retryIn(),0);
+  await view.api.quietPower('status',pageId);
+  assert.equal(view.lid.restricted(),false);
+  delete hints.power;
+  await view.api.quietPower('status',pageId);
+  assert.match(view.lid.message(),/本机解锁/);
+  view.close();
+  for(const [error,message] of [['host-session-locked',/本机解锁/],['host-view-unavailable',/独立虚拟屏暂不可用/],['host-pad-readonly',/暂不支持触控板/]]){
+    const g=await fixture('primary',{error,pad:error==='host-pad-readonly'});
+    await assert.rejects(g.api.api('/api/offer',{method:'POST',body},g.device),reason=>{
+      assert.match(reason.message,message);
+      assert.equal(g.lid.retryIn(),0);
+      assert.equal(g.lid.defer(reason),15000);
+      assert(g.lid.retryIn()>14000);
+      assert.match(g.lid.message(),message);
+      g.lid.observe('control');
+      assert.equal(g.lid.retryIn(),0);
+      assert.equal(g.lid.restricted(),false);
+      return true;
+    });
+    assert.deepEqual(g.notices,[]);
+    g.close();
+  }
 
   for(const scenario of ['old','rolling','timeout','invalid','failure']){
     const g=await fixture(scenario);

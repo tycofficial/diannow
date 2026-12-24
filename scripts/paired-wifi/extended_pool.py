@@ -484,8 +484,13 @@ def _inside_work_area(rect, work):
     )
 
 
-def place_app(owner, window_key):
+def place_app(owner, window_key, *, access_allowed=None):
     """Move a newly opened normal app window into owner's leased extended screen."""
+    def check_access():
+        if access_allowed is not None and access_allowed() is not True:
+            raise RuntimeError('远控权限已变化，取消归屏')
+
+    check_access()
     owner = _validate_owner(owner)
     if not isinstance(window_key, str) or not _WINDOW_KEY_RE.fullmatch(window_key):
         raise ValueError('应用窗口标识无效')
@@ -562,6 +567,7 @@ def place_app(owner, window_key):
         geometry = _fit_in_work_area(current, work)
         show_async = getattr(user, 'ShowWindowAsync', None)
         if (iconic or zoomed) and show_async is not None:
+            check_access()
             show_async(hwnd, 9 if iconic else 4)
             deadline = time.monotonic() + 0.3
             while time.monotonic() < deadline:
@@ -582,11 +588,13 @@ def place_app(owner, window_key):
 
         crossing = current is not None and not _centered_on(current, target_display['bounds'])
         flags = 0x0004 | 0x0010 | 0x4000  # SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS
+        check_access()
         moved = bool(user.SetWindowPos(hwnd, None, *geometry, flags))
         actual = None
         if moved:
             actual = _wait_geometry(user, hwnd, geometry, 0.06 if crossing else 0.0)
             if crossing and _centered_on(actual, target_display['bounds']) and not _near_rect(actual, geometry):
+                check_access()
                 if user.SetWindowPos(hwnd, None, *geometry, flags):
                     actual = _wait_geometry(user, hwnd, geometry)
 
@@ -602,6 +610,7 @@ def place_app(owner, window_key):
                     geometry[0] + geometry[2],
                     geometry[1] + geometry[3],
                 )
+                check_access()
                 if set_placement(hwnd, c.byref(fallback)):
                     actual = _wait_geometry(user, hwnd, geometry)
 

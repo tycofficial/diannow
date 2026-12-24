@@ -781,6 +781,8 @@ class DesktopTrack(VideoStreamTrack):
         while True:
             await self.streaming.wait()
             if self.readyState!='live':raise MediaStreamError
+            allowed = getattr(self, 'wifi_access_allowed', None)
+            if allowed and not allowed():raise MediaStreamError
             epoch = getattr(self, 'stream_epoch', 0)
             source=self.window_frames.source if self.window_frames else None
             try:
@@ -811,6 +813,8 @@ class DesktopTrack(VideoStreamTrack):
                     raise
                 continue
             if frame is not None and epoch == getattr(self, 'stream_epoch', 0):
+                # The lid or lock may have changed during native capture.
+                if allowed and not allowed():raise MediaStreamError
                 if self.capture_recovery_started is not None:
                     self.capture_recovery_started=None
                     frame.opaque={**frame.opaque,'captureResumed':True}
@@ -961,7 +965,9 @@ class MediaDevices:
 
 class DesktopSession:
     def __init__(self,owner,session_id=None,accessory_device=None):
-        self.owner=owner;self.camera=owner.camera;self.input=owner.input
+        self.owner=owner;self.camera=owner.camera
+        self.lid_view_only=bool(getattr(owner,'wifi_readonly',False))
+        self.input=None if self.lid_view_only else owner.input
         self.source_width=owner.source_width;self.source_height=owner.source_height;self.refresh=owner.refresh
         self.pc=None;self.track=None;self.audio_track=None;self.mic_sink=None;self.mic_task=None;self.closed=False;self.audio_error=None;self.move_sequence=0
         self.session_id=session_id or str(uuid.uuid4());self.created_at=time.monotonic();self.last_activity=self.created_at;self.watchdog=None;self.answer_result=None;self.close_task=None
@@ -976,7 +982,7 @@ class DesktopSession:
         self.state_gate=SessionStateGate()
         self.display_tasks=set();self.legacy_display_request=0
         self.extended_session=None
-        accessory_password=getattr(owner,'accessory_password',None)
+        accessory_password=None if self.lid_view_only else getattr(owner,'accessory_password',None)
         self.accessory_access=accessory_password.new_session(accessory_device) if accessory_password is not None else None
         self.accessory_unlock_task=None
 
@@ -989,7 +995,7 @@ class DesktopSession:
         return bool(qp is not None and qp.blocks_speaker_playback())
 
     def notify_power_state(self,state):
-        if self.closed or not isinstance(state,dict):
+        if self.closed or not self.wifi_allowed() or not isinstance(state,dict):
             return False
         if state.get('mode') != 'fake_off':
             self._quiet_2k_channel = None
@@ -1009,10 +1015,82 @@ class DesktopSession:
         return bool(ext is not None and ext.active)
 
     def active_input(self):
+        if self.readonly or not self.wifi_allowed():return None
         ext=getattr(self,'extended_session',None)
         if ext is not None and ext.active and ext.input is not None:
             return ext.input
         return self.input
+
+    @property
+    def readonly(self):
+        return getattr(self, 'lid_view_only', False) or bool(getattr(getattr(self,'owner',None), 'wifi_readonly', False))
+
+    def wifi_allowed(self):
+        """A revoked session cannot become a control session after a lid transition."""
+        if getattr(self, '_wifi_revoked', False):
+            return False
+        owner = getattr(self, 'owner', None)
+        mode = bool(getattr(owner, 'wifi_readonly', False))
+        check = getattr(owner, 'wifi_access_allowed', None)
+        try:
+            if (mode == getattr(self, 'lid_view_only', mode)
+                    and (not mode if check is None else check() is True)):
+                return True
+        except Exception:
+            pass
+        self._wifi_revoked = True
+        self._quiet_2k_channel = None
+        # Stop pending media and dedicated file/speaker streams without
+        # waiting for the next idle check or a potentially slow peer close.
+        for name in ('video_sender','camera_sender','audio_sender'):
+            sender = getattr(self, name, None)
+            if sender is not None:sender._enabled = False
+        for name in ('file_channel','speaker_channel'):
+            stream = getattr(self, name, None)
+            if stream is not None:
+                stream.task.cancel()
+                stream.channel.close()
+        if not getattr(self, 'lid_view_only', False) and getattr(self, 'input', None) is not None:
+            self.input.discard_owner_input(self.session_id)
+            if getattr(self, 'extended_session', None):self.extended_session.discard_input()
+        return False
+
+    def fence_media(self, pc):
+        # RTP may have been encoded, queued for pacing or retried from NACK
+        # history before the lid changed. Install below those wrappers, once
+        # per transport (BUNDLE can share one transport across several tracks).
+        if getattr(self.owner, 'wifi_access_allowed', None) is None:
+            return
+        guarded = set()
+        for transceiver in pc.getTransceivers():
+            transport = transceiver.sender.transport
+            if id(transport) in guarded:
+                continue
+            guarded.add(id(transport))
+            async def send(data, original=transport._send_rtp):
+                if not self.closed and self.wifi_allowed():
+                    await original(data)
+            transport._send_rtp = send
+
+    @staticmethod
+    def readonly_control(event, label):
+        # Older clients open a pointer channel solely for additional health probes.
+        # A probe is acknowledged here and must never reach a Windows input queue.
+        kind = event.get('type')
+        if kind == 'relative' and label in ('input', 'pointer'):
+            identifier = event.get('id')
+            prefix = 'input-probe-'
+            return (set(event) == {'type','dx','dy','id'} and isinstance(identifier, str)
+                    and len(identifier) <= 64 and identifier.startswith(prefix)
+                    and identifier.isascii() and identifier[len(prefix):].isdigit()
+                    and all(type(event[k]) in (int,float) and event[k] == 0 for k in ('dx','dy')))
+        if label not in ('input','state'):
+            return False
+        if kind == 'sessionState':
+            state = event.get('state')
+            return isinstance(state, dict) and state.get('type') in ('settings','videoState')
+        return (kind in ('ping','settings','videoState','dropPendingInput')
+                or label == 'input' and kind in ('retireInputStream','video-recover','quietQuality','disconnect'))
 
     def active_display(self):
         ext=getattr(self,'extended_session',None)
@@ -1021,7 +1099,8 @@ class DesktopSession:
         return self.owner.display
 
     def accessory_allowed(self,scope):
-        return not self.closed and not self.input_retired and (self.accessory_access is None or self.accessory_access.allows(scope))
+        return (not self.readonly and self.wifi_allowed() and not self.closed and not self.input_retired
+                and (self.accessory_access is None or self.accessory_access.allows(scope)))
 
     def refresh_camera(self):
         camera=getattr(self,'camera_send',None)
@@ -1115,6 +1194,7 @@ class DesktopSession:
                 reply(error='无法验证功能密码。')
         self.accessory_unlock_task=asyncio.create_task(unlock())
     def submit_input(self,event,input_result,received_at):
+        if not self.wifi_allowed() or self.readonly:return
         ext=getattr(self,'extended_session',None)
         if ext is not None:
             rejection=ext.check_input(event)
@@ -1146,6 +1226,24 @@ class DesktopSession:
         # one SCTP fragment; several KiB of unused diagnostics force every
         # later acknowledgement to wait for a lost status fragment.
         track=self.track
+        if self.readonly:
+            # Do not sample the local cursor, enumerate monitors or probe audio,
+            # including for viewers that explicitly request diagnostics.
+            value={'type':'pong','time':event.get('time'),'lidViewOnly':True,
+                   'sent':track.sent,'stateProtocol':1,'fps':self.recent_fps(track),
+                   'videoEnabled':self.video_enabled,
+                   'display':{'virtual':True,'mode':'virtual','adaptive':False,
+                              'width':self.source_width,'height':self.source_height},
+                   'source':{'width':self.source_width,'height':self.source_height,'refresh':self.refresh},
+                   'stream':{'width':track.width,'height':track.height,'fps':track.fps},
+                   'audio':False,'audioIndependent':False,'microphoneReady':False,
+                   'microphoneArmed':False,'microphoneRequested':False,'microphoneReceiving':False,
+                   'inputFeatures':['inputStreamRetirement']}
+            power=getattr(self.owner,'quiet_power',None)
+            if power is not None:
+                value['inputFeatures'].append('quietPower')
+                value['power']=self.viewer_power({'mode':power.mode,'supported':True})
+            return json.dumps(value,separators=(',',':'))
         router=self.owner.audio_router
         microphone_requested=getattr(self,'microphone_requested',False)
         played_at=getattr(self.mic_sink,'last_played_at',0)
@@ -1173,7 +1271,7 @@ class DesktopSession:
             recent_encode=getattr(encoder.shared_stream.encoder,'recent_encode_ms',None)
         active_input=self.active_input()
         active_display=self.active_display()
-        value={'type':'pong','time':event.get('time'),'sent':track.sent,'stateProtocol':1,'displayProtocol':1,
+        value={'type':'pong','time':event.get('time'),'lidViewOnly':False,'sent':track.sent,'stateProtocol':1,'displayProtocol':1,
                'fps':self.recent_fps(track),'newFrameFps':track.fresh_fps() if hasattr(track,'fresh_fps') else None,'videoEnabled':self.video_enabled,
                'encodeMs':round(recent_encode,1) if isinstance(recent_encode,(int,float)) and math.isfinite(recent_encode) else None,
                'inputError':active_input.error,'touchInputMode':'native' if active_input.native_touch else 'compatible',
@@ -1397,6 +1495,7 @@ class DesktopSession:
             self.apply_state({'type': 'settings', **self.normal_video})
 
     def request_quiet_quality(self, event, channel):
+        if not self.wifi_allowed():return
         # Never grant from the initial offer, persistent viewer settings, a
         # standby channel, or a delayed declaration on the lossy state stream.
         request_id = event.get('requestId')
@@ -1473,6 +1572,7 @@ class DesktopSession:
 
     def apply_state(self,event):
         kind=event['type']
+        if not self.wifi_allowed() or self.readonly and kind not in ('settings','videoState'):return
         if kind=='settings':
             track=self.track
             if getattr(self,'wifi_monitor',False) or self.quiet_quality is not None:
@@ -1512,6 +1612,7 @@ class DesktopSession:
         for flow in (getattr(self,'turn_flow',None),getattr(self,'camera_flow',None)):
             if flow is not None:flow['audioEnabled']=enabled
     async def change_display(self,event,channel):
+        if self.readonly or not self.wifi_allowed():return
         def acknowledge(value):
             try:
                 if channel.readyState=='open':channel.send(json.dumps(value,separators=(',',':')))
@@ -1523,11 +1624,13 @@ class DesktopSession:
             return
         manager=self.owner.display_switch
         reply=await manager.request(self.session_id,event,self.owner.display)
+        if not self.wifi_allowed():return
         acknowledge(reply)
         if manager.claim_restart(self.session_id,event.get('requestId')):
             # This acknowledges accepted/persisted intent, not a new frame.
             # The next connection reports the actual newly captured display.
             await asyncio.sleep(.25)
+            if not self.wifi_allowed():return
             try:
                 reload_capture=getattr(self.owner,'wifi_reload_capture',None)
                 if reload_capture:asyncio.create_task(reload_capture(self.owner))
@@ -1617,7 +1720,8 @@ class DesktopSession:
         print(json.dumps({'sessionId':self.session_id,'windowRecovery':'return-to-desktop'}),flush=True)
         scene.ended('窗口画面停止更新，已返回桌面')
     async def answer(self,offer):
-        self.owner.audio_router.start()
+        if not self.wifi_allowed():raise RuntimeError('桌面连接权限已变更，请重新连接。')
+        if not self.readonly:self.owner.audio_router.start()
         self.wifi_timing=getattr(self.owner,'wifi_input_timing',None) if offer.get('wifiFast') else None
         self.wifi_client=offer.get('clientKind')
         offered=sdp.SessionDescription.parse(offer['sdp'])
@@ -1638,6 +1742,7 @@ class DesktopSession:
         servers=session_ice_servers(self.owner,preferences)
         factory=getattr(self.owner,'wifi_peer_factory',None) if offer.get('wifiFast') else None
         self.pc=pc=await factory(servers) if factory else RTCPeerConnection(RTCConfiguration(iceServers=servers))
+        if not self.wifi_allowed():raise RuntimeError('桌面连接权限已变更，请重新连接。')
         # Capture startup and ICE preparation can overlap a power-mode change.
         if self.wifi_monitor or self.quiet_quality is not None or getattr(self, 'normal_video', None):
             preferences = self.paired_video_profile(offer.get('preferences', {}))
@@ -1647,7 +1752,8 @@ class DesktopSession:
         width,height=stream_dimensions(self.source_width,self.source_height,self.requested_quality)
         fps=max(15,min(120,self.refresh,self.requested_fps))
         self.track=track=DesktopTrack(self.camera,width,height,fps,self.session_id,frame_source=self.owner.frame_source,fixed_profile=preferences.get('fixedProfile') is True)
-        if offer.get('wifiSharedWindow') is True and getattr(self.owner,'wifi_apps',None) is not None:
+        track.wifi_access_allowed=self.wifi_allowed
+        if not self.readonly and offer.get('wifiSharedWindow') is True and getattr(self.owner,'wifi_apps',None) is not None:
             from window_viewport import NativeWindowFrames
             track.window_frames=NativeWindowFrames(session_id=self.session_id)
             track.window_frames.quiet_quality = self.quiet_quality
@@ -1661,11 +1767,11 @@ class DesktopSession:
         install_encoded_pipeline(self.video_sender)
         install_video_retransmission(self.video_sender)
         print(json.dumps({'sessionId':self.session_id,'streamStarted':True,'width':width,'height':height,'targetFps':fps}),flush=True)
-        fast_audio=getattr(self.owner,'wifi_audio_setup',None) if offer.get('wifiFast') else None
+        fast_audio=getattr(self.owner,'wifi_audio_setup',None) if not self.readonly and offer.get('wifiFast') else None
         prepare_audio=None
         if fast_audio:
             prepare_audio=fast_audio(self,pc,offer,cnames)
-        elif 'm=audio' in offer.get('sdp',''):
+        elif not self.readonly and 'm=audio' in offer.get('sdp',''):
             try:
                 audio=await asyncio.wait_for(self.owner.media_devices.open(DesktopAudioTrack,'stop'),4)
                 if self.closed:
@@ -1677,7 +1783,7 @@ class DesktopSession:
                 independent_media_sender(self.audio_sender,cnames['audio']);self.audio_error=None
             except Exception as error:self.audio_error=str(error);print(json.dumps({'desktopAudioError':str(error)}),flush=True)
         if self.closed:raise RuntimeError('Desktop session closed during media setup.')
-        if not fast_audio:
+        if not self.readonly and not fast_audio:
             try:
                 sink=await asyncio.wait_for(self.owner.media_devices.open(MicrophoneSink,'close'),4)
                 if self.closed:
@@ -1686,7 +1792,7 @@ class DesktopSession:
                 self.mic_sink=sink
             except Exception as error:print(json.dumps({'microphoneSetupError':type(error).__name__,'message':str(error)}),flush=True)
         camera_transceiver=None
-        if (getattr(self.owner,'wifi_camera',None) is not None and offer.get('wifiCamera') is True
+        if (not self.readonly and getattr(self.owner,'wifi_camera',None) is not None and offer.get('wifiCamera') is True
                 and sum(m.kind=='video' for m in offered.media)==2):
             from camera_share import IncomingCamera, WindowsCameraTrack
             self.camera_receive=IncomingCamera()
@@ -1701,6 +1807,9 @@ class DesktopSession:
             self.camera_send.request_keyframe=camera_transceiver.sender._send_keyframe
         @pc.on('track')
         def on_remote_track(remote_track):
+            if self.readonly or not self.wifi_allowed():
+                remote_track.stop()
+                return
             if camera_transceiver and camera_transceiver.receiver.track is remote_track:
                 self.camera_receive.track=remote_track
             elif remote_track.kind=='audio':
@@ -1720,6 +1829,13 @@ class DesktopSession:
                     self.reset_quiet_video()
         @pc.on('datachannel')
         def on_channel(channel):
+            if not self.wifi_allowed() or self.closed or self.input_retired:
+                channel.close();return
+            if self.readonly:
+                if channel.label not in ('input','state','pointer') or (channel.label == 'input' and (
+                        not channel.ordered or getattr(channel,'maxRetransmits',None) is not None
+                        or getattr(channel,'maxPacketLifeTime',None) is not None)):
+                    channel.close();return
             if channel.label in ('diannow-files-v1','diannow-speaker-v1'):
                 factory=getattr(self.owner,'wifi_files',None)
                 speaker=channel.label=='diannow-speaker-v1'
@@ -1741,6 +1857,16 @@ class DesktopSession:
                         channel.on('open',reject_speaker)
                     return
                 from file_transfer import FileChannel
+                if getattr(self.owner, 'wifi_access_allowed', None) is not None:
+                    # FileChannel installs its own message listener. Check the
+                    # epoch first and cancel its queue before the consumer runs.
+                    def verify_transfer(_):
+                        if not self.closed and not self.input_retired and self.wifi_allowed():return
+                        transfer=getattr(self,slot,None)
+                        if transfer is not None and transfer.channel is channel:
+                            transfer.task.cancel()
+                        channel.close()
+                    channel.on('message',verify_transfer)
                 try:setattr(self,slot,FileChannel(channel,speaker=True,authorize=lambda:not self.quiet_blocks_speaker() and self.accessory_allowed('speaker')) if speaker else FileChannel(channel,factory()))
                 except OSError:channel.close()
                 return
@@ -1756,7 +1882,7 @@ class DesktopSession:
             def input_result(identifier,error,received_at=None):
                 applied_at=time.perf_counter()
                 def reply():
-                    if channel.readyState!='open':return
+                    if channel.readyState!='open' or self.closed or not self.wifi_allowed():return
                     if error is MOTION_SUPERSEDED:
                         channel.send(json.dumps({'type':'inputSuperseded','id':identifier,'superseded':True},separators=(',',':')))
                         return
@@ -1770,8 +1896,15 @@ class DesktopSession:
             def on_message(message):
                 received_at=time.perf_counter()
                 try:
-                    if self.closed or self.input_retired or channel in retired_inputs:return
+                    if self.closed or self.input_retired or channel in retired_inputs or not self.wifi_allowed():return
                     event=json.loads(message)
+                    if not isinstance(event,dict) or not isinstance(event.get('type'),str):return
+                    if self.readonly:
+                        if not self.readonly_control(event,channel.label):return
+                        if event['type']=='relative':
+                            self.last_activity=time.monotonic()
+                            input_result(event['id'],None,received_at)
+                            return
                     if event.get('type')=='quietQuality':
                         self.request_quiet_quality(event, channel)
                         return
@@ -1780,8 +1913,9 @@ class DesktopSession:
                         return
                     if event.get('type')=='dropPendingInput' and channel.label in ('input','state','pointer'):
                         self.input_retired=True
-                        self.input.discard_owner_input(self.session_id)
-                        if getattr(self,'extended_session',None):self.extended_session.discard_input()
+                        if not self.readonly:
+                            self.input.discard_owner_input(self.session_id)
+                            if getattr(self,'extended_session',None):self.extended_session.discard_input()
                         asyncio.create_task(self.close('viewer-reload'))
                         return
                     if event.get('type')=='cameraRefresh' and channel.label=='input':
@@ -1803,7 +1937,7 @@ class DesktopSession:
                     if channel.label=='input' and event.get('type') in ('button','key','keyState','text','touch','release'):
                         primary_input(channel)
                     self.last_activity=time.monotonic()
-                    apps=getattr(self.owner,'wifi_apps',None)
+                    apps=None if self.readonly else getattr(self.owner,'wifi_apps',None)
                     if event.get('type') in ('extList','extStart','extEnd'):
                         if apps and channel.label=='input' and channel.ordered:
                             if not getattr(self,'extended_session',None):
@@ -1865,7 +1999,7 @@ class DesktopSession:
             def on_close():
                 scene=getattr(self,'window_scene',None)
                 if scene and scene.channel is channel:scene.detach()
-                if not self.closed and channel not in retired_inputs and (channel.label!='input' or channel is self.primary_input or not any(c is not channel and c.readyState=='open' for c in self.input_channels)):
+                if not self.closed and not self.readonly and self.wifi_allowed() and channel not in retired_inputs and (channel.label!='input' or channel is self.primary_input or not any(c is not channel and c.readyState=='open' for c in self.input_channels)):
                     # Retire pending commands before new input. Let the same
                     # Windows FIFO release held keys in order without taking
                     # its state lock from the ICE receive callback.
@@ -1876,7 +2010,7 @@ class DesktopSession:
                     self.input_channels.discard(channel)
                     if getattr(self, '_quiet_2k_channel', None) is channel:
                         self.reset_quiet_video()
-                    if not any(ch.readyState=='open' for ch in self.input_channels):
+                    if not self.readonly and not any(ch.readyState=='open' for ch in self.input_channels):
                         self.microphone_requested=False
                         self.owner.audio_router.set_microphone(self.session_id,False)
                         if getattr(self,'wifi_audio',None):self.wifi_audio.set_mic(False)
@@ -1894,6 +2028,8 @@ class DesktopSession:
 
         @pc.on('connectionstatechange')
         async def on_state():
+            if not self.wifi_allowed():
+                await self.close('access-changed');return
             pairs=[]
             if pc.sctp:
                 for pair in pc.sctp.transport.transport._connection._nominated.values():pairs.append({'local':pair.local_candidate.type,'remote':pair.remote_candidate.type})
@@ -1916,6 +2052,8 @@ class DesktopSession:
             while not self.closed:
                 due=time.perf_counter()+.25
                 await asyncio.sleep(.25)
+                if not self.wifi_allowed():
+                    await self.close('access-changed');return
                 now=time.perf_counter()
                 self.record_loop_delay(now,now-due)
                 if now<next_check:continue
@@ -1949,12 +2087,21 @@ class DesktopSession:
         remote_description,self.separate_control=isolate_control(RTCSessionDescription(sdp=offer['sdp'],type=offer['type']),bool(offer.get('separateControl')))
         enable_deferred_mdns(pc)
         await pc.setRemoteDescription(remote_description)
+        if not self.wifi_allowed():raise RuntimeError('桌面连接权限已变更，请重新连接。')
+        if self.readonly:
+            # Offers may still contain audio and a second camera m-line. Keep
+            # their transceivers inactive, including inbound tracks from old clients.
+            for transceiver in pc.getTransceivers():
+                transceiver.direction='sendonly' if transceiver.sender is self.video_sender else 'inactive'
+        self.fence_media(pc)
         install_rtp_send_time(self.video_sender)
         if camera_transceiver:install_rtp_send_time(camera_transceiver.sender)
         for transceiver in pc.getTransceivers():
+            if self.readonly and transceiver.sender is not self.video_sender:continue
             install_cooperative_rtp_send(transceiver.sender.transport,packet_limit=8 if offer.get('wifiFast') else 16,burst_seconds=.001 if offer.get('wifiFast') else .002)
         for transceiver in pc.getTransceivers():
             if transceiver.kind!='video':continue
+            if self.readonly and transceiver.sender is not self.video_sender:continue
             camera=transceiver is camera_transceiver
             flow=install_turn_flow_control(transceiver.sender.transport,[codec.payloadType for codec in transceiver._codecs],
                                            video_sender=transceiver.sender,camera=camera)
@@ -1965,6 +2112,7 @@ class DesktopSession:
         answer=independent_media_description(await pc.createAnswer(),cnames,wifi_microphone=bool(fast_audio))
         if self.separate_control:answer,_=isolate_control(answer)
         await pc.setLocalDescription(answer)
+        if not self.wifi_allowed():raise RuntimeError('桌面连接权限已变更，请重新连接。')
         install_turn_fast_path(pc)
         print(json.dumps({'sessionId':self.session_id,'separateControlTransport':bool(pc.sctp and pc.sctp.transport is not self.video_sender.transport)}),flush=True)
         if getattr(self,'audio_sender',None):self.audio_sender._enabled=False
@@ -1995,9 +2143,10 @@ class DesktopSession:
             self.file_channel.channel.close()
         if getattr(self,'speaker_channel',None):
             self.speaker_channel.channel.close()
-        self.owner.audio_router.set_microphone(self.session_id,False)
-        try:await asyncio.to_thread(self.input.release_owner,self.session_id)
-        except OSError as error:print(json.dumps({'releaseInputError':str(error)}),flush=True)
+        if not getattr(self,'lid_view_only',False):
+            self.owner.audio_router.set_microphone(self.session_id,False)
+            try:await asyncio.to_thread(self.input.release_owner,self.session_id)
+            except OSError as error:print(json.dumps({'releaseInputError':str(error)}),flush=True)
         if self.watchdog and self.watchdog is not asyncio.current_task():self.watchdog.cancel()
         self.watchdog=None;self.answer_result=None
         def debug(stage):
@@ -2031,12 +2180,38 @@ class DesktopSession:
         debug('session-stopped')
 
 class DesktopAgent:
-    def __init__(self, *, desktop_target=None):
+    @staticmethod
+    def _independent_target(target):
+        bounds = target.get('bounds', ())
+        name = target.get('name')
+        return (bool(name) and target.get('captureName', name) == name
+                and target.get('virtual') is True and target.get('independent') is True
+                and target.get('primary') is False and target.get('attached') is True
+                and not target.get('mirrored') and len(bounds) == 4
+                and tuple(bounds[:2]) != (0, 0) and min(bounds[2:]) > 0)
+
+    def _open_desktop(self):
+        if self.wifi_readonly:
+            # Recovery must not follow a recycled monitor name to the panel.
+            target = self.display
+            if not self.access_allowed() or not any(
+                    self._independent_target(item) and item['name'] == target['name']
+                    and tuple(item['bounds']) == tuple(target['bounds']) for item in displays()):
+                raise PermissionError('独立虚拟屏幕已不可用。')
+        return open_capture(self.display)
+
+    def __init__(self, *, desktop_target=None, wifi_readonly=False):
+        self.wifi_readonly=bool(wifi_readonly)
+        if self.wifi_readonly:
+            target=desktop_target[0] if desktop_target else {}
+            if not self._independent_target(target):
+                raise RuntimeError('只读模式需要独立虚拟屏幕。')
         self.display,device_index,output_index=capture_target() if desktop_target is None else desktop_target
         self.capture_output=(device_index,output_index)
         print(json.dumps({'captureDisplay':self.display,'captureDevice':device_index,'captureOutput':output_index}),flush=True)
         async def refresh_displays():return await asyncio.to_thread(displays)
         async def apply_display(mode,resolution,changed):
+            if self.wifi_readonly or not self.access_allowed():raise RuntimeError('当前连接不允许切换显示屏。')
             # A DXGI thread following an output that Windows just removed can
             # enter output-loss recovery while teardown waits for it to join.
             # Stop an active producer while its old output is still available.
@@ -2063,6 +2238,7 @@ class DesktopAgent:
             reconfigure=switching and (changed if fitting else not (await asyncio.to_thread(describe))['mirrored'])
             wanted_rate=self.wanted_capture_rate()
             def apply(rebind=False):
+                if not self.access_allowed():raise RuntimeError('当前连接不允许切换显示屏。')
                 from display_clone import ensure_clone, paths, restore
                 snapshot=paths() if switching else None
                 try:
@@ -2107,25 +2283,35 @@ class DesktopAgent:
                 self.display_changing=False
                 self.update_capture_demand()
             return False
-        self.display_switch=DisplaySwitchCoordinator(refresh=refresh_displays,apply=apply_display)
-        self.camera=RecoveringCamera(lambda:open_capture(self.display),log=lambda event:print(json.dumps(event),flush=True))
-        self.input=RemoteInput();self.sessions=[];self.closed=False
-        self.input.bounds=tuple(self.display['bounds']);self.input.touch.bounds=self.input.bounds
+        self.display_switch=None if self.wifi_readonly else DisplaySwitchCoordinator(refresh=refresh_displays,apply=apply_display)
+        self.camera=RecoveringCamera(self._open_desktop,log=lambda event:print(json.dumps(event),flush=True))
+        self.input=None if self.wifi_readonly else RemoteInput()
+        self.sessions=[];self.closed=False
+        if self.input is not None:
+            self.input.bounds=tuple(self.display['bounds']);self.input.touch.bounds=self.input.bounds
         self.source_width=self.display['bounds'][2];self.source_height=self.display['bounds'][3]
-        ctypes.windll.user32.GetDC.restype=ctypes.c_void_p
-        screen_dc=ctypes.windll.user32.GetDC(None)
-        ctypes.windll.gdi32.GetDeviceCaps.argtypes=[ctypes.c_void_p,ctypes.c_int]
+        if not self.wifi_readonly:
+            ctypes.windll.user32.GetDC.restype=ctypes.c_void_p
+            screen_dc=ctypes.windll.user32.GetDC(None)
+            ctypes.windll.gdi32.GetDeviceCaps.argtypes=[ctypes.c_void_p,ctypes.c_int]
+            ctypes.windll.user32.ReleaseDC.argtypes=[ctypes.c_void_p,ctypes.c_void_p]
+            ctypes.windll.user32.ReleaseDC(None,screen_dc)
         self.refresh=_effective_refresh(self.display)
-        ctypes.windll.user32.ReleaseDC.argtypes=[ctypes.c_void_p,ctypes.c_void_p]
-        ctypes.windll.user32.ReleaseDC(None,screen_dc)
         self.frame_source=SharedFrameSource(self.camera,min(120,self.refresh),hardware=hardware_bgra_available())
         print(json.dumps({'hardwareBgra':self.frame_source.hardware}),flush=True)
-        self.media_devices=MediaDevices()
-        self.audio_router=AudioRouter()
+        self.media_devices=None if self.wifi_readonly else MediaDevices()
+        self.audio_router=None if self.wifi_readonly else AudioRouter()
         self.capture_rate=0
         self.capture_ready_rate=0
         self.capture_job=None
         self.capture_idle_timer=None
+
+    def access_allowed(self):
+        check = getattr(self, 'wifi_access_allowed', None)
+        try:
+            return not getattr(self,'wifi_readonly',False) if check is None else check() is True
+        except Exception:
+            return False
 
     def notify_power_state(self,state):
         delivered=False
@@ -2187,6 +2373,7 @@ class DesktopAgent:
             return False
 
     def adopt_capture_display(self,target,output,rebind):
+        if getattr(self,'wifi_readonly',False):raise RuntimeError('只读连接不能切换显示屏。')
         self.display=target
         self.capture_output=output
         self.refresh=_effective_refresh(target)
@@ -2212,6 +2399,7 @@ class DesktopAgent:
 
     async def reconfigure_display_capture(self, apply):
         """Drain an already admitted hardware operation before changing outputs."""
+        if getattr(self,'wifi_readonly',False):raise RuntimeError('只读连接不能切换显示屏。')
         self.display_changing = True
         try:
             self.update_capture_demand()
@@ -2236,17 +2424,20 @@ class DesktopAgent:
             raise
 
     def wanted_capture_rate(self):
+        if not DesktopAgent.access_allowed(self):return 0
         wanted = max((getattr(s.track, 'fps', 0) or getattr(s, 'starting_capture_fps', 0)
-                      for s in self.sessions if not s.closed and s.video_enabled
+                      for s in self.sessions if not s.closed and s.video_enabled and not getattr(s,'_wifi_revoked',False)
                       and not getattr(getattr(s, 'extended_session', None), 'uses_own_capture', False)
                       and getattr(s.pc, 'connectionState', None) not in ('disconnected', 'failed', 'closed')), default=0)
         return min(120, self.refresh, wanted)
 
     def update_capture_tracks(self):
+        allowed = DesktopAgent.access_allowed(self)
         ready = self.capture_ready_rate > 0 and not self.closed and not getattr(self, 'display_changing', False)
         for session in self.sessions:
             if session.track is not None:
-                active = session.pc is not None and session.pc.connectionState == 'connected'
+                active = (allowed and not getattr(session,'_wifi_revoked',False)
+                          and session.pc is not None and session.pc.connectionState == 'connected')
                 ext = getattr(session, 'extended_session', None)
                 if ext is not None and ext.uses_own_capture:
                     session.track.set_streaming(ext.capture_ready and not session.closed and session.video_enabled and active)
@@ -2320,11 +2511,16 @@ class DesktopAgent:
         self.frame_source.refresh=rate
         print(json.dumps({'captureTargetFps':rate,'displayRefresh':self.refresh}),flush=True)
     def update_input_state(self):
-        if any(session.pc and session.pc.connectionState=='connected' for session in self.sessions):self.input.enabled=True
+        if getattr(self,'wifi_readonly',False):return
+        if (not self.closed and DesktopAgent.access_allowed(self) and any(
+                session.pc and session.pc.connectionState=='connected' and not session.closed
+                and not getattr(session,'_wifi_revoked',False) for session in self.sessions)):
+            self.input.enabled=True
         else:self.input.disable()
     async def answer(self,offer,session_id=None,accessory_device=None):
         if self.closed:
             raise RuntimeError('Desktop capture service is closing.')
+        if not DesktopAgent.access_allowed(self):raise RuntimeError('桌面连接权限已变更，请重新连接。')
         viewer=offer.get('viewerId')
         has_viewer=isinstance(viewer,str) and len(viewer)<=80
         retiring=[s for s in self.sessions if not s.closed and (s.expired() or
@@ -2334,16 +2530,19 @@ class DesktopAgent:
                 # Fence stale commands immediately. _close already releases
                 # held keys on a worker, so don't contend with a slow Win32
                 # foreground operation on the shared ICE/signaling loop.
-                try:self.input.discard_owner_input(s.session_id)
-                except Exception:pass
+                if not getattr(self,'wifi_readonly',False):
+                    try:self.input.discard_owner_input(s.session_id)
+                    except Exception:pass
             # close() shields each owned teardown. Keep reconnects snappy by
             # waiting briefly while slow media teardown finishes asynchronously.
             closing=asyncio.gather(*(s.close() for s in retiring),return_exceptions=True)
             try:await asyncio.wait_for(asyncio.shield(closing),.5)
             except asyncio.TimeoutError:pass
+        if not DesktopAgent.access_allowed(self):raise RuntimeError('桌面连接权限已变更，请重新连接。')
         if session_id:
             for session in self.sessions:
-                if session.session_id==session_id and session.answer_result is not None:return session.answer_result
+                if (session.session_id==session_id and session.answer_result is not None
+                        and not getattr(session,'_wifi_revoked',False)):return session.answer_result
         if sum(not session.closed for session in self.sessions)>=4:raise RuntimeError('Too many active desktop viewers. Close an unused viewer and retry.')
         session=DesktopSession(self,session_id,accessory_device);session.viewer_id=viewer;self.sessions.append(session)
         try:
@@ -2360,9 +2559,11 @@ class DesktopAgent:
         if self.capture_job is not None:
             await asyncio.gather(asyncio.shield(self.capture_job),return_exceptions=True)
         for session in list(self.sessions):await session.close()
-        await self.media_devices.close()
-        await asyncio.to_thread(self.audio_router.close)
-        self.input.disable()
+        if self.media_devices is not None:await self.media_devices.close()
+        if self.audio_router is not None:await asyncio.to_thread(self.audio_router.close)
+        if self.input is not None:
+            close_input = getattr(self.input, 'close', None) or self.input.disable
+            await asyncio.to_thread(close_input)
 
         def release_capture():
             self.frame_source.close()

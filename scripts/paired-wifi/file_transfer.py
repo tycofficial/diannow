@@ -20,6 +20,7 @@ WINDOW = 2 * 1024 * 1024
 ACK_EVERY = 256 * 1024
 MAX_SIZE = 2**53 - 1
 DESKTOP_FOLDER = 'DIANNOW 文件'
+BATCH_NAME = re.compile(r'\d{4}-\d{2}-\d{2} \d{2}-\d{2}-\d{2} · [1-9]\d{0,4} 个文件(?: \([1-9]\d{0,4}\))?(?:（未完成）)?')
 RESERVED = re.compile(r'(?i)^(CON|PRN|AUX|NUL|COM[1-9¹²³]|LPT[1-9¹²³])(?:\.|$)')
 
 
@@ -87,6 +88,23 @@ class DesktopFiles:
                 continue
         raise OSError('同名文件夹过多')
 
+    def valid_batch(self,folder):
+        if folder.parent != self.inbox() or not BATCH_NAME.fullmatch(folder.name):
+            return False
+        info=folder.lstat()
+        return (stat.S_ISDIR(info.st_mode) and not getattr(info,'st_file_attributes',0)&stat.FILE_ATTRIBUTE_REPARSE_POINT
+                and folder.resolve(strict=True)==folder)
+
+    def recent_batches(self):
+        folders=[]
+        for folder in self.inbox().iterdir():
+            try:
+                if BATCH_NAME.fullmatch(folder.name) and self.valid_batch(folder):
+                    folders.append((folder.stat().st_mtime_ns,folder))
+            except OSError:
+                continue
+        return {secrets.token_hex(12):folder for _,folder in sorted(folders,reverse=True)[:32]}
+
     def new_upload(self,name,size,folder=None):
         safe_name(name)
         if type(size) is not int or not 0<=size<=MAX_SIZE:
@@ -94,8 +112,7 @@ class DesktopFiles:
         root=self.inbox()
         if folder is None:
             folder=root
-        elif (folder.parent!=root or folder.resolve(strict=True)!=folder
-              or getattr(folder.lstat(),'st_file_attributes',0)&stat.FILE_ATTRIBUTE_REPARSE_POINT):
+        elif not self.valid_batch(folder):
             raise ValueError('接收文件夹已经变更')
         if shutil.disk_usage(folder).free<size:
             raise OSError('电脑可用磁盘空间不足')
@@ -113,9 +130,12 @@ class DesktopFiles:
                 continue
         raise OSError('同名文件太多，请修改文件名')
 
-    def items(self):
+    def items(self,batch=None,offset=0):
         entries={}
-        for folder,group in [(self.inbox(),'接收目录'),(self.desktop,'桌面')]:
+        if batch is not None and not self.valid_batch(batch):
+            raise ValueError('接收文件夹已经变更')
+        roots=[(batch,'批量接收')] if batch else [(self.inbox(),'接收目录'),(self.desktop,'桌面')]
+        for folder,group in roots:
             candidates=[]
             for path in folder.iterdir():
                 if path.name.startswith('.diannow-') or path.name.lower()=='desktop.ini':
@@ -127,13 +147,14 @@ class DesktopFiles:
                     continue
                 if info.st_size<=MAX_SIZE:
                     candidates.append((info.st_mtime_ns,title,path,info.st_size))
-            for _,title,path,size in sorted(candidates,reverse=True)[:32]:
+            for _,title,path,size in sorted(candidates,reverse=True)[offset:offset+(33 if batch else 32)]:
                 key=secrets.token_hex(12)
                 entries[key]=(path,{'id':key,'name':title,'size':size,'group':group})
         return entries
 
     def open_download(self,path,previous):
-        if path.resolve(strict=True)!=path or path.parent not in (self.desktop,self.inbox()):
+        if (path.resolve(strict=True)!=path or
+                (path.parent not in (self.desktop,self.inbox()) and not self.valid_batch(path.parent))):
             raise ValueError('此文件已经移动，请刷新列表')
         plain_file(path)
         source=path.open('rb')
@@ -155,6 +176,7 @@ class FileChannel:
         self.messages=asyncio.Queue(maxsize=WINDOW//CHUNK+12)
         self.available={}
         self.batch=None
+        self.folders={}
         self.task=asyncio.create_task(self.run())
         channel.bufferedAmountLowThreshold=WINDOW//4
         channel.on('message',self.receive)
@@ -207,8 +229,20 @@ class FileChannel:
                     else:
                         raise ValueError('无效的扬声器操作。')
                 elif kind=='list':
-                    self.available=await asyncio.to_thread(self.files.items)
-                    self.send('list',files=[value for _,value in self.available.values()])
+                    folder=self.folders.get(item.get('batch'))
+                    if folder is not None:
+                        offset=item.get('offset',0)
+                        if type(offset) is not int or not 0<=offset<=10000:
+                            raise ValueError('文件页码无效')
+                        self.available=await asyncio.to_thread(self.files.items,folder,offset)
+                        more=len(self.available)>32
+                        if more:self.available.popitem()
+                        details=dict(folder=folder.name,batch=item['batch'],offset=offset,more=more)
+                    else:
+                        self.available=await asyncio.to_thread(self.files.items)
+                        self.folders=await asyncio.to_thread(self.files.recent_batches) if hasattr(self.files,'recent_batches') else {}
+                        details=dict(folders=[dict(id=key,name=path.name) for key,path in self.folders.items()])
+                    self.send('list',files=[value for _,value in self.available.values()],**details)
                 elif kind in ('upload','download'):
                     self.transfer_active=True
                     try:
@@ -235,6 +269,13 @@ class FileChannel:
                 self.send('error',message=message)
         finally:
             try:
+                if self.batch:
+                    folder=self.batch[2]
+                    try:
+                        if self.files.valid_batch(folder):
+                            folder.rename(folder.with_name(folder.name+'（未完成）'))
+                    except OSError:
+                        pass
                 if self.player is not None:
                     await self.player.close()
             finally:
@@ -254,6 +295,7 @@ class FileChannel:
                 raise ValueError('批量传输序号不正确，请重新选择文件')
             safe_name(name)
             folder=self.batch[2] if self.batch else self.files.batch_directory(count)
+            self.batch=(count,index,folder)
             meta={'folder':folder.name}
             out=self.files.new_upload(name,size,folder)
         else:

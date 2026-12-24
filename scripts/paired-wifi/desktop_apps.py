@@ -171,9 +171,33 @@ def launched_window(target, existing, previous_foreground):
     return None
 
 
+def access_permitted(check):
+    try:
+        return check is None or check() is True
+    except Exception:
+        return False
+
+
+def owner_control_allowed(owner):
+    return (not getattr(owner, 'wifi_readonly', False)
+            and access_permitted(getattr(owner, 'wifi_access_allowed', None)))
+
+
+def desktop_control_allowed(desktop):
+    """Thread-safe check, including work already queued by a previous lid epoch."""
+    owner = getattr(desktop, 'owner', None)
+    return not (
+        getattr(desktop, 'closed', False)
+        or getattr(desktop, 'input_retired', False)
+        or getattr(desktop, '_wifi_revoked', False)
+        or getattr(desktop, 'lid_view_only', False)
+    ) and owner_control_allowed(owner)
+
+
 class DesktopApps:
     verbs={'appsList','appIcon','appIcons','appOpen'}
-    def __init__(self):
+    def __init__(self, access_allowed=None):
+        self.access_allowed=access_allowed
         self.catalog={}
         self.icons={}
         self.expires=0
@@ -201,6 +225,7 @@ class DesktopApps:
             return self.catalog
 
     def run(self,event):
+        if not access_permitted(self.access_allowed):raise ValueError('远控权限已变化')
         catalog=self.refresh()
         verb=event['type']
         if verb=='appsList':
@@ -242,6 +267,8 @@ class DesktopApps:
                 item=next((entry for i in range(items.Count) if str((entry:=items.Item(i)).Path)==key),None)
             if item is None or item.IsFolder:raise ValueError()
             target = launch_identity(item, key) if track_window else None
+            # The shell lookup above may block long enough to outlive this session.
+            if not access_permitted(self.access_allowed):raise ValueError('远控权限已变化')
             item.InvokeVerb()
             return target
         target = with_folder(launch)
@@ -255,8 +282,10 @@ class DesktopApps:
         verb,request=event.get('type'),event.get('id')
         if not isinstance(verb,str) or verb not in self.verbs:return False
         if not isinstance(request,str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,64}',request):return True
+        if not access_permitted(self.access_allowed):return True
         identity=(owner,request)
         def deliver(body):
+            if not access_permitted(self.access_allowed):return
             try:reply({'type':'appsReply','id':request,**body})
             except (OSError,RuntimeError):pass
         if identity in self.pending:return True
@@ -271,6 +300,7 @@ class DesktopApps:
             try:body=await asyncio.to_thread(self.run,event)
             except Exception:body={'error':'Windows 无法打开此应用' if verb=='appOpen' else 'Windows 无法读取此应用'}
             finally:self.pending.discard(identity)
+            if not access_permitted(self.access_allowed):return
             if verb=='appOpen':self.launches[identity]=(time.monotonic(),body)
             deliver(body)
         asyncio.create_task(work())

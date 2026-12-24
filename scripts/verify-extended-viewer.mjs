@@ -16,13 +16,13 @@ function read(relPath) {
   assert.match(signal, /const\s+rotatedHostBuild\s*=\s*65\s*;/, 'signal.js must keep rotatedHostBuild=65');
   assert.match(signal, /const\s+previousHostBuild\s*=\s*94\s*;/, 'signal.js must set previousHostBuild=94');
   assert.match(signal, /const\s+currentHostBuild\s*=\s*95\s*;/, 'signal.js must set currentHostBuild=95');
-  assert.match(signal, /const\s+viewerBuild\s*=\s*96\s*;/, 'signal.js must set viewerBuild=96');
+  assert.match(signal, /const\s+viewerBuild\s*=\s*98\s*;/, 'signal.js must set viewerBuild=98');
   assert.match(signal, /rotatedHost\s*\(/, 'signal.js must retain rotatedHost fallback for older hosts');
 
   const buildPy = read('scripts/paired-wifi/build.py');
-  assert.match(buildPy, /VIEWER_BUILD=96/, 'build.py must set VIEWER_BUILD=96');
-  assert.match(buildPy, /\?v=96/, 'build.py must set ?v=96 asset version');
-  assert.match(buildPy, /\{"build":96\}/, 'build.py must write version.json build 96');
+  assert.match(buildPy, /VIEWER_BUILD=98/, 'build.py must set VIEWER_BUILD=98');
+  assert.match(buildPy, /\?v=98/, 'build.py must set ?v=98 asset version');
+  assert.match(buildPy, /\{"build":98\}/, 'build.py must write version.json build 98');
   for (const symbol of [
     'diannowExtendedActive',
     'diannowExtendedBusy',

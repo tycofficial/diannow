@@ -157,14 +157,14 @@
   }
   function drawShutdown(){
     const confirmable=phase==='review';
-    emergency.hidden=!!phase||!pairedPower||!!problem||unsupported;
+    emergency.hidden=window.diannowLid?.restricted?.()||!!phase||!pairedPower||!!problem||unsupported;
     emergency.disabled=!!pending;
     review.hidden=!phase;
     warningBox.hidden=!confirmable;
     abort.textContent=confirmable||phase==='preparing'?'取消':'返回电源面板';
     abort.hidden=phase==='submitting';
     confirm.hidden=!confirmable;
-    confirm.disabled=!confirmable||!armed;
+    confirm.disabled=window.diannowLid?.restricted?.()||!confirmable||!armed;
     if(!phase)return;
     title.textContent=confirmable?'确认紧急关机？':'紧急关机';
     badge.hidden=close.hidden=foot.hidden=choices.hidden=wake.hidden=true;
@@ -214,6 +214,7 @@
       '\n实际恢复　'+stamp(record.resumed)+'\n主机当地时间，唤醒方式未确认。';
   }
   function draw() {
+    const lid=window.diannowLid, restricted=lid?.restricted?.()===true;
     const mode=state?.mode;
     const night=state?.nightEnabled===true;
     const seconds=Number(state?.standbyCheckSeconds);
@@ -231,7 +232,8 @@
     quick.title='暂停画面和声音。'+standby+'。'+(night?'系统休眠期间无法远程唤醒。':'');
     quick.textContent=resuming?resumingLabel:pending==='light_sleep'?'正在进入深度伪关机…':pending?'请稍候…':sleepLabel;
     if (resuming) quick.title=resumingLabel;
-    quick.disabled=!!pending||resuming||!!phase;
+    if(restricted)quick.title=lid.message();
+    quick.disabled=restricted||!!pending||resuming||!!phase;
     quick.style.setProperty('display',parked?'none':'inline-flex','important');
     panel.dataset.parked=String(parked);
     title.textContent=parked?'远程唤醒':'电源与休眠';
@@ -246,17 +248,17 @@
     for(const row of options){
       const selected=row.dataset.mode===mode;
       row.setAttribute('aria-pressed',String(selected));
-      row.disabled=!!pending||selected||unsupported||!mode||!!problem||(resuming&&row.dataset.mode==='light_sleep');
+      row.disabled=restricted||!!pending||selected||unsupported||!mode||!!problem||(resuming&&row.dataset.mode==='light_sleep');
       const mark=selected?'selected':'next';
       if(row.dataset.mark!==mark){ row.lastElementChild.replaceWith(icon(mark)); row.dataset.mark=mark; }
     }
-    wake.disabled=!!pending||unsupported;
+    wake.disabled=(restricted&&!lid.readonly())||!!pending||unsupported;
     refresh.disabled=!!pending;
     refresh.textContent=problem?'重新检查':'刷新状态';
     drawHistory(night?state?.nightHistory:null);
     note.textContent=night?schedule:'散热和电源指示灯由电脑硬件控制。';
     notice.dataset.error=String(!!problem||!!warning);
-    notice.textContent=problem||({
+    notice.textContent=problem||(restricted?lid.message()+'。合盖并解锁后可以远程操作。':'')||({
       status:'正在读取电脑状态…',wake:'正在唤醒电脑，请等待连接恢复，勿再次点休眠。',normal:'正在恢复原设置…',
       fake_off:'正在应用节能设置…',light_sleep:'正在暂停画面和音频…'
     }[pending])||warning||(resuming?resumingLabel:'')||(parked?(mode==='light_sleep'?standby+'。恢复远控后仍保持伪关机和静音。':'正在确认电脑是否仍在深度伪关机…'):
@@ -373,6 +375,7 @@
     draw();show();
     document.addEventListener('DOMContentLoaded',()=>{window.dispatchEvent(new Event('diannow-quiet-sleep'));request('status');},{once:true});
   }
+  window.addEventListener('diannow-lid-change',()=>{if(window.diannowLid?.restricted?.()&&['preparing','review'].includes(phase))discard();draw();});
   window.addEventListener('pageshow',e=>{if(e.persisted&&parked)request('status');});
   window.addEventListener('pagehide',()=>{discard();draw();});
   document.addEventListener('visibilitychange',()=>{

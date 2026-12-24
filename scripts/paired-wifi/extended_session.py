@@ -8,6 +8,7 @@ import threading
 import time
 
 from capture_recovery import RecoveringCamera
+from desktop_apps import desktop_control_allowed
 from display_target import open_capture
 from remote_input import RemoteInput
 from stream_profile import stream_dimensions
@@ -212,8 +213,11 @@ class ExtendedSession:
         loop = asyncio.get_running_loop()
         return await loop.run_in_executor(self._executor, func, *args)
 
+    def _allowed(self):
+        return not self.disposed and desktop_control_allowed(self.desktop)
+
     def _reply(self, channel, req_id, **fields):
-        if self.disposed or getattr(self.desktop, 'closed', False):
+        if not self._allowed():
             return
         if channel is None or getattr(channel, 'readyState', None) != 'open':
             return
@@ -235,9 +239,7 @@ class ExtendedSession:
             self.active
             and not self.switching
             and not self.offline
-            and not self.disposed
-            and not getattr(self.desktop, 'closed', False)
-            and not getattr(self.desktop, 'input_retired', False)
+            and self._allowed()
             and self._connection_active()
         )
         if should_enable:
@@ -262,6 +264,8 @@ class ExtendedSession:
         kind = event.get('type')
         if kind == 'release':
             return None
+        if not self._allowed():
+            return '远控权限已变化'
         if kind == 'relative' and not event.get('dx') and not event.get('dy') and 'totalX' not in event:
             return None
         if self.switching:
@@ -429,11 +433,13 @@ class ExtendedSession:
         frame_source = None
         ext_input = None
         try:
+            if cancelled.is_set() or not self._allowed():
+                raise RuntimeError('已取消切换扩展屏')
             display = pool.claim(self.owner_id, screen_id, quality)
             claimed = True
             if not isinstance(display, dict) or not _valid_bounds(display.get('bounds')):
                 raise ValueError('扩展屏信息无效')
-            if cancelled.is_set():
+            if cancelled.is_set() or not self._allowed():
                 raise RuntimeError('已取消切换扩展屏')
 
             refresh = _effective_refresh(display)
@@ -451,7 +457,7 @@ class ExtendedSession:
             raw, _, _ = frame_source.snapshot()
             if raw is None or getattr(raw, 'ndim', 0) < 2 or raw.shape[0] <= 0 or raw.shape[1] <= 0:
                 raise RuntimeError('扩展屏未提供有效画面')
-            if cancelled.is_set():
+            if cancelled.is_set() or not self._allowed():
                 raise RuntimeError('已取消切换扩展屏')
 
             screens = pool.inventory(self.owner_id)
@@ -461,7 +467,10 @@ class ExtendedSession:
             if mine is None:
                 raise RuntimeError('扩展屏状态未就绪')
 
+            if cancelled.is_set() or not self._allowed():
+                raise RuntimeError('已取消切换扩展屏')
             ext_input = self._input_factory()
+            ext_input.access_allowed = self._allowed
             bounds = tuple(int(v) for v in display['bounds'])
             ext_input.bounds = bounds
             ext_input.strict_bounds_guard = True
@@ -511,7 +520,7 @@ class ExtendedSession:
             return
 
         async with self._op_lock:
-            if self.disposed or getattr(self.desktop, 'closed', False) or getattr(self.desktop, 'input_retired', False):
+            if not self._allowed():
                 return
             window_scene = getattr(self.desktop, 'window_scene', None)
             if window_scene is not None and (getattr(window_scene, 'active', False) or getattr(window_scene, 'busy', False)):
@@ -607,7 +616,9 @@ class ExtendedSession:
                 self._reply(channel, req_id, error=_chinese_error(error, '无法启用扩展屏'))
                 return
 
-            if self.disposed or getattr(self.desktop, 'closed', False) or epoch != self.epoch:
+            if not self._allowed() or epoch != self.epoch:
+                if epoch == self.epoch:
+                    self.switching = False
                 await self._run_worker(lambda: (_close_input(ext_input), _close_capture(frame_source, camera), self._safe_release(pool)))
                 return
 
@@ -681,7 +692,7 @@ class ExtendedSession:
 
     async def _handle_end(self, req_id, channel):
         async with self._op_lock:
-            if self.disposed or getattr(self.desktop, 'closed', False):
+            if not self._allowed():
                 return
             self.epoch += 1
             was_using_extended = self.active or self.offline or self.camera is not None or self.frame_source is not None
@@ -726,7 +737,7 @@ class ExtendedSession:
             self._reply(channel, req_id, ended=True)
 
     def _restore_default_desktop(self, was_using_extended):
-        if self.disposed or getattr(self.desktop, 'closed', False):
+        if not self._allowed():
             return
         owner = getattr(self.desktop, 'owner', None)
         if was_using_extended and owner is not None:
@@ -762,17 +773,29 @@ class ExtendedSession:
                 track.set_streaming(getattr(self.desktop, 'video_enabled', True) and self._connection_active())
 
     async def place_app(self, window_key):
-        if not self.active or self.disposed or not window_key:
+        if not self.active or not self._allowed() or not window_key:
             return
         pool = self._get_pool()
         if pool is None:
             return
-        await asyncio.wait_for(
-            asyncio.to_thread(pool.place_app, self.owner_id, window_key),
-            timeout=self.place_timeout,
-        )
+        epoch = self.epoch
+
+        def current():
+            return self.active and self.epoch == epoch and self._allowed()
+
+        def place():
+            if not current():
+                return
+            if getattr(getattr(self.desktop, 'owner', None), 'wifi_access_allowed', None) is None:
+                pool.place_app(self.owner_id, window_key)
+            else:
+                pool.place_app(self.owner_id, window_key, access_allowed=current)
+
+        await asyncio.wait_for(asyncio.to_thread(place), timeout=self.place_timeout)
 
     def dispatch_app_open(self, apps, event, channel):
+        if not self._allowed():
+            return True
         epoch = self.epoch
         forced = {**event, 'trackWindow': True}
 
@@ -784,15 +807,15 @@ class ExtendedSession:
                     and not value.get('error')
                     and self.active
                     and self.epoch == epoch
-                    and not self.disposed
+                    and self._allowed()
                 ):
                     try:
                         await self.place_app(value['windowKey'])
                     except Exception:
                         pass
                 if (
-                    not self.disposed
-                    and not getattr(self.desktop, 'closed', False)
+                    self._allowed()
+                    and self.epoch == epoch
                     and channel is not None
                     and getattr(channel, 'readyState', None) == 'open'
                 ):
@@ -811,7 +834,7 @@ class ExtendedSession:
         verb = event.get('type') if isinstance(event, dict) else None
         if verb not in EXT_VERBS:
             return False
-        if self.disposed or getattr(self.desktop, 'closed', False) or getattr(self.desktop, 'input_retired', False):
+        if not self._allowed():
             return True
         if channel is None or getattr(channel, 'label', None) != 'input' or not getattr(channel, 'ordered', False):
             return True
@@ -828,6 +851,8 @@ class ExtendedSession:
 
         async def run():
             try:
+                if not self._allowed():
+                    return
                 if verb == 'extList':
                     await self._handle_list(req_id, channel)
                 elif verb == 'extStart':

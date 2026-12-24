@@ -721,6 +721,22 @@
     attachLiquidLens(padNav);
     installGlassOptics([brand,padNav,$('surface')],[pane]);
   }
+  // Keep the access notice in the existing status row, including on a phone
+  // where the power panel moves #status into its own row at DOMContentLoaded.
+  function mountLidStatus(){
+    const lid=window.diannowLid,status=$('status');
+    if(!lid||!status)return;
+    const line=make('span','lid-status');
+    line.setAttribute('role','status');line.setAttribute('aria-atomic','true');
+    status.before(line);
+    function draw(){
+      line.textContent=lid.message();
+      if(lid.readonly())line.append(make('small','','合盖并解锁后恢复控制'));
+    }
+    window.addEventListener('diannow-lid-change',draw);draw();
+  }
+  if(document.readyState==='complete')mountLidStatus();
+  else document.addEventListener('DOMContentLoaded',mountLidStatus,{once:true});
   const dialog=modal('快速打开应用');dialog.id='appPicker';
   const searchLabel=make('label','glass-search'),search=make('input');search.type='search';search.placeholder='搜索电脑上的应用';search.setAttribute('aria-label','搜索电脑上的应用');search.autocomplete='off';
   searchLabel.append(icon('search'),search);const hint=make('p','glass-hint'),grid=make('div','glass-grid');

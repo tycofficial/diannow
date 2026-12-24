@@ -126,11 +126,13 @@
     if(window.diannowQuiet?.standby?.())return;
     if(stopped||navigator.onLine===false)return;
     if(outageAt===null)outageAt=performance.now();
-    clearTimeout(retry);retry=setTimeout(start,immediate?50:350);
+    clearTimeout(retry);retry=setTimeout(start,window.diannowLid?.retryIn?.()||(immediate?50:350));
   }
   async function start(routePreference){
     if(window.diannowQuiet?.standby?.())return;
     if(document.hidden||navigator.onLine===false)return;
+    const delay=window.diannowLid?.retryIn?.();
+    if(delay){clearTimeout(retry);retry=setTimeout(start,delay);return;}
     if(outageAt===null)outageAt=performance.now();
     const {directOnly:strict,relayOnly:manualRelay}=window.diannowRoute;
     const mobile=window.diannowRoute.mobileLink?.()===true;
@@ -197,7 +199,13 @@
       ch.onbufferedamountlow=()=>{flush();if(manualProbe&&!manualProbe.seq)manualProbe.seq=checkWindowsInput();};
       ch.onmessage=e=>{
         if(current()&&typeof e.data==='string'){
-          try{const msg=JSON.parse(e.data);if(msg.type==='powerState')window.diannowQuiet?.receive?.(msg.state);}catch{}
+          try{
+            const msg=JSON.parse(e.data);
+            if(msg.type==='powerState'){
+              window.diannowLid?.observe?.(msg.state?.lidAccess);
+              window.diannowQuiet?.receive?.(msg.state);
+            }
+          }catch{}
           return;
         }
         if(!current()||!(e.data instanceof ArrayBuffer)||e.data.byteLength!==8)return;const v=new DataView(e.data),kind=v.getUint8(0),seq=v.getUint32(4),now=performance.now(),map=kind===33?pings:acks;
@@ -210,6 +218,7 @@
         lastReply=now;
         if(kind===33)heart=delay;
         else if(kind===32){
+          if(!lastApplied)window.diannowLid?.observe?.('control');
           applied=delay;lastApplied=now;
           if(readyMs===null){readyMs=now-outageAt;outageAt=null;}
           if(manualProbe&&(manualProbe.seq===seq||sent>=manualProbe.at)){clearTimeout(manualProbe.timer);manualProbe=null;}
@@ -301,6 +310,11 @@
     }catch(error){
       if(current()){
         el('status').textContent=error.message||'正在重连';
+        const delay=window.diannowLid?.defer?.(error);
+        if(delay){
+          generation++;cleanup();render();
+          retry=setTimeout(start,delay);return;
+        }
         clearTimeout(attemptTimer);attemptUntil=0;
         retry=setTimeout(()=>start(window.diannowRecovery.nextRoute(attempt)),350);
       }

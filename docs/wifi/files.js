@@ -44,15 +44,29 @@
     status.textContent = (current.prefix || "") + current.name + ' · ' + formatBytes(offset) + ' / ' + formatBytes(current.size)
       + ' · ' + formatBytes(offset/elapsed) + '/秒';
   }
-  function render(){
+  function render(page={}){
     list.replaceChildren();
-    if (!files.length) list.append(make('p','电脑桌面暂无可下载文件。'));
+    function browse(title,request,hint){
+      const row=make('button');
+      row.type='button';
+      row.append(make('span',title),make('small',hint));
+      row.onclick=()=>{if(!transfer)send('list',request);};
+      list.append(row);
+    }
+    if(page.batch){
+      browse(page.folder,{},'返回目录');
+      if(page.offset)browse('上一页',{batch:page.batch,offset:Math.max(0,page.offset-32)},'‹');
+    }else{
+      for(const folder of page.folders||[])browse(folder.name,{batch:folder.id},'打开文件夹 ›');
+    }
+    if (!files.length && !page.folders?.length) list.append(make('p','暂无可下载文件。'));
     for (const item of files){
       const row = make('button'), title = make('span',item.name), details = make('small',item.group+' · '+formatBytes(item.size));
       row.type = 'button'; row.append(title,details);
       row.onclick = () => download(item);
       list.append(row);
     }
+    if(page.more)browse('下一页',{batch:page.batch,offset:page.offset+32},'›');
     update();
   }
   function send(type,details={}){
@@ -220,7 +234,7 @@
     const value = JSON.parse(data);
     if (value.type === 'error') throw Error(value.message);
     if (value.type === 'list'){
-      files = value.files;render();return;
+      files = value.files;render(value);return;
     }
     if (!current) return;
     if (current.direction === 'upload'){

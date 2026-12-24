@@ -23,6 +23,8 @@ import weakref
 
 import aiohttp
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from lid_access import LidAccess, LidDenied, release_display
+from lid_guard import LidGuard
 from access_grants import Grants
 from browser_access import BrowserAccess
 from quiet_power import QuietPowerManager, STANDBY_CHECK_SECONDS
@@ -270,7 +272,7 @@ class AnswerCopies:
         for binding in list(self.records):self.forget(binding)
 
 
-class Service:
+class Service(LidAccess):
     heartbeat_interval = 5
     standby_check_interval = STANDBY_CHECK_SECONDS
     standby_heartbeat_interval = 10.0  # Transport keepalive, independent of the minute check.
@@ -315,8 +317,8 @@ class Service:
         self.ice_lock = asyncio.Lock()
         self.agent = None
         self.pad = None
-        from desktop_apps import DesktopApps
-        self.apps = DesktopApps()
+        self.lid_guard = LidGuard(
+            lambda: not self.rolling and self.quiet_power.is_quiet, self._lid_changed)
         self.pad_prep_job = None
         self.workspace_task = None
         self._workspace_inflight = None
@@ -364,12 +366,13 @@ class Service:
     def _power_panel_state(self, device):
         state = dict(self.quiet_power.snapshot())
         emergency = getattr(self, 'emergency_shutdown', None)
-        state['emergencyShutdown'] = bool(not getattr(self, 'rolling', True)
+        state['emergencyShutdown'] = bool(self._lid_access() == 'control' and not getattr(self, 'rolling', True)
                                           and emergency and emergency.enabled(device))
         if not isinstance(device, str) or not device.startswith('d-'):
             state.pop('nightSchedule', None)
         else:
             state['quietVideoCapable'] = True
+            state['lidAccess'] = self._lid_access()
         return state
 
     async def _panel_status(self, device):
@@ -433,7 +436,10 @@ class Service:
         notified = self._broadcast_power_state(state)
         if notified:
             await asyncio.sleep(.2)
-        # No incomplete negotiation may recreate media behind the standby screen.
+        await self._drain_media()
+
+    async def _drain_media(self):
+        # Retire both established sessions and negotiations started in the old mode.
         pending = [t for t in getattr(self, 'media_tasks', ()) if not t.done() and t is not asyncio.current_task()]
         for t in pending:
             t.cancel()
@@ -451,6 +457,7 @@ class Service:
             close_all = getattr(pad, 'close_all', None)
             if close_all is not None:
                 await close_all(notify_state=None)
+            if self.pad is pad:self.pad=None
         if getattr(self, 'agent', None) is not None:
             gate = getattr(self, 'gate', None)
             if gate is not None:
@@ -480,6 +487,8 @@ class Service:
 
     def status(self, **values):
         self.stats.update(values)
+        if self.lid_guard is not None:
+            self.stats.update(lidOpen=self.lid_guard.lid_open, lidAccess=self._lid_access())
         self.stats['desktopSessions'] = sum(not peer.closed for peer in getattr(self.agent,'sessions',()))
         self.stats['padSessions'] = len(getattr(self.pad,'sessions',()))
         self.stats['pendingRequests'] = len(self.tasks)
@@ -761,14 +770,14 @@ class Service:
         return peer
 
     def prepare_pad(self):
-        if self.is_light_sleep():return
+        if self.is_light_sleep() or self._lid_access()!='control':return
+        snapshot=self._lid_snapshot()
         if self.pad_prep_job is not None and not self.pad_prep_job.done():return
         async def prepare():
-            from pad_host import PadHost
             native=await self._media_module()
             config=await self.selected_ice
-            if self.pad is None:self.pad=PadHost(self.input_timing,self.apps)
-            self.pad.prepare(native.desktop_ice_servers(config))
+            if self._lid_permits(snapshot):
+                self._get_pad(snapshot).prepare(native.desktop_ice_servers(config))
         self.pad_prep_job=asyncio.create_task(prepare())
         self.pad_prep_job.add_done_callback(lambda task: None if task.cancelled() else task.exception())
 
@@ -782,6 +791,7 @@ class Service:
                 self.desktop_watcher=None
             await self.agent.close()
         finally:
+            release_display(self.agent)
             self.agent = None
             clock, self.clock = self.clock, None
             if clock is not None:
@@ -801,14 +811,15 @@ class Service:
 
     async def _create_answer(self, req, desc, accessory_device=None):
         if self.is_light_sleep():raise RuntimeError('host-in-light-sleep')
+        snapshot=self._require_lid(desc)
         if desc.get('mode')=='pad':
-            from pad_host import PadHost
             native=await self._media_module()
             config={'iceServers':DIRECT_ICE}
             if desc.get('preferences',{}).get('wifiRelay') and not desc.get('preferences',{}).get('directOnly'):
                 config=await self.resolved_relay_configuration()
-            if self.pad is None:self.pad=PadHost(self.input_timing,self.apps)
-            answer=await self.pad.answer(req,desc,native.desktop_ice_servers(config))
+            pad=self._get_pad(snapshot)
+            answer=await pad.answer(req,desc,native.desktop_ice_servers(config))
+            self._require_lid(desc,snapshot)
             if desc.get('padProtocol')==2 and desc.get('preferences',{}).get('wifiRelay') and not self.is_light_sleep():
                 self.prepare_pad()
             return answer
@@ -829,33 +840,20 @@ class Service:
         try:
             self.last_used=time.monotonic()
             if self.native is None:self.native=await self._media_module()
+            self._require_lid(desc,snapshot)
             if self.agent is not None and self.agent.closed:
                 await self.close_desktop()
             if self.agent is None:
-                from lid_capture import create_desktop_agent, watch_desktop
-                self.agent=await asyncio.to_thread(create_desktop_agent,self.native,self.state)
-                from shared_microphone import SharedMicrophone
-                self.agent.audio_router.shared_microphone=SharedMicrophone(self.state,self.rolling)
-                self.agent.wifi_peer_factory=self.take_peer
-                self.agent.wifi_input_timing=self.input_timing
-                self.agent.wifi_reload_capture=self.reload_capture
-                self.agent.wifi_apps=self.apps
-                from deferred_audio import configure
-                self.agent.wifi_audio_setup=lambda session,pc,offer,cnames: configure(session,pc,offer,cnames,self.native)
-                from camera_share import CameraSource
-                from file_transfer import DesktopFiles
-                from camera_light import CameraLight
-                self.agent.wifi_camera=CameraSource(diag=self.diag,light=CameraLight())
-                self.agent.wifi_files=DesktopFiles
-                self.agent.accessory_password=self.accessory_password
-                self.agent.quiet_power=getattr(self,'quiet_power',None)
-                self.clock=self.native.WindowsTimerResolution()
-                self.clock.__enter__()
-                self.desktop_watcher=asyncio.create_task(watch_desktop(self.agent,self.state))
+                self._require_lid(desc,snapshot)
+                await self._open_desktop(snapshot)
+            self._require_lid(desc,snapshot)
+            allowed=getattr(self.agent,'wifi_access_allowed',None)
+            if allowed is not None and not allowed():raise LidDenied('host-view-unavailable')
             self.agent.selected_turn_transport=config.get('selectedTurnTransport','unchanged')
             self.agent.ice_config=config
             self.agent.ice_servers=self.native.desktop_ice_servers(config)
             ans=await asyncio.wait_for(self.agent.answer(desc,session_id=req,accessory_device=accessory_device),21)
+            self._require_lid(desc,snapshot)
             self.status(lastRouteAttempt='relay' if use_relay else 'direct',
                         lastOfferCandidates=candidate_types(desc['sdp']),lastAnswerCandidates=candidate_types(ans['sdp']))
             return {'sdp':ans['sdp'],'type':ans['type']}
@@ -1012,7 +1010,11 @@ class Service:
                     if page_id is not None and (not isinstance(page_id,str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,64}',page_id)):
                         page_id=None
                     device=handle if isinstance(handle,str) and handle.startswith('d-') else None
-                    if action in SHUTDOWN_ACTIONS:
+                    access=self._lid_access()
+                    if access!='control' and not (access=='readonly' and action=='wake' and self.is_light_sleep()):
+                        outcome['value']={'type':'power-state','ok':False,'supported':True,
+                                          'error':'电脑锁定或开盖时禁止远程更改电源。','state':self._power_panel_state(device)}
+                    elif action in SHUTDOWN_ACTIONS:
                         outcome['value'] = self._request_shutdown(
                             action, device, page_id, access_epoch, desc.get('confirmation'))
                     else:
@@ -1046,6 +1048,7 @@ class Service:
                 if desc['type']=='pad-config' and not desc.get('directOnly') and not self.is_light_sleep():self.prepare_pad()
             else:
                 device=handle if isinstance(handle,str) and handle.startswith('d-') else None
+                snapshot=self._require_lid(desc)
                 qp=getattr(self,'quiet_power',None)
                 if qp is not None and qp.is_light_sleep:
                     woke=await qp.wake_for_offer(device,desc)
@@ -1060,11 +1063,18 @@ class Service:
                             with contextlib.suppress(aiohttp.ClientError,OSError,RuntimeError):
                                 await transport.send_json(frame)
                         return
+                self._require_lid(desc,snapshot)
                 self.status(offers=self.stats['offers']+1)
                 outcome['value']=await self.create_answer(req,desc,accessory_device=device)
+                self._require_lid(desc,snapshot)
                 # Observability cannot be allowed to turn a valid answer into a failure.
                 with contextlib.suppress(Exception):self.observe_handshake(req,desc,outcome['value'])
                 self.status(answers=self.stats['answers']+1,lastNativeError=None,lastAnswer=int(time.time()))
+            if (desc['type'] in ('runtime-query','ice-config','pad-config') and not enrollment_only
+                    and isinstance(handle,str) and handle.startswith('d-')):
+                outcome['value']['lidAccess']=self._lid_access()
+        except LidDenied as error:
+            outcome={'error':str(error)}
         except Exception as error:
             if not enrollment_only:
                 failure=type(error).__name__
@@ -1113,8 +1123,8 @@ class Service:
             # finished. Its own watchdog/transport callback owns the close.
             # Leave the desktop available to answer another viewer meanwhile.
             devices = agent.media_devices
-            if (agent.sessions or agent.capture_job is not None or agent.display_switch.pending is not None
-                    or devices.open_tasks or devices.cleanup_tasks):
+            if (agent.sessions or agent.capture_job is not None or getattr(agent.display_switch,'pending',None) is not None
+                    or getattr(devices,'open_tasks',None) or getattr(devices,'cleanup_tasks',None)):
                 return
             await self.close_desktop()
 
@@ -1216,6 +1226,8 @@ class Service:
                 self.media_cleanup_task.add_done_callback(self.media_cleanup_finished)
 
     def workspace_topology_busy(self):
+        if self._lid_access() != 'control':
+            return 'lid-restricted'
         if getattr(self, '_session_starting', 0) > 0:
             return 'capture-starting'
         gate = getattr(self, 'gate', None)
@@ -1266,6 +1278,8 @@ class Service:
         return await asyncio.wait_for(asyncio.shield(call), self.workspace_attempt_timeout)
 
     def schedule_workspace_check(self):
+        if self._lid_access() != 'control':
+            return None
         # Do not activate dormant 4K workspaces or promote to 120 Hz in quiet mode.
         if getattr(getattr(self, 'quiet_power', None), 'is_quiet', False):
             return None
@@ -1341,6 +1355,7 @@ class Service:
         # Adopt a pre-existing quiet plan before registering or warming media.
         if getattr(self, 'quiet_power', None) is not None:
             await self.quiet_power.startup()
+        self._start_lid()
         self.warming=asyncio.create_task(asyncio.to_thread(importlib.import_module,'rtc_agent'))
         self.status(registered=False)
         if not self.rolling and not self.is_light_sleep():
@@ -1433,6 +1448,10 @@ class Service:
                     await asyncio.sleep(delay+random.uniform(0,.2))
                     delay = min(3, delay*2)
         finally:
+            if self.lid_guard is not None:
+                await asyncio.to_thread(self.lid_guard.close)
+            if self._lid_cleanup is not None:
+                await asyncio.gather(self._lid_cleanup,return_exceptions=True)
             if power_checks is not None:
                 power_checks.cancel()
                 await asyncio.gather(power_checks, return_exceptions=True)

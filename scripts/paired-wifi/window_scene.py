@@ -13,6 +13,7 @@ import zlib
 
 import cv2
 import numpy as np
+from desktop_apps import desktop_control_allowed, owner_control_allowed
 from draft_input import DraftInput
 from window_controls import ControlTree, bounds, focus_window, identity, pixel_action, restore_if_minimized, reveal_window, scroll_steps, window_keyboard_target, window_key, windows
 try:from window_controls import clear_scroll_target_cache
@@ -223,6 +224,10 @@ class WindowSource:
                 self.box=bounds(self.hwnd,*self.box[2:])
             if not self.box:raise ValueError('窗口已经变化')
             self._box_at=now
+        def check():
+            if current is not None and not current():
+                raise ValueError('应用窗口已经变化')
+        check()
         if kind=='hover':
             if not self.drag:pixel_action(self.hwnd,self.box,event)
             return
@@ -234,13 +239,16 @@ class WindowSource:
                 return self.box[0]+round(px*(self.box[2]-1)),self.box[1]+round(py*(self.box[3]-1))
             if kind=='down':
                 self.release_drag()
+                check()
                 focus_window(self.hwnd,self.ident)
+                check()
                 if drag_visible is not None:
                     sx,sy=screen_xy(event)
                     if drag_visible('down',sx,sy):
                         self.drag=('native',event['gesture'],event['x'],event['y'],drag_visible)
                         self.drag_seq=0
                         return
+                check()
                 target=pixel_action(self.hwnd,self.box,event)
                 self.drag=(target,event['gesture'],event['x'],event['y'])
                 self.drag_seq=0
@@ -307,17 +315,17 @@ class WindowSource:
             draft.apply(event,lambda value:window_key(self.hwnd,{**event,'text':value},target,current),target)
             self.scanned=0;return
         if kind in ('insert','key'):
-            window_key(self.hwnd,event);self.scanned=0;return
+            window_key(self.hwnd,event,current=current);self.scanned=0;return
         if kind in ('activate','text'):
             if not isinstance(key,str) or key not in self.nodes:raise ValueError('请等待窗口更新')
             if self.tree.activate(key,kind,event.get('value')):self.scanned=0;return
             if kind=='text':raise ValueError('软件不支持直接编辑该控件')
             x,y,w,h=self.nodes[key]['r'];event={'kind':'click','x':(x+w/2)/self.box[2],'y':(y+h/2)/self.box[3]}
         if event.get('kind') in ('click','right'):
+            check()
             focus_window(self.hwnd,self.ident)
+            check()
         if event.get('kind') in ('click','right') and click_visible is not None:
-            if current is not None and not current():
-                raise ValueError('应用窗口已经变化')
             # Chromium menus depend on the real Windows pointer sequence.
             # Prefer native input only while the click still hits this app.
             pixel_action(self.hwnd,self.box,event,click_visible=click_visible)
@@ -343,6 +351,7 @@ def open_selected_window(hwnd, ident, placement, wake, current):
         return (source.first.wait(max(0,min(wait,deadline-time.monotonic())))
                 and not source.closed and source.latest is not None)
 
+    if not current():raise ValueError('已取消切换窗口')
     source=WindowSource(hwnd,ident,placement,wake)
     try:
         if ready(source,.85):return source
@@ -354,6 +363,7 @@ def open_selected_window(hwnd, ident, placement, wake, current):
         # The previous capture never owns the new capture's saved position.
         source.placement=None
         source.close()
+        if not current():raise ValueError('已取消切换窗口')
         source=WindowSource(hwnd,ident,placement,wake)
         if ready(source,3):return source
         raise ValueError('Windows 未提供此窗口的画面')
@@ -444,9 +454,12 @@ class WindowSession:
             result['size']=tile_size(width,height,quiet)
         return result
 
+    def _allowed(self):
+        return not getattr(self, 'disposed', False) and desktop_control_allowed(getattr(self, 'desktop', None))
+
     def act_current(self,source,epoch,event):
         def current():
-            return self.epoch==epoch and self.source is source and not getattr(self.desktop,'input_retired',False) and not getattr(self.desktop,'closed',False)
+            return self.epoch==epoch and self.source is source and self._allowed()
         if not current():raise ValueError('应用窗口已经变化')
         if event.get('kind')=='keyState':
             if event['_keyboardEpoch']!=self.keyboard_epoch:return
@@ -510,15 +523,16 @@ class WindowSession:
         popup=CandidateCapture()
         pending=None
         def message(**fields):
+            if not self._allowed():return
             channel.send(json.dumps({'type':'windowIme','window':token,**fields},separators=(',',':')))
         def read():
-            if source.closed or identity(source.hwnd)!=source.ident:return None,None
+            if not self._allowed() or source.closed or identity(source.hwnd)!=source.ident:return None,None
             return popup.read(source.hwnd,source.ident,self.ime_box(source))
         try:
-            while epoch==self.epoch and channel.readyState=='open':
+            while epoch==self.epoch and channel.readyState=='open' and self._allowed():
                 if self.ime_display is None and time.monotonic()>self.ime_until:break
                 candidate,image=await asyncio.to_thread(read)
-                if epoch!=self.epoch or channel.readyState!='open':break
+                if epoch!=self.epoch or channel.readyState!='open' or not self._allowed():break
                 if candidate is None:
                     pending=None
                     if self.ime_display is not None:
@@ -557,6 +571,7 @@ class WindowSession:
         return True
 
     def send(self,value):
+        if not self._allowed():return
         target=self.render_target or self.channel
         if target and target.readyState=='open':target.send(json.dumps(value,ensure_ascii=False,separators=(',',':')))
 
@@ -599,16 +614,16 @@ class WindowSession:
         self.disposed=True;self.pool.shutdown(wait=False)
 
     def ended(self,reason=''):
-        if self.channel and self.channel.readyState=='open':
+        if self._allowed() and self.channel and self.channel.readyState=='open':
             message={'type':'windowDelta','window':self.token,'ended':True}
             if isinstance(reason,str) and reason:
                 message['reason']=reason[:160]
             self.channel.send(json.dumps(message,ensure_ascii=False,separators=(',',':')))
         self.detach()
-        self.desktop.set_video_enabled(True)
+        if self._allowed():self.desktop.set_video_enabled(True)
 
     async def watch_native(self,epoch):
-        while epoch==self.epoch and self.source and self.channel.readyState=='open':
+        while epoch==self.epoch and self.source and self.channel.readyState=='open' and self._allowed():
             if self.source.closed:
                 self.ended();return
             await asyncio.sleep(.4)
@@ -616,7 +631,7 @@ class WindowSession:
             self.detach()
 
     async def apply_motion(self,epoch):
-        while epoch==self.epoch and (getattr(self,'pending_motion',None) is not None or getattr(self,'pending_scroll',None) is not None):
+        while epoch==self.epoch and self._allowed() and (getattr(self,'pending_motion',None) is not None or getattr(self,'pending_scroll',None) is not None):
             move,self.pending_motion=getattr(self,'pending_motion',None),None
             scroll,self.pending_scroll=getattr(self,'pending_scroll',None),None
             for event in (move,scroll):
@@ -632,11 +647,11 @@ class WindowSession:
             if self.separate:
                 for _ in range(12):
                     candidate=getattr(self.desktop,'window_render',None)
-                    if epoch!=self.epoch:return
+                    if epoch!=self.epoch or not self._allowed():return
                     if candidate and candidate.readyState=='open':self.render_target=candidate;break
                     await asyncio.sleep(.05)
             target=self.render_target or self.channel
-            while epoch==self.epoch and self.source and self.channel.readyState=='open':
+            while epoch==self.epoch and self.source and self.channel.readyState=='open' and self._allowed():
                 diff=None
                 if self.seq-self.consumed<2 and self.channel.bufferedAmount<4096 and target.bufferedAmount<8192:
                     source=self.source
@@ -655,7 +670,7 @@ class WindowSession:
                     if revision!=getattr(self,'_tile_revision',revision):source.size=None
                     self._tile_revision=revision
                     diff=await self.run(source.changes,quiet)
-                    if epoch!=self.epoch:return
+                    if epoch!=self.epoch or not self._allowed():return
                     if quiet!=self.quiet_quality or revision!=getattr(self.desktop,'quiet_revision',0):
                         # A worker may finish encoding after a downgrade.
                         # Rebuild even unchanged tiles with the new dimensions.
@@ -676,6 +691,7 @@ class WindowSession:
 
     def dispatch(self,event,channel):
         verb=event.get('type')
+        if not self._allowed():return True
         if verb=='winMotion':
             if not self.disposed and self.source and event.get('window')==self.token and channel.label in ('input','pointer'):
                 if event.get('kind')=='scrollBy':
@@ -713,7 +729,7 @@ class WindowSession:
         req=event.get('id')
         if not isinstance(req,str) or not 1<=len(req)<=64:return True
         def reply(**fields):
-            if channel.readyState=='open':channel.send(json.dumps({'type':'appsReply','id':req,**fields},ensure_ascii=False,separators=(',',':')))
+            if self._allowed() and channel.readyState=='open':channel.send(json.dumps({'type':'appsReply','id':req,**fields},ensure_ascii=False,separators=(',',':')))
         if verb=='winRefresh':
             source=self.source
             if channel is not self.channel or event.get('window')!=self.token or not source or not source.placement or not self.stream.request_refresh(source):
@@ -722,7 +738,7 @@ class WindowSession:
                 if event.get('reveal') is True and getattr(self,'revealed_epoch',None)!=self.epoch:
                     epoch=self.revealed_epoch=self.epoch
                     def reveal_current():
-                        if self.epoch==epoch and self.source is source and not source.closed:
+                        if self.epoch==epoch and self.source is source and not source.closed and self._allowed():
                             reveal_window(source.hwnd,source.ident)
                     self.pool.submit(reveal_current)
                 reply(ok=True)
@@ -761,6 +777,7 @@ class WindowSession:
         if not keyboard and len(jobs)>=(8 if release else 6):reply(error='请等待上一次窗口操作');return True
         async def handle():
             try:
+                if not self._allowed():return
                 if verb=='winList':
                     options=await self.run(windows);reply(items=[{'key':k,'name':v[2]} for k,v in options.items()]);return
                 if verb=='winEnd':
@@ -775,16 +792,16 @@ class WindowSession:
                         epoch=self.epoch
                         await self.run(self.act_current,self.source,epoch,event)
                         reply(ok=True)
-                        if epoch==self.epoch and (kind in ('click','down','imeClick') or kind=='keyState' and event.get('down') is True):
+                        if self._allowed() and epoch==self.epoch and (kind in ('click','down','imeClick') or kind=='keyState' and event.get('down') is True):
                             self.schedule_ime()
                         return
                     source=self.source;epoch=self.epoch;placement=source.placement
                     if not placement:raise ValueError('此窗口使用原窗口尺寸')
                     def fit_current():
-                        if epoch!=self.epoch or source is not self.source:raise ValueError('应用窗口已经变化')
+                        if epoch!=self.epoch or source is not self.source or not self._allowed():raise ValueError('应用窗口已经变化')
                         self.fit_window(placement,event)
                     await self.run(fit_current)
-                    if epoch!=self.epoch or source is not self.source:raise ValueError('应用窗口已经变化')
+                    if epoch!=self.epoch or source is not self.source or not self._allowed():raise ValueError('应用窗口已经变化')
                     self.stream.wake()
                     reply(ok=True,**self.output_info(source,fitting=True));return
                 if self.busy:raise ValueError('正在切换窗口')
@@ -796,24 +813,29 @@ class WindowSession:
                     if replacement is None:self.detach()
                     epoch=self.epoch
                     native=self.stream is not None and event.get('renderProtocol')==3
+                    def current():
+                        return epoch==self.epoch and self._allowed()
                     def select():
+                        if not current():raise ValueError('已取消切换窗口')
                         found=windows().get(event.get('key'))
                         if not found:raise ValueError('应用窗口已经关闭')
                         hwnd,ident,name=found
                         placement=None
                         if native:
                             from window_viewport import WindowPlacement
-                            placement=WindowPlacement(hwnd,ident)
+                            owner=getattr(self.desktop,'owner',None)
+                            placement=WindowPlacement(hwnd,ident,access_allowed=lambda:owner_control_allowed(owner))
                         try:
+                            if not current():raise ValueError('已取消切换窗口')
                             restore_if_minimized(hwnd)
+                            if not current():raise ValueError('已取消切换窗口')
                             if placement:
                                 self.fit_window(placement,event)
-                            src=open_selected_window(hwnd,ident,placement,self.stream.wake if placement else None,
-                                                     lambda:epoch==self.epoch)
+                            src=open_selected_window(hwnd,ident,placement,self.stream.wake if placement else None,current)
                         except BaseException:
                             if placement:placement.close()
                             raise
-                        if epoch!=self.epoch:src.close();raise ValueError('已取消切换窗口')
+                        if not current():src.close();raise ValueError('已取消切换窗口')
                         if event.get('focus') is True:
                             try:focus_window(hwnd,ident)
                             except ValueError:
@@ -831,7 +853,7 @@ class WindowSession:
                             self._close_source(late_src)
                         pending.add_done_callback(cleanup_late)
                         raise
-                    if epoch!=self.epoch or self.disposed:
+                    if not current():
                         self._close_source(src)
                         return
                     if replacement is not None:

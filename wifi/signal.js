@@ -7,7 +7,7 @@
   const rotatedHostBuild = 65;
   const previousHostBuild = 94;
   const currentHostBuild = 95;
-  const viewerBuild = 96;
+  const viewerBuild = 98;
   const ice = {iceServers:window.diannowRoute.stun,relayAvailable:true};
   const clockOffsetKey = 'diannow.host-clock-offset';
   let clockOffsetMs = 0;
@@ -21,6 +21,49 @@
   const hostNow = () => (clockBaseHostMs !== null
     ? Math.round(clockBaseHostMs + (performance.now() - clockBasePerfMs))
     : Date.now() + clockOffsetMs);
+  // The host enforces access. This page only reflects authenticated hints and
+  // slows down *rejected* offers. A runtime hint alone must not prevent the
+  // first offer, which can be needed to prepare the independent display.
+  const lid = window.diannowLid = (() => {
+    const rejected=new Map([
+      ['host-session-locked','locked'],
+      ['host-view-unavailable','waiting'],
+      ['host-pad-readonly','readonly']
+    ]);
+    let access='',lastStamp=-Infinity,retryAt=0;
+    function observe(next,stamp=hostNow()){
+      if(!['locked','waiting','readonly','control'].includes(next)||stamp<lastStamp)return;
+      lastStamp=stamp;
+      if(next==='control'||next==='readonly'&&!window.diannowMode?.isPad)retryAt=0;
+      if(access===next)return;
+      access=next;
+      window.dispatchEvent?.(new Event('diannow-lid-change'));
+    }
+    function message(mode=access){
+      if(mode==='locked')return '电脑已锁定，请在本机解锁';
+      if(mode==='waiting')return '独立虚拟屏暂不可用，稍后自动重试';
+      if(mode==='readonly')return window.diannowMode?.isPad?'开盖只读 · 暂不支持触控板':'开盖只读 · 独立虚拟屏';
+      return '';
+    }
+    return {
+      observe,message,
+      restricted:()=>!!access&&access!=='control',
+      readonly:()=>access==='readonly',
+      retryIn:()=>Math.max(0,Math.ceil(retryAt-performance.now())),
+      rejection(code){
+        const mode=rejected.get(code);
+        return mode?Object.assign(Error(message(mode)),{lidError:code}):null;
+      },
+      defer(error){
+        const mode=rejected.get(error?.lidError);
+        if(!mode)return 0;
+        observe(mode);
+        const delay=15000;
+        retryAt=performance.now()+delay;
+        return delay;
+      }
+    };
+  })();
   function updateClockOffset(serverAt) {
     if (!Number.isFinite(serverAt) || serverAt <= 0) return false;
     clockBaseHostMs = serverAt;
@@ -293,8 +336,14 @@
           try{window.diannowQuiet?.receive?.(value.power||{mode:'light_sleep'});}catch{}
           entry.reject(Error('电脑正在轻休眠，请选择唤醒远控'));return;
         }
+        const paired=state.secret.handle?.startsWith('d-')===true;
+        if(paired&&entry.expect==='answer'&&value.error){
+          const denied=lid.rejection(value.error);
+          if(denied){entry.reject(denied);return;}
+        }
         if(value.error){entry.reject(Error('电脑端暂时无法建立视频连接，请稍后重试'));return;}
         if(entry.expect==='power-state'&&value.value?.type==='power-state'){
+          if(paired)lid.observe(value.value.state?.lidAccess,value.at);
           entry.resolve(value.value);return;
         }
         if(entry.expect==='answer'&&!viaInbox&&value.value?.type==='offer-missing'){
@@ -310,10 +359,17 @@
           if(entry.onPreparing?.())entry.graceApplied=true;
           return;
         }
-        if(entry.expect==='ice-config'&&value.value?.type==='ice-config'&&Array.isArray(value.value.iceServers))entry.resolve(value.value);
-        if(entry.expect==='registration'&&value.value?.type==='runtime'&&value.value.build>=41)entry.resolve(value.value);
+        if(entry.expect==='ice-config'&&value.value?.type==='ice-config'&&Array.isArray(value.value.iceServers)){
+          if(paired)lid.observe(value.value.lidAccess,value.at);
+          entry.resolve(value.value);
+        }
+        if(entry.expect==='registration'&&value.value?.type==='runtime'&&value.value.build>=41){
+          if(paired)lid.observe(value.value.lidAccess,value.at);
+          entry.resolve(value.value);
+        }
         if(entry.expect==='runtime'&&value.value?.type==='runtime'&&value.value.build>=41){
           if(state.secret.authEpoch&&value.value.build<rotatedHostBuild){entry.reject(Error('电脑尚未加载当前设备授权'));return;}
+          if(paired)lid.observe(value.value.lidAccess,value.at);
           rememberMediaHost(state,entry.host,value.value);
           entry.resolve(entry.host);
         }
