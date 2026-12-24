@@ -368,6 +368,19 @@ class Service:
                                           and emergency and emergency.enabled(device))
         if not isinstance(device, str) or not device.startswith('d-'):
             state.pop('nightSchedule', None)
+        else:
+            state['quietVideoCapable'] = True
+        return state
+
+    async def _panel_status(self, device):
+        state = self._power_panel_state(device)
+        # Only a requested status reply to a paired device may include history.
+        # No raw logs, background queries, heartbeats or disk copies.
+        if state.get('nightEnabled') and isinstance(device, str) and device.startswith('d-'):
+            state['nightHistory'] = None
+            with contextlib.suppress(Exception):
+                from wake_history import latest_s4
+                state['nightHistory'] = await asyncio.wait_for(asyncio.to_thread(latest_s4), 1.0)
         return state
 
     def _request_shutdown(self, action, device, page_id, access_epoch, confirmation):
@@ -986,7 +999,7 @@ class Service:
                     outcome['value']={'type':'power-state','ok':False,'supported':False,'error':'当前电脑端不支持伪关机与轻休眠。'}
                 else:
                     self.last_used=time.monotonic()
-                    outcome['value']={'type':'power-state','ok':True,'supported':True,'state':self._power_panel_state(handle)}
+                    outcome['value']={'type':'power-state','ok':True,'supported':True,'state':await self._panel_status(handle)}
             elif desc['type']=='power-set':
                 if enrollment_only:
                     outcome['value']={'type':'power-state','ok':False,'supported':False,'error':'当前会话仅用于设备验证，无法控制电源模式。'}

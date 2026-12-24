@@ -22,9 +22,9 @@ for(const [old,oldFps,next,fps] of [[null,null,'1440',120],['auto','30','1440',1
   ['720','60','1440',60],['1080','120','1440',120],['2160','60','2160',60]]){
   const prefs=new Map([['diannow.wifi.quality',old],['diannow.wifi.fps',oldFps]]);
   const sent=[],label={};
-  const env={window:{},sourceHeight:1080,sourceWidth:1920,sourceRefresh:60,mirrorFitChoice:'',
+  const env={window:new EventTarget(),quietDesktopProfile:{},sourceHeight:1080,sourceWidth:1920,sourceRefresh:60,mirrorFitChoice:'',
     document:{getElementById:()=>label},displayPending:null,actualDisplay:'original',adaptiveMode:()=>false,
-    qualitySelect:{},fpsSelect:{},send:event=>sent.push(event),
+    qualitySelect:{parentElement:{}},fpsSelect:{parentElement:{}},send:event=>sent.push(event),
     sessionStorage:{getItem:key=>prefs.get(key),setItem:(key,value)=>prefs.set(key,value)}};
   vm.runInNewContext(setup,env);
   assert.equal(env.desktopProfile().quality,next);

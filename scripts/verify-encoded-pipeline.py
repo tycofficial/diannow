@@ -50,6 +50,41 @@ async def settle(pipeline):
     if pipeline.pending is not None:await asyncio.shield(pipeline.pending)
 
 
+async def verify_replacement_race(width,height,*,invalidate_again=False):
+    ready=asyncio.Event();release=asyncio.Event();delivered=[]
+
+    class DelayedReplacement(SenderDouble):
+        async def _next_encoded_frame(self,codec):
+            frame=await super()._next_encoded_frame(codec)
+            if frame.index==2:
+                ready.set()
+                await release.wait()
+            return frame
+
+    sender=DelayedReplacement()
+    sender.track.width,sender.track.height=width,height
+    sender.track.window_frames=SimpleNamespace(source=object(),expected_profile=sender.profile,
+        mark_delivered=lambda:delivered.append(sender.calls))
+    pipeline=install_encoded_pipeline(sender,direct_zero_queue=True)
+    try:
+        pipeline.invalidate()
+        waiting=asyncio.create_task(sender._next_encoded_frame(None))
+        await asyncio.wait_for(ready.wait(),2)
+        if invalidate_again:pipeline.invalidate()
+        else:sender.track.width,sender.track.height=854,480
+        release.set()
+        assert await asyncio.wait_for(waiting,2) is None,'A stale replacement must yield an empty RTP iteration'
+        assert sender.calls==2 and not delivered and pipeline.stats['returned']==0
+        assert pipeline.stats['invalidatedDiscarded']==1+int(invalidate_again)
+        assert pipeline.stats['profileDiscarded']==int(not invalidate_again)
+        fresh=await sender._next_encoded_frame(None)
+        assert fresh.index==3 and fresh.keyframe and fresh.profile==sender.profile()
+        assert delivered==[3] and sender.maximum_active==1 and pipeline.stats['keyframeRefreshes']==2
+    finally:
+        release.set()
+        await sender.stop()
+
+
 async def throughput(pipelined):
     sender=SenderDouble(.008,paced=True);pipeline=install_encoded_pipeline(sender) if pipelined else None
     times=[]
@@ -62,6 +97,9 @@ async def throughput(pipelined):
 
 
 async def main():
+    await verify_replacement_race(3840,2160)
+    await verify_replacement_race(2560,1440)
+    await verify_replacement_race(854,480,invalidate_again=True)
     serial,_=await throughput(False);overlapped,maximum=await throughput(True)
     assert overlapped>serial*1.2 and overlapped>50,(serial,overlapped)
     assert maximum==1,'The same codec must never encode two frames concurrently'

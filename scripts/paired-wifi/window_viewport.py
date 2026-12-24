@@ -26,6 +26,7 @@ MAX_CAPTURE_PIXELS = 3840 * 2160
 WINDOW_QUALITY = {'2k': (2560, 1440), '4k': (3840, 2160)}
 DEFAULT_WINDOW_QUALITY = '2k'
 DEFAULT_WINDOW_FPS = 120
+QUIET_WINDOW_FPS = 15
 SAMPLE_TOLERANCE = .0015
 _WORKSPACE_RESTORE_LOCK = threading.Lock()
 _LAST_WORKSPACE_RESTORE = -math.inf
@@ -121,9 +122,18 @@ def window_quality(quality):
     return quality
 
 
-def rendition_size(width, height, quality=DEFAULT_WINDOW_QUALITY):
-    long_side, short_side = WINDOW_QUALITY[window_quality(quality)]
+def rendition_size(width, height, quality=DEFAULT_WINDOW_QUALITY, *, quiet_quality=None):
+    # The power limit belongs to the connection, never to a shared window
+    # placement or a viewer-supplied winSelect/winFit preference.
+    if quiet_quality is not None:
+        long_side, short_side = (2560, 1440) if quiet_quality == '1440' else (854, 480)
+    else:
+        long_side, short_side = WINDOW_QUALITY[window_quality(quality)]
     scale = min(1, long_side / max(width, height), short_side / min(width, height))
+    if quiet_quality is not None:
+        # Nearest even dimensions preserve 16:9 at 854 x 480. Never round a
+        # native odd dimension above the original buffer.
+        return tuple(max(2, min(side & ~1, int(side * scale + 1) & ~1)) for side in (width, height))
     return max(2, int(width * scale) & ~1), max(2, int(height * scale) & ~1)
 
 
@@ -576,6 +586,11 @@ class NativeWindowFrames:
         self.capture_interval = 0
         self.flush_remaining = 0
         self.fresh_frames = self.repeated_frames = 0
+        # Keep both values across attach() so replacing the selected window
+        # cannot reset the per-connection quality or bypass its cadence.
+        self.quiet_quality = None
+        self.last_output_at = -math.inf
+        self._quiet_waiting = False
         self.scaled = None
         self.quality = None
         self.fps = None
@@ -585,6 +600,10 @@ class NativeWindowFrames:
         self._scale_shape = None
 
     def wake(self):
+        if self._quiet_waiting and self.quiet_quality is not None:
+            # The next sample reads the newest capture at the deadline. Avoid
+            # posting 120 callbacks/s to the main loop between two samples.
+            return
         if not self.loop.is_closed():
             self.loop.call_soon_threadsafe(self.changed.set)
 
@@ -608,6 +627,15 @@ class NativeWindowFrames:
         current = self.clock() if now is None else now
         if current > self.last_sent:
             self.last_sent = current
+        self.last_output_at = max(self.last_output_at, current)
+
+    def _output_profile(self, source, pixels):
+        height, width = pixels.shape[:2]
+        quiet = self.quiet_quality
+        quality = window_quality(getattr(source.placement, 'quality', DEFAULT_WINDOW_QUALITY)) if quiet is None else quiet
+        size = rendition_size(width, height, quality, quiet_quality=quiet)
+        fps = int(source.placement.target_fps)
+        return quality, size, fps if quiet is None else min(fps, QUIET_WINDOW_FPS)
 
     def expected_profile(self):
         source = self.source
@@ -620,9 +648,7 @@ class NativeWindowFrames:
         height, width = pixels.shape[:2]
         if min(width, height) < 2:
             return None
-        quality = window_quality(getattr(source.placement, 'quality', DEFAULT_WINDOW_QUALITY))
-        encode_width, encode_height = rendition_size(width, height, quality)
-        fps = int(source.placement.target_fps)
+        _, (encode_width, encode_height), fps = self._output_profile(source, pixels)
         return (encode_width, encode_height, fps, not self.relayed)
 
     def request_refresh(self, source):
@@ -643,17 +669,27 @@ class NativeWindowFrames:
                     continue
                 now = self.clock()
                 changed = source is not self.previous or serial != self.serial
-                quality = window_quality(getattr(source.placement, 'quality', DEFAULT_WINDOW_QUALITY))
+                quiet = self.quiet_quality
+                quality, (encode_width, encode_height), fps = self._output_profile(source, pixels)
+                if quiet is not None and now < self.last_output_at + 1 / fps:
+                    # Apply the hard ceiling to refreshes, resizes, duplicates
+                    # and rapid window changes as well as ordinary motion.
+                    self._quiet_waiting = True
+                    try:
+                        await asyncio.wait_for(self.changed.wait(), self.last_output_at + 1 / fps - now)
+                    except TimeoutError:
+                        pass
+                    finally:
+                        self._quiet_waiting = False
+                    continue
                 quality_changed = self.quality is not None and quality != self.quality
-                fps = source.placement.target_fps
                 fps_changed = self.fps is not None and fps != self.fps
                 height, width = pixels.shape[:2]
-                encode_width, encode_height = rendition_size(width, height, quality)
                 size_changed = self.encode_size is not None and (encode_width, encode_height) != self.encode_size
                 # Only pace when a higher-refresh source feeds a lower target.
                 # Keep reading the newest WGC slot while waiting, including
                 # the final update if scrolling stops between two samples.
-                paced = getattr(source.placement, 'source_fps', fps) > fps
+                paced = quiet is None and getattr(source.placement, 'source_fps', fps) > fps
                 fresh_at = self.next_sample if paced else now
                 manual_at = self.last_refresh+.75 if self.refresh_requested else math.inf
                 refresh_at = min(self.next_refresh, self.settle_at, manual_at)
@@ -690,8 +726,12 @@ class NativeWindowFrames:
                                 dst.setflags(write=True)
                             scaled=await asyncio.to_thread(cv2.resize,pixels,(encode_width,encode_height),
                                                            dst=dst,interpolation=cv2.INTER_LINEAR)
-                            if source is not self.source:
+                            if source is not self.source or source.closed:
                                 return None
+                            if quiet != self.quiet_quality:
+                                # Never return a completed resize from the old
+                                # power mode after a concurrent downgrade.
+                                continue
                             scaled.setflags(write=False)
                             self.scaled=scaled
                         pixels=self.scaled
@@ -701,7 +741,7 @@ class NativeWindowFrames:
                     self.previous, self.serial = source, serial
                     self.quality, self.fps = quality, fps
                     self.encode_size = (encode_width, encode_height)
-                    self.last_sent = self.clock()
+                    self.last_output_at = self.last_sent = self.clock()
                     if changed and paced:
                         # Anchor to sample starts. A late encode does not
                         # incur another full frame delay or a catch-up burst.

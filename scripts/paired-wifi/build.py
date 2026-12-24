@@ -49,8 +49,8 @@ once('  const offer=active.localDescription;', r'''  const allowReverse=forceRel
   }''')
 once("let reply;\n try{reply=await api('/api/ice',{cache:'no-store'})}catch{return}","const reply=await api('/api/ice',{cache:'no-store'});")
 once("viewerRelayTransport:tcpFallback?'tcp':undefined", 'wifiRelay:fullGather')
-once('12.02 · 23</small>','v95 · 远程桌面</small>')
-once('const VIEWER_BUILD=24;','const VIEWER_BUILD=95;')
+once('12.02 · 23</small>','v96 · 远程桌面</small>')
+once('const VIEWER_BUILD=24;','const VIEWER_BUILD=96;')
 once("const mode=document.getElementById('deviceMode').value;pad.hidden=mode!=='trackpad';",
      """const mode=document.getElementById('deviceMode').value;
  if(mode==='trackpad'){window.diannowRecovery.discard();window.diannowMode.select('pad');return;}
@@ -106,6 +106,9 @@ page=page[:begin]+"""const forceRelay=attemptRoute==='tcp';
 begin=page.index("  control=pc.createDataChannel('input'")
 end=page.index('remoteStream=new MediaStream();',begin)
 page=page[:begin]+"""  control=slot.input;motion=slot.pointer;stateChannel=slot.state;
+  active.addEventListener?.('iceconnectionstatechange',()=>{
+   if(pc===active&&['disconnected','failed','closed'].includes(active.iceConnectionState))quietQuality.reset();
+  });
   bindChannel(control);bindChannel(motion);bindChannel(stateChannel);microphoneSender=slot.audio;
   cameraSlot=slot;
   """+page[end:]
@@ -342,14 +345,18 @@ once("if(connected&&control?.readyState==='open')return true;notice('操作通�
 once("const channel=fast&&motion?.readyState==='open'?motion:control;",
      "const channel=fast&&inputHealth.ready(motion)?motion:control;")
 once("function bindChannel(channel){const peer=pc;", """function bindChannel(channel){const peer=pc;
- if(channel===control)inputHealth.recovery?.bind(channel);
- channel.addEventListener('diannowinputready',()=>{if(pc===peer&&channel===control)checkInput();});
+ if(channel===control){
+  quietQuality.reset();inputHealth.recovery?.bind(channel);
+  channel.addEventListener('close',()=>{if(pc===peer&&channel===control)quietQuality.reset();});
+ }
+ channel.addEventListener('diannowinputready',()=>{if(pc===peer&&channel===control){checkInput();quietQuality.draw();}});
  channel.addEventListener('diannowinputconfirmed',()=>{if(pc===peer&&channel===control&&repairStarted)checkInput();});
  channel.addEventListener('close',()=>setTimeout(()=>{
   if(pc!==peer||intentional||!primed)return;
   if(transportLost())queueReconnect();else if(channel===control)checkInput();
  },0));
  """)
+once("connected=state==='connected';","connected=state==='connected';if(!connected)quietQuality.reset();")
 once("if(connecting)return;connecting=true;intentional=false;clearTimeout(autoRetry);",
      "if(connecting)return;if(outageAt===null)outageAt=performance.now();frameTimingStart=outageAt;firstFrameMs=null;sessionConnectMs=null;const routeLost=transportLost()||!!pc&&!inputHealth.ready(control);connecting=true;intentional=false;clearTimeout(autoRetry);")
 once("viewerVersion:'12.02.'+VIEWER_BUILD,separateControl:slot.separate","viewerVersion:'12.02.'+VIEWER_BUILD,clientKind:window.diannowMode.clientKind,separateControl:slot.separate,wifiCamera:true,wifiSharedWindow:true")
@@ -405,6 +412,7 @@ once("function syncVideoState(force=false){const enabled=!document.hidden,now=Da
  const windowVideo=active&&shared,switchedVideo=Boolean(window.diannowWindowVideoActive)!==windowVideo;
  window.diannowWindowActive=active;
  window.diannowWindowVideoActive=windowVideo;
+ if(changed||switchedVideo)window.diannowQuietQuality?.clearFrame?.();
  if(switchedVideo){
   const now=Date.now();
   windowVideoStartedAt=windowVideo?now:0;
@@ -427,6 +435,7 @@ function syncVideoState(force=false){const enabled=!document.hidden&&!window.dia
  if(enabled&&!primed&&!inputHealth.ready(control)&&(attemptRoute!=='direct'||!connected||control?.readyState!=='open'))return false;""")
 once("function syncVideoState(force=false){const enabled=!document.hidden&&!window.diannowWindowActive,now=Date.now();",
      """window.diannowSetCameraView=active=>{
+ if(window.diannowCameraActive!==active)window.diannowQuietQuality?.clearFrame?.();
  window.diannowCameraActive=active;
  document.body.classList.toggle('camera-view',active);window.diannowRecovery.clearStill();
  if(active&&(window.diannowWindowActive||window.diannowWindowSelecting?.()))window.diannowReturnToDesktop?.(true);
@@ -514,6 +523,7 @@ function videoGapP95Ms(now){
 function visibleVideoFramePresented(metadata,now){
  const width=metadata?.width??video.videoWidth,height=metadata?.height??video.videoHeight;
  if(!(width>0&&height>0)||!wantsWindowVideo()&&!wantsDesktopVideo())return;
+ window.diannowQuietQuality?.videoFrame?.(width,height);
  if(Number.isFinite(now)){
   if(width!==presentedWidth||height!==presentedHeight)resetPresentationSamples();
   presentedWidth=width;presentedHeight=height;
@@ -681,18 +691,22 @@ once("document.getElementById('audio').textContent=audioEnabled?'等待声音…
      "speakerState(audioEnabled?'waiting':'off',audioEnabled?'等待声音':'声音关闭')")
 begin=page.index('function updateQualityLabels(){')
 end=page.index('function formatMs(',begin)
-page=page[:begin]+"""function desktopProfile(){
+quiet_quality=(Path(__file__).with_name('viewer-quiet-quality.js')).read_text(encoding='utf8')
+page=page[:begin]+quiet_quality+"""function desktopProfile(){
  const extQuality=window.diannowExtendedQuality?.();
  return {quality:extQuality||(qualitySelect.value==='2160'?'2160':'1440'),fps:fpsSelect.value==='60'?60:120,fixedProfile:true};
 }
 function updateQualityLabels(){
+ const quiet=window.diannowQuiet?.mode?.()==='fake_off';
+ const hint=document.getElementById('qualityhint');
+ if(quietDesktopProfile.hidden===quiet){
+  quietDesktopProfile.hidden=!quiet;
+  qualitySelect.parentElement.hidden=fpsSelect.parentElement.hidden=hint.hidden=quiet;
+ }
+ if(quiet)return;
  const target=desktopProfile();
  const source=sourceHeight&&sourceWidth?'源屏 '+sourceWidth+' × '+sourceHeight+(sourceRefresh?' · '+sourceRefresh+' Hz':'')+'。':'';
- if(window.diannowQuiet?.mode?.()==='fake_off'){
-  document.getElementById('qualityhint').textContent='静音模式 · 当前传输上限 480p、15 帧/秒。'+source+'恢复正常后使用所选画质。';
-  return;
- }
- document.getElementById('qualityhint').textContent='桌面目标 '+(target.quality==='2160'?'4K':'2K')+' · '+target.fps+' fps。'+source+'实际画质和帧率受源屏与浏览器限制。';
+ hint.textContent='桌面目标 '+(target.quality==='2160'?'4K':'2K')+' · '+target.fps+' fps。'+source+'实际画质和帧率受源屏与浏览器限制。';
 }
 function applyQuality(){
  const profile=desktopProfile();
@@ -767,7 +781,7 @@ once("presentedFps:rounded(presentation.fps),", """presentedFps:rounded(presenta
     frameHeight:presentation.source?(presentedHeight||video.videoHeight||null):null,
     videoGapP95Ms:presentation.source===1?rounded(videoGapP95Ms(performance.now())):null,""")
 once("statsEl.textContent=(video.videoWidth?", """window.diannowRecovery.tuneReceiver(statsPeer,videoTrack,inbound,receiverReport,observedRoute);
-   const goal=wantsWindowVideo()?window.diannowWindowTargetFps?.():desktopProfile().fps;
+   const goal=wantsWindowVideo()?window.diannowWindowTargetFps?.():window.diannowQuiet?.mode?.()==='fake_off'?window.diannowQuietQuality?.targetFps?.():desktopProfile().fps;
    const shown=presentation.source===1&&Number.isFinite(presentation.fps)?presentation.fps.toFixed(1)+' fps':presentation.source===2?'浏览器不支持测量':'—';
    const rateLabel='目标 '+(goal||'—')+' fps · 实显 '+shown;
    if(wantsWindowVideo())window.diannowWindowPresentation?.(rateLabel);
@@ -1269,6 +1283,7 @@ typing.addEventListener('input',event=>{
  if(typing.value){liveComposingText=typing.value;sendLiveTyping(typing.value);}
 });""")
 # Keep the initial desktop boot asleep even before deferred scripts run.
+once("async function closeConnection(){","async function closeConnection(){quietQuality.reset();")
 once('async function connect(){', """let quietHadDesktop=false;
 function quietPaused(){
  if(window.diannowQuiet)return window.diannowQuiet.standby();
@@ -1283,24 +1298,26 @@ window.addEventListener('diannow-quiet-sleep',()=>{
 async function connect(){
  if(quietPaused())return;""")
 once("const value=JSON.parse(event.data);if(value.type==='displayAck')", """const value=JSON.parse(event.data);
- if(value.type==='powerState'){window.diannowQuiet?.receive?.(value.state);return;}
+ if(value.type==='quietQualityAck'){quietQuality.acknowledge(peer,channel,value);return;}
+ if(value.type==='powerState'){
+   if(window.diannowQuiet?.receive?.(value.state))quietQuality.observe(peer,channel,value.state);
+   return;
+ }
  if(value.type==='pong'&&channel===control){
    quietHadDesktop=true;
    window.diannowQuiet?.connected?.();
-   if(value.power)window.diannowQuiet?.receive?.(value.power);
+   if(value.power&&window.diannowQuiet?.receive?.(value.power))quietQuality.observe(peer,channel,value.power,value.source);
  }
  if(value.type==='displayAck')""")
 once("viewerId,viewerVersion:'12.02.'+VIEWER_BUILD,", "viewerId,autoReconnect:quietHadDesktop,pageId:window.diannowQuiet?.pageId,viewerVersion:'12.02.'+VIEWER_BUILD,")
 once("viewerId:id,viewerVersion:'wifi-'+VIEWER_BUILD,", "viewerId:id,autoReconnect:true,viewerVersion:'wifi-'+VIEWER_BUILD,")
 once("window.desktopBoot.stage('ready');if(stoppedHistoryReturn())", "window.desktopBoot.stage('ready');if(quietPaused()){intentional=true;}else if(stoppedHistoryReturn())")
-once('</head>','<meta name="apple-mobile-web-app-capable" content="yes"><meta name="mobile-web-app-capable" content="yes"><link rel="stylesheet" href="./glass.css?v=95"><script defer src="./glass.js?v=95"></script><script defer src="./window-scene.js?v=95"></script><script src="./accessory-lock.js" defer></script><script src="./files.js" defer></script><script src="./camera.js" defer></script><script src="./speaker.js" defer></script></head>')
-page=re.sub(r'(<script src="\./[a-z-]+\.js)"',r'\1?v=95"',page)
-for asset in ('signal.js','quiet-power.js','glass.css'):
-    page=page.replace(f'{asset}?v=95"',f'{asset}?v=95.3"')
+once('</head>','<meta name="apple-mobile-web-app-capable" content="yes"><meta name="mobile-web-app-capable" content="yes"><link rel="stylesheet" href="./glass.css?v=96"><script defer src="./glass.js?v=96"></script><script defer src="./window-scene.js?v=96"></script><script src="./accessory-lock.js" defer></script><script src="./files.js" defer></script><script src="./camera.js" defer></script><script src="./speaker.js" defer></script></head>')
+page=re.sub(r'(<script src="\./[a-z-]+\.js)"',r'\1?v=96"',page)
 for folder in (root/'wifi',root/'docs'/'wifi'):
     folder.mkdir(parents=True,exist_ok=True)
     (folder/'index.html').write_text(page,encoding='utf8',newline='\n')
-    (folder/'version.json').write_text('{"build":95}\n',encoding='utf8',newline='\n')
+    (folder/'version.json').write_text('{"build":96}\n',encoding='utf8',newline='\n')
     if folder != root/'wifi':
         for asset in ('signal.js','access.js','input-health.js','recovery.js','mode.js','quiet-power.js','pad.js','pad-gestures.js','host-directory.json','glass.js','glass.css','window-scene.js'):
             (folder/asset).write_bytes((root/'wifi'/asset).read_bytes())

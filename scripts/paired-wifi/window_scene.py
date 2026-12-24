@@ -19,6 +19,14 @@ try:from window_controls import clear_scroll_target_cache
 except ImportError:
     def clear_scroll_target_cache():pass
 
+def tile_size(width, height, quiet_quality=None):
+    if quiet_quality is not None:
+        from window_viewport import rendition_size
+        return rendition_size(width, height, quiet_quality=quiet_quality)
+    scale=min(1,1024/width,800/height)
+    return max(1,round(width*scale)),max(1,round(height*scale))
+
+
 def flat_label(region,name):
     """Describe ordinary monochrome text if its original backdrop is flat."""
     h,w=region.shape[:2]
@@ -124,14 +132,17 @@ class WindowSource:
         finally:
             if placement:placement.close()
 
-    def changes(self):
+    def changes(self,quiet_quality=None):
         if self.closed or identity(self.hwnd)!=self.ident:raise ValueError('应用窗口已关闭')
         with self.lock:raw,serial=self.latest,self.serial
         if raw is None:return None
         h,w=raw.shape[:2]
         if w<2 or h<2:return None
-        box=bounds(self.hwnd,w,h);scale=min(1,1024/w,800/h)
-        size=(max(1,round(w*scale)),max(1,round(h*scale)));new_size=self.size!=size or self.box is None or self.box[2:]!=box[2:]
+        box=bounds(self.hwnd,w,h)
+        size=tile_size(w,h,quiet_quality)
+        new_size=(self.size!=size or self.box is None or self.box[2:]!=box[2:]
+                  or getattr(self,'_tile_quality',None)!=quiet_quality)
+        self._tile_quality=quiet_quality
         self.box=box;now=time.monotonic();scan=new_size or now-self.scanned>1.1
         previous=self.nodes
         # Keep slow UIA walks off the single worker while a finger is still
@@ -363,6 +374,7 @@ class WindowSession:
         self.source=None;self.active=False;self.channel=None;self.epoch=0;self.token='';self.seq=0;self.consumed=0
         self.task=None;self.jobs=set();self.busy=False;self.disposed=False;self.separate=False;self.render_target=None
         self.stream=getattr(desktop.track,'window_frames',None)
+        self._last_tile_at=-math.inf
         self.pending_motion=None
         self.pending_scroll=None
         self.scroll_received=0
@@ -395,6 +407,42 @@ class WindowSession:
         return {'monitor':placement.output,'monitorSize':placement.monitor_size,
                 'windowSize':placement.fitted_window_size,'fitOwner':placement.fit_owner,
                 'targetFps':placement.target_fps}
+
+    @property
+    def quiet_quality(self):
+        # Legacy tile-only clients can omit wifiSharedWindow, in which case
+        # only the desktop session carries the connection's authorization.
+        if self.stream is not None:
+            return getattr(self.stream,'quiet_quality',None)
+        return getattr(self.desktop,'quiet_quality',None)
+
+    def output_info(self, source, *, fitting=False):
+        placement=source.placement
+        result=self.workspace(placement)
+        quiet=self.quiet_quality
+        if quiet is not None:
+            from window_viewport import QUIET_WINDOW_FPS
+            result['targetFps']=min(result.get('targetFps',QUIET_WINDOW_FPS),QUIET_WINDOW_FPS)
+        if fitting and quiet is None:
+            return result
+        if placement is None and quiet is None:
+            return dict(result,size=None)
+        # windowSize and monitorSize continue to describe the physical
+        # layout. size is the rendition the receiver should expect.
+        dimensions=result.get('windowSize') if fitting else None
+        if not dimensions:
+            with source.lock:
+                if source.latest is None:
+                    raise ValueError('应用窗口已经变化')
+                height,width=source.latest.shape[:2]
+        else:
+            width,height=dimensions
+        if placement is not None:
+            from window_viewport import rendition_size
+            result['size']=rendition_size(width,height,placement.quality,quiet_quality=quiet)
+        else:
+            result['size']=tile_size(width,height,quiet)
+        return result
 
     def act_current(self,source,epoch,event):
         def current():
@@ -591,12 +639,36 @@ class WindowSession:
             while epoch==self.epoch and self.source and self.channel.readyState=='open':
                 diff=None
                 if self.seq-self.consumed<2 and self.channel.bufferedAmount<4096 and target.bufferedAmount<8192:
-                    diff=await self.run(self.source.changes)
+                    source=self.source
+                    quiet=self.quiet_quality
+                    revision=getattr(self.desktop,'quiet_revision',0)
+                    clock=getattr(self.stream,'clock',time.perf_counter)
+                    if quiet is not None:
+                        from window_viewport import QUIET_WINDOW_FPS
+                        previous=getattr(self.stream,'last_output_at',self._last_tile_at)
+                        delay=previous+1/QUIET_WINDOW_FPS-clock()
+                        if delay>0:
+                            await asyncio.sleep(delay)
+                            continue
+                    # A fast downgrade followed by another upgrade can finish
+                    # at the same dimensions with different in-flight tiles.
+                    if revision!=getattr(self,'_tile_revision',revision):source.size=None
+                    self._tile_revision=revision
+                    diff=await self.run(source.changes,quiet)
                     if epoch!=self.epoch:return
+                    if quiet!=self.quiet_quality or revision!=getattr(self.desktop,'quiet_revision',0):
+                        # A worker may finish encoding after a downgrade.
+                        # Rebuild even unchanged tiles with the new dimensions.
+                        source.size=None
+                        continue
                     if diff:
-                        source=self.source
                         initial_tiles=source.size and ((source.size[0]+95)//96)*((source.size[1]+95)//96)
-                        self.seq+=1;self.send({'type':'windowDelta','window':self.token,'seq':self.seq,'moreTiles':len(source.hashes)<initial_tiles,**diff})
+                        self.seq+=1
+                        self.send({'type':'windowDelta','window':self.token,'seq':self.seq,
+                                   'quietRevision':revision,'moreTiles':len(source.hashes)<initial_tiles,**diff})
+                        self._last_tile_at=clock()
+                        if self.stream is not None:self.stream.last_output_at=self._last_tile_at
+                        if quiet is not None:continue
                 await asyncio.sleep(.025 if diff or self.seq>self.consumed else .075)
         except asyncio.CancelledError:raise
         except Exception:
@@ -714,7 +786,7 @@ class WindowSession:
                     await self.run(fit_current)
                     if epoch!=self.epoch or source is not self.source:raise ValueError('应用窗口已经变化')
                     self.stream.wake()
-                    reply(ok=True,**self.workspace(placement));return
+                    reply(ok=True,**self.output_info(source,fitting=True));return
                 if self.busy:raise ValueError('正在切换窗口')
                 replacement=event.get('replaceWindow')
                 if replacement is not None and (replacement!=self.token or channel is not self.channel or not self.source):
@@ -769,15 +841,8 @@ class WindowSession:
                     self.separate=event.get('renderProtocol')==2
                     self.ime_enabled=event.get('ime') is True
                     if not native:self.desktop.set_video_enabled(False)
-                    size = None
-                    if native:
-                        from window_viewport import rendition_size
-                        with src.lock:
-                            height, width = src.latest.shape[:2]
-                        size = rendition_size(width, height, src.placement.quality)
                     reply(window=self.token,name=name,video='shared' if native else False,
-                          size=size,refresh=native,
-                          **self.workspace(src.placement))
+                          refresh=native,**self.output_info(src))
                     if not self.separate and not native:self.task=asyncio.create_task(self.push(epoch))
                 finally:self.busy=False
             except ValueError as err:reply(error=str(err))

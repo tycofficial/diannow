@@ -5,7 +5,7 @@ import runpy
 import sys
 import tempfile
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, patch
 
 scripts = Path(__file__).resolve().parent
 sys.path.insert(0, str(scripts / 'paired-wifi'))
@@ -58,6 +58,16 @@ async def check(folder):
     assert service.agent is None
     assert (await send({'type': 'runtime-query'}))['value']['quietPower'] == 1
     assert (await send({'type': 'power-state'}))['value']['state']['standbyCheckSeconds'] == 60
+    state = {'mode':'light_sleep', 'nightEnabled':True}
+    with patch.object(power, 'snapshot', return_value=state), patch('wake_history.latest_s4') as history:
+        history.return_value = {'resumed':'2026-01-02 07:00:00'}
+        assert 'nightHistory' not in (await send({'type':'power-state'}, 'legacy'))['value']['state']
+        assert 'nightHistory' not in power.compact_snapshot()
+        assert not (await send({'type':'power-state'}, enrollment=True))['value']['ok']
+        history.assert_not_called()
+        assert (await send({'type':'power-state'}))['value']['state']['nightHistory'] == history.return_value
+        history.side_effect = OSError('unavailable')
+        assert (await send({'type':'power-state'}))['value']['state']['nightHistory'] is None
     service.prime_direct_soon.assert_not_called()
     offer = fixtures['OFFER']
     assert (await send(offer))['error'] == 'host-in-light-sleep'

@@ -121,19 +121,27 @@ class EncodedPipeline:
         """Request fresh pixels/IDR after an explicit playback resume."""
         if not self.closed:self.invalidated=True
 
+    def _discard_obsolete(self,profile):
+        changed=self._profile_changed(profile)
+        if not changed and not self.invalidated:return False
+        self.stats['profileDiscarded' if changed else 'invalidatedDiscarded']+=1
+        self.invalidated=False
+        self._refresh()
+        return True
+
     async def next_frame(self,codec):
         frame,prepared_at,profile=await self._take(codec)
         if self.closed:raise MediaStreamError
         if frame is not None:
-            changed=self._profile_changed(profile)
-            if changed or self.invalidated:
-                self.stats['profileDiscarded' if changed else 'invalidatedDiscarded']+=1
-                self.invalidated=False
-                self._refresh()
+            if self._discard_obsolete(profile):
                 # One replacement only: do not build a frame queue or enter
                 # an IDR loop while a slow transport is applying backpressure.
-                frame,_,_=await self._take(codec)
+                frame,_,profile=await self._take(codec)
                 if self.closed:raise MediaStreamError
+                # Quality or playback can change again during that encode.
+                # Let aiortc retry on its next iteration with a fresh IDR.
+                if frame is not None and self._discard_obsolete(profile):
+                    frame=None
             elif self.clock()-prepared_at>self.maximum_age:
                 # A slow IDR transmission can age its one pending P-frame.
                 # Sending that frame preserves the reference chain; dropping

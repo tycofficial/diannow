@@ -54,7 +54,7 @@
   const choices = make('div','qp-choices');
   const optionDetails = {};
   const options = [
-    ['fake_off','伪关机','关屏并静音，桌面降至 480p、15 帧，合盖后仍可远控'],
+    ['fake_off','伪关机','关屏静音，合盖仍可远控。'],
     ['light_sleep','深度伪关机','暂停所有设备的画面和声音'],
     ['normal','恢复正常','恢复之前的电源和音频设置']
   ].map(([mode,label,detail])=>{
@@ -84,7 +84,9 @@
   confirm.setAttribute('aria-describedby',warningBox.id);
   actions.append(abort,confirm);
   review.append(warningBox,actions);
-  foot.append(note,refresh); panel.append(head,notice,choices,wake,emergency,review,foot);
+  const historyBox=make('p','qp-history');
+  historyBox.hidden=true;
+  foot.append(note,refresh); panel.append(head,notice,choices,wake,emergency,review,historyBox,foot);
   document.body.append(panel);
   function revoke(){
     generation++;
@@ -202,6 +204,15 @@
       else panel.setAttribute('open','');
     }
   }
+  function drawHistory(record) {
+    const valid=value=>typeof value==='string'&&/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(value);
+    historyBox.hidden=!!phase||!!problem||!valid(record?.slept)||!valid(record?.resumed);
+    if(historyBox.hidden){historyBox.textContent='';return;}
+    const stamp=value=>value.slice(5).replace('-','/');
+    const plan=valid(record.planned)?stamp(record.planned):'无匹配记录';
+    historyBox.textContent='上次系统休眠　'+stamp(record.slept)+'\n计划唤醒　'+plan+
+      '\n实际恢复　'+stamp(record.resumed)+'\n主机当地时间，唤醒方式未确认。';
+  }
   function draw() {
     const mode=state?.mode;
     const night=state?.nightEnabled===true;
@@ -214,6 +225,7 @@
     const hours=details||(state?.nightWeekly===true?'按每周计划休眠':'23:00–08:00 系统休眠');
     const schedule='主机当地时间 · '+hours.replace(/[。．.]+$/u,'')+'。系统休眠期间暂停检测，无法远程唤醒。能否按时恢复取决于设备。';
     const warning=state?.nightError?'休眠计划异常，请刷新状态。':'';
+    optionDetails.fake_off.textContent=state?.quietVideoCapable===true?'默认 480p，可在画质面板请求本次 2K。两档均最高 15 帧/秒。':'关屏静音，合盖仍可远控。';
     optionDetails.light_sleep.textContent='暂停所有画面和声音。'+standby+'。';
     optionDetails.normal.textContent='恢复原电源和音频设置'+(night?'，退出定时休眠':'');
     quick.title='暂停画面和声音。'+standby+'。'+(night?'系统休眠期间无法远程唤醒。':'');
@@ -241,13 +253,14 @@
     wake.disabled=!!pending||unsupported;
     refresh.disabled=!!pending;
     refresh.textContent=problem?'重新检查':'刷新状态';
+    drawHistory(night?state?.nightHistory:null);
     note.textContent=night?schedule:'散热和电源指示灯由电脑硬件控制。';
     notice.dataset.error=String(!!problem||!!warning);
     notice.textContent=problem||({
       status:'正在读取电脑状态…',wake:'正在唤醒电脑，请等待连接恢复，勿再次点休眠。',normal:'正在恢复原设置…',
       fake_off:'正在应用节能设置…',light_sleep:'正在暂停画面和音频…'
     }[pending])||warning||(resuming?resumingLabel:'')||(parked?(mode==='light_sleep'?standby+'。恢复远控后仍保持伪关机和静音。':'正在确认电脑是否仍在深度伪关机…'):
-      night&&mode==='fake_off'?'现在可继续远控。伪关机和深度伪关机均会按时休眠。':
+      night&&mode==='fake_off'?'现在可继续远控。伪关机和深度伪关机均按计划尝试休眠。':
       night&&mode==='normal'?'正常模式不执行定时休眠。选择伪关机或深度伪关机即可启用。':
       mode==='fake_off'?'远控仍可用。需要暂停画面时，请选择深度伪关机。':'选择这台电脑的运行方式。');
     drawShutdown();
@@ -266,7 +279,7 @@
     // Late pongs from the retiring transport must not undo confirmed standby.
     if (parked && current.mode!=='light_sleep' && !fromReply)return false;
     // A compact heartbeat for the same mode carries no replacement diagnostics.
-    const scheduleKeys=['standbyCheckSeconds','nightEnabled','nightWeekly','nightSchedule','nightError'];
+    const scheduleKeys=['standbyCheckSeconds','nightEnabled','nightWeekly','nightSchedule','nightError','nightHistory','quietVideoCapable'];
     if (!fromReply && state?.mode===current.mode && !current.updatedAt && current.emergencyShutdown!==false &&
         !scheduleKeys.some(k=>Object.hasOwn(current,k)&&current[k]!==state[k]))return true;
     if(state?.updatedAt && current.updatedAt && current.updatedAt<state.updatedAt)return false;

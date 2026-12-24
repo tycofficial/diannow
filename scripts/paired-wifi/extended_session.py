@@ -166,6 +166,7 @@ class ExtendedSession:
         self.frame_source = None
         self.input = None
         self.capture_rate = 0
+        self._pending_rate = None
         self._saved_quality = None
 
     @property
@@ -320,9 +321,15 @@ class ExtendedSession:
     def update_fps(self, fps):
         if not self.active or self.camera is None or self.frame_source is None or self.display is None:
             return
-        rate = max(15, min(120, _effective_refresh(self.display), int(fps)))
-        if rate <= self.capture_rate:
+        limit = getattr(self.desktop, 'quiet_quality', None)
+        rate = 15 if limit else max(15, min(120, _effective_refresh(self.display), int(fps)))
+        # The rate may be lowered on entering quiet mode even if the source is
+        # a 120 Hz virtual display. Serialize a rapid mode reversal as well.
+        if self._pending_rate == (self.epoch, rate):
             return
+        if self._pending_rate is None and (rate == self.capture_rate or (not limit and rate < self.capture_rate)):
+            return
+        request = self._pending_rate = (self.epoch, rate)
         camera = self.camera
         frame_source = self.frame_source
         epoch = self.epoch
@@ -335,6 +342,9 @@ class ExtendedSession:
                     frame_source.refresh = rate
             except Exception:
                 pass
+            finally:
+                if self._pending_rate is request:
+                    self._pending_rate = None
 
         task = asyncio.create_task(apply_rate())
         self._aux_tasks.add(task)
@@ -538,7 +548,7 @@ class ExtendedSession:
                     pass
 
             hardware = bool(getattr(getattr(getattr(self.desktop, 'owner', None), 'frame_source', None), 'hardware', False))
-            requested_fps = int(getattr(self.desktop, 'requested_fps', 60) or 60)
+            requested_fps = 15 if getattr(self.desktop, 'quiet_quality', None) else int(getattr(self.desktop, 'requested_fps', 60) or 60)
             cancelled = threading.Event()
             holder = {}
             worker_future = asyncio.ensure_future(
@@ -611,7 +621,8 @@ class ExtendedSession:
                     pass
 
             if self._saved_quality is None:
-                self._saved_quality = getattr(self.desktop, 'requested_quality', '1440')
+                normal = getattr(self.desktop, 'normal_video', {})
+                self._saved_quality = normal.get('quality') or getattr(self.desktop, 'requested_quality', '1440')
 
             self.display = dict(display)
             self.screen = dict(mine)
@@ -629,14 +640,19 @@ class ExtendedSession:
             self.desktop.source_width = int(display['bounds'][2])
             self.desktop.source_height = int(display['bounds'][3])
             self.desktop.refresh = refresh
-            self.desktop.requested_quality = QUALITY_MAP[quality]
+            # Re-read the live cap after the worker yields. The requested
+            # display resolution and the transmitted resolution are independent.
+            limit = getattr(self.desktop, 'quiet_quality', None)
+            self.desktop.requested_quality = limit or QUALITY_MAP[quality]
 
             width, height = stream_dimensions(
                 self.desktop.source_width,
                 self.desktop.source_height,
                 self.desktop.requested_quality,
             )
-            fps = max(15, min(120, refresh, int(getattr(self.desktop, 'requested_fps', 60) or 60)))
+            fps = 15 if limit else max(15, min(120, refresh, int(getattr(self.desktop, 'requested_fps', 60) or 60)))
+            if rate != fps:
+                self.update_fps(fps)
             track = getattr(self.desktop, 'track', None)
             if track is not None:
                 track.switch_source(
@@ -717,15 +733,16 @@ class ExtendedSession:
             self.desktop.source_width = owner.source_width
             self.desktop.source_height = owner.source_height
             self.desktop.refresh = owner.refresh
-            if self._saved_quality is not None:
-                self.desktop.requested_quality = self._saved_quality
+            limit = getattr(self.desktop, 'quiet_quality', None)
+            if self._saved_quality is not None or limit:
+                self.desktop.requested_quality = limit or self._saved_quality
                 self._saved_quality = None
             width, height = stream_dimensions(
                 self.desktop.source_width,
                 self.desktop.source_height,
                 getattr(self.desktop, 'requested_quality', '1440'),
             )
-            fps = max(15, min(120, self.desktop.refresh, int(getattr(self.desktop, 'requested_fps', 60) or 60)))
+            fps = 15 if limit else max(15, min(120, self.desktop.refresh, int(getattr(self.desktop, 'requested_fps', 60) or 60)))
             track = getattr(self.desktop, 'track', None)
             if track is not None:
                 track.switch_source(

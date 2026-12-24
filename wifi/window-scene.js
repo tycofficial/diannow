@@ -33,9 +33,18 @@
   }catch{}
   qualityLabel.append(quality);rateLabel.append(rate);
   const profileHint=make('p','glass-hint','按窗口比例适配，实际帧率受源屏刷新率和浏览器限制。');
-  rendering.onchange=()=>{qualityLabel.hidden=rateLabel.hidden=profileHint.hidden=rendering.value!=='video';};
   renderLabel.append(rendering);back.type=zoom.type=refresh.type='button';back.hidden=zoom.hidden=refresh.hidden=true;
   dialog.append(back,refresh,zoom,renderLabel,qualityLabel,rateLabel,profileHint,workspaceHint,hint,list);
+  const quietProfile=window.diannowQuietQuality?.mount(qualityLabel);
+  rendering.onchange=()=>{
+    const continuous=rendering.value==='video';
+    qualityLabel.hidden=rateLabel.hidden=profileHint.hidden=!continuous||isQuiet();
+    if(quietProfile)quietProfile.hidden=!isQuiet();
+  };
+  rendering.onchange();
+  window.addEventListener('diannow-quiet-mode',()=>{
+    rendering.onchange();window.diannowWindowPresentation('');requestFit();
+  });
   zoom.onclick=()=>{fill=!fill;zoom.textContent=fill?'使用原窗口尺寸':'放大到可用空间';fit();ui.closePanel();};
   const viewport=make('div','window-viewport'),paper=make('div','window-paper'),canvas=make('canvas'),widgets=make('div','window-widgets');
   viewport.id='windowSurface';viewport.hidden=true;viewport.tabIndex=0;viewport.setAttribute('aria-label','Windows 应用窗口');
@@ -75,9 +84,10 @@
   function windowStatus(){
     return (selected?.name||'应用窗口')+(size?' · '+size.join(' × '):'')+(workspace?' · '+workspace:'');
   }
-  window.diannowWindowTargetFps=()=>Number(rate.value);
+  function isQuiet(){return window.diannowQuiet?.mode?.()==='fake_off';}
+  window.diannowWindowTargetFps=()=>isQuiet()?window.diannowQuietQuality?.targetFps?.():Number(rate.value);
   window.diannowWindowPresentation=value=>{
-    workspaceHint.textContent=[workspaceDetails,value].filter(Boolean).join(' · ');
+    workspaceHint.textContent=[isQuiet()?workspace:workspaceDetails,value].filter(Boolean).join(' · ');
   };
   function updateWorkspace(reply){
     const label=reply?.monitor==='virtual'?'独立屏':reply?.monitor==='desktop'?'主屏':'';
@@ -145,8 +155,13 @@
     const dimensions={width:Math.max(2,2*Math.round(r.width*dpr/2)),height:Math.max(2,2*Math.round(r.height*dpr/2))};
     if(r.width>0&&r.height>0&&!main.closest('.with-panel'))lastFullViewportPixels=dimensions;
     const client=window.diannowMode?.clientKind;
-    return {...(lastFullViewportPixels??dimensions),phone:client==='phone',matchAspect:client==='phone'||client==='iPad',
-      quality:quality.value==='4k'?'4k':'2k',fps:rate.value==='60'?60:120};
+    // The workspace protocol uses 2K/4K and 60/120. Only the host's encoder
+    // applies the separate 480p/1440p, 15 fps transmission limit.
+    const pixels=lastFullViewportPixels??dimensions;
+    const scale=isQuiet()?Math.min(1,2560/Math.max(pixels.width,pixels.height),1440/Math.min(pixels.width,pixels.height)):1;
+    const fit=n=>Math.max(2,2*Math.floor(n*scale/2));
+    return {width:fit(pixels.width),height:fit(pixels.height),phone:client==='phone',matchAspect:client==='phone'||client==='iPad',
+      quality:!isQuiet()&&quality.value==='4k'?'4k':'2k',fps:rate.value==='60'?60:120};
   }
   function fitSignature({width,height,quality,fps}){return quality+' '+fps+' '+width+'×'+height;}
   function canFit(){
@@ -200,6 +215,7 @@
     },correction?0:300);
   }
   quality.onchange=rate.onchange=()=>{
+    if(isQuiet())return;
     try{sessionStorage.setItem(qualityKey,quality.value);sessionStorage.setItem(rateKey,rate.value);}catch{}
     if(native&&!selecting&&token){
       ui.closePanel();requestFit();
@@ -225,6 +241,7 @@
   window.addEventListener('orientationchange',viewportChanged,{passive:true});
   window.addEventListener('diannow-media-fit',fit);
   function clear(){
+    window.diannowQuietQuality?.clearFrame?.();
     clearTimeout(firstFrameRetry);firstFrameRetry=0;
     targetPoint=null;
     clearTimeout(scrollEndTimer);scrollEndTimer=0;scrollTotal=0;scrollSequence=0;
@@ -242,7 +259,7 @@
     frameCallback=null;native=false;layoutSignature='';drag=null;touches.clear();cursor.hidden=true;
     clearRefresh();refreshAvailable=false;refresh.hidden=true;hideCandidate();
     canvas.hidden=false;widgets.hidden=false;
-    size=null;nodes.clear();buttons.clear();widgets.replaceChildren();ctx.clearRect(0,0,canvas.width,canvas.height);serial=0;processing=Promise.resolve();
+    clearTileFrame();tileRevision=null;serial=0;processing=Promise.resolve();
     updateWorkspace(null);
   }
   function mode(on){
@@ -359,16 +376,50 @@
   function tileImage(data){
     return new Promise((resolve,reject)=>{const img=new Image();img.onload=()=>resolve(img);img.onerror=()=>reject(Error('图块读取失败'));img.src='data:image/webp;base64,'+data;});
   }
+  // ACKs and tiles have independent delivery order. Accept a newer tile
+  // batch before its ACK, but never draw an older one over a newer frame.
+  let tileRevision=null;
+  function clearTileFrame(){
+    size=null;nodes.clear();buttons.clear();widgets.replaceChildren();
+    ctx.clearRect(0,0,canvas.width,canvas.height);
+  }
+  function advanceTileRevision(revision){
+    if(!Number.isSafeInteger(revision)||revision<0)return;
+    if(tileRevision!==null&&revision<=tileRevision)return;
+    if(tileRevision!==null){
+      clearTileFrame();
+      window.diannowQuietQuality?.clearFrame?.();
+    }
+    tileRevision=revision;
+  }
+  window.addEventListener('diannow-quiet-quality',()=>{
+    if(token&&!native)advanceTileRevision(window.diannowQuietQuality?.revision?.());
+  });
+  function consumeTile(packet){
+    serial=packet.seq;
+    if(connection?.readyState==='open')connection.send(JSON.stringify({type:'winConsumed',window:token,seq:serial}));
+  }
   async function apply(packet,ch){
-    if(packet.window!==token||(ch!==connection&&ch!==renderChannel)||packet.seq<=serial)return;
-    const pieces=await Promise.all((packet.tiles||[]).map(async ([x,y,w,h,data])=>[x,y,w,h,data.startsWith('#')?data:await tileImage(data)]));
-    if(packet.window!==token||(ch!==connection&&ch!==renderChannel))return;
+    const active=()=>packet.window===token&&(ch===connection||ch===renderChannel)&&packet.seq>serial;
+    const stale=()=>Number.isSafeInteger(packet.quietRevision)&&
+      packet.quietRevision<Math.max(tileRevision??0,window.diannowQuietQuality?.revision?.()??0);
+    if(!active())return;
+    if(stale()){consumeTile(packet);return;}
+    advanceTileRevision(packet.quietRevision);
+    let pieces;
+    try{
+      pieces=await Promise.all((packet.tiles||[]).map(async ([x,y,w,h,data])=>[x,y,w,h,data.startsWith('#')?data:await tileImage(data)]));
+    }catch(error){
+      if(!active())return;
+      if(stale()){consumeTile(packet);return;}
+      throw error;
+    }
+    if(!active())return;
+    if(stale()){consumeTile(packet);return;}
     if(packet.size){
       size=packet.size;
       if(canvas.width!==size[0]||canvas.height!==size[1]){
-        const previous=document.createElement('canvas');previous.width=canvas.width;previous.height=canvas.height;
-        previous.getContext('2d').drawImage(canvas,0,0);
-        canvas.width=size[0];canvas.height=size[1];ctx.drawImage(previous,0,0,size[0],size[1]);
+        canvas.width=size[0];canvas.height=size[1];
       }
       fit();
     }
@@ -377,13 +428,13 @@
     for(const [x,y,w,h,img] of pieces){
       if(typeof img==='string'){ctx.fillStyle=img;ctx.fillRect(x,y,w,h);}else ctx.drawImage(img,x,y,w,h);
     }
-    serial=packet.seq;
-    if(connection?.readyState==='open')connection.send(JSON.stringify({type:'winConsumed',window:token,seq:serial}));
+    consumeTile(packet);
     if(selecting){
       clearTimeout(firstFrameTimer);
       if(packet.moreTiles){const active=token;firstFrameTimer=setTimeout(()=>{if(token===active)desktop('窗口画面超时，已返回桌面');},10000);return;}
       selecting=false;$('desktopInput').inert=false;mode(true);fit();viewport.focus({preventScroll:true});
     }
+    if(!packet.moreTiles&&size)window.diannowQuietQuality?.tileFrame?.(connection,canvas.width,canvas.height);
     if(!info.textContent||info.textContent==='正在读取窗口…')status(selected?.name||'应用窗口');
   }
   const watched=new WeakSet();
@@ -406,6 +457,7 @@
   }
   function setNativeSize(width,height){
     if(!(width>0&&height>0)||(size?.[0]===width&&size?.[1]===height))return;
+    window.diannowQuietQuality?.videoFrame?.(width,height);
     size=[width,height];fit();status(windowStatus());
   }
   function showNative(reply,id,previous){
