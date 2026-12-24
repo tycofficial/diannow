@@ -41,7 +41,7 @@
     current.painted = performance.now();
     const elapsed = Math.max(.15,(current.painted-current.started)/1000);
     meter.value = offset;
-    status.textContent = current.name + ' · ' + formatBytes(offset) + ' / ' + formatBytes(current.size)
+    status.textContent = (current.prefix || "") + current.name + ' · ' + formatBytes(offset) + ' / ' + formatBytes(current.size)
       + ' · ' + formatBytes(offset/elapsed) + '/秒';
   }
   function render(){
@@ -102,7 +102,7 @@
     current.onbufferedamountlow = () => wake?.();
     current.onopen = () => {
       clearTimeout(openTimer);
-      status.textContent = '可上传原文件，或选择电脑桌面上的文件下载。';
+      status.textContent = '可一次选多个文件，电脑会按时间和件数自动建文件夹。也可从电脑下载。';
       send('list');update();
     };
     let sequence = Promise.resolve();
@@ -145,15 +145,19 @@
     }
     send('finish');
   }
-  function nextUpload(){
+  function nextUpload(batchCount = pendingFiles.length, folder = ""){
     const file = pendingFiles.shift();
     if (!file) return;
     transfer = {direction:'upload',name:file.name,size:file.size,offset:0,sent:0,file,started:performance.now()};
-    status.textContent = '准备上传 ' + file.name;
-    send('upload',{name:file.name,size:file.size});
+    const batchIndex = batchCount - pendingFiles.length;
+    const prefix = batchCount > 1 ? batchIndex + '/' + batchCount + ' · ' : '';
+    Object.assign(transfer,{batchCount,batchIndex,prefix,folder});
+    status.textContent = prefix + '准备上传 ' + file.name;
+    send('upload',{name:file.name,size:file.size,...(batchCount > 1 ? {batchCount,batchIndex} : {})});
     update();
   }
   pick.onchange = () => {
+    if (transfer) return;
     pendingFiles = Array.from(pick.files);
     pick.value = '';
     if (!transfer && pendingFiles.length) {
@@ -221,14 +225,21 @@
     if (!current) return;
     if (current.direction === 'upload'){
       if (value.type === 'ready' && !current.pushing){
+        if (current.batchCount > 1){
+          if (!value.folder || (current.folder && current.folder !== value.folder))
+            throw Error('电脑端尚未准备好批量接收，请更新电脑端并刷新网页。');
+          current.folder = value.folder;
+        }
         current.pushing = true;
         push(current).catch(error=>{if(transfer===current)fail(error.message);});
       }else if (value.type === 'ack' && Number.isSafeInteger(value.offset) && current.offset < value.offset && value.offset <= current.sent){
         progress(current,value.offset);wake?.();
       }else if (value.type === 'saved'){
+        if (current.batchCount > 1 && (!current.folder || current.folder !== value.folder))
+          throw Error('未能确认接收文件夹，请检查电脑端。');
         end();
-        status.textContent = '已保存到电脑桌面 · DIANNOW 文件 · '+value.name;
-        if (pendingFiles.length) nextUpload();
+        status.textContent = '已保存到电脑桌面 · DIANNOW 文件 · '+(current.folder || value.name);
+        if (pendingFiles.length) nextUpload(current.batchCount,current.folder);
         else send('list');
       }
     }else if (value.type === 'download' && current.id===value.id && current.size===value.size && current.sink){

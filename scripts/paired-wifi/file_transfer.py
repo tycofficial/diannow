@@ -1,5 +1,6 @@
 """Bounded, authenticated data channel for copying files to and from Windows."""
 import asyncio
+from datetime import datetime
 import json
 import os
 from pathlib import Path
@@ -74,11 +75,28 @@ class DesktopFiles:
             raise OSError('桌面接收目录不可用')
         return folder
 
-    def new_upload(self,name,size):
+    def batch_directory(self,count):
+        root=self.inbox()
+        title=datetime.now().strftime('%Y-%m-%d %H-%M-%S')+f' · {count} 个文件'
+        for suffix in range(1,10001):
+            path=root/(title if suffix==1 else f'{title} ({suffix})')
+            try:
+                path.mkdir()
+                return path
+            except FileExistsError:
+                continue
+        raise OSError('同名文件夹过多')
+
+    def new_upload(self,name,size,folder=None):
         safe_name(name)
         if type(size) is not int or not 0<=size<=MAX_SIZE:
             raise ValueError('无效的文件大小')
-        folder=self.inbox()
+        root=self.inbox()
+        if folder is None:
+            folder=root
+        elif (folder.parent!=root or folder.resolve(strict=True)!=folder
+              or getattr(folder.lstat(),'st_file_attributes',0)&stat.FILE_ATTRIBUTE_REPARSE_POINT):
+            raise ValueError('接收文件夹已经变更')
         if shutil.disk_usage(folder).free<size:
             raise OSError('电脑可用磁盘空间不足')
         return tempfile.NamedTemporaryFile(mode='wb',dir=folder,prefix='.diannow-',suffix='.part',delete=False)
@@ -100,7 +118,7 @@ class DesktopFiles:
         for folder,group in [(self.inbox(),'接收目录'),(self.desktop,'桌面')]:
             candidates=[]
             for path in folder.iterdir():
-                if path.name.startswith('.diannow-'):
+                if path.name.startswith('.diannow-') or path.name.lower()=='desktop.ini':
                     continue
                 try:
                     info=plain_file(path)
@@ -136,6 +154,7 @@ class FileChannel:
         self.player=None
         self.messages=asyncio.Queue(maxsize=WINDOW//CHUNK+12)
         self.available={}
+        self.batch=None
         self.task=asyncio.create_task(self.run())
         channel.bufferedAmountLowThreshold=WINDOW//4
         channel.on('message',self.receive)
@@ -226,14 +245,30 @@ class FileChannel:
         name=item.get('name');size=item.get('size')
         # Open synchronously: no disk block is written on the media event loop.
         # This also avoids losing the temp handle if the peer closes mid-open.
-        out=self.files.new_upload(name,size)
+        count=item.get('batchCount')
+        index=item.get('batchIndex')
+        meta={}
+        if 'batchCount' in item or 'batchIndex' in item or self.batch:
+            if (type(count) is not int or type(index) is not int or not 1<=index<=count
+                or not 2<=count<=10000 or (count,index)!=(self.batch[:2] if self.batch else (count,1))):
+                raise ValueError('批量传输序号不正确，请重新选择文件')
+            safe_name(name)
+            folder=self.batch[2] if self.batch else self.files.batch_directory(count)
+            meta={'folder':folder.name}
+            out=self.files.new_upload(name,size,folder)
+        else:
+            out=self.files.new_upload(name,size)
         temp=Path(out.name)
         try:
-            await self.receive_upload(out,size)
+            await self.receive_upload(out,size,**meta)
             await self.disk_io(out.close)
             path=self.files.finish_upload(temp,name)
-            self.send('saved',name=path.name)
-            try:self.files.notify(path)
+            if meta:
+                self.batch=(count,index+1,folder) if index<count else None
+            self.send('saved',name=path.name,**meta)
+            if self.batch:
+                return
+            try:self.files.notify(path.parent if meta else path)
             except OSError:pass
         finally:
             out.close()
