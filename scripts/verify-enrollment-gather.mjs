@@ -16,13 +16,43 @@ function setup({pad=false,hidden=false,unsupported=false}={}){
   async setLocalDescription(){}
   close(){this.closed=true;}
  }
- vm.runInNewContext(js,{window:win,document:doc,navigator:{onLine:true},RTCPeerConnection:Peer,Date,
+ const storage=new Map();
+ const localStorage={getItem:k=>storage.get(k),setItem:(k,v)=>storage.set(k,v),removeItem:k=>storage.delete(k)};
+ vm.runInNewContext(js,{window:win,document:doc,navigator:{onLine:true},RTCPeerConnection:Peer,Date,localStorage,
    requestAnimationFrame:cb=>{frames.set(++id,cb);return id;},cancelAnimationFrame:i=>frames.delete(i),
    setTimeout:(cb,ms)=>{timers.set(++id,{cb,ms});return id;},clearTimeout:i=>timers.delete(i),clearInterval(){}});
  const api=win.diannowRecovery,life=new AbortController();
  const run=ms=>{for(const [key,timer] of [...timers])if(timer.ms===ms){timers.delete(key);timer.cb();}};
  const paint=()=>{for(const [key,cb] of [...frames]){frames.delete(key);cb();}run(0);};
  return {api,peers,win,doc,paint,life,run};
+}
+{
+ const html=fs.readFileSync(new URL('../wifi/index.html',import.meta.url),'utf8');
+ const start=html.match(/const returningDirect=([^;]+);/)?.[1];
+ const decision=html.match(/(forceRelay\|\|\(returningDirect[^,]+),retryDirect\?previousPeer/)?.[1];
+ assert.ok(start&&decision);
+ const x=setup();x.win.diannowRoute.mobileLink=()=>true;
+ const choose=(update={})=>vm.runInNewContext('const returningDirect='+start+';'+decision,{
+   window:x.win,attemptedMedia:false,retryDirect:false,mobile:true,attemptRoute:'direct',forceRelay:false,
+   fullGather:false,separateOnRetry:false,...update});
+ assert.equal(choose(),false);
+ x.api.rememberDirectPath(true);
+ assert.equal(choose(),true);
+ assert.equal(choose({attemptRoute:'mixed'}),false);
+ assert.equal(choose({attemptedMedia:true,separateOnRetry:true}),false);
+ assert.equal(choose({attemptedMedia:true,retryDirect:true}),false);
+ assert.equal(choose({attemptRoute:'tcp',forceRelay:true}),true);
+ x.api.afterProof(x.life.signal);x.paint();
+ assert.equal(x.peers[0].config.bundlePolicy,'balanced');
+ const slot=x.api.take(stun,false,choose());
+ assert.equal(slot.peer,x.peers[0]);assert.equal(slot.separate,true);
+ const old=slot.peer;
+ x.api.prepareReconnect(old);x.paint();
+ const retry=x.api.take(stun,true,false,old);
+ assert.equal(retry.peer.config.bundlePolicy,'max-bundle');
+ x.api.rememberDirectPath(false);assert.equal(choose(),false);
+ assert.ok(html.includes('画面帧间隔 P95（5 秒，含保活）'));
+ assert.ok(html.indexOf('最近操作确认')<html.indexOf('画面帧间隔 P95'));
 }
 for(const reason of ['denied','offline','pagehide','hidden','timeout','network']){
  const x=setup();x.api.afterProof(x.life.signal);assert.equal(x.peers.length,0);

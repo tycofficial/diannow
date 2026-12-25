@@ -196,7 +196,10 @@
     entry.frame=requestAnimationFrame(()=>{entry.work=setTimeout(()=>{
       if(directPreparation!==entry||document.hidden||navigator.onLine===false){finish();return;}
       let peer;
-      try{peer=newPeer(servers,false);entry.slot=create(servers,false,peer);entry.slot.local.catch(cancel);}
+      // A returning viewer can isolate SCTP from video on its first direct
+      // offer. Keep the ordinary bundled recovery path for failed links.
+      const separate=previous===null&&hasRecentDirectPath();
+      try{peer=newPeer(servers,separate);entry.slot=create(servers,separate,peer);entry.slot.local.catch(cancel);}
       catch{peer?.close();finish();}
     },0);});
   }
@@ -222,7 +225,7 @@
       const urls=servers.flatMap(s=>s.urls);
       const entry=directPreparation;
       const sameAttempt=previous?entry.previous===previous:entry.previous===null&&!routeLost;
-      const match=sameAttempt&&!separate&&entry.slot&&urls.length===entry.urls.length&&urls.every((url,i)=>url===entry.urls[i]);
+      const match=sameAttempt&&entry.slot&&entry.slot.separate===separate&&urls.length===entry.urls.length&&urls.every((url,i)=>url===entry.urls[i]);
       const local=entry.finish(match);if(local)return local;
     }
     if(!previous&&canTake(routeLost)){

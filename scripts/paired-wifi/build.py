@@ -49,8 +49,8 @@ once('  const offer=active.localDescription;', r'''  const allowReverse=forceRel
   }''')
 once("let reply;\n try{reply=await api('/api/ice',{cache:'no-store'})}catch{return}","const reply=await api('/api/ice',{cache:'no-store'});")
 once("viewerRelayTransport:tcpFallback?'tcp':undefined", 'wifiRelay:fullGather')
-once('12.02 · 23</small>','v105 · 远程桌面</small>')
-once('const VIEWER_BUILD=24;','const VIEWER_BUILD=105;')
+once('12.02 · 23</small>','v106 · 远程桌面</small>')
+once('const VIEWER_BUILD=24;','const VIEWER_BUILD=106;')
 once("const mode=document.getElementById('deviceMode').value;pad.hidden=mode!=='trackpad';",
      """const mode=document.getElementById('deviceMode').value;
  if(mode==='trackpad'){window.diannowRecovery.discard();window.diannowMode.select('pad');return;}
@@ -100,7 +100,7 @@ page=page[:begin]+"""const forceRelay=attemptRoute==='tcp';
   const fallbackServers=forceRelay&&fullGather?window.diannowRoute.compatibleRelays(iceServers):[];
   if(forceRelay&&!fallbackServers.length)throw Error('电脑未提供 TCP/TLS 中继，正在重新尝试');
   const slot=window.diannowRecovery.take(forceRelay?fallbackServers:attemptServers,routeLost,
-    forceRelay||!window.diannowRoute.mobileLink()&&(fullGather||separateOnRetry),retryDirect?previousPeer:null,
+    forceRelay||(returningDirect&&attemptRoute==='direct')||(!mobile&&(fullGather||separateOnRetry)),retryDirect?previousPeer:null,
     forceRelay?(window.diannowRoute.relayOnly?'only':'preferred'):null);
   pc=slot.peer;"""+page[end:]
 begin=page.index("  control=pc.createDataChannel('input'")
@@ -1095,6 +1095,7 @@ once("if(usedRelayRecently())fullGatherNext=true;observedRoute=null;", """const 
   if(!pairingKey)pairingKey=await window.diannowAccess.get();
   if(!current())return;
   connectStages={pageReadyMs:Math.max(0,accessStart-frameTimingStart),accessMs:Math.max(0,performance.now()-accessStart)};
+  const returningDirect=!attemptedMedia&&!retryDirect&&window.diannowRecovery.hasRecentDirectPath();
   const separateOnRetry=attemptedMedia&&!retryDirect;
   const mobile=window.diannowRoute.mobileLink();
   const budget=mobile?6800:attemptedMedia?7500:9000;attemptedMedia=true;
@@ -1469,12 +1470,13 @@ once("touchTiming.ack(value);gestureReceipts.ack(channel,value);actionFeedback.a
 once("touchTiming.ack(value);gestureReceipts.ack(channel,value);actionFeedback.ack(channel,value);const sentAt=pendingInputTimes.get(value.id);if(sentAt!==undefined){inputAckAt=performance.now();inputAckMs=Math.max(0,inputAckAt-sentAt);lastHostApply=Number.isFinite(value.hostQueueApplyMs)?value.hostQueueApplyMs:null;lastHostDispatch=Number.isFinite(value.hostReplyWaitMs)?value.hostReplyWaitMs:null;pendingInputTimes.delete(value.id)}", "touchTiming.ack(value,channel);gestureReceipts.ack(channel,value);actionFeedback.ack(channel,value);")
 once(" if(changed||switchedVideo)window.diannowQuietQuality?.clearFrame?.();", " if(changed||switchedVideo){touchTiming.reset();actionFeedback.reset();window.diannowQuietQuality?.clearFrame?.();}")
 once("   receiverReport={...connectStages", "   const action=touchTiming.recent(),inputAckAt=action?.at??null,inputAckMs=action?.elapsed??null,lastHostApply=action?.apply??null,lastHostDispatch=action?.dispatch??null;\n   receiverReport={...connectStages")
-once('</head>','<meta name="apple-mobile-web-app-capable" content="yes"><meta name="mobile-web-app-capable" content="yes"><link rel="stylesheet" href="./glass.css?v=105"><script defer src="./glass.js?v=105"></script><script defer src="./window-scene.js?v=105"></script><script src="./accessory-lock.js" defer></script><script src="./files.js" defer></script><script src="./camera.js" defer></script><script src="./speaker.js" defer></script></head>')
-page=re.sub(r'(<script src="\./[a-z-]+\.js)"',r'\1?v=105"',page)
+once("+' fps · 实显帧间隔 P95（5 秒） '+formatMs(receiverReport.videoGapP95Ms)+' ms · 心跳往返 '+formatMs(Date.now()-lastPong<=5000?pingRtt:null)+' ms · 操作通道往返 '+formatMs(inputHealth.rtt(control))+' ms · 最近操作确认 '+formatMs(inputAckMs)+' ms · 控制 ICE 往返 '", "+' fps · 最近操作确认 '+(inputAckMs===null?'暂无':formatMs(inputAckMs)+' ms')+' · 操作通道往返 '+formatMs(inputHealth.rtt(control))+' ms · 心跳往返 '+formatMs(Date.now()-lastPong<=5000?pingRtt:null)+' ms · 画面帧间隔 P95（5 秒，含保活） '+formatMs(receiverReport.videoGapP95Ms)+' ms'+(wantsWindowVideo()&&newFrameFps===0&&presentation.fps>0&&presentation.fps<=1.5?'（窗口暂无新帧）':'')+' · 控制 ICE 往返 '")
+once('</head>','<meta name="apple-mobile-web-app-capable" content="yes"><meta name="mobile-web-app-capable" content="yes"><link rel="stylesheet" href="./glass.css?v=106"><script defer src="./glass.js?v=106"></script><script defer src="./window-scene.js?v=106"></script><script src="./accessory-lock.js" defer></script><script src="./files.js" defer></script><script src="./camera.js" defer></script><script src="./speaker.js" defer></script></head>')
+page=re.sub(r'(<script src="\./[a-z-]+\.js)"',r'\1?v=106"',page)
 for folder in (root/'wifi',root/'docs'/'wifi'):
     folder.mkdir(parents=True,exist_ok=True)
     (folder/'index.html').write_text(page,encoding='utf8',newline='\n')
-    (folder/'version.json').write_text('{"build":105}\n',encoding='utf8',newline='\n')
+    (folder/'version.json').write_text('{"build":106}\n',encoding='utf8',newline='\n')
     if folder != root/'wifi':
         for asset in ('signal.js','access.js','input-health.js','recovery.js','mode.js','quiet-power.js','pad.js','pad-gestures.js','host-directory.json','glass.js','glass.css','window-scene.js'):
             (folder/asset).write_bytes((root/'wifi'/asset).read_bytes())
