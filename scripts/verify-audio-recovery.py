@@ -74,12 +74,12 @@ async def devices():
     original=audio.pyaudio.PyAudio;audio.pyaudio.PyAudio=FakeAudio
     try:
         capture=audio.DesktopAudioTrack();old=capture.stream
-        old.callback(np.ones(480,dtype=np.int16).tobytes(),240,{},0)
-        first=await capture.recv();assert first.samples==240
+        old.callback(np.ones(1920,dtype=np.int16).tobytes(),960,{},0)
+        first=await capture.recv();assert first.samples==960
         capture.last_capture-=2
         await asyncio.to_thread(capture._recover_capture)
         assert capture.recoveries==1 and old.closes==1 and capture.stream is not old
-        capture.stream.callback(np.ones(480,dtype=np.int16).tobytes(),240,{},0)
+        capture.stream.callback(np.ones(1920,dtype=np.int16).tobytes(),960,{},0)
         resumed=await capture.recv();assert resumed.pts>first.pts
         await asyncio.to_thread(capture.stop);assert capture.readyState=='ended'
 
@@ -101,9 +101,9 @@ async def devices():
         assert not capture.closed and capture.stream is None and capture.error
         pending=asyncio.create_task(capture.recv())
         await wait_until(lambda:capture.stream is not None)
-        capture.stream.callback(np.ones(480,dtype=np.int16).tobytes(),240,{},0)
+        capture.stream.callback(np.ones(1920,dtype=np.int16).tobytes(),960,{},0)
         resumed=await asyncio.wait_for(pending,1)
-        assert resumed.samples==240 and capture.recoveries==1 and capture.error is None
+        assert resumed.samples==960 and capture.recoveries==1 and capture.error is None
         await asyncio.to_thread(capture.stop)
 
         # Stop while read() is blocked on an empty device queue. Cleanup

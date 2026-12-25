@@ -323,12 +323,9 @@
   }
   const jitterTargets=new WeakMap();
   function setReceiverDelay(receiver,target){
-    try{
-      if('jitterBufferTarget' in receiver)receiver.jitterBufferTarget=target;
-      else if('playoutDelayHint' in receiver)receiver.playoutDelayHint=target/1000;
-      else return;
-      jitterTargets.set(receiver,target);
-    }catch{}
+    for(const [key,value] of [['jitterBufferTarget',target],['playoutDelayHint',target/1000]]){
+      try{if(key in receiver){receiver[key]=value;jitterTargets.set(receiver,target);return;}}catch{}
+    }
   }
   function resetReceiverDelay(peer,track){
     if(!track)return;
@@ -336,16 +333,24 @@
     if(receiver)setReceiverDelay(receiver,0);
   }
   const audioSamples=new WeakMap();
-  function tuneAudioReceiver(peer,track,inbound,camera,relay){
+  function tuneAudioReceiver(peer,track,inbound,camera,relay,stable=false,report=null){
     const receiver=track&&peer?.getReceivers?.().find(item=>item.track===track);
     if(!receiver)return;
     const previous=audioSamples.get(receiver);
+    stable=!!stable&&!camera;
+    if(stable&&report&&inbound?.transportId){
+      const pair=report.get(report.get(inbound.transportId)?.selectedCandidatePairId);
+      const types=[report.get(pair?.localCandidateId)?.candidateType,report.get(pair?.remoteCandidateId)?.candidateType];
+      if(types.includes('relay'))relay=true;
+      else if(types.every(Boolean))relay=false;
+    }
+    if(stable&&!inbound&&previous?.stable)return;
     const concealed=inbound?.concealedSamples;
     const received=inbound?.totalSamplesReceived;
     const packetsLost=inbound?.packetsLost;
     const delay=inbound?.jitterBufferDelay;
     const emitted=inbound?.jitterBufferEmittedCount;
-    const sameStream=!!previous&&previous.id===inbound?.id&&previous.camera===!!camera;
+    const sameStream=!!previous&&!!previous.stable===stable&&previous.id===inbound?.id&&previous.camera===!!camera;
     const lost=sameStream&&Number.isFinite(concealed)&&Number.isFinite(previous?.concealed)?concealed-previous.concealed:0;
     const total=sameStream&&Number.isFinite(received)&&Number.isFinite(previous?.received)?received-previous.received:0;
     const packetLoss=sameStream&&Number.isFinite(packetsLost)&&Number.isFinite(previous?.packetsLost)?packetsLost-previous.packetsLost:0;
@@ -354,6 +359,17 @@
     const bufferedMs=delayDelta!==null&&emittedDelta!==null&&delayDelta>=0&&emittedDelta>0?delayDelta/emittedDelta*1000:null;
     const jitter=Number.isFinite(inbound?.jitter)?Math.max(0,inbound.jitter*1000):0;
     const late=lost>=480&&total>=4800&&lost/total>.01;
+    if(stable){
+      // Buffer only remote sound. Leave video, camera and control latency alone.
+      const base=relay?160:120, current=jitterTargets.get(receiver);
+      const gaps=packetLoss>0||lost>=480;
+      const penalty=packetLoss>=2||lost>=1440?100:gaps?60:0;
+      const desired=Math.min(320,Math.round(base+Math.max(0,jitter-8)*2+penalty));
+      const target=!previous?.stable||current===undefined?desired:Math.max(desired,current-6);
+      if(target!==current)setReceiverDelay(receiver,target);
+      audioSamples.set(receiver,{id:inbound?.id,concealed,received,packetsLost,delay,emitted,camera:false,stable:true});
+      return;
+    }
     // No extra playout delay just for selecting the camera. Keep protection
     // against actual concealed samples and drain it within a few good reports.
     const floor=camera?(relay===true?22:8):relay?28:12;

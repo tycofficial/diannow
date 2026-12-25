@@ -49,8 +49,8 @@ once('  const offer=active.localDescription;', r'''  const allowReverse=forceRel
   }''')
 once("let reply;\n try{reply=await api('/api/ice',{cache:'no-store'})}catch{return}","const reply=await api('/api/ice',{cache:'no-store'});")
 once("viewerRelayTransport:tcpFallback?'tcp':undefined", 'wifiRelay:fullGather')
-once('12.02 · 23</small>','v101 · 远程桌面</small>')
-once('const VIEWER_BUILD=24;','const VIEWER_BUILD=101;')
+once('12.02 · 23</small>','v102 · 远程桌面</small>')
+once('const VIEWER_BUILD=24;','const VIEWER_BUILD=102;')
 once("const mode=document.getElementById('deviceMode').value;pad.hidden=mode!=='trackpad';",
      """const mode=document.getElementById('deviceMode').value;
  if(mode==='trackpad'){window.diannowRecovery.discard();window.diannowMode.select('pad');return;}
@@ -1017,6 +1017,47 @@ once("if(!inbound){recoverVideo();return}const videoTransport=inbound.transportI
      "const videoTransport=inbound?.transportId?")
 once("for(const hint of ['jitterBufferTarget','playoutDelayHint'])",
      "if(event.track.kind==='video')for(const hint of ['jitterBufferTarget','playoutDelayHint'])")
+once('''<select id="audioMode"><option value="low">''', '''<select id="audioMode"><option value="stable">稳定原声</option><option value="low">''')
+once('''let audioContext=null,audioSource=null,audioGain=null,''', '''let audioLimiter=null,audioContext=null,audioSource=null,audioGain=null,''')
+once('''for(const node of [audioSource,audioGain])''', '''for(const node of [audioSource,audioGain,audioLimiter])''')
+once("audioSource=null;audioGain=null;audioOutputMode='off'", "audioSource=null;audioGain=null;audioLimiter=null;audioOutputMode='off'")
+once('''function connectAudioGraph(stream){disconnectAudioGraph();audioSource=audioContext.createMediaStreamSource(stream);audioGain=audioContext.createGain();audioGain.gain.value=0;audioSource.connect(audioGain);audioGain.connect(audioContext.destination);desktopAudio.muted=true;audioGain.gain.value=1;audioOutputMode='webaudio';speakerState('on','声音开启')}
+''', '''function connectAudioGraph(stream){
+ disconnectAudioGraph();
+ audioSource=audioContext.createMediaStreamSource(stream);audioGain=audioContext.createGain();
+ audioGain.gain.value=0;audioSource.connect(audioGain);
+ const stable=document.getElementById('audioMode').value==='stable'&&!window.diannowCameraActive;
+ if(stable&&audioContext.createDynamicsCompressor){
+  audioLimiter=audioContext.createDynamicsCompressor();
+  audioLimiter.threshold.value=-8;audioLimiter.knee.value=6;audioLimiter.ratio.value=12;
+  audioLimiter.attack.value=.002;audioLimiter.release.value=.15;
+  audioGain.connect(audioLimiter);audioLimiter.connect(audioContext.destination);
+ }else audioGain.connect(audioContext.destination);
+ desktopAudio.muted=true;
+ const peak=stable ? .94 : 1;
+ if(audioGain.gain.linearRampToValueAtTime){
+  audioGain.gain.setValueAtTime(0,audioContext.currentTime);
+  audioGain.gain.linearRampToValueAtTime(peak,audioContext.currentTime+.025);
+ }else audioGain.gain.value=peak;
+ audioOutputMode='webaudio';speakerState('on','声音开启');
+}
+''')
+once(''' desktopAudio.muted=true;speakerState('waiting','声音启动中');''', ''' if(current()&&!fromGesture&&audioSource?.mediaStream===stream&&audioContext?.state==='running'&&audioOutputMode==='webaudio')return;
+ if(current()&&!fromGesture&&audioOutputMode==='element'&&desktopAudio.srcObject===stream&&!desktopAudio.paused&&!desktopAudio.muted)return;
+ desktopAudio.muted=true;speakerState('waiting','声音启动中');''')
+once('''new AudioContextClass({latencyHint:'interactive'})''', '''new AudioContextClass({latencyHint:document.getElementById('audioMode').value==='stable'?'playback':'interactive'})''')
+once('''try{await desktopAudio.play();if(!current())return;audioFallbackPreferred=true;''', '''try{
+    for(let retry=0;;retry++){
+     try{await desktopAudio.play();break;}
+     catch(error){
+      if(!current())return;
+      if(error?.name!=='AbortError'||retry>=2)throw error;
+      await new Promise(resolve=>setTimeout(resolve,180*(retry+1)));
+      if(!current())return;
+     }
+    }
+    if(!current())return;audioFallbackPreferred=true;''')
+once('''if(audioEnabled&&audioTracksReady())enableAudio(false)}''', '''if(audioEnabled&&audioTracksReady())enableAudio(false,previousCameraSound===false)}''')
 # The ordered cameraState already starts the Windows microphone source.
 # A second, independent audioState can arrive ahead of it and open loopback.
 once('async function enableAudio(fromGesture){','async function enableAudio(fromGesture,cameraOnly=false){')
@@ -1024,7 +1065,7 @@ once("if(current())send({type:'audioState',enabled:true});",
      "if(current()&&!cameraOnly)send({type:'audioState',enabled:true});")
 once("if(audioEnabled)enableAudio(false)}};",
      "if(audioEnabled)enableAudio(false,previousCameraSound===false)}};")
-once("  if(previousStats){", """  window.diannowRecovery.tuneAudioReceiver?.(statsPeer,remoteAudioStream?.getAudioTracks?.()[0],audioInbound,window.diannowCameraActive,observedRoute);
+once("  if(previousStats){", """  window.diannowRecovery.tuneAudioReceiver?.(statsPeer,remoteAudioStream?.getAudioTracks?.()[0],audioInbound,window.diannowCameraActive,observedRoute,audioEnabled&&document.getElementById('audioMode').value==='stable',report);
   const presentation=presentationMetrics(playbackQuality);
   if(!inbound&&!window.diannowCameraActive){previousStats=null;recoverVideo({inboundMissing:true});return;}
   let windowStatsSample=null;
@@ -1377,12 +1418,12 @@ once("const value=JSON.parse(event.data);if(value.type==='displayAck')", """cons
 once("viewerId,viewerVersion:'12.02.'+VIEWER_BUILD,", "viewerId,autoReconnect:quietHadDesktop,pageId:window.diannowQuiet?.pageId,viewerVersion:'12.02.'+VIEWER_BUILD,")
 once("viewerId:id,viewerVersion:'wifi-'+VIEWER_BUILD,", "viewerId:id,autoReconnect:true,viewerVersion:'wifi-'+VIEWER_BUILD,")
 once("window.desktopBoot.stage('ready');if(stoppedHistoryReturn())", "window.desktopBoot.stage('ready');if(quietPaused()){intentional=true;}else if(stoppedHistoryReturn())")
-once('</head>','<meta name="apple-mobile-web-app-capable" content="yes"><meta name="mobile-web-app-capable" content="yes"><link rel="stylesheet" href="./glass.css?v=101"><script defer src="./glass.js?v=101"></script><script defer src="./window-scene.js?v=101"></script><script src="./accessory-lock.js" defer></script><script src="./files.js" defer></script><script src="./camera.js" defer></script><script src="./speaker.js" defer></script></head>')
-page=re.sub(r'(<script src="\./[a-z-]+\.js)"',r'\1?v=101"',page)
+once('</head>','<meta name="apple-mobile-web-app-capable" content="yes"><meta name="mobile-web-app-capable" content="yes"><link rel="stylesheet" href="./glass.css?v=102"><script defer src="./glass.js?v=102"></script><script defer src="./window-scene.js?v=102"></script><script src="./accessory-lock.js" defer></script><script src="./files.js" defer></script><script src="./camera.js" defer></script><script src="./speaker.js" defer></script></head>')
+page=re.sub(r'(<script src="\./[a-z-]+\.js)"',r'\1?v=102"',page)
 for folder in (root/'wifi',root/'docs'/'wifi'):
     folder.mkdir(parents=True,exist_ok=True)
     (folder/'index.html').write_text(page,encoding='utf8',newline='\n')
-    (folder/'version.json').write_text('{"build":101}\n',encoding='utf8',newline='\n')
+    (folder/'version.json').write_text('{"build":102}\n',encoding='utf8',newline='\n')
     if folder != root/'wifi':
         for asset in ('signal.js','access.js','input-health.js','recovery.js','mode.js','quiet-power.js','pad.js','pad-gestures.js','host-directory.json','glass.js','glass.css','window-scene.js'):
             (folder/asset).write_bytes((root/'wifi'/asset).read_bytes())

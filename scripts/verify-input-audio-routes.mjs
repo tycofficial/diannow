@@ -203,6 +203,19 @@ assert.equal(desktopRx.jitterBufferTarget,80);
 tuneAudioReceiver(desktopPeer,audioTrack,{id:'desk',jitter:.002,concealedSamples:1200,totalSamplesReceived:144000,packetsLost:1,jitterBufferDelay:18816,jitterBufferEmittedCount:144000},false,false);
 assert.equal(desktopRx.jitterBufferTarget,76,'Desktop mode keeps original 4ms step even when backlog >150ms');
 
+// Stable desktop sound can absorb jitter independently of video and camera.
+const stableRx={track:audioTrack,jitterBufferTarget:0};
+const stablePeer={getReceivers:()=>[stableRx]};
+const sampleSound=packetsLost=>tuneAudioReceiver(stablePeer,audioTrack,{id:'s',jitter:.002,packetsLost},false,false,true);
+sampleSound(0);assert.equal(stableRx.jitterBufferTarget,120);
+sampleSound(2);assert.equal(stableRx.jitterBufferTarget,220);
+tuneAudioReceiver(stablePeer,audioTrack,null,false,false,true);
+assert.equal(stableRx.jitterBufferTarget,220);
+sampleSound(2);assert.equal(stableRx.jitterBufferTarget,214);
+const fallbackRx={track:audioTrack,set jitterBufferTarget(v){throw Error('unsupported')},playoutDelayHint:0};
+tuneAudioReceiver({getReceivers:()=>[fallbackRx]},audioTrack,{id:'hint',jitter:.001},false,true,true);
+assert.equal(fallbackRx.playoutDelayHint,.16);
+
 // PlayoutDelayHint fallback also recovers immediately on camera backlog.
 const hintRx={track:audioTrack,playoutDelayHint:0};
 const hintPeer={getReceivers:()=>[hintRx]};
