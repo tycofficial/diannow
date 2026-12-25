@@ -24,7 +24,7 @@ const paper={style:{},getBoundingClientRect(){
     width:parseFloat(this.style.width)*scale,height:parseFloat(this.style.height)*scale};
 }};
 const env={paper,size:[1508,1080],native:true,fill:false,viewport:{getBoundingClientRect:()=>bounds},
-  main:{getBoundingClientRect:()=>bounds,closest:selector=>selector==='.with-panel'&&panel},
+  main:{getBoundingClientRect:()=>bounds,closest:selector=>['.with-panel','.with-panel:not(.with-window-picker)'].includes(selector)&&panel},
   window:{devicePixelRatio:2,diannowNotice:message=>notices.push(message)},document:{hidden:false},performance:{now:()=>now},
   paintCursor(){},fitCandidate(){},selecting:false,token:'window-a',layoutSignature:'',resizeTimer:0,
   lastFullViewportPixels:null,fitFlight:null,fitOwner:false,correctionTimer:0,correctedFit:null,

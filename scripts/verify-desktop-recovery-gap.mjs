@@ -51,7 +51,7 @@ assert.equal(stat.duration,null,'an acknowledgement from the previous foreground
 now=7000;stat.begin(c,true);stat.bind(b);now=7100;win.dispatchEvent(new Event('pagehide'));ack(b,7200,7300);stat.ready();stat.presented();redraw();assert.equal(docNodes.size,0);
 assert.match(html,/onclick=async\(\)=>\{intentional=true;resetRecoveryInterval\(\)/);
 assert.match(html,/recovery\?\.begin\(control,!!pc&&primed&&!intentional\)/);
-assert.match(html,/if\(channel===control\)inputHealth.recovery\?\.bind\(channel\)/);
+assert.match(html,/if\(channel===control\)\{\s*quietQuality\.reset\(\);inputHealth.recovery\?\.bind\(channel\)/);
 assert.match(html,/recordFirstDesktopFrame[\s\S]*?window.diannowInputHealth\?\.recovery\?\.presented\(\)/);
 assert.match(html,/outageAt=null;inputHealth.recovery\?\.ready\(\)/);
 assert.match(html,/recoveryGapMs:document.hidden\?null:inputHealth.recovery.duration/);

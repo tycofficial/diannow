@@ -531,3 +531,31 @@ body.picking-window #quietSleepNow,body.focusMode #quietSleepNow{visibility:hidd
   #windowPicker[data-settings=true] .window-library,#windowPicker:not([data-settings=true]) .window-settings{display:none}
   #windowPicker .window-settings{padding-top:7px}
 }
+
+/* Make the chooser reachable above the settings card at phone widths. */
+#glassWorkspace #windowWorkspace{color:#d3eeff!important;background:linear-gradient(145deg,#76c9ff3d,#507dab24)!important;border:1px solid #a8dfff77!important;border-radius:13px!important}
+#glassPane #pickWindowNow{
+  display:flex;align-items:center;justify-content:space-between;gap:5px;width:100%;min-height:46px;margin:0 0 9px;
+  background:#23547d!important;color:#f6fbff!important;border:1px solid #9bc9eb!important;border-radius:14px!important;
+  padding:9px 12px!important;font:600 14px/1.35 system-ui;touch-action:manipulation
+}
+#pickWindowNow span{font-size:12px;color:#d9edff;font-weight:500}
+#glassWorkspace .window-build{display:block;font-size:9px;line-height:1.1;font-weight:600;letter-spacing:.06em;color:#b9dcf6}
+#glassWorkspace.with-window-picker #glassPane{overflow:hidden}
+#windowPicker .window-picker-body,#windowPicker .window-library,#windowPicker .window-settings{touch-action:pan-y;-webkit-overflow-scrolling:touch}
+@media(max-width:655px){
+  #glassWorkspace .glass-top{padding-right:141px}
+  #glassWorkspace .glass-top .glass-logo{display:none}
+  #glassWorkspace .glass-brand{padding:5px 8px}
+  #glassWorkspace .glass-brand h1{font-size:11px!important}
+  #glassWorkspace .glass-summary{padding:4px 7px}
+  #glassWorkspace #status[data-ready=true]{line-height:1.3}
+}
+@media(min-width:656px){#glassWorkspace .glass-top{padding-right:153px}}
+body.glass-desktop.focusMode #glassWorkspace{padding:0}
+
+#windowPicker .window-row{display:grid;grid-template-columns:minmax(0,1fr);gap:7px;align-items:stretch}
+#windowPicker .with-reading .window-row{grid-template-columns:minmax(0,1fr) 82px}
+#windowPicker .window-read-tip{font-size:12px;line-height:1.45;color:#c6daee;margin:0 0 10px}
+#windowPicker .window-read{font-weight:600;font-size:13px;min-height:46px;line-height:1.35;color:#102f44;background:#bfe6ff!important;border:1px solid #d3f2ff;border-radius:15px!important;touch-action:manipulation;padding:6px!important}
+#windowPicker .window-library:not(.with-reading) .window-read{display:none!important}

@@ -566,11 +566,11 @@
     if(phone||window.diannowMode.clientKind==='iPad'||window.diannowMode.touchTablet){
       body.classList.toggle('glass-phone',phone);
       const label=make('label','glass-media-fit',phone?'画面适配':'应用窗口画面适配'),choice=make('select');
-      const key=phone?'diannow.phone-media-fit':'diannow.ipad-window-fit';
-      for(const [value,text] of [['cover','铺满屏幕'],['contain','显示完整画面']]){
+      const key=phone?'diannow.phone-fit-v2':'diannow.tablet-fit-v2';
+      for(const [value,text] of [['contain','完整显示 · 不裁切'],['cover','铺满 · 可能裁边']]){
         const option=make('option','',text);option.value=value;choice.append(option);
       }
-      try{choice.value=localStorage.getItem(key)==='contain'?'contain':'cover';}catch{choice.value='cover';}
+      try{choice.value=localStorage.getItem(key)==='cover'?'cover':'contain';}catch{choice.value='contain';}
       label.append(choice);settings.insertBefore(label,$('stats'));
       let x=.5,y=.5,windowView=false,inputPanel=false;
       // Desktop video, the window overlay and pointer hit testing all use

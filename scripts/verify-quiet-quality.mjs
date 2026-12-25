@@ -38,6 +38,7 @@ const env={
   qualitySelect:select('2160'),fpsSelect:select('120'),
   quality:select('4k'),rate:select('120'),qualityLabel:element(),rateLabel:element(),profileHint:element(),
   rendering:select('video'),lastFullViewportPixels:null,
+  phoneLayout:true,innerWidth:375,innerHeight:599,readTip:element(),library:{classList:{toggle(){}}},
   workspace:'',workspaceDetails:'',workspaceHint:element(),requestFit(){},
   main:{getBoundingClientRect:()=>({width:1920,height:1080}),closest:()=>null},
 };
@@ -46,6 +47,7 @@ vm.runInNewContext([
   'const active=pc;',
   between(builder,"active.addEventListener?.('iceconnectionstatechange'","  bindChannel(control);"),
   between(builder,'function desktopProfile(){','"""+page[end:]'),
+  between(scene,'function showReading()', 'heading.append(count,'),
   between(scene,'const quietProfile=','zoom.onclick='),
   between(scene,'function isQuiet(){','function updateWorkspace('),
   between(scene,'function targetPixels(){','function fitSignature('),
@@ -69,6 +71,7 @@ assert(desktop.hidden&&app.hidden);
 assert.equal(env.targetPixels().quality,'4k');
 switchMode('fake_off');
 assert.deepEqual(changes,['480']);
+assert.equal(env.readTip.hidden,false,'phone reading is offered at the low cap');
 assert.equal(sizes.textContent,'等待画面');
 assert(!desktop.hidden&&!app.hidden&&hint.hidden&&env.qualityLabel.hidden&&env.qualitySelect.parentElement.hidden);
 assert.deepEqual({...env.desktopProfile()},{quality:'2160',fps:120,fixedProfile:true});

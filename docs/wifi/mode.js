@@ -3,7 +3,10 @@
   let saved;
   try{saved=localStorage.getItem('diannow.start-mode');}catch{}
   const phone=/iPhone|iPod/i.test(navigator.userAgent)||navigator.maxTouchPoints>0&&Math.min(screen.width,screen.height)<600;
-  let isPad=saved==='pad'||(saved!=='desktop'&&phone);
+  // The window chooser link opens the desktop once, without changing the saved device mode.
+  let pickWindows=false;
+  try{pickWindows=new URL(location.href).searchParams.get('windows')==='1';}catch{}
+  let isPad=!pickWindows&&(saved==='pad'||(saved!=='desktop'&&phone));
   const alias=/\/wifi\/(?:index\.html)?$/.test(location.pathname);
   if(alias){
     const root=new URL('../',location.href);
@@ -189,7 +192,7 @@
   const clientKind=phone?'phone':/iPad/.test(navigator.userAgent)||navigator.platform==='MacIntel'&&navigator.maxTouchPoints>1?'iPad':'desktop';
   window.diannowWindowActive=false;
   const touchTablet=!phone&&navigator.maxTouchPoints>0&&(/Android|Tablet/i.test(navigator.userAgent)||window.matchMedia?.('(pointer:coarse)')?.matches);
-  window.diannowMode={isPad,alias,clientKind,touchTablet,select(mode){
+  window.diannowMode={isPad,alias,clientKind,touchTablet,pickWindows,select(mode){
     if(!['pad','desktop'].includes(mode))return;
     try{localStorage.setItem('diannow.start-mode',mode);}catch{}
     location.reload();

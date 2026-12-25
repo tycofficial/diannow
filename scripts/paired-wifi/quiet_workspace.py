@@ -1,4 +1,4 @@
-"""Temporary per-window 1440p source mode for an already active secondary VDD.
+"""Temporary per-window reading or 1440p source mode for an already active secondary VDD.
 
 The full desktop and a locked/open-lid viewer never call apply(). Do not
 save the mode to Windows or restore a whole topology after a lid change.
@@ -39,6 +39,15 @@ class Output:
         return self.display['name']
 
 
+def same_geometry(mode, bounds, source, rotation):
+    # The VDD reports unrotated CCD source pixels for a quarter turn.
+    # GDI and the live desktop must agree on both origin and visible size.
+    x,y,w,h=spec(mode)[:4]
+    if tuple(bounds)!=(x,y,w,h) or mode.orientation+1!=rotation:
+        return False
+    return tuple(source)==(x,y,w,h) or (rotation in (2,4) and tuple(source)==(x,y,h,w))
+
+
 def inspect(name):
     from extended_pool import reserved_names
     if name in reserved_names():
@@ -58,9 +67,7 @@ def inspect(name):
     mode = DEVMODE()
     mode.dmSize = c.sizeof(mode)
     if (not ccd.api.EnumDisplaySettingsW(name,-1,c.byref(mode))
-            or spec(mode)[:4] != tuple(display['bounds'])
-            or spec(mode)[:4] != ccd.source_bounds(snap,path)
-            or mode.orientation+1 != path.target.rotation):
+            or not same_geometry(mode,display['bounds'],ccd.source_bounds(snap,path),path.target.rotation)):
         raise RuntimeError('Display geometry is changing')
     return Output(display,identity,mode,{k:ccd.signature(snap,p) for k,p in paths.items() if k!=key})
 
@@ -71,8 +78,16 @@ def submit(name, mode, *, test):
     return ccd.api.ChangeDisplaySettingsExW(name,c.byref(config),None,2 if test else 0,None) == 0
 
 
-def candidate(before, portrait):
-    w,h,orientation = (1440,2560,1) if portrait else (2560,1440,0)
+def target_mode(portrait, mobile):
+    if mobile:
+        if not portrait:
+            raise ValueError('Reading mode requires a portrait screen')
+        return 768,1366,1
+    return (1440,2560,1) if portrait else (2560,1440,0)
+
+
+def candidate(before, portrait, *, mobile=False):
+    w,h,orientation = target_mode(portrait,mobile)
     old = before.mode
     # Retain the low idle refresh when available. Encoding remains capped at 15 fps.
     modes = [m for m in supported_modes(before.name)
@@ -107,7 +122,7 @@ class TemporaryMode:
     def __init__(self):
         self.original = self.expected = None
 
-    def apply(self, display, portrait, allowed):
+    def apply(self, display, portrait, allowed, *, mobile=False):
         if not eligible(display) or not allowed():
             raise RuntimeError('Only an authorized private virtual output may change')
         with ccd.WORKSPACE_LOCK, physical_pixels():
@@ -116,10 +131,10 @@ class TemporaryMode:
                 raise RuntimeError('Outdated workspace')
             if self.original and (self.original.identity!=before.identity or spec(before.mode)!=self.expected):
                 raise RuntimeError('Workspace was changed externally')
-            target = (1440,2560) if portrait else (2560,1440)
-            if spec(before.mode)[2:4] == target:
+            target = target_mode(portrait,mobile)
+            if spec(before.mode)[2:5] == target:
                 return before.display
-            mode=candidate(before,portrait)
+            mode=candidate(before,portrait,mobile=mobile)
             checked=inspect(before.name)
             if (before.identity != checked.identity or spec(before.mode) != spec(checked.mode)
                     or before.others != checked.others or not allowed()):

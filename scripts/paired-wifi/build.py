@@ -49,8 +49,8 @@ once('  const offer=active.localDescription;', r'''  const allowReverse=forceRel
   }''')
 once("let reply;\n try{reply=await api('/api/ice',{cache:'no-store'})}catch{return}","const reply=await api('/api/ice',{cache:'no-store'});")
 once("viewerRelayTransport:tcpFallback?'tcp':undefined", 'wifiRelay:fullGather')
-once('12.02 · 23</small>','v99 · 远程桌面</small>')
-once('const VIEWER_BUILD=24;','const VIEWER_BUILD=99;')
+once('12.02 · 23</small>','v100 · 远程桌面</small>')
+once('const VIEWER_BUILD=24;','const VIEWER_BUILD=100;')
 once("const mode=document.getElementById('deviceMode').value;pad.hidden=mode!=='trackpad';",
      """const mode=document.getElementById('deviceMode').value;
  if(mode==='trackpad'){window.diannowRecovery.discard();window.diannowMode.select('pad');return;}
@@ -155,6 +155,10 @@ function restartPending(resetSignal=false,rotate=true){
  if(rotate)advanceConnectionRoute();
  connecting=false;connect();
 }
+function recentInbound(ch,age){
+ return Date.now()-Math.max(lastPong||0,lastPresentedFrame||0,lastReceivedFrame||0,lastDecodedFrame||0)<age||
+  !!inputHealth.recent?.(ch,age)||!!inputHealth.recent?.(motion,age)||!!window.diannowWindowAlive?.(ch,age);
+}
 function waitForLink(peer){
  clearTimeout(recoveryTimer);
  if(intentional||document.hidden||navigator.onLine===false)return;
@@ -163,13 +167,22 @@ function waitForLink(peer){
  // A brief upload or scheduling spike can make ICE report disconnected
  // while SCTP and the media tracks are still usable. Keep the existing
  // transport alive. A closed channel or actual ICE failure retries quickly.
- const live=peer.sctp?.state==='connected'&&peer.iceConnectionState!=='failed';
- const grace=live?3600:900;
+ const live=()=>peer.sctp?.state==='connected'&&!['failed','closed'].includes(peer.iceConnectionState);
+ const mobile=primed&&window.diannowRoute.mobileLink();
+ const grace=live()?(mobile?5400:3600):900;
  const since=peer.diannowLinkGap??=performance.now();
- recoveryTimer=setTimeout(()=>{
+ const elapsed=()=>performance.now()-since;
+ const expire=()=>{
   if(pc!==peer||!['disconnected','connecting'].includes(peer.connectionState)||intentional||document.hidden||navigator.onLine===false)return;
+  // Some browsers deliver frames or Windows acknowledgements before the
+  // ICE state changes. Give only this peer a bounded chance to settle.
+  const left=(mobile?8400:6200)-elapsed();
+  if(live()&&left>0&&recentInbound(control,1600)){
+   recoveryTimer=setTimeout(expire,Math.min(left,900));return;
+  }
   relayNext=false;fullGatherNext=observedRoute!==false;connecting=false;connect();
- },Math.max(0,grace-(performance.now()-since)));
+ };
+ recoveryTimer=setTimeout(expire,Math.max(0,grace-elapsed()));
 }
 function checkNetwork(changed){
  if(document.hidden||navigator.onLine===false||intentional)return;
@@ -180,11 +193,10 @@ function checkNetwork(changed){
   queueReconnect();return;
  }
  const peer=pc,ch=control,check=++resumeProbe;
- const budget=changed?1800:3600;
+ const budget=changed?(window.diannowRoute.mobileLink()?3200:1800):3600;
  inputHealth.confirm(ch,budget).then(ok=>{
   if(check!==resumeProbe||peer!==pc||ch!==control||document.hidden||intentional||ok)return;
-  const quiet=()=>!window.diannowWindowAlive?.(ch,budget)&&Date.now()-lastPresentedFrame>budget&&
-   !inputHealth.recent?.(ch,budget);
+  const quiet=()=>control===ch&&peer===pc&&!recentInbound(ch,budget);
   if(quiet())queueReconnect(quiet);
   else if(backendFeatures.includes('inputStreamRetirement'))startInputRepair(performance.now());
   else checkInput();
@@ -319,10 +331,10 @@ function checkInput(){
  if(control?.readyState==='open'&&now-(inputOpenedAt||inputConnectedAt)<2500)return;
  if(!repairStarted&&checkingInputPath===control&&control?.readyState==='open')return;
  if(!repairStarted)startInputRepair(now);
- const videoActive=Date.now()-lastPresentedFrame<2500;
+ const videoActive=Date.now()-Math.max(lastPresentedFrame,lastReceivedFrame,lastDecodedFrame)<2500;
  // A video or window update proves the existing transport is still alive.
  // Give the replacement stream a chance before tearing down the decoder.
- const repairBudget=videoActive||window.diannowWindowAlive?.(control,2500)?6200:4200;
+ const repairBudget=videoActive||window.diannowWindowAlive?.(control,2500)?(window.diannowRoute?.mobileLink?.()?7800:6200):4200;
  if(now-repairStarted<=repairBudget||!primed&&now-inputConnectedAt<12000)return;
  if(!primed)advanceConnectionRoute();
  const started=repairStarted;
@@ -998,7 +1010,7 @@ once('function primeRecovery(){','function primeRecovery(){if(window.diannowRout
 once("function usedRelayRecently(){","""window.addEventListener('diannow-network-change',event=>{
  if(event.detail?.authenticatedAfterOffline===true){checkNetwork(false);return;}
  fullGatherNext=false;relayNext=false;nextAutomaticRoute=null;observedRoute=null;routeDescription='线路测量中';
- window.diannowRecovery.discard();checkNetwork(true);
+ window.diannowRecovery.clearMobileDrops?.();window.diannowRecovery.discard();checkNetwork(true);
 });
 function usedRelayRecently(){""")
 begin=page.index('active=pc;connectionDeadline=setTimeout(')
@@ -1036,7 +1048,7 @@ once("if(usedRelayRecently())fullGatherNext=true;observedRoute=null;", """const 
 once("const iceReady=window.diannowRecovery.canTake(routeLost)||await loadIce();",
      "const iceReady=retryDirect||(attemptRoute!=='tcp'&&window.diannowRecovery.canTake(routeLost))||await loadIce();")
 once("connecting=true;intentional=false;clearTimeout(autoRetry);\n const generation=",
-     "const previousPeer=pc;const retryDirect=!!pc&&observedRoute===false&&!window.diannowRoute.relayOnly&&!fullGatherNext&&(routeLost||window.diannowRecovery.preparedFor?.(pc));connecting=true;intentional=false;clearTimeout(autoRetry);\n const generation=")
+     "const previousPeer=pc;const rotation=pc&&primed&&!intentional&&routeLost&&window.diannowRecovery.afterMobileDrop?.(pc,observedRoute,attemptRoute);if(rotation){nextAutomaticRoute=rotation;fullGatherNext=rotation!=='direct';relayNext=rotation==='tcp';}const retryDirect=!!pc&&!rotation&&observedRoute===false&&!window.diannowRoute.relayOnly&&!fullGatherNext&&(routeLost||window.diannowRecovery.preparedFor?.(pc));connecting=true;intentional=false;clearTimeout(autoRetry);\n const generation=")
 once("let active,attemptConnected=false;const current=", "let active,attemptConnected=false,routeSelected=false;const current=")
 once("relayNext=relayAvailable&&!tcpFallback;fullGatherNext=true;clearTimeout(autoRetry);autoRetry=setTimeout(connect,1000)",
      """if(attemptConnected){
@@ -1119,8 +1131,7 @@ once("if(request&&actual===request.value&&(!adaptiveMode(actual)||request.event.
 once("setInterval(()=>{\n if(!connected||connecting||intentional||document.hidden||navigator.onLine===false)return;\n checkInput();","let silenceProbe=null;\nsetInterval(()=>{\n if(!connected||connecting||intentional||document.hidden||navigator.onLine===false)return;\n checkInput();")
 once(" const stale=Date.now()-Math.max(lastPong||0,lastPresentedFrame||0)>5500;\n if(stale&&performance.now()-inputConnectedAt>5500&&!inputHealth.ready(control)\n    &&!window.diannowWindowAlive?.(control,5500))queueReconnect();",''' const ch=control,peer=pc;
  const budget=Math.max(1850,Math.min(4200,(pingRtt||100)*3+1200));
- const silent=()=>Date.now()-Math.max(lastPong||0,lastPresentedFrame||0)>budget&&
-  !inputHealth.recent(ch,budget)&&!inputHealth.recent(motion,budget)&&!window.diannowWindowAlive?.(ch,budget);
+ const silent=()=>!recentInbound(ch,budget);
  if(!primed||silenceProbe===peer||performance.now()-inputConnectedAt<budget||!silent())return;
  silenceProbe=peer;
  window.diannowWifi.warmForReconnect?.(pairingKey);
@@ -1129,7 +1140,7 @@ once(" const stale=Date.now()-Math.max(lastPong||0,lastPresentedFrame||0)>5500;\
  // A brief Wi-Fi interruption can stop media and input together while ICE is
  // viable. A Windows receipt can end this wait as soon as the path returns.
  const viable=ch?.readyState==='open'&&['connected','completed'].includes(peer.iceConnectionState);
- const wait=direct?3700:viable?3200:Math.min(1300,Math.max(500,(pingRtt||120)*2+260));
+ const wait=viable&&window.diannowRoute?.mobileLink?.()?(direct?4500:4100):direct?3700:viable?3200:Math.min(1300,Math.max(500,(pingRtt||120)*2+260));
  inputHealth.confirm(ch,wait).then(ok=>{
   if(silenceProbe===peer)silenceProbe=null;
   if(pc===peer&&!connecting&&(ok||!silent()))window.diannowRecovery.cancelReconnect?.(peer);
@@ -1332,12 +1343,12 @@ once("const value=JSON.parse(event.data);if(value.type==='displayAck')", """cons
 once("viewerId,viewerVersion:'12.02.'+VIEWER_BUILD,", "viewerId,autoReconnect:quietHadDesktop,pageId:window.diannowQuiet?.pageId,viewerVersion:'12.02.'+VIEWER_BUILD,")
 once("viewerId:id,viewerVersion:'wifi-'+VIEWER_BUILD,", "viewerId:id,autoReconnect:true,viewerVersion:'wifi-'+VIEWER_BUILD,")
 once("window.desktopBoot.stage('ready');if(stoppedHistoryReturn())", "window.desktopBoot.stage('ready');if(quietPaused()){intentional=true;}else if(stoppedHistoryReturn())")
-once('</head>','<meta name="apple-mobile-web-app-capable" content="yes"><meta name="mobile-web-app-capable" content="yes"><link rel="stylesheet" href="./glass.css?v=99"><script defer src="./glass.js?v=99"></script><script defer src="./window-scene.js?v=99"></script><script src="./accessory-lock.js" defer></script><script src="./files.js" defer></script><script src="./camera.js" defer></script><script src="./speaker.js" defer></script></head>')
-page=re.sub(r'(<script src="\./[a-z-]+\.js)"',r'\1?v=99"',page)
+once('</head>','<meta name="apple-mobile-web-app-capable" content="yes"><meta name="mobile-web-app-capable" content="yes"><link rel="stylesheet" href="./glass.css?v=100"><script defer src="./glass.js?v=100"></script><script defer src="./window-scene.js?v=100"></script><script src="./accessory-lock.js" defer></script><script src="./files.js" defer></script><script src="./camera.js" defer></script><script src="./speaker.js" defer></script></head>')
+page=re.sub(r'(<script src="\./[a-z-]+\.js)"',r'\1?v=100"',page)
 for folder in (root/'wifi',root/'docs'/'wifi'):
     folder.mkdir(parents=True,exist_ok=True)
     (folder/'index.html').write_text(page,encoding='utf8',newline='\n')
-    (folder/'version.json').write_text('{"build":99}\n',encoding='utf8',newline='\n')
+    (folder/'version.json').write_text('{"build":100}\n',encoding='utf8',newline='\n')
     if folder != root/'wifi':
         for asset in ('signal.js','access.js','input-health.js','recovery.js','mode.js','quiet-power.js','pad.js','pad-gestures.js','host-directory.json','glass.js','glass.css','window-scene.js'):
             (folder/asset).write_bytes((root/'wifi'/asset).read_bytes())

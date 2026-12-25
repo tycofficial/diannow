@@ -3,9 +3,34 @@
   const ui=window.diannowWindowTools;if(!ui)return;
   const $=id=>document.getElementById(id);
   const make=(tag,cls,text)=>{const el=document.createElement(tag);if(cls)el.className=cls;if(text)el.textContent=text;return el;};
-  const main=$('glassScreen'),video=$('screen'),button=make('button');button.id='windowWorkspace';button.type='button';ui.decorate(button,'screen','应用窗口',true);
+  const main=$('glassScreen'),video=$('screen'),button=make('button');button.id='windowWorkspace';button.type='button';ui.decorate(button,'screen','选择程序',true);
+  button.setAttribute('aria-controls','windowPicker');button.setAttribute('aria-haspopup','dialog');
   $('quickApps').after(button);
   const dialog=ui.modal('应用窗口');dialog.id='windowPicker';
+  // Put the same action before the quality controls, even in a compact settings drawer.
+  const shortcut=make('button','window-chooser-shortcut','选择程序');
+  shortcut.type='button';shortcut.id='pickWindowNow';shortcut.setAttribute('aria-controls','windowPicker');
+  shortcut.setAttribute('aria-haspopup','dialog');
+  shortcut.append(make('span','','全屏应用窗口 ›'));
+  shortcut.onclick=()=>button.click();
+  function mountShortcut(){
+    $('settingsPanel')?.querySelector?.('.panelTitle')?.after?.(shortcut);
+  }
+  if(document.readyState==='loading'||document.readyState==='interactive')document.addEventListener('DOMContentLoaded',mountShortcut,{once:true});
+  else mountShortcut();
+  const build=document.currentScript?.src?.match(/[?&]v=([0-9]+)/)?.[1];
+  if(build){
+    const badge=make('small','window-build','v'+build);
+    document.querySelector?.('.glass-brand h1')?.append(badge);
+  }
+  let requestedPicker=window.diannowMode?.pickWindows===true;
+  if(requestedPicker){
+    try{
+      const here=new URL(location.href);
+      here.searchParams.delete('windows');history.replaceState(history.state,'',here.href);
+    }catch{}
+  }
+  let listChannel=null;
   const back=make('button','window-return','返回原桌面'),list=make('div','window-list'),hint=make('p','glass-hint');
   const workspaceHint=make('p','glass-hint');workspaceHint.hidden=true;
   const zoom=make('button','window-return','放大到可用空间');let fill=false;
@@ -38,16 +63,21 @@
   const toolbar=make('div','window-picker-actions');
   const full=make('button','window-return','全屏应用窗口'),reload=make('button','window-reload','刷新列表');
   const heading=make('div','window-section-title'),count=make('strong','','选择程序');
+  const phoneLayout=window.diannowMode?.clientKind==='phone';
   let fullNext=false,listRequest=0;
+  function markFullscreen(active){
+    fullNext=active;
+    full.setAttribute('aria-pressed',String(active));
+    full.textContent=active?'✓ 全屏应用窗口':'全屏应用窗口';
+  }
   full.type=reload.type='button';full.id='windowFull';full.setAttribute('aria-pressed','false');
   full.onclick=()=>{
     if(window.diannowLid?.restricted?.())return;
     if(token&&!selecting){ui.closePanel();$('compact')?.click();return;}
-    fullNext=!fullNext;full.setAttribute('aria-pressed',String(fullNext));
-    full.textContent=fullNext?'已选全屏 · 请选择程序':'全屏应用窗口';
+    markFullscreen(!fullNext);
   };
   const fitLabel=make('label','window-render-label','屏幕适配'),fitChoice=make('select');
-  for(const [value,text] of [['contain','显示完整'],['cover','自动铺满']]){
+  for(const [value,text] of [['contain','完整显示 · 不裁切'],['cover','铺满 · 可能裁边']]){
     const option=make('option','',text);option.value=value;fitChoice.append(option);
   }
   fitLabel.append(fitChoice);fitLabel.hidden=!window.diannowMediaLayout?.setFit;
@@ -62,11 +92,21 @@
   }
   jump.onclick=()=>settingsVisible(dialog.dataset.settings!=='true');
   toolbar.append(full,jump,back,zoom,refresh);
-  heading.append(count,reload);library.append(heading,hint,list);
+  const readTip=make('p','window-read-tip','点「手机适配」按手机比例排版，临时使用独立竖屏。返回桌面后自动还原。');
+  function showReading(){
+    const show=phoneLayout&&isQuiet()&&window.diannowQuietQuality?.cap?.()==='480'&&
+      rendering.value==='video'&&!window.diannowLid?.restricted?.()&&innerHeight>innerWidth;
+    readTip.hidden=!show;
+    library.classList.toggle('with-reading',!!show);
+  }
+  heading.append(count,reload);library.append(heading,readTip,hint,list);
+  window.addEventListener('resize',showReading,{passive:true});
+  window.addEventListener('diannow-quiet-quality',showReading);
   options.append(make('strong','','画面与适配'),fitLabel,renderLabel,qualityLabel,rateLabel,profileHint,workspaceHint);
   body.append(library,options);dialog.append(toolbar,body);
   const quietProfile=window.diannowQuietQuality?.mount(qualityLabel);
   rendering.onchange=()=>{
+    showReading();
     const continuous=rendering.value==='video';
     qualityLabel.hidden=rateLabel.hidden=profileHint.hidden=!continuous||isQuiet();
     if(quietProfile)quietProfile.hidden=!isQuiet();
@@ -117,7 +157,7 @@
   function isQuiet(){return window.diannowQuiet?.mode?.()==='fake_off';}
   window.diannowWindowTargetFps=()=>isQuiet()?window.diannowQuietQuality?.targetFps?.():Number(rate.value);
   window.diannowWindowPresentation=value=>{
-    workspaceHint.textContent=[isQuiet()?(window.diannowQuietQuality?.cap?.()==='1440'&&typeof quietSource==='string'?quietSource:workspace):workspaceDetails,value].filter(Boolean).join(' · ');
+    workspaceHint.textContent=[isQuiet()?(typeof quietSource==='string'&&quietSource?quietSource:workspace):workspaceDetails,value].filter(Boolean).join(' · ');
   };
   function updateWorkspace(reply){
     const label=reply?.monitor==='virtual'?'独立屏':reply?.monitor==='desktop'?'主屏':'';
@@ -188,7 +228,9 @@
     const client=window.diannowMode?.clientKind;
     // The workspace protocol uses 2K/4K and 60/120. Only the host's encoder
     // applies the separate 480p/1440p, 15 fps transmission limit.
-    const pixels=lastFullViewportPixels??dimensions;
+    // The focus button changes the canvas before ResizeObserver runs.
+    // Measure it now, retaining a previous size only under a docked keyboard.
+    const pixels=main.closest('.with-panel:not(.with-window-picker)')?(lastFullViewportPixels??dimensions):dimensions;
     const scale=isQuiet()?Math.min(1,2560/Math.max(pixels.width,pixels.height),1440/Math.min(pixels.width,pixels.height)):1;
     const fit=n=>Math.max(2,2*Math.floor(n*scale/2));
     return {width:fit(pixels.width),height:fit(pixels.height),phone:client==='phone',matchAspect:client==='phone'||client==='iPad'||!!window.diannowMode?.touchTablet,
@@ -329,6 +371,7 @@
     remember(null);
     sendWinEnd(!document.hidden&&!window.diannowCameraActive,activeChannel);
     mode(false);clear();status(message);
+    if(document.body.classList.contains('focusMode'))$('restoreTools')?.click();
     if(!window.diannowCameraActive)$('desktopInput').focus({preventScroll:true});
   }
   function leavePage(){
@@ -523,7 +566,7 @@
     if(native&&!selecting&&typeof video.requestVideoFrameCallback!=='function')setNativeSize(video.videoWidth,video.videoHeight);
   });
   let preparingSwitch=false;
-  async function select(item,focus=false,replacement){
+  async function select(item,focus=false,replacement,mobileRead=false){
     if(preparingSwitch)return;
     savedWindow=null;
     const ch=window.diannowAppChannel?.();if(!ch){status('等待电脑连接');return;}
@@ -531,6 +574,7 @@
     const wantNative=rendering.value==='video'&&window.diannowSharedWindow?.()===true;
     const pixels=targetPixels(),previous=[video.videoWidth,video.videoHeight];
     const options={key:item.key,renderProtocol:wantNative?3:2,focus,ime:window.diannowSupportsWindowIme?.()===true,...pixels};
+    if(mobileRead&&wantNative&&pixels.phone&&pixels.height>pixels.width)options.mobileRead=true;
     let prepared;
     if(replacement){
       preparingSwitch=true;
@@ -580,6 +624,7 @@
   back.onclick=()=>{ui.closePanel();window.diannowReturnToDesktop();};
   function unavailable(){
     if(!window.diannowLid?.restricted?.())return false;
+    showReading();
     listRequest++;list.replaceChildren();hint.hidden=false;hint.textContent=window.diannowLid.message();
     count.textContent='暂时无法选择程序';full.disabled=true;reload.disabled=true;
     return true;
@@ -587,7 +632,8 @@
   async function loadWindows(){
     if(unavailable())return;
     const seq=++listRequest;
-    full.disabled=false;reload.disabled=true;
+    listChannel=window.diannowAppChannel?.()||null;
+    showReading();full.disabled=false;reload.disabled=true;
     count.textContent='选择程序';hint.hidden=false;hint.textContent='正在读取打开的窗口…';
     list.replaceChildren();
     try{
@@ -599,14 +645,25 @@
       for(const item of reply.items){
         const row=make('button','window-option',item.name);row.type='button';
         row.setAttribute('aria-current',String(selected?.key===item.key));
-        row.onclick=()=>{
+        const choose=async reading=>{
           if(unavailable()||seq!==listRequest)return;
-          const goFull=fullNext;
+          if(reading&&window.diannowSharedWindow?.()!==true){
+            hint.hidden=false;hint.textContent='正在确认连续画面，请稍后再点「手机适配」。';return;
+          }
+          const goFull=reading||fullNext;
           ui.closePanel();
+          if(reading&&window.diannowMediaLayout?.fit!=='contain')window.diannowMediaLayout?.setFit?.('contain');
           if(goFull)$('compact')?.click();
-          return select(item,true);
+          return select(item,true,undefined,reading);
         };
-        list.append(row);
+        row.onclick=()=>choose(false);
+        if(!phoneLayout){list.append(row);continue;}
+        const line=make('div','window-row'),read=make('button','window-read','手机适配');
+        read.type='button';read.setAttribute('aria-label','手机适配 · '+item.name);
+        read.onclick=event=>{
+          if(event.isTrusted&&!readTip.hidden&&dialog.open&&!document.hidden)return choose(true);
+        };
+        line.append(row,read);list.append(line);
       }
     }catch(e){if(seq===listRequest){hint.hidden=false;hint.textContent=e.message;}}
     finally{if(seq===listRequest)reload.disabled=false;}
@@ -615,9 +672,11 @@
   dialog.addEventListener?.('close',()=>{listRequest++;viewportChanged();});
   window.addEventListener('diannow-lid-change',()=>{if(dialog.open)loadWindows();});
   button.onclick=async()=>{
+    requestedPicker=false;
     if(preparingSwitch||!ui.openDialog(dialog))return;
-    settingsVisible(false);body.scrollTop=library.scrollTop=options.scrollTop=0;
-    fullNext=false;full.setAttribute('aria-pressed','false');full.textContent='全屏应用窗口';
+    settingsVisible(false);body.scrollTop=library.scrollTop=options.scrollTop=dialog.scrollTop=0;
+    const pane=$('glassPane');if(pane)pane.scrollTop=0;
+    markFullscreen(phoneLayout&&!token);
     if(unavailable())return;
     window.diannowStopHostCamera?.();
     savedWindow=null;
@@ -966,8 +1025,16 @@
   // A remembered window may no longer exist. Keep the desktop usable while
   // looking it up, and ignore a reply from a replaced session or user choice.
   setInterval(async()=>{
-    if(selecting||recovering||document.hidden||dialog.open)return;
+    if(selecting||recovering||document.hidden)return;
     const ch=window.diannowAppChannel?.();if(!ch||!window.diannowInputHealth.ready(ch))return;
+    if(dialog.open){
+      if(ch!==listChannel&&!window.diannowLid?.restricted?.())await loadWindows();
+      return;
+    }
+    if(requestedPicker){
+      if(!$('glassPane')?.hidden||document.body.classList.contains('focusMode'))return;
+      button.click();return;
+    }
     if(savedWindow){
       if(!window.diannowDesktopFrameReady?.())return;
       const key=savedWindow,id=mutation;recovering=true;

@@ -7,10 +7,10 @@ async function desktop(mode,delay=15,resume=Infinity){
  let t=100,seq=0,repair=null,restored=null,reconnect=null,tasks=new Map();
  const fault=4200,limit=24000,at=(fn,ms)=>{tasks.set(++seq,{fn,at:t+ms});return seq;};
  const env={Date:{now:()=>100000+t},performance:{now:()=>t},setTimeout:at,clearTimeout:id=>tasks.delete(id),
-  setInterval(fn,ms){const tick=()=>{fn();at(tick,ms);};return at(tick,ms);},window:{diannowMode:{},diannowRecovery:{healthy:()=>false},diannowWifi:{warmForReconnect(){}}},
+  setInterval(fn,ms){const tick=()=>{fn();at(tick,ms);};return at(tick,ms);},window:{addEventListener(){},diannowMode:{},diannowRecovery:{healthy:()=>false},diannowWifi:{warmForReconnect(){}}},
   document:{hidden:false},navigator:{onLine:true},intentional:false,connected:true,connecting:false,inputConnectedAt:100,inputOpenedAt:100,primed:true,
   repairStarted:0,repairChannel:null,backendFeatures:['inputStreamRetirement'],inputHealth:null,motion:null,control:null,pc:null,
-  microphoneStream:null,observedRoute:false,pairingKey:{},pingRtt:delay,video:{videoWidth:1920},statusEl:{},lastPresentedFrame:100100,lastPong:100100,
+  microphoneStream:null,observedRoute:false,pairingKey:{},pingRtt:delay,video:{videoWidth:1920},statusEl:{},lastPresentedFrame:100100,lastPong:100100,lastReceivedFrame:0,lastDecodedFrame:0,
   queueReconnect(){if(reconnect===null)reconnect=t;},writeInput(){return true;},bindChannel(ch){ch.onopen=()=>{};},release(){},resetInputQueue(){},clearModifiers(){},send(){}};
  let movedAt=100;const windowMode=mode==='window';env.window.diannowWindowActive=windowMode;
  env.window.diannowWindowAlive=(_ch,age)=>windowMode&&t-movedAt<age;
@@ -28,7 +28,7 @@ async function desktop(mode,delay=15,resume=Infinity){
  env.pc={connectionState:'connected',iceConnectionState:'connected',createDataChannel(){repair??=t;const ch=new Channel('new');at(()=>ch.dispatchEvent(new Event('open')),5);return ch;}};
  env.Event=Event;vm.createContext(env);vm.runInContext(fs.readFileSync(new URL('input-health.js',dir),'utf8'),env);
  env.inputHealth=env.window.diannowInputHealth;
- vm.runInContext(section('let checkingInputPath=null;','async function closeConnection(){')+section('let silenceProbe=null;','async function connect(){'),env);
+ vm.runInContext(section('function recentInbound(', 'function waitForLink(')+section('let checkingInputPath=null;','async function closeConnection(){')+section('let silenceProbe=null;','async function connect(){'),env);
  const frames=()=>{if(t<fault||t>=fault+resume||mode!=='blackhole'){if(!windowMode)env.lastPresentedFrame=100000+t;movedAt=t;}if(t<fault||t>=fault+resume)env.lastPong=100000+t;at(frames,40);};
  frames();
  while(t<limit){

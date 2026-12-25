@@ -8,6 +8,22 @@
     // attempt when that same network just produced an empty description.
     return attempt==='mixed'?'tcp':attempt==='tcp'&&performance.now()>=emptyUntil?'direct':'mixed';
   }
+  // Count only separate, previously usable sessions. One ICE failure can
+  // trigger several callbacks and must never count as a run of bad links.
+  const counted=new WeakSet();
+  let mobileDrops=[];
+  function afterMobileDrop(peer,relayed,attempt){
+    const route=window.diannowRoute;
+    if(!peer||route.directOnly||route.relayOnly||!route.mobileLink?.()||counted.has(peer))return null;
+    counted.add(peer);
+    const now=performance.now();
+    mobileDrops=mobileDrops.filter(at=>now-at<90000).slice(-2);
+    mobileDrops.push(now);
+    if(mobileDrops.length===1)return null;
+    if(mobileDrops.length===2)return relayed===true?'direct':'mixed';
+    return nextRoute(attempt);
+  }
+  function clearMobileDrops(){mobileDrops=[];}
   const directPathKey='diannow.direct-path-until',directPathLifetime=90000;
   function rememberDirectPath(direct){
     if(direct)emptyUntil=0;
@@ -565,7 +581,7 @@
         zeroReceivedStreak,zeroDecodedStreak,decodeWithoutPresentStreak,recoveryAttempts,rebound,revealUsed})
     };
   }
-  window.diannowRecovery={take,canTake,prime,gather,gatherPad,newPeer,localOffer,nextRoute,iceDiagnostic,rememberDirectPath,hasRecentDirectPath,desktopInbound,tuneReceiver,tuneAudioReceiver,resetReceiverDelay,createWindowStallGuard,discard,healthy,holdStill,clearStill,watchHandshake,afterProof,prepareReconnect,preparedFor,cancelReconnect};
+  window.diannowRecovery={take,canTake,prime,gather,gatherPad,newPeer,localOffer,nextRoute,afterMobileDrop,clearMobileDrops,iceDiagnostic,rememberDirectPath,hasRecentDirectPath,desktopInbound,tuneReceiver,tuneAudioReceiver,resetReceiverDelay,createWindowStallGuard,discard,healthy,holdStill,clearStill,watchHandshake,afterProof,prepareReconnect,preparedFor,cancelReconnect};
   window.addEventListener('pagehide',()=>{discard();clearStill();});
   window.addEventListener('offline',()=>{emptyUntil=0;rememberDirectPath(false);discard();});
   window.addEventListener('diannow-network-change',event=>{

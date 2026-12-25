@@ -18,7 +18,7 @@ function fixture(historyState=null,navType='navigate'){
  const env={document:doc,window:win,navigator:{onLine:true},Date,history,performance:{getEntriesByType:()=>[{type:navType}]},
    setInterval:()=>0,
    setTimeout:fn=>{timers.set(++seq,fn);return seq;},clearTimeout:id=>timers.delete(id),
-   connected:true,connecting:false,intentional:false,pairingKey:{},pc:peer,control:c,connectionGeneration:0,recoveryTimer:0,
+   connected:true,connecting:false,intentional:false,quietPaused:()=>false,pairingKey:{},pc:peer,control:c,connectionGeneration:0,recoveryTimer:0,
    autoRetry:0,resumeProbe:0,outageAt:0,release:noop,resetRecoveryInterval:noop,discardPreviousInput:noop,
    writeInput:(ch,e)=>ch?.send(JSON.stringify(e)),send:e=>c.send(JSON.stringify(e)),
    origin:'',overlay:{},statusEl:{},waitForLink:noop,checkInput:noop,restartPending:noop,backendFeatures:[],lastPresentedFrame:0,
@@ -28,7 +28,7 @@ function fixture(historyState=null,navType='navigate'){
    async closeConnection(){if(env.pc)c.send('{"type":"disconnect"}');env.pc=null;env.control=null;env.connected=false;},
    connect(){if(doc.hidden||env.navigator.onLine===false||env.connecting)return;registrations++;env.connected=true;env.intentional=false;env.pc=peer;env.control=c;}
  };
- doc.hidden=false;doc.getElementById=()=>button;win.diannowRecovery={discard:noop};win.diannowWifi={warmForReconnect:noop};win.desktopBoot={stage:noop};
+ doc.hidden=false;doc.getElementById=()=>button;win.diannowRecovery={discard:noop};win.diannowRoute={mobileLink:()=>true};win.diannowWifi={warmForReconnect:noop};win.desktopBoot={stage:noop};
  vm.createContext(env);
  vm.runInContext(section('function queueReconnect(stillNeeded){','let attemptUntil=')+early+late+
     section('let updateRequested=false;',"window.desktopBoot.stage('ready');"),env);

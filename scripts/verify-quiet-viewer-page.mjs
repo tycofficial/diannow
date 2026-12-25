@@ -41,7 +41,9 @@ window.testPeer=()=>{
 `;
 const browser=await chromium.launch(process.env.CHROME_PATH?{executablePath:process.env.CHROME_PATH}:{});
 try{
- const page=await browser.newPage({viewport:{width:1024,height:740},hasTouch:true,serviceWorkers:'block'});
+ const phone=process.env.DIANNOW_PHONE==='1';
+ const page=await browser.newPage({viewport:phone?{width:375,height:599}:{width:1024,height:740},hasTouch:true,serviceWorkers:'block',
+  ...(phone?{isMobile:true,deviceScaleFactor:3,userAgent:'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1'}:{})});
  page.setDefaultTimeout(9000);
  const failures=[];
  page.on('pageerror',error=>failures.push(error.message));
@@ -55,6 +57,10 @@ try{
    return route.fulfill({contentType:{css:'text/css',js:'application/javascript',webp:'image/webp'}[ext],body:read(url.pathname.slice(1))});
  });
  await page.routeWebSocket('**/*',socket=>socket.close());
+ if(phone)await page.addInitScript(()=>{
+   if(!localStorage.getItem('diannow.start-mode'))localStorage.setItem('diannow.start-mode','desktop');
+   localStorage.setItem('diannow.phone-media-fit','cover');
+ });
  await page.goto(origin+'/');
  const booted=await page.evaluate(()=>[typeof window.testPeer,typeof window.diannowQuiet?.receive,document.querySelectorAll('.quiet-quality').length,document.querySelector('#overlay')?.textContent?.slice(0,160)]);
  assert.deepEqual(booted.slice(0,3),['function','function',2],JSON.stringify([booted,failures]));
@@ -93,7 +99,7 @@ try{
    const events=fixture.windows=[];
    const ch=window.diannowAppChannel(),send=ch.send.bind(ch);
    window.diannowSharedWindow=()=>fixture.shared;
-   if(!window.diannowMode.touchTablet)throw Error('Touch layout not detected');
+   if(!window.diannowMode.touchTablet&&window.diannowMode.clientKind!=='phone')throw Error('Touch layout not detected');
    const video=document.getElementById('screen');
    let frame;
    video.requestVideoFrameCallback=cb=>{frame=cb;return 1;};
@@ -111,25 +117,51 @@ try{
    };
  });
  const open=page.locator('#windowWorkspace'), rows=picker.locator('.window-option');
- for(const [width,height] of [[320,568],[390,844],[844,390],[768,1024],[1024,768]]){
+ assert.match(await page.locator('.window-build').textContent(),/^v[0-9]+$/);
+ const sizes=phone?[[375,599],[320,480],[812,300]]:[[320,568],[390,844],[844,390],[768,1024],[1024,768]];
+ for(const [width,height] of sizes){
    await page.setViewportSize({width,height});
    await page.evaluate(()=>{fixture.shared=false;});
-   await open.click();await rows.first().waitFor();
+   if(width===375){
+     if(!await page.locator('#settingsPanel').isVisible())await page.locator('#settings').click();
+     await page.locator('#settingsPanel').evaluate(el=>el.scrollTop=0);
+     const quick=page.locator('#pickWindowNow');
+     await page.waitForFunction(()=>Math.abs(document.querySelector('#glassWorkspace').clientHeight-innerHeight)<3);
+     const b=await quick.boundingBox();
+     assert(b&&b.y>=0&&b.y+b.height<=height&&b.height>=40,JSON.stringify(b));
+     if(process.env.DIANNOW_PICKER_PREVIEW)await page.screenshot({path:process.env.DIANNOW_PICKER_PREVIEW+'-settings.png'});
+     await quick.tap();
+   }else await open.click();
+   await rows.first().waitFor();
    assert.equal(await rows.count(),23);
    const first=await rows.first().boundingBox();
    assert(first&&first.y>=0&&first.y+first.height<=height&&first.height>=40,JSON.stringify({width,height,first}));
    assert(await picker.evaluate(p=>[p,...p.querySelectorAll('.window-picker-body,.window-library,.window-settings')].every(x=>x.scrollWidth<=x.clientWidth+1)),'horizontal overflow '+width);
-   if(process.env.DIANNOW_PICKER_PREVIEW && [390,844,768].includes(width))await page.screenshot({path:process.env.DIANNOW_PICKER_PREVIEW+'-'+width+'.png'});
+   if(process.env.DIANNOW_PICKER_PREVIEW && [375,390,844,768].includes(width))await page.screenshot({path:process.env.DIANNOW_PICKER_PREVIEW+'-'+width+'.png'});
    await picker.locator('.glass-close').click({trial:true});
    await rows.first().click({trial:true});
    await page.evaluate(()=>fixture.shared=true);
-   await picker.locator('#windowFull').click();
-   await rows.last().click();
+   if(phone)assert.equal(await picker.locator('#windowFull').getAttribute('aria-pressed'),'true');
+   else await picker.locator('#windowFull').click();
+   if(width===375){
+     assert.equal(await picker.locator('.window-read').count(),23);
+     await picker.locator('.window-read').last().tap();
+   }else await rows.last().click();
    await page.waitForFunction(()=>fixture.windows.at(-1).type==='winSelect');
    const choice=await page.evaluate(()=>fixture.windows.at(-1));
+   assert.equal(!!choice.mobileRead,width===375);
    assert.equal(choice.renderProtocol,3);assert.equal(choice.matchAspect,true);assert.equal(choice.key,'win22');
    assert(await page.locator('body').evaluate(b=>b.classList.contains('focusMode')));
-   await page.evaluate(()=>fixture.frame(640,480));
+   assert(Math.abs(choice.width/choice.height-width/height)<0.02,JSON.stringify(choice));
+   await page.evaluate(()=>fixture.frame(480,552));
+   const bounds=await page.evaluate(()=>{
+     const view=document.querySelector('#windowSurface').getBoundingClientRect();
+     const paper=document.querySelector('.window-paper').getBoundingClientRect();
+     return {mode:document.getElementById('glassScreen').dataset.mediaFit,
+       left:paper.left-view.left,right:view.right-paper.right,top:paper.top-view.top,bottom:view.bottom-paper.bottom,width:paper.width};
+   });
+   assert(bounds.mode==='contain'&&Math.min(bounds.left,bounds.right,bounds.top,bounds.bottom)>=-1,JSON.stringify(bounds));
+   if(width===375)assert(Math.abs(bounds.width-375)<1,JSON.stringify(bounds));
    await page.locator('#restoreTools').click();
    await open.click();await rows.first().waitFor();
    if(width===390){
@@ -156,6 +188,25 @@ try{
  await open.click();
  assert.match(await picker.innerText(),/只读/);
  assert.equal(await page.evaluate(()=>fixture.windows.length),before);
+ if(phone){
+   await page.evaluate(()=>localStorage.setItem('diannow.start-mode','pad'));
+   await page.goto(origin+'/?windows=1&_release=100');
+   await page.evaluate(()=>{
+     window.testPeer();
+     const ch=window.diannowAppChannel(),send=ch.send.bind(ch);
+     ch.send=raw=>{
+       const m=JSON.parse(raw);if(m.type!=='winList')return send(raw);
+       const reply={type:'appsReply',id:m.id,ok:true,items:[{name:'示例窗口',key:'win1'}]};
+       queueMicrotask(()=>ch.dispatchEvent(new MessageEvent('message',{data:JSON.stringify(reply)})));
+     };
+   });
+   await picker.locator('.window-option').first().waitFor();
+   assert.equal(await page.evaluate(()=>localStorage.getItem('diannow.start-mode')),'pad');
+   assert(!new URL(page.url()).searchParams.has('windows'));
+   await picker.locator('.glass-close').tap();
+   await page.waitForTimeout(940);
+   assert(await picker.isHidden());
+ }
  assert.deepEqual(failures,[]);
  console.log('PASS: built desktop and mobile layout, matched input probe, trusted 2K click, window sync, restore, timeline, no automatic request.');
 }finally{await browser.close();}

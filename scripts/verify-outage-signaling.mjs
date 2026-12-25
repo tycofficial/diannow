@@ -85,7 +85,7 @@ function armLoss(f,mode,connect){
   let finishGrace;
   env.setTimeout=callback=>{assert.equal(finishGrace,undefined);finishGrace=callback;return {};};
   if(mode==='desktop'){
-    Object.assign(env,{intentional:false,pc:{connectionState:'disconnected'},pairingKey:f.secret,observedRoute:false,connect,recoveryTimer:0,connecting:false,relayNext:false,fullGatherNext:false});
+    Object.assign(env,{intentional:false,primed:false,pc:{connectionState:'disconnected'},pairingKey:f.secret,observedRoute:false,connect,recoveryTimer:0,connecting:false,relayNext:false,fullGatherNext:false});
     const a=html.indexOf('function waitForLink(peer){'),b=html.indexOf('function checkNetwork(',a);
     vm.runInContext(html.slice(a,b)+'\nwaitForLink(pc);',env);
   }else{
@@ -191,7 +191,7 @@ async function newestHostKeepsPriority(){
 }
 async function rotatedHostDiscovery(){
   for(const path of ['current','primary','previous','legacy']){
-    const f=await fixture(),current=f.host+'-media87',previous=f.host+'-media86',legacy=f.host+'-media65';
+    const f=await fixture(),current=f.host+'-media95',previous=f.host+'-media94',legacy=f.host+'-media65';
     f.secret.authEpoch='a'.repeat(32);
     f.route.target={current,primary:f.host,previous,legacy}[path];
     f.route.receive=async ({value,socket,id,dst})=>{
@@ -219,7 +219,7 @@ async function rotatedHostDiscovery(){
 }
 async function cellularStartup(){
   for(const scenario of ['current','previous','legacy-slot','primary','legacy','pad','redial']){
-    const f=await fixture(),current=f.host+'-media87',previous=f.host+'-media86',legacySlot=f.host+'-media65',pad=scenario==='pad';
+    const f=await fixture(),current=f.host+'-media95',previous=f.host+'-media94',legacySlot=f.host+'-media65',pad=scenario==='pad';
     f.secret.authEpoch='a'.repeat(32);
     f.env.window.diannowRoute.directOnly=false;
     f.route.target={current,previous,'legacy-slot':legacySlot}[scenario]||f.host;
@@ -227,7 +227,7 @@ async function cellularStartup(){
       f.route.failStartup=1;
       f.env.setTimeout=(fn,ms)=>{if(ms===200)setImmediate(fn);return {};};
     }
-    const registration={build:87,answerCopy:1,answerInbox:1,offerReplayEpoch:'c'.repeat(32)};
+    const registration={build:95,answerCopy:1,answerInbox:1,offerReplayEpoch:'c'.repeat(32)};
     const settings={type:'ice-config',iceServers:[],relayAvailable:false,padProtocol:2};
     f.route.receive=async ({value,socket,id,dst})=>{
       const reply=value.type==='runtime-query'?{type:'runtime',...registration}:
@@ -264,8 +264,8 @@ async function cellularStartup(){
     f.env.setTimeout=(fn,ms)=>{if(ms===750)timer.resolve(fn);return {};};
     f.route.receive=async ({value,socket,id,dst})=>{
       if(value.type==='ice-config'){waiting.resolve();await release.promise;}
-      const reply=value.type==='runtime-query'?{type:'runtime',build:87}:
-        value.type==='ice-config'?{type:'ice-config',build:87,iceServers:[],relayAvailable:true}:
+      const reply=value.type==='runtime-query'?{type:'runtime',build:95}:
+        value.type==='ice-config'?{type:'ice-config',build:95,iceServers:[],relayAvailable:true}:
         {type:'answer',sdp:'v=0'};
       await socket.deliver(await socket.sealAnswer(id,dst,reply));return true;
     };
@@ -286,7 +286,7 @@ async function cellularStartup(){
     f.env.setTimeout=(fn,ms,...args)=>{if(ms===900)timer.resolve(()=>fn(...args));return {};};
     f.route.receive=async ({value,socket,id,dst})=>{
       assert.equal(value.type,'ice-config');waiting.resolve();await release.promise;
-      await socket.deliver(await socket.sealAnswer(id,dst,{type:'ice-config',build:87,iceServers:[],relayAvailable:true}));
+      await socket.deliver(await socket.sealAnswer(id,dst,{type:'ice-config',build:95,iceServers:[],relayAvailable:true}));
       return true;
     };
     const initial=f.api.api('/api/ice',{relayAttempt:true},f.secret);

@@ -93,7 +93,7 @@ try{
   const readNotices=()=>page.evaluate(()=>window.qualityFixture.notices);
   const frame=level=>page.evaluate(level=>window.qualityFixture.frame(level),level);
 
-  await page.getByRole('button',{name:'应用窗口',exact:true}).click();
+  await page.getByRole('button',{name:'选择程序',exact:true}).click();
   const rate=picker.locator('label').filter({hasText:'窗口目标帧率'}).locator('select');
   assert.equal(await quality.inputValue(),'2k');
   assert.equal(await rate.inputValue(),'120');
@@ -108,7 +108,7 @@ try{
   await page.waitForFunction(()=>document.getElementById('windowState').textContent.includes('3840 × 2160'));
   assert.deepEqual(await fits(),[]);
   assert.deepEqual(await readNotices(),[]);
-  await page.getByRole('button',{name:'应用窗口',exact:true}).click();
+  await page.getByRole('button',{name:'选择程序',exact:true}).click();
   await quality.selectOption('2k');
   await pendingFits(1);
   await page.evaluate(()=>window.qualityFixture.ack());
@@ -117,7 +117,7 @@ try{
   await frame('2k');
   await page.waitForFunction(()=>document.getElementById('windowState').textContent.includes('2560 × 1440'));
 
-  await page.getByRole('button',{name:'应用窗口',exact:true}).click();
+  await page.getByRole('button',{name:'选择程序',exact:true}).click();
   await rate.selectOption('60');
   await pendingFits(2);
   assert.deepEqual(await fits(),['2k','2k']);

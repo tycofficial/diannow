@@ -419,6 +419,13 @@ def verify_temporary_workspace():
     from window_scene import WindowSession
     def mode(w,h,angle=0):
         return SimpleNamespace(x=800,y=0,width=w,height=h,orientation=angle,frequency=30,bits=32)
+    portrait=mode(1440,2560,1)
+    visible=(800,0,1440,2560)
+    assert temp.same_geometry(portrait,visible,(800,0,2560,1440),2)
+    assert temp.same_geometry(portrait,visible,visible,2)
+    assert not temp.same_geometry(portrait,visible,(799,0,2560,1440),2)
+    assert not temp.same_geometry(portrait,visible,(800,0,2560,1440),1)
+    assert not temp.same_geometry(mode(800,600),(800,0,800,600),(800,0,600,800),1)
     primary=dict(name='main',primary=True,attached=True,virtual=True,independent=True,bounds=(0,0,800,600),refresh=30)
     active=[mode(800,600)]
     calls=[]
@@ -449,7 +456,7 @@ def verify_temporary_workspace():
             (viewport,'physical_pixels',nullcontext),(viewport,'user',ui),(viewport,'identity',lambda _:42),
             (viewport,'displays',outputs),(viewport,'monitor_work_area',lambda bounds:tuple(bounds)),
             (temp,'physical_pixels',nullcontext),(temp,'inspect',inspect),(temp,'submit',submit),
-            (temp,'supported_modes',lambda _: [mode(1440,2560,1),mode(2560,1440)])):
+            (temp,'supported_modes',lambda _: [mode(768,1366,1),mode(1440,2560,1),mode(2560,1440)])):
             stack.enter_context(patch.object(obj,key,value))
         place=viewport.WindowPlacement(21,42)
         try:
@@ -480,6 +487,41 @@ def verify_temporary_workspace():
         finally:
             place.close()
         assert calls[-1]==(800,600) and primary['bounds']==(0,0,800,600)
+        closed[0]=True
+        owner.wifi_access_allowed=lambda:True
+        owner.quiet_power=SimpleNamespace(mode='fake_off')
+        ch=SimpleNamespace(label='input',ordered=True,readyState='open')
+        desk.primary_input=ch
+        desk.closed=desk.input_retired=False
+        desk.quiet_transport_ready=lambda:True
+        desk._quiet_2k_channel=None
+        desk.quiet_quality='480'
+        reader=viewport.WindowPlacement(21,42)
+        phone=dict(width=1126,height=1798,matchAspect=True,phone=True,mobileRead=True,quality='2k')
+        try:
+            session.fit_owned(reader,phone)
+            assert calls[-1]==(800,600),'A winFit alone cannot authorize a switch'
+            reader.allow_reading=lambda:session.allow_reading(ch)
+            ch.ordered=False
+            session.fit_owned(reader,phone)
+            assert calls[-1]==(800,600)
+            ch.ordered=True
+            session.fit_owned(reader,phone)
+            assert calls[-1]==(768,1366) and reader.fitted_window_size==(520,830), (calls,reader.fitted_window_size)
+            assert viewport.rendition_size(520,830,quiet_quality='480')==(480,766)
+            desk.primary_input=None
+            session.fit_owned(reader,phone)
+            assert calls[-1]==(800,600)
+            desk.primary_input=ch
+            session.fit_owned(reader,phone)
+            assert calls[-1]==(768,1366)
+            desk.quiet_quality='1440'
+            desk._quiet_2k_channel=ch
+            session.fit_owned(reader,phone)
+            assert calls[-1]==(1440,2560)
+        finally:
+            reader.close()
+        assert calls[-1]==(800,600)
         # An unrelated change is never overwritten on exit.
         lease=temp.TemporaryMode()
         lease.apply(display(),False,lambda:True)

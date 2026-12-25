@@ -348,7 +348,7 @@ class WindowPlacement:
 
     def __init__(self, hwnd, ident, *, access_allowed=None):
         self.access_allowed = access_allowed
-        self.allow_2k = None
+        self.allow_2k = self.allow_reading = None
         self.quiet_fit = False
         self.mode_note = ''
         self.hwnd, self.ident = hwnd, ident
@@ -412,13 +412,14 @@ class WindowPlacement:
         if not access_permitted(self.access_allowed):
             raise ValueError('远控权限已变化，取消调整窗口')
 
-    def _exclusive_source(self):
+    def _exclusive_source(self, mobile=False):
         # Do not resize another window's work area, even if the two clients
         # share an authenticated connection. Recheck just before CDS apply.
         with self.lock:
             exclusive=(self.lease is not None and self.lease['viewers']==1
                        and len(self.claimed)==1 and self.claimed.get((self.hwnd,self.ident)) is self.lease)
-        return (exclusive and self.allow_2k is not None and access_permitted(self.allow_2k)
+        grant=self.allow_reading if mobile else self.allow_2k
+        return (exclusive and grant is not None and access_permitted(grant)
                 and access_permitted(self.access_allowed) and identity(self.hwnd)==self.ident)
 
     def _restore_mode(self, lease):
@@ -434,7 +435,9 @@ class WindowPlacement:
         with physical_pixels():
             self.mode_note=''
             high=self.allow_2k is not None and access_permitted(self.allow_2k)
-            if not high:self._restore_mode(self.lease)
+            reading=(not high and height>width and self.allow_reading is not None
+                     and access_permitted(self.allow_reading))
+            if not (high or reading):self._restore_mode(self.lease)
             reserved = _reserved_extended_names()
             outputs = [display for display in displays() if display['attached'] and min(display['bounds'][2:])>0]
             before = window_geometry(self.hwnd)
@@ -456,15 +459,19 @@ class WindowPlacement:
                 width_available, height_available = display['bounds'][2:]
                 return min(width_available / max(1, width), height_available / max(1, height))
             virtual = max(candidates, key=fit_rank, default=None)
-            if high:
+            portrait_mode=False
+            if high or reading:
                 from quiet_workspace import TemporaryMode, eligible
                 dedicated = [d for d in candidates if eligible(d)]
-                if len(dedicated)==1 and self._exclusive_source():
+                valid=lambda:self._exclusive_source(mobile=reading)
+                if len(dedicated)==1 and valid():
                     lease_mode=self.lease.setdefault('temporary_mode',TemporaryMode())
                     try:
-                        virtual=lease_mode.apply(dedicated[0],height>width,self._exclusive_source)
+                        virtual=lease_mode.apply(dedicated[0],height>width,valid,mobile=reading)
+                        portrait_mode=reading
+                        if reading:self.mode_note='手机适配 · 退出后恢复'
                     except (OSError,RuntimeError,ValueError):
-                        self.mode_note='独立屏暂不能切换到 2K，已保留可用画面'
+                        self.mode_note=('暂时无法启用手机竖屏' if reading else '独立屏暂不能切换到 2K')+'，已保留可用画面'
                         self._check_access()
                         # Never reuse stale coordinates after a rejected transition.
                         virtual=next((d for d in displays() if d.get('name')==dedicated[0]['name']
@@ -496,6 +503,10 @@ class WindowPlacement:
                 cap_w, cap_h = (short_side, long_side) if portrait else (long_side, short_side)
                 fit_usable_w = min(usable_width, max(cap_w, minimum))
                 fit_usable_h = min(usable_height, cap_h)
+                if portrait_mode:
+                    # Let desktop apps reflow near phone width. Leave enough
+                    # canvas height for browser bars or a long portrait view.
+                    fit_usable_w = min(fit_usable_w,520)
             width, height = fitted_size(width, height, fit_usable_w, fit_usable_h,
                                         minimum_width=minimum, maximize=virtual is not None)
             self.source_fps = max(1, screen.get('sourceHz') or screen.get('refresh') or 60)

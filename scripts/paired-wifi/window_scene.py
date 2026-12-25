@@ -403,16 +403,27 @@ class WindowSession:
     async def run(self,func,*args):
         return await asyncio.get_running_loop().run_in_executor(self.pool,func,*args)
 
-    def allow_window_2k(self):
+    def private_workspace(self):
         desktop=self.desktop
         owner=getattr(desktop,'owner',None)
-        # Neither winFit parameters nor stored settings authorize a mode switch.
-        return (self._allowed() and getattr(desktop,'quiet_quality',None)=='1440'
-                and getattr(desktop,'_quiet_2k_channel',None) is not None
-                and getattr(owner,'wifi_readonly',True) is False
+        return (self._allowed() and getattr(owner,'wifi_readonly',True) is False
                 and getattr(owner,'wifi_closed_lid',lambda:False)() is True
                 and not getattr(desktop,'extended_active',False)
                 and not any(s is not desktop and not s.closed for s in getattr(owner,'sessions',())))
+
+    def allow_window_2k(self):
+        # Neither winFit parameters nor stored settings authorize a mode switch.
+        return (getattr(self.desktop,'quiet_quality',None)=='1440'
+                and getattr(self.desktop,'_quiet_2k_channel',None) is not None
+                and self.private_workspace())
+
+    def allow_reading(self, channel):
+        d=self.desktop
+        return (channel is not None and channel is getattr(d,'primary_input',None)
+                and channel.label=='input' and channel.ordered and channel.readyState=='open'
+                and not d.closed and not d.input_retired and d.quiet_transport_ready()
+                and getattr(d.owner.quiet_power,'mode',None)=='fake_off'
+                and d.quiet_quality=='480' and self.private_workspace())
 
     def profile_changed(self):
         # The ordered input channel may change quality with a picker open.
@@ -865,6 +876,10 @@ class WindowSession:
                             if not current():raise ValueError('已取消切换窗口')
                             if placement:
                                 placement.initial_high=self.allow_window_2k()
+                                # One explicit selection, never a fit, page reload or restored window.
+                                if (event.get('mobileRead') is True and event.get('phone') is True
+                                        and event.get('focus') is True and self.allow_reading(channel)):
+                                    placement.allow_reading=lambda:self.allow_reading(channel)
                                 self.fit_owned(placement,event)
                             src=open_selected_window(hwnd,ident,placement,self.stream.wake if placement else None,current)
                         except BaseException:
