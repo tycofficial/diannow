@@ -49,8 +49,8 @@ once('  const offer=active.localDescription;', r'''  const allowReverse=forceRel
   }''')
 once("let reply;\n try{reply=await api('/api/ice',{cache:'no-store'})}catch{return}","const reply=await api('/api/ice',{cache:'no-store'});")
 once("viewerRelayTransport:tcpFallback?'tcp':undefined", 'wifiRelay:fullGather')
-once('12.02 · 23</small>','v104 · 远程桌面</small>')
-once('const VIEWER_BUILD=24;','const VIEWER_BUILD=104;')
+once('12.02 · 23</small>','v105 · 远程桌面</small>')
+once('const VIEWER_BUILD=24;','const VIEWER_BUILD=105;')
 once("const mode=document.getElementById('deviceMode').value;pad.hidden=mode!=='trackpad';",
      """const mode=document.getElementById('deviceMode').value;
  if(mode==='trackpad'){window.diannowRecovery.discard();window.diannowMode.select('pad');return;}
@@ -1460,12 +1460,21 @@ function connectCurrentViewer(){
  }else{checkForUpdate();connect();}
 }
 window.desktopBoot.stage('ready');if(quietPaused()){intentional=true;}else if(stoppedHistoryReturn()){intentional=true;showDesktopStopped();}else{rememberDesktopStop(false);connectCurrentViewer();}setInterval(checkForUpdate,60000);'''+page[update_end:]
-once('</head>','<meta name="apple-mobile-web-app-capable" content="yes"><meta name="mobile-web-app-capable" content="yes"><link rel="stylesheet" href="./glass.css?v=104"><script defer src="./glass.js?v=104"></script><script defer src="./window-scene.js?v=104"></script><script src="./accessory-lock.js" defer></script><script src="./files.js" defer></script><script src="./camera.js" defer></script><script src="./speaker.js" defer></script></head>')
-page=re.sub(r'(<script src="\./[a-z-]+\.js)"',r'\1?v=104"',page)
+# Current desktop and app action samples share one ordered, expiring history.
+once(",inputAckMs=null,inputAckAt=null;let lastHostApply=null,lastHostDispatch=null;const pendingInputTimes=new Map();const touchTiming=window.diannowInputHealth.actionTiming();", ";const touchTiming=window.diannowInputHealth.actionTiming();\nwindow.diannowWindowActionTiming=()=>touchTiming.windowAction();")
+once("pendingInputTimes.set(event.id,performance.now());if(pendingInputTimes.size>512)pendingInputTimes.delete(pendingInputTimes.keys().next().value)", "")
+once("touchTiming.sent(event);", "touchTiming.sent(event,channel);")
+once("pendingInputTimes.clear();touchTiming.reset();inputAckMs=null;inputAckAt=null;", "touchTiming.reset();")
+once("touchTiming.ack(value);gestureReceipts.ack(channel,value);actionFeedback.ack(channel,value);pendingInputTimes.delete(value.id);", "touchTiming.ack(value,channel);gestureReceipts.ack(channel,value);actionFeedback.ack(channel,value);")
+once("touchTiming.ack(value);gestureReceipts.ack(channel,value);actionFeedback.ack(channel,value);const sentAt=pendingInputTimes.get(value.id);if(sentAt!==undefined){inputAckAt=performance.now();inputAckMs=Math.max(0,inputAckAt-sentAt);lastHostApply=Number.isFinite(value.hostQueueApplyMs)?value.hostQueueApplyMs:null;lastHostDispatch=Number.isFinite(value.hostReplyWaitMs)?value.hostReplyWaitMs:null;pendingInputTimes.delete(value.id)}", "touchTiming.ack(value,channel);gestureReceipts.ack(channel,value);actionFeedback.ack(channel,value);")
+once(" if(changed||switchedVideo)window.diannowQuietQuality?.clearFrame?.();", " if(changed||switchedVideo){touchTiming.reset();actionFeedback.reset();window.diannowQuietQuality?.clearFrame?.();}")
+once("   receiverReport={...connectStages", "   const action=touchTiming.recent(),inputAckAt=action?.at??null,inputAckMs=action?.elapsed??null,lastHostApply=action?.apply??null,lastHostDispatch=action?.dispatch??null;\n   receiverReport={...connectStages")
+once('</head>','<meta name="apple-mobile-web-app-capable" content="yes"><meta name="mobile-web-app-capable" content="yes"><link rel="stylesheet" href="./glass.css?v=105"><script defer src="./glass.js?v=105"></script><script defer src="./window-scene.js?v=105"></script><script src="./accessory-lock.js" defer></script><script src="./files.js" defer></script><script src="./camera.js" defer></script><script src="./speaker.js" defer></script></head>')
+page=re.sub(r'(<script src="\./[a-z-]+\.js)"',r'\1?v=105"',page)
 for folder in (root/'wifi',root/'docs'/'wifi'):
     folder.mkdir(parents=True,exist_ok=True)
     (folder/'index.html').write_text(page,encoding='utf8',newline='\n')
-    (folder/'version.json').write_text('{"build":104}\n',encoding='utf8',newline='\n')
+    (folder/'version.json').write_text('{"build":105}\n',encoding='utf8',newline='\n')
     if folder != root/'wifi':
         for asset in ('signal.js','access.js','input-health.js','recovery.js','mode.js','quiet-power.js','pad.js','pad-gestures.js','host-directory.json','glass.js','glass.css','window-scene.js'):
             (folder/asset).write_bytes((root/'wifi'/asset).read_bytes())

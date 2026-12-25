@@ -369,8 +369,13 @@
         }
         lastSize=size;lastAt=now;
       }
-      const audioMs=base+Math.max(0,-offset),videoMs=base+Math.max(0,offset);
-      return {audioMs,videoMs,audioNative:target(ar,audioMs),videoNative:target(vr,videoMs)};
+      const audioMs=base+Math.max(0,-offset),wanted=base+Math.max(0,offset);
+      const audioNative=target(ar,audioMs),videoNative=target(vr,wanted);
+      // A canvas queues frames AFTER the browser jitter buffer. Only add the
+      // missing time. A native target already includes that jitter buffer.
+      const received=Number.isFinite(stats?.bufferMs)?Math.max(0,stats.bufferMs):0;
+      const videoMs=videoNative?wanted:Math.max(0,Math.round(wanted-received));
+      return {audioMs,videoMs,audioNative,videoNative};
     }
     return {apply,reset};
   }
@@ -425,7 +430,7 @@
           if(canvas.width!==width||canvas.height!==height){canvas.width=width;canvas.height=height;}
           try{canvas.getContext('2d',{alpha:false}).drawImage(video,0,0,width,height);}
           catch{stop();return;}
-          queue.push({canvas,due:now+delay});
+          queue.push({canvas,captured:now,due:now+delay});
           if(!timer)timer=setTimeout(release,delay);
         }
       }
@@ -434,7 +439,14 @@
     function schedule(){
       call=video.requestVideoFrameCallback?video.requestVideoFrameCallback(capture):requestAnimationFrame(capture);
     }
-    return {start(ms){delay=ms;if(!playing){playing=true;schedule();}},stop};
+    return {start(ms){
+      if(!(ms>0)){if(playing)stop();return;}
+      if(playing&&ms<delay&&queue.length){
+        for(const item of queue)item.due=Math.min(item.due,item.captured+ms);
+        clearTimeout(timer);timer=setTimeout(release,Math.max(1,queue[0].due-performance.now()));
+      }
+      delay=ms;if(!playing){playing=true;schedule();}
+    },stop};
   }
   function setReceiverDelay(receiver,target,movie=false){
     if(!movie&&movieReceivers.has(receiver))return false;

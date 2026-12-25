@@ -115,3 +115,23 @@ assert.equal(timing.report().actionP50Ms,13);
 assert.equal(timing.report().actionP95Ms,5030);
 timer=22000;
 assert.deepEqual(timing.report(),{});
+
+{
+  let now=0;
+  const t=health.actionTiming(()=>now);
+  const first={type:'move',id:111},second={type:'button',id:112};
+  t.sent(first,other);now=1000;t.sent(second,channel);
+  t.ack({id:112},other);assert.equal(t.recent(),null);
+  now=1012;t.ack({id:112},channel);now=1020;t.ack({id:111},other);
+  assert.equal(t.recent().elapsed,12,'A late older ACK must not replace a new click');
+  assert.equal(t.report().actionPeakMs,1020,'Do not hide the peak');
+  const failed=t.windowAction();now=1025;failed(false);
+  assert.equal(t.recent().elapsed,12);
+  const accepted=t.windowAction();now=1065;accepted(true);
+  assert.equal(t.recent().elapsed,40);assert.equal(t.recent().apply,null);
+  assert.equal(t.report().actionSamples,3);
+  now=6300;assert.equal(t.recent(),null);
+  assert.equal(t.report().actionPeakMs,1020);
+  const late=t.windowAction();t.reset();late(true);
+  assert.deepEqual(t.report(),{});
+}

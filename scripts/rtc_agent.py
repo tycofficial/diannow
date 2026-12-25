@@ -777,12 +777,23 @@ class DesktopTrack(VideoStreamTrack):
         self.read_total=getattr(self,'read_total',0)+read_time;self.convert_total=getattr(self,'convert_total',0)+convert_time
         if self.read_frames%300==0:print(json.dumps({'sessionId':self.session_id,'width':self.width,'height':self.height,'targetFps':self.fps,'sentFrames':self.sent,'sourceFps':round(self.sent/max(.01,now-self.first),1),'captureWaitMs':round(1000*self.read_total/self.read_frames,2),'convertMs':round(1000*self.convert_total/self.read_frames,2),'sharedGrabs':self.frame_source.grabs,'sharedConversions':self.frame_source.conversions,**self.delivery_diagnostics(now)}),flush=True)
         return frame
+    # Only the next video capture yields. Never hold an encoded frame, the
+    # input worker, the audio sender or a shared transport lock here.
+    control_priority_until=0.0
+    def control_capture_delay(self,now):
+        if now>=self.control_priority_until or not self.frame_samples:return 0.0
+        return min(.1,max(0.0,min(self.control_priority_until,self.frame_samples[-1][0]+.1)-now))
     async def recv(self):
         while True:
             await self.streaming.wait()
             if self.readyState!='live':raise MediaStreamError
             allowed = getattr(self, 'wifi_access_allowed', None)
             if allowed and not allowed():raise MediaStreamError
+            if getattr(self,'control_priority_until',0):
+                delay=self.control_capture_delay(time.perf_counter())
+                if delay>0:
+                    await asyncio.sleep(delay)
+                    continue  # recheck access, streaming and source after yielding
             epoch = getattr(self, 'stream_epoch', 0)
             source=self.window_frames.source if self.window_frames else None
             try:
@@ -895,7 +906,7 @@ class DesktopTrack(VideoStreamTrack):
         # A single prepared frame overlaps conversion with the previous
         # frame's AMF encoder. Never accumulate a queue under CPU load.
         if epoch == getattr(self, 'stream_epoch', 0):
-            self.prefetch=None if self._producer_paced() else loop.run_in_executor(self.capture_pool,self.read_frame)
+            self.prefetch=None if (self._producer_paced() or getattr(self,'control_priority_until',0)>time.perf_counter()) else loop.run_in_executor(self.capture_pool,self.read_frame)
         return frame
     def stop(self):
         super().stop()
@@ -1318,6 +1329,7 @@ class DesktopSession:
         # Keep the legacy signal only until this session uses versioned state.
         gate=getattr(self,'state_gate',None)
         if requested in (0,1) and (gate is None or gate.allows_legacy({'type':'videoState'})):self.set_video_enabled(bool(requested))
+        window_source=None
         if getattr(self,'track',None):
             self.track.delivery.receiver_feedback(values,now=now)
             # All viewers supporting app mode have a window adapter, even
@@ -1327,7 +1339,19 @@ class DesktopSession:
                 self.track.delivery.relay_feedback(values,now)
         flow=getattr(self,'turn_flow',None)
         feedback=flow.get('directFeedback') if flow else None
-        if feedback and values.get('viewerVisible')==1 and requested!=0:
+        # App video owns the same sender with desktop video deliberately
+        # disabled. Keep pacing feedback alive without enabling desktop capture.
+        receiving=values.get('viewerVisible')==1 and (requested!=0 or window_source is not None)
+        if receiving and getattr(self,'track',None) and getattr(getattr(getattr(self,'owner',None),'quiet_power',None),'is_quiet',False):
+            # A long text operation or an intentional movie buffer alone is
+            # not congestion. Require two independent, slow control round trips.
+            stamp=report.get('heartbeatSample')
+            if type(stamp) is int and stamp>getattr(self,'_control_sample',0):
+                self._control_sample=stamp
+                def slow(ms):return type(ms) in (float,int) and 250<=ms<60000
+                if slow(report.get('heartbeatMs')) and slow(report.get('controlAckMs')):
+                    self.track.control_priority_until=time.perf_counter()+2.5
+        if feedback and receiving:
             # ICE consent RTT can repeat for many seconds. On BUNDLE the
             # fresh state-channel echo traverses the same video socket.
             sctp=getattr(getattr(self,'pc',None),'sctp',None)
@@ -1643,6 +1667,11 @@ class DesktopSession:
                 acknowledge({**reply,'error':str(error)[:240]})
     def record_loop_delay(self,now,delay):
         self.loop_delays.append((now,max(0,delay)))
+        # A starved event loop cannot service a heartbeat in time. Give it a
+        # short capture breather even if the peer's feedback has not arrived.
+        if (delay>=.30 and getattr(self,'track',None) and
+                getattr(getattr(getattr(self,'owner',None),'quiet_power',None),'is_quiet',False)):
+            self.track.control_priority_until=max(getattr(self.track,'control_priority_until',0),now+1.5)
         progress=getattr(self,'media_progress',None)
         if (delay>=.25 and progress is not None and self.track is not None
                 and getattr(self,'delayed_progress',None) is not progress):

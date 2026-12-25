@@ -11,7 +11,7 @@ const peer={
   getReceivers:()=>[cameraReceiver,desktopReceiver],
 };
 const window={addEventListener(){}};
-vm.runInNewContext(recovery,{window});
+vm.runInNewContext(recovery,{window,performance:{now:()=>100}});
 const helpers=window.diannowRecovery;
 const inbound=(id,extra={})=>({id,type:'inbound-rtp',kind:'video',...extra});
 const report=(...rows)=>new Map(rows.map(row=>[row.id,row]));
@@ -118,7 +118,11 @@ const setWindowViewEnd=html.indexOf('window.diannowSetCameraView=',end);
 vm.runInNewContext(html.slice(end,setWindowViewEnd),scope);
 desktopReceiver.jitterBufferTarget=18;
 scope.previousStats=desk;
+let clearedHistory=0,clearedBadge=0;
+scope.touchTiming={reset(){clearedHistory++;}};
+scope.actionFeedback={reset(){clearedBadge++;}};
 scope.window.diannowSetWindowView(true,true);
+assert.equal(clearedHistory,1);assert.equal(clearedBadge,1);
 assert.equal(desktopReceiver.jitterBufferTarget,0);
 assert.equal(scope.previousStats,null);
 now+=500;frame();now+=80;
@@ -149,3 +153,17 @@ assert.equal(scope.presentationMetrics().age,null);
 scope.document.hidden=false;scope.window.diannowSetWindowView(true,false);frame();
 assert.equal(scope.presentationMetrics().age,null,'A tile window does not report stale video age');
 console.log('Verified source-specific RTP and compositor metrics, five-second rVFC gaps, bounded recovery and receiver-delay reset.');
+
+{
+  const movie=helpers.createMovieSync(),sound={kind:'audio'},ar={track:sound,jitterBufferTarget:0};
+  const vr={track:desktop},pair={getReceivers:()=>[vr,ar]};
+  const apply=bufferMs=>movie.apply(pair,desktop,sound,false,{bufferMs},null,null);
+  assert.equal(apply(0).videoMs,250);
+  assert.equal(apply(210).videoMs,40,'Fallback must subtract the delay already in the browser');
+  assert.equal(apply(1020).videoMs,0,'A stalled viewer must not queue more frames');
+  assert.equal(ar.jitterBufferTarget,200,'Do not interrupt sound to drain delayed video');
+  movie.reset();
+  vr.jitterBufferTarget=0;
+  assert.equal(apply(210).videoMs,250,'Native video targets are absolute');
+  movie.reset();assert.equal(vr.jitterBufferTarget,0);assert.equal(ar.jitterBufferTarget,0);
+}

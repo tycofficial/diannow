@@ -137,11 +137,14 @@
   }
   function actionFeedback(display,checkPath) {
     const pending=new Map();
-    let timer=null,lastPaint=-Infinity,lastState='',lastCheck=-Infinity,lastCritical=-Infinity;
+    let timer=null,expiry=null,lastPaint=-Infinity,lastState='',lastCheck=-Infinity,lastCritical=-Infinity,order=0,latest=0,lastSlow=false;
     function paint(state,detail){
       const now=performance.now();
-      if(state===lastState&&(state!=='applied'||now-lastPaint<450))return;
-      lastState=state;lastPaint=now;display(state,detail);
+      const slow=state==='applied'&&detail>=500;
+      if(state===lastState&&(state!=='applied'||now-lastPaint<450&&slow===lastSlow))return;
+      clearTimeout(expiry);
+      if(state==='applied')expiry=setTimeout(()=>paint(''),5200);
+      lastSlow=slow;lastState=state;lastPaint=now;display(state,detail);
     }
     function inspect(){
       const now=performance.now();
@@ -167,7 +170,7 @@
         const reliable=channel.ordered!==false&&(['key','keyState','text','button','wheel'].includes(event.type)||event.type==='touch'&&event.phase!=='move');
         const at=performance.now();
         if(reliable)lastCritical=at;
-        pending.set(event.id,{channel,reliable,type:event.type,at});
+        pending.set(event.id,{channel,reliable,type:event.type,at,order:++order});
         if(pending.size>192)pending.delete(pending.keys().next().value);
         if(reliable&&timer===null)timer=setInterval(inspect,250);
       },
@@ -176,7 +179,7 @@
         pending.delete(reply.id);
         if(reply.superseded)return;
         if(reply.error)paint('error',String(reply.error));
-        else if(p.at>=lastCritical)paint('applied',Math.round(performance.now()-p.at));
+        else if(p.at>=lastCritical&&p.order>latest){latest=p.order;paint('applied',Math.round(performance.now()-p.at));}
         if(!pending.size&&timer!==null){clearInterval(timer);timer=null;}
       },
       reset(){
@@ -197,7 +200,7 @@
   }
 
   function actionTiming(now=()=>performance.now()){
-    let origins=new WeakMap();
+    let origins=new WeakMap(),order=0,latest=null;
     const pending=new Map(), buckets=new Map(), samples=[];
     function start(event){
       if(!origins.has(event))origins.set(event,now());
@@ -207,19 +210,24 @@
       origins.set(copy,origins.get(event)??now());
       return copy;
     }
-    function sent(event){
+    function sent(event,channel){
       if(!Number.isInteger(event.id)||!['button','wheel','wheelStream','move','relative','touch','key','keyState','text'].includes(event.type))return;
       const sentAt=now();
-      pending.set(event.id,{sentAt,at:origins.get(event)??sentAt});
+      pending.set(event.id,{sentAt,at:origins.get(event)??sentAt,channel,order:++order});
       if(pending.size>256)pending.delete(pending.keys().next().value);
     }
-    function ack(reply){
-      const mark=pending.get(reply.id);if(!mark)return;
-      pending.delete(reply.id);if(reply.error||reply.type==='inputSuperseded')return;
+    function ack(reply,channel){
+      const mark=pending.get(reply.id);if(!mark||mark.channel!==channel)return;
+      pending.delete(reply.id);if(reply.error||reply.superseded||reply.type==='inputSuperseded')return;
       const at=now(),second=Math.floor(at/1000);
       const bucket=buckets.get(second)||{count:0,peak:null};
       bucket.count++;
       const elapsed=at-mark.at;
+      // An older motion reply can arrive after a newer click. It belongs
+      // in the historical peak, never in the current operation readout.
+      if(!latest||mark.order>latest.order)latest={at,order:mark.order,elapsed,
+        apply:Number.isFinite(reply.hostQueueApplyMs)?reply.hostQueueApplyMs:null,
+        dispatch:Number.isFinite(reply.hostReplyWaitMs)?reply.hostReplyWaitMs:null};
       samples.push({at,elapsed});
       if(samples.length>120)samples.shift();
       if(!bucket.peak||elapsed>bucket.peak.actionPeakMs){
@@ -243,8 +251,15 @@
       return {...peak,actionSamples:count,actionPercentileSamples:distribution.count,
         actionP50Ms:distribution.p50,actionP95Ms:distribution.p95};
     }
-    function reset(){origins=new WeakMap();pending.clear();buckets.clear();samples.length=0;}
-    return {start,copy,sent,ack,report,reset};
+    function windowAction(){
+      const id=Symbol(),at=now();
+      pending.set(id,{at,sentAt:at,order:++order});
+      if(pending.size>256)pending.delete(pending.keys().next().value);
+      return success=>ack({id,error:!success});
+    }
+    function recent(){return latest&&now()-latest.at<5200?latest:null;}
+    function reset(){origins=new WeakMap();pending.clear();buckets.clear();samples.length=0;latest=null;}
+    return {start,copy,sent,ack,report,reset,windowAction,recent};
   }
   function gestureReceipts(){
     const channels=new WeakMap();

@@ -397,21 +397,33 @@
     ++mutation;clearTimeout(firstFrameTimer);selecting=false;selected=null;token='';connection=null;renderChannel=null;
     $('desktopInput').inert=false;clear();mode(false);status('');
   }
-  let keyboardError=false;
+  let keyboardError=false,receiptNumber=0,receiptTimer;
   const hardwareKeys=()=>window.diannowWindowHardwareKeys?.()===true;
   window.diannowWindowSelecting=()=>selecting;
   async function act(data,quiet=false){
     const active=token;if(!active)return false;
     const now=performance.now(),keyboard=data.kind==='keyState';
-    if(!quiet)status('等待 Windows 回执');
+    const receipt=quiet?0:++receiptNumber;
+    // scrollBy only acknowledges queueing. Keep it out of real action times.
+    const timed=!quiet||['keyState','insert','down','up','scroll','imeClick'].includes(data.kind);
+    const finish=timed&&data.kind!=='scrollBy'?window.diannowWindowActionTiming?.():null;
+    if(!quiet){clearTimeout(receiptTimer);status('等待 Windows 回执');}
     try{
       await ui.request('winAct',{window:active,...data});
+      finish?.(token===active);
       if(token!==active)return false;
       lastSceneAt=performance.now();
       if(keyboard&&data.down&&keyboardError){keyboardError=false;status(selected?.name||'应用窗口');}
-      if(!quiet)status('Windows 已响应 · '+Math.round(lastSceneAt-now)+' ms');
+      if(!quiet&&receipt===receiptNumber){
+        const text='Windows 已响应 · '+Math.round(lastSceneAt-now)+' ms';
+        status(text);
+        receiptTimer=setTimeout(()=>{
+          if(token===active&&receipt===receiptNumber&&info.textContent===text)status(windowStatus());
+        },5200);
+      }
       return true;
     }catch(e){
+      finish?.(false);
       if(token===active&&data.kind!=='releaseKeys'){if(keyboard)keyboardError=true;status(e.message);}
       return false;
     }
