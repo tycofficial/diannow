@@ -474,11 +474,11 @@
     const rebindWaitMs=options.rebindWaitMs??4500;
     const pausedRebindWaitMs=options.pausedRebindWaitMs??7000;
     let active=false,enteredAt=0,lastPresentedAt=0,presentedCount=0,lastWidth=0,lastHeight=0;
-    let lastInteractionAt=0,unansweredInteractions=0;
+    let lastInteractionAt=0,firstUnansweredAt=0,unansweredInteractions=0;
     let zeroReceivedStreak=0,zeroDecodedStreak=0,decodeWithoutPresentStreak=0;
     let recoveryAttempts=0,lastRecoveryAt=0,lastPlayResumeAt=0,rebound=false,revealUsed=false;
     function clearEpisode(){
-      unansweredInteractions=0;zeroReceivedStreak=0;zeroDecodedStreak=0;decodeWithoutPresentStreak=0;
+      firstUnansweredAt=0;unansweredInteractions=0;zeroReceivedStreak=0;zeroDecodedStreak=0;decodeWithoutPresentStreak=0;
       recoveryAttempts=0;rebound=false;revealUsed=false;
     }
     function reset(){
@@ -503,7 +503,10 @@
     function noteInteraction(now){
       if(!active)return;
       lastInteractionAt=now;
-      if(lastInteractionAt>lastPresentedAt)unansweredInteractions++;
+      if(now>lastPresentedAt){
+        if(!unansweredInteractions)firstUnansweredAt=now;
+        unansweredInteractions++;
+      }
     }
     function evaluate(sample){
       if(!active||!sample||sample.playbackBlocked)return {action:'none',reason:'inactive',attempts:recoveryAttempts};
@@ -550,7 +553,7 @@
         return {action:'none',reason:'play-cooldown',attempts:recoveryAttempts};
       }
       const hasUnansweredInteraction=lastInteractionAt>lastPresentedAt&&unansweredInteractions>0;
-      const interactionAge=hasUnansweredInteraction?now-lastInteractionAt:0;
+      const interactionAge=hasUnansweredInteraction?now-firstUnansweredAt:0;
       const interactionReady=hasUnansweredInteraction&&
         (unansweredInteractions>=2?interactionAge>=sustainedInteractWaitMs:interactionAge>=interactWaitMs);
       const interactionStall=interactionReady&&(zeroReceivedStreak>=2||zeroDecodedStreak>=2||sample.inboundMissing===true);
@@ -558,7 +561,12 @@
         (zeroReceivedStreak>=2||zeroDecodedStreak>=2||sample.inboundMissing===true);
       const faultSignal=(sample.freezeDelta>0||sample.pliDelta>0||sample.droppedDelta>0);
       const decoderFault=(received&&!decoded)||(faultSignal&&!decoded&&zeroDecodedStreak>=2);
-      if(!interactionStall&&!transitionStall&&!decoderFault){
+      // An older relay can be intentionally silent on a static page. A new
+      // sender promises a heartbeat even if Windows has no fresh pixels.
+      const missingStream=sample.inboundMissing===true||sample.expectHeartbeat===true;
+      const idleStall=missingStream&&presentationAge>=4000&&zeroReceivedStreak>=2&&
+        zeroDecodedStreak>=2&&!received&&!decoded;
+      if(!interactionStall&&!transitionStall&&!decoderFault&&!idleStall){
         return {action:'none',reason:'static-idle',attempts:recoveryAttempts};
       }
       if(recoveryAttempts>=maxAttempts){
@@ -567,10 +575,11 @@
       if(lastRecoveryAt&&now-lastRecoveryAt<cooldownMs){
         return {action:'none',reason:'cooldown',attempts:recoveryAttempts};
       }
-      const reason=interactionStall?'interaction-stall':decoderFault?'decoder-fault':'transition-stall';
+      const reason=interactionStall?'interaction-stall':decoderFault?'decoder-fault':transitionStall?'transition-stall':'heartbeat-missing';
       recoveryAttempts++;lastRecoveryAt=now;
       if(sample.canWinRefresh){
         if(recoveryAttempts===1)return {action:'win-refresh',reason,attempts:recoveryAttempts};
+        if(recoveryAttempts===2&&reason==='heartbeat-missing')return {action:'win-refresh',reason,attempts:recoveryAttempts};
         if(recoveryAttempts===2&&!revealUsed){revealUsed=true;return {action:'win-refresh-reveal',reason,attempts:recoveryAttempts};}
       }
       return {action:'keyframe',reason,attempts:recoveryAttempts};

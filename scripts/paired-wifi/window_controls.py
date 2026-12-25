@@ -91,6 +91,13 @@ def focus_window(hwnd, expected_identity):
     fg=user.GetForegroundWindow()
     return bool(fg and user.GetAncestor(fg,2)==hwnd)
 
+def repaint_window(hwnd, expected_identity):
+    # Queue WM_PAINT for this window and its children. No keyboard focus,
+    # z-order change, simulated input, screen wake or synchronous paint.
+    if not hwnd or not expected_identity[0] or identity(hwnd)!=expected_identity or user.IsIconic(hwnd):
+        return False
+    return bool(user.RedrawWindow(w.HWND(hwnd),None,None,0x0001|0x0080))
+
 def reveal_window(hwnd, expected_identity):
     if identity(hwnd)!=expected_identity:
         raise ValueError('应用窗口已经关闭')

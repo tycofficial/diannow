@@ -49,8 +49,8 @@ once('  const offer=active.localDescription;', r'''  const allowReverse=forceRel
   }''')
 once("let reply;\n try{reply=await api('/api/ice',{cache:'no-store'})}catch{return}","const reply=await api('/api/ice',{cache:'no-store'});")
 once("viewerRelayTransport:tcpFallback?'tcp':undefined", 'wifiRelay:fullGather')
-once('12.02 · 23</small>','v100 · 远程桌面</small>')
-once('const VIEWER_BUILD=24;','const VIEWER_BUILD=100;')
+once('12.02 · 23</small>','v101 · 远程桌面</small>')
+once('const VIEWER_BUILD=24;','const VIEWER_BUILD=101;')
 once("const mode=document.getElementById('deviceMode').value;pad.hidden=mode!=='trackpad';",
      """const mode=document.getElementById('deviceMode').value;
  if(mode==='trackpad'){window.diannowRecovery.discard();window.diannowMode.select('pad');return;}
@@ -505,6 +505,38 @@ function resetFrameObserver(){
  resetPresentationSamples();
 }
 function resetVideoProgress(){resetFrameObserver();lastDecodedFrame=0;videoRebound=false;lastVideoRecovery=0;lastWindowPresentedFrame=0;if(wantsWindowVideo()){const now=Date.now();windowVideoStartedAt=now;windowStallGuard.enter(now,{width:video.videoWidth||0,height:video.videoHeight||0});}else{windowVideoStartedAt=0;windowStallGuard.reset();}""")
+once('''function resumeVideoPlayback(){
+ if(document.hidden||!video.srcObject)return;
+ const peer=pc,stream=video.srcObject;video.muted=true;video.playsInline=true;
+ const current=()=>pc===peer&&video.srcObject===stream&&!document.hidden&&connected;
+ try{const playing=video.play();Promise.resolve(playing).then(()=>{if(current())videoPlaybackBlocked=false}).catch(error=>{if(!current())return;videoPlaybackBlocked=true;overlay.textContent='轻点画面恢复播放';window.desktopBoot.stage('video-playback-blocked',error?.name||'play rejected')})}
+ catch(error){if(current()){videoPlaybackBlocked=true;overlay.textContent='轻点画面恢复播放';window.desktopBoot.stage('video-playback-blocked',error?.name||'play rejected')}}
+}
+''', '''function resumeVideoPlayback(retry=0){
+ if(document.hidden||!video.srcObject)return;
+ const peer=pc,stream=video.srcObject,attempt={};video.muted=true;video.playsInline=true;
+ clearTimeout(resumeVideoPlayback.pending);
+ resumeVideoPlayback.attempt=attempt;
+ const current=()=>resumeVideoPlayback.attempt===attempt&&pc===peer&&video.srcObject===stream&&!document.hidden&&connected;
+ function failed(error){
+  if(!current())return;
+  videoPlaybackBlocked=error?.name==='NotAllowedError';
+  if(videoPlaybackBlocked){
+   overlay.textContent='轻点画面恢复播放';window.desktopBoot.stage('video-playback-blocked',error.name);return;
+  }
+  // play() can be aborted by replacing a stream. Do not latch a gesture gate.
+  if(retry<3)resumeVideoPlayback.pending=setTimeout(()=>{
+   if(current()&&!videoPlaybackBlocked&&(video.paused||video.readyState<2))resumeVideoPlayback(retry+1);
+  },[160,480,1100][retry]);
+ }
+ try{Promise.resolve(video.play()).then(()=>{
+  if(!current())return;
+  videoPlaybackBlocked=false;
+  if(overlay.textContent==='轻点画面恢复播放')overlay.textContent='';
+ },failed)}catch(error){failed(error)}
+}
+window.diannowResumeWindowPlayback=()=>{if(!videoPlaybackBlocked)resumeVideoPlayback();};
+''')
 once("function observeVideoFrames(){", '''function recordFirstDesktopFrame(metadata){
  if(firstFrameMs!==null||frameTimingStart===null)return;
  const width=metadata?.width??video.videoWidth,height=metadata?.height??video.videoHeight;
@@ -536,6 +568,7 @@ function videoGapP95Ms(now){
 function visibleVideoFramePresented(metadata,now){
  const width=metadata?.width??video.videoWidth,height=metadata?.height??video.videoHeight;
  if(!(width>0&&height>0)||!wantsWindowVideo()&&!wantsDesktopVideo())return;
+ if(typeof videoPlaybackBlocked!=='undefined')videoPlaybackBlocked=false;
  window.diannowQuietQuality?.videoFrame?.(width,height);
  if(Number.isFinite(now)){
   if(width!==presentedWidth||height!==presentedHeight)resetPresentationSamples();
@@ -906,6 +939,7 @@ function recoverWindowVideo(sample){
   playbackBlocked:videoPlaybackBlocked===true,
   hasTrack:Boolean(tracks?.length),
   canWinRefresh:Boolean(token),
+  expectHeartbeat:window.diannowWindowHeartbeat?.()===true,
   relayed:observedRoute===true,
   receivedDelta:sample?.receivedDelta??null,
   decodedDelta:sample?.decodedDelta??null,
@@ -1343,12 +1377,12 @@ once("const value=JSON.parse(event.data);if(value.type==='displayAck')", """cons
 once("viewerId,viewerVersion:'12.02.'+VIEWER_BUILD,", "viewerId,autoReconnect:quietHadDesktop,pageId:window.diannowQuiet?.pageId,viewerVersion:'12.02.'+VIEWER_BUILD,")
 once("viewerId:id,viewerVersion:'wifi-'+VIEWER_BUILD,", "viewerId:id,autoReconnect:true,viewerVersion:'wifi-'+VIEWER_BUILD,")
 once("window.desktopBoot.stage('ready');if(stoppedHistoryReturn())", "window.desktopBoot.stage('ready');if(quietPaused()){intentional=true;}else if(stoppedHistoryReturn())")
-once('</head>','<meta name="apple-mobile-web-app-capable" content="yes"><meta name="mobile-web-app-capable" content="yes"><link rel="stylesheet" href="./glass.css?v=100"><script defer src="./glass.js?v=100"></script><script defer src="./window-scene.js?v=100"></script><script src="./accessory-lock.js" defer></script><script src="./files.js" defer></script><script src="./camera.js" defer></script><script src="./speaker.js" defer></script></head>')
-page=re.sub(r'(<script src="\./[a-z-]+\.js)"',r'\1?v=100"',page)
+once('</head>','<meta name="apple-mobile-web-app-capable" content="yes"><meta name="mobile-web-app-capable" content="yes"><link rel="stylesheet" href="./glass.css?v=101"><script defer src="./glass.js?v=101"></script><script defer src="./window-scene.js?v=101"></script><script src="./accessory-lock.js" defer></script><script src="./files.js" defer></script><script src="./camera.js" defer></script><script src="./speaker.js" defer></script></head>')
+page=re.sub(r'(<script src="\./[a-z-]+\.js)"',r'\1?v=101"',page)
 for folder in (root/'wifi',root/'docs'/'wifi'):
     folder.mkdir(parents=True,exist_ok=True)
     (folder/'index.html').write_text(page,encoding='utf8',newline='\n')
-    (folder/'version.json').write_text('{"build":100}\n',encoding='utf8',newline='\n')
+    (folder/'version.json').write_text('{"build":101}\n',encoding='utf8',newline='\n')
     if folder != root/'wifi':
         for asset in ('signal.js','access.js','input-health.js','recovery.js','mode.js','quiet-power.js','pad.js','pad-gestures.js','host-directory.json','glass.js','glass.css','window-scene.js'):
             (folder/asset).write_bytes((root/'wifi'/asset).read_bytes())

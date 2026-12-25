@@ -127,7 +127,9 @@
   const info=make('span','window-state');info.id='windowState';$('status').after(info);
   let token='',selected=null,connection=null,renderChannel=null,size=null,serial=0,mutation=0,processing=Promise.resolve(),recovering=false,lastSceneAt=-Infinity;
   window.diannowWindowAlive=(ch,age)=>ch===connection&&!!token&&performance.now()-lastSceneAt<age;
-  let targetPoint=null,firstFrameTimer=0,firstFrameRetry=0,selecting=false;
+  let targetPoint=null,firstFrameTimer=0,firstFrameRetry=0,firstFramePoll=0,selecting=false;
+  let heartbeat=false;
+  window.diannowWindowHeartbeat=()=>native&&!selecting&&!!token&&heartbeat;
   let pendingScroll=null,scrollBusy=false,scrollTimer=null,scrollEndTimer=0,lastScrollSent=-Infinity;
   let scrollCommit=null,scrollTail=null,scrollCheckpointAt=0;
   let scrollTotal=0,scrollSequence=0,suppressTapUntil=0;
@@ -316,6 +318,7 @@
   function clear(){
     window.diannowQuietQuality?.clearFrame?.();
     clearTimeout(firstFrameRetry);firstFrameRetry=0;
+    clearTimeout(firstFramePoll);firstFramePoll=0;heartbeat=false;
     targetPoint=null;
     clearTimeout(scrollEndTimer);scrollEndTimer=0;scrollTotal=0;scrollSequence=0;
     scrollCommit=null;scrollTail=null;pendingScroll=null;scrollCheckpointAt=0;
@@ -537,30 +540,75 @@
   }
   function showNative(reply,id,previous){
     native=true;canvas.hidden=true;widgets.hidden=true;
-    const started=performance.now();
-    function frame(now,metadata){
-      frameCallback=null;
-      if(id!==mutation||!native||!token)return;
+    const started=performance.now(),selectedToken=token,ch=connection;
+    const current=()=>id===mutation&&native&&token===selectedToken&&!!token&&connection===ch&&!document.hidden;
+    let expected=reply.size;
+    const playbackCount=()=>video.getVideoPlaybackQuality?.()?.totalVideoFrames??video.webkitDecodedFrameCount;
+    let lastCount=playbackCount(),lastTime=video.currentTime,hadData=video.readyState>=2;
+    let candidate='',observations=0,usingCallbacks=typeof video.requestVideoFrameCallback==='function';
+    function present(now,metadata){
+      if(!current())return;
       const width=metadata?.width??video.videoWidth,height=metadata?.height??video.videoHeight;
-      const newFrame=width>0&&height>0;
-      const sharedSize=newFrame&&width===reply.size?.[0]&&height===reply.size?.[1];
-      if(selecting&&newFrame&&(sharedSize||width!==previous[0]||height!==previous[1]||now-started>=450)){
-        clearTimeout(firstFrameTimer);clearTimeout(firstFrameRetry);selecting=false;$('desktopInput').inert=false;
+      if(!(width>0&&height>0))return;
+      if(selecting){
+        const elapsed=now-started,key=width+'x'+height;
+        observations=key===candidate?observations+1:1;candidate=key;
+        const same=width===previous[0]&&height===previous[1];
+        const hasExpected=expected?.[0]>0&&expected?.[1]>0;
+        const match=hasExpected&&width===expected[0]&&height===expected[1];
+        // A shared track still has desktop frames in flight. Do not use
+        // one old frame, a resize event or a wall-clock timeout as proof.
+        if(same&&hasExpected&&!match)return;
+        if(same&&reply.heartbeat===true&&(elapsed<90||observations<2&&elapsed<600))return;
+        if(hasExpected&&!match&&(elapsed<1600||observations<2))return;
+        clearTimeout(firstFrameTimer);clearTimeout(firstFrameRetry);clearTimeout(firstFramePoll);
+        selecting=false;$('desktopInput').inert=false;
         mode(true);setNativeSize(width,height);
         viewport.focus({preventScroll:true});requestFit();
-      }else if(!selecting&&newFrame)setNativeSize(width,height);
-      if(!selecting&&newFrame){
-        lastSceneAt=now;
-        const request=refreshPending;
-        if(request&&now>=request.started){
-          request.presented=true;
-          if(request.acknowledged)finishRefresh(request,'已收到新的窗口画面');
-        }
+      }else setNativeSize(width,height);
+      lastSceneAt=now;
+      const request=refreshPending;
+      if(request&&now>=request.started){
+        request.presented=true;
+        if(request.acknowledged)finishRefresh(request,'已收到新的窗口画面');
       }
-      if(video.requestVideoFrameCallback)frameCallback=video.requestVideoFrameCallback(frame);
     }
-    if(video.requestVideoFrameCallback)frameCallback=video.requestVideoFrameCallback(frame);
-    else setTimeout(()=>{if(id===mutation&&video.readyState>=2)frame(performance.now());},600);
+    function observeFrame(){
+      if(!usingCallbacks||!current())return;
+      try{frameCallback=video.requestVideoFrameCallback((now,metadata)=>{
+        if(!current())return;
+        frameCallback=null;present(now,metadata);observeFrame();
+      });}catch{usingCallbacks=false;}
+    }
+    function poll(){
+      if(!current()||!selecting)return;
+      const now=performance.now(),count=playbackCount();
+      const advanced=Number.isFinite(count)&&Number.isFinite(lastCount)?count>lastCount:video.currentTime>lastTime;
+      const resized=video.videoWidth!==previous[0]||video.videoHeight!==previous[1];
+      if(video.readyState>=2&&(!usingCallbacks||now-started>1100)&&
+          (advanced||!hadData||(!usingCallbacks&&resized&&observations===0))){
+        present(now);
+      }
+      hadData=video.readyState>=2;lastCount=count;lastTime=video.currentTime;
+      if(selecting&&now-started<10000)firstFramePoll=setTimeout(poll,160);
+    }
+    function retry(reveal){
+      if(!current()||!selecting||ch?.readyState!=='open')return;
+      if(video.paused)window.diannowResumeWindowPlayback?.();
+      if(refreshAvailable&&!(ch.bufferedAmount>=4096)){
+        ui.request('winRefresh',{window:selectedToken,...(reveal?{reveal:true}:{})}).then(result=>{
+          // An app can finish laying out at a new size after the initial reply.
+          if(current()&&selecting&&result?.ok&&result.size?.[0]>0&&result.size?.[1]>0)expected=result.size;
+        }).catch(()=>{});
+      }
+      if(!reveal)firstFrameRetry=setTimeout(()=>retry(true),3300);
+    }
+    observeFrame();
+    if(selecting){
+      if(video.paused)window.diannowResumeWindowPlayback?.();
+      firstFramePoll=setTimeout(poll,160);
+      firstFrameRetry=setTimeout(()=>retry(false),900);
+    }
   }
   video.addEventListener('resize',()=>{
     if(native&&!selecting&&typeof video.requestVideoFrameCallback!=='function')setNativeSize(video.videoWidth,video.videoHeight);
@@ -598,10 +646,8 @@
       if(reply.video==='shared'){
         fitOwner=reply.fitOwner===true;
         updateWorkspace(reply);
+        heartbeat=reply.heartbeat===true;
         refreshAvailable=reply.refresh===true;layoutSignature=fitSignature(pixels);showNative(reply,id,previous);
-        if(refreshAvailable)firstFrameRetry=setTimeout(()=>{
-          if(id===mutation&&selecting&&native)ui.request('winRefresh',{window:token,reveal:true}).catch(()=>{});
-        },4200);
       }
       if(ch.readyState==='open')ch.send(JSON.stringify({type:'winConsumed',window:token,seq:0}));
     }catch(e){if(id===mutation)desktop(e.message+'，已返回桌面');}

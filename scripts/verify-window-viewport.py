@@ -649,7 +649,7 @@ async def verify_scroll_cadence():
             assert 1 < clock.now < 1.12
             frames.attach(source)
             await frames.next_frame(source)
-            assert frames.flush_remaining == 0, 'A replacement inherited the old motion tail'
+            assert frames.flush_remaining == 2 and frames.capture_interval == 0, 'The new source needs its own codec drain'
 
 
 async def verify_final_capture():
@@ -679,6 +679,73 @@ async def verify_final_capture():
         assert switched.opaque['fps'] == 120 and switched.opaque['windowRefresh']
         assert not switched.opaque['windowFresh'] and (frames.fresh_frames, frames.repeated_frames) == (2, 1)
 
+
+async def verify_heartbeat():
+    for relayed in (False,True):
+        clock=SimpleNamespace(now=0.)
+        async def advance(waiter,timeout):
+            waiter.close()
+            clock.now+=timeout
+            raise TimeoutError
+        stream=viewport.NativeWindowFrames(relayed=relayed,clock=lambda:clock.now)
+        stream.quiet_quality='480'
+        source=SimpleNamespace(latest=np.zeros((80,128,4),np.uint8),serial=1,captured=0.,
+                               lock=Lock(),placement=SimpleNamespace(target_fps=60),closed=False)
+        with patch.object(asyncio,'wait_for',advance):
+            stream.attach(source)
+            stream.request_refresh(source)
+            first=await stream.next_frame(source)
+            assert first.opaque['windowRefresh'] and first.opaque['windowFresh']
+            for n in range(2):
+                follow=await stream.next_frame(source)
+                assert not follow.opaque['windowFresh'] and not follow.opaque['windowRefresh']
+            assert .12<=clock.now<=.35
+            for n in range(21):
+                before=clock.now
+                repeat=await stream.next_frame(source)
+                assert not repeat.opaque['windowFresh'] and not repeat.opaque['windowRefresh']
+                assert .99 <= clock.now-before <= 1.01
+            assert clock.now>20
+            clock.now+=.1
+            source.serial+=1
+            source.captured=clock.now
+            source.latest=np.full_like(source.latest,77)
+            changed=await stream.next_frame(source)
+            assert changed.opaque['windowFresh'] and changed.to_ndarray()[0,0,0]==77
+            assert clock.now==source.captured, 'Heartbeat delayed a new picture'
+            stream.attach(None)
+            assert await stream.next_frame(source) is None
+
+async def verify_recovery():
+    import windows_capture
+    import window_scene as scene
+    blank=np.full((140,240,4),255,np.uint8)
+    drawn=blank.copy()
+    drawn[30:60,60:200,:3]=40
+    assert scene.blank_preview(blank) and scene.blank_preview(np.zeros_like(blank))
+    assert not scene.blank_preview(drawn)
+    drawn[:,:,3]=0
+    assert not scene.blank_preview(drawn), 'BGRX content is not a transparent empty window'
+    placement=SimpleNamespace(close=lambda:None)
+    with patch.object(windows_capture,'NativeWindowsCapture'), patch.object(windows_capture.WindowsCapture,'start_free_threaded'), patch.object(scene,'identity',return_value=(2,3)):
+        source=scene.WindowSource(1,(2,3),placement)
+        old=source.capture
+        old.frame_handler(SimpleNamespace(frame_buffer=blank,timespan=1),None)
+        def draw(hwnd,ident):
+            old.frame_handler(SimpleNamespace(frame_buffer=drawn,timespan=2),None)
+        with patch.object(scene,'WindowSource',return_value=source),patch.object(scene,'request_paint',side_effect=draw) as paint:
+            assert scene.open_selected_window(1,(2,3),placement,None,lambda:True) is source
+            paint.assert_called_once()
+        assert source.serial==2 and not scene.blank_preview(source.latest)
+        with patch.object(scene,'identity',return_value=(4,5)):
+            assert not source.renew_capture()
+        assert source.renew_capture() and source.capture is not old
+        old.frame_handler(SimpleNamespace(frame_buffer=blank,timespan=3),None)
+        old.closed_handler()
+        assert not source.closed and source.serial==2 and not scene.blank_preview(source.latest)
+        source.capture.frame_handler(SimpleNamespace(frame_buffer=drawn,timespan=2),None)
+        assert source.serial==3
+        source.close()
 
 async def verify_mapped_capture():
     import weakref
@@ -728,5 +795,7 @@ asyncio.run(verify_idle_cadence())
 asyncio.run(verify_window_quality())
 asyncio.run(verify_scroll_cadence())
 asyncio.run(verify_final_capture())
+asyncio.run(verify_heartbeat())
+asyncio.run(verify_recovery())
 asyncio.run(verify_mapped_capture())
 print('Verified 2K/4K window placement, mapped BGRA lifetime, 60/120 fps pacing, duplicate timestamps, final updates and relay isolation.')

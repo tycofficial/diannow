@@ -1695,9 +1695,10 @@ class DesktopSession:
         elif previous is getattr(self,'delayed_progress',None) and now<getattr(track,'loop_grace_until',0):
             return None
         elif source is not None:
-            # Static relay windows send periodic refreshes without the
-            # keepalive cadence used by direct viewers.
-            budget=window_frames.refresh_interval+2 if window_frames.relayed else 3
+            # Wait for multiple missed heartbeat packets, not the much
+            # longer scheduled IDR interval. Keep legacy senders compatible.
+            pulse=getattr(window_frames,'heartbeat_interval',None)
+            budget=max(4,4*pulse) if pulse else (window_frames.refresh_interval+2 if window_frames.relayed else 3)
             if now-previous[1]>=budget:return 'window-video-sender-stalled'
         elif now-previous[1]>=8:
             recovering=getattr(track,'capture_recovery_started',None)

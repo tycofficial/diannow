@@ -60,16 +60,16 @@ function loadRecovery() {
   assert.match(signal, /const\s+rotatedHostBuild\s*=\s*65\s*;/);
   assert.match(signal, /const\s+previousHostBuild\s*=\s*94\s*;/);
   assert.match(signal, /const\s+currentHostBuild\s*=\s*95\s*;/);
-  assert.match(signal, /const\s+viewerBuild\s*=\s*100\s*;/);
+  assert.match(signal, /const\s+viewerBuild\s*=\s*101\s*;/);
 
   const hostPy = read('scripts/paired-wifi/host.py');
   assert.match(hostPy, /MEDIA_BUILD\s*=\s*95\b/);
   assert.match(hostPy, /--rolling-slot[\s\S]*?\b94,MEDIA_BUILD\b/);
 
   const buildPy = read('scripts/paired-wifi/build.py');
-  assert.match(buildPy, /VIEWER_BUILD=100/);
-  assert.match(buildPy, /\?v=100/);
-  assert.match(buildPy, /\{"build":100\}/);
+  assert.match(buildPy, /VIEWER_BUILD=101/);
+  assert.match(buildPy, /\?v=101/);
+  assert.match(buildPy, /\{"build":101\}/);
   assert.ok(buildPy.includes('createWindowStallGuard'), 'build.py must wire createWindowStallGuard');
   assert.ok(buildPy.includes('recoverWindowVideo'), 'build.py must wire recoverWindowVideo');
   assert.ok(buildPy.includes('recoverVideo(windowStatsSample)'), 'stats loop must pass windowStatsSample to recoverVideo');
@@ -99,6 +99,55 @@ function baseSample(now, overrides = {}) {
     inboundMissing: false,
     ...overrides,
   };
+}
+
+// No input is required to recover a missing stream. A negotiated
+// one-second heartbeat makes a zero-packet stall distinguishable from idle.
+for(const proof of [{inboundMissing:true},{expectHeartbeat:true}]){
+  const guard=recovery.createWindowStallGuard();
+  guard.enter(1000);guard.notePresented(1100);
+  const actions=[];
+  for(let i=1;i<=32;i++){
+    const result=guard.evaluate(baseSample(1100+i*1000,proof));
+    if(result.action!=='none')actions.push([i,result.action]);
+  }
+  assert.deepEqual(actions,[[4,'win-refresh'],[9,'win-refresh'],[14,'keyframe']]);
+  guard.notePresented(34000);
+  for(let i=1;i<=32;i++){
+    const result=guard.evaluate(baseSample(34000+i*1000,{expectHeartbeat:true,receivedDelta:1,decodedDelta:1,presentedDelta:1}));
+    assert.equal(result.action,'none');
+  }
+}
+{
+  const guard=recovery.createWindowStallGuard();guard.enter(1000);guard.notePresented(1100);
+  const results=[];
+  for(let i=1;i<=20;i++){
+    const now=1100+i*200;guard.noteInteraction(now);
+    if(i%5===0)results.push(guard.evaluate(baseSample(now)).action);
+  }
+  assert.equal(results[1],'win-refresh','continuous touch must not restart the stall timer');
+}
+{
+  const html=read('wifi/index.html'),code=html.slice(html.indexOf('function resumeVideoPlayback('),html.indexOf('function applyVideoVisibility('));
+  const tasks=new Map(),sandbox={document:{hidden:false},window:{desktopBoot:{stage(){}}},overlay:{},connected:true,
+    videoPlaybackBlocked:false,pc:{},video:{srcObject:{},paused:true,readyState:0},
+    setTimeout(fn){tasks.set(fn,fn);return fn;},clearTimeout(fn){tasks.delete(fn);}};
+  vm.runInNewContext(code,sandbox);
+  let plays=0;
+  sandbox.video.play=()=>++plays===1?Promise.reject({name:'AbortError'}):Promise.resolve();
+  sandbox.resumeVideoPlayback();await Promise.resolve();await Promise.resolve();await Promise.resolve();
+  assert.equal(sandbox.videoPlaybackBlocked,false);assert.equal(tasks.size,1);
+  [...tasks.values()][0]();await Promise.resolve();
+  assert.equal(plays,2);
+  sandbox.video.play=()=>{throw {name:'NotAllowedError'}};
+  sandbox.resumeVideoPlayback();assert.equal(sandbox.videoPlaybackBlocked,true);
+  sandbox.videoPlaybackBlocked=false;
+  let late;
+  sandbox.video.play=()=>new Promise((_,reject)=>{late=reject});
+  sandbox.resumeVideoPlayback();
+  sandbox.video.srcObject={};late({name:'NotAllowedError'});
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(sandbox.videoPlaybackBlocked,false);
 }
 
 // 2. Normal static window (direct & relay, new & old host) must NEVER trigger recovery or rebind

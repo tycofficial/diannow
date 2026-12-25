@@ -112,7 +112,7 @@ try{
      const reply={type:'appsReply',id:m.id,ok:true};
      if(m.type==='winList')reply.items=Array.from({length:23},(_,i)=>({name:'应用窗口 '+(i+1)+' · 示例报告的长标题',key:'win'+i}));
      if(m.type==='winSelect'||m.type==='winFit')Object.assign(reply,{window:'fixture',name:'示例',video:'shared',
-       size:[640,480],fitOwner:true,monitor:'virtual',monitorSize:[800,600],refresh:true});
+       size:[480,552],fitOwner:true,monitor:'virtual',monitorSize:[800,600],refresh:true,heartbeat:true});
      queueMicrotask(()=>ch.dispatchEvent(new MessageEvent('message',{data:JSON.stringify(reply)})));
    };
  });
@@ -153,7 +153,10 @@ try{
    assert.equal(choice.renderProtocol,3);assert.equal(choice.matchAspect,true);assert.equal(choice.key,'win22');
    assert(await page.locator('body').evaluate(b=>b.classList.contains('focusMode')));
    assert(Math.abs(choice.width/choice.height-width/height)<0.02,JSON.stringify(choice));
+   await page.evaluate(()=>fixture.frame(640,480));
+   assert.equal(await page.evaluate(()=>!!window.diannowWindowVideoActive),false,'a stale desktop frame must not enable the new window');
    await page.evaluate(()=>fixture.frame(480,552));
+   assert.equal(await page.evaluate(()=>window.diannowWindowHeartbeat()),true);
    const bounds=await page.evaluate(()=>{
      const view=document.querySelector('#windowSurface').getBoundingClientRect();
      const paper=document.querySelector('.window-paper').getBoundingClientRect();
@@ -190,7 +193,7 @@ try{
  assert.equal(await page.evaluate(()=>fixture.windows.length),before);
  if(phone){
    await page.evaluate(()=>localStorage.setItem('diannow.start-mode','pad'));
-   await page.goto(origin+'/?windows=1&_release=100');
+   await page.goto(origin+'/?windows=1&_release=101');
    await page.evaluate(()=>{
      window.testPeer();
      const ch=window.diannowAppChannel(),send=ch.send.bind(ch);

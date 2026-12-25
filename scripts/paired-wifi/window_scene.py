@@ -68,14 +68,16 @@ class WindowSource:
         # windows-capture 2.0.1 keeps the mapped texture alive through the
         # ndarray's buffer view. Older backends expose callback-only memory.
         mapped_frame = windows_capture.Frame if placement and hasattr(windows_capture,'NativeMappedFrame') else ()
+        self._capture_epoch=0
         def start_capture(include_secondary):
+            generation=self._capture_epoch
             kwargs={'window_hwnd':hwnd,'cursor_capture':False,'minimum_update_interval':0 if placement else 32}
             if include_secondary:
                 kwargs['secondary_window']=True
             capture=windows_capture.WindowsCapture(**kwargs)
             @capture.event
             def on_frame_arrived(frame,control):
-                if self.closed:return
+                if self.closed or generation!=self._capture_epoch:return
                 captured=time.perf_counter()
                 # WGC exposes a presentation timestamp independent of Python
                 # callback timing. Reject known repeats without scanning a
@@ -91,19 +93,38 @@ class WindowSource:
                           else self._copy_pixels(frame.frame_buffer))
                 pixels.setflags(write=False)
                 with self.lock:
-                    if self.closed:return
+                    if self.closed or generation!=self._capture_epoch:return
                     self.capture_stamp=stamp
                     self.latest=pixels;self.serial+=1;self.captured=captured
                 if self.serial==1:self.first.set()
                 if wake:wake()
             @capture.event
             def on_closed():
-                self.closed=True;self.first.set()
+                if generation==self._capture_epoch:
+                    self.closed=True;self.first.set()
             return capture,capture.start_free_threaded()
+        self._start_capture=start_capture
         try:
             self.capture,self.control=start_capture(True)
         except Exception:
+            self._capture_epoch+=1
             self.capture,self.control=start_capture(False)
+
+    def renew_capture(self):
+        # Called only on the existing serial window worker. Keep the last
+        # usable frame and placement alive through a stalled WGC replacement.
+        if self.closed or not self.placement or identity(self.hwnd)!=self.ident:return False
+        old=self.control
+        self._capture_epoch+=1
+        self.capture_stamp=None
+        try:
+            capture,control=self._start_capture(False)
+        except Exception:
+            self._capture_epoch-=1
+            return False
+        self.capture,self.control=capture,control
+        with contextlib.suppress(Exception):old.stop()
+        return True
 
     def _copy_pixels(self,src_buf):
         if self._frame_shape!=src_buf.shape:
@@ -345,11 +366,36 @@ class WindowSource:
             with contextlib.suppress(OSError,ValueError):
                 pixel_action(self.hwnd,self.box,{'kind':'up','x':x,'y':y},target)
 
+def blank_preview(pixels):
+    # Sparse inspection of a transition frame only. A white document is
+    # legitimate, so never reject it permanently or inspect full frames.
+    if not isinstance(pixels,np.ndarray) or pixels.ndim!=3 or min(pixels.shape[:2])<48:return False
+    h,w=pixels.shape[:2]
+    sample=pixels[h//12:-h//14:max(1,h//64),w//20:-w//20:max(1,w//64)]
+    transparent=pixels.shape[2]==4 and not sample.any()
+    return transparent or np.mean(sample[:,:,:3].min(axis=2)>=242)>.997
+
+def request_paint(hwnd,ident):
+    try:
+        from window_controls import repaint_window
+        return repaint_window(hwnd,ident)
+    except (ImportError,AttributeError,ValueError,OSError):
+        return False
+
 def open_selected_window(hwnd, ident, placement, wake, current):
     deadline=time.monotonic()+3
     def ready(source, wait):
-        return (source.first.wait(max(0,min(wait,deadline-time.monotonic())))
-                and not source.closed and source.latest is not None)
+        if not source.first.wait(max(0,min(wait,deadline-time.monotonic()))):return False
+        if source.closed or source.latest is None:return False
+        if not placement or not blank_preview(source.latest):return True
+        if not current():raise ValueError('已取消切换窗口')
+        request_paint(hwnd,ident)
+        until=min(deadline,time.monotonic()+.4)
+        while time.monotonic()<until and not source.closed:
+            if not current():raise ValueError('已取消切换窗口')
+            if not blank_preview(source.latest):break
+            time.sleep(.04)
+        return not source.closed and source.latest is not None
 
     if not current():raise ValueError('已取消切换窗口')
     source=WindowSource(hwnd,ident,placement,wake)
@@ -668,9 +714,37 @@ class WindowSession:
         if self._allowed():self.desktop.set_video_enabled(True)
 
     async def watch_native(self,epoch):
-        while epoch==self.epoch and self.source and self.channel.readyState=='open' and self._allowed():
-            if self.source.closed:
+        source=self.source
+        def current():
+            return (epoch==self.epoch and source is not None and self.source is source
+                    and self.channel.readyState=='open' and self._allowed())
+        def recover(serial,renew):
+            if not current() or source.closed or source.serial!=serial:return
+            if renew:source.renew_capture()
+            elif identity(source.hwnd)==source.ident:request_paint(source.hwnd,source.ident)
+        start=time.perf_counter()
+        check_blank=start+.7
+        paint_at=start+4
+        renew_at=start+7
+        while current():
+            if source.closed:
                 self.ended();return
+            now=time.perf_counter()
+            if isinstance(source,WindowSource):
+                with source.lock:serial,captured,image=source.serial,source.captured,source.latest
+                age=now-captured
+                # The RTP heartbeat can be healthy with the same frozen WGC
+                # image. Probe the selected HWND only, never a physical screen.
+                blank=now>=check_blank and blank_preview(image)
+                if now>=check_blank:check_blank=math.inf
+                if blank or (age>=7 and now>=renew_at):
+                    renew_at=now+45
+                    paint_at=now+4
+                    await self.run(recover,serial,True)
+                elif age>=4 and now>=paint_at:
+                    paint_at=now+5
+                    await self.run(recover,serial,False)
+                del image
             await asyncio.sleep(.4)
         if epoch==self.epoch and self.source is not None:
             self.detach()
@@ -766,6 +840,7 @@ class WindowSession:
                         self.desktop.track.set_window_source(self.source)
                         sender=self.desktop.video_sender
                         sender._encoded_pipeline.invalidate()
+                        self.stream.request_refresh(self.source)
                         self.desktop.set_video_enabled(False)
                         self.task=asyncio.create_task(self.watch_native(self.epoch))
                     else:self.task=asyncio.create_task(self.push(self.epoch))
@@ -780,13 +855,20 @@ class WindowSession:
             if channel is not self.channel or event.get('window')!=self.token or not source or not source.placement or not self.stream.request_refresh(source):
                 reply(error='窗口画面已切换，请重新选择应用')
             else:
+                if isinstance(source,WindowSource) and time.monotonic()>=getattr(self,'next_paint',0):
+                    self.next_paint=time.monotonic()+1
+                    def paint_current():
+                        if self.source is source and not source.closed and self._allowed():
+                            request_paint(source.hwnd,source.ident)
+                    self.pool.submit(paint_current)
                 if event.get('reveal') is True and getattr(self,'revealed_epoch',None)!=self.epoch:
                     epoch=self.revealed_epoch=self.epoch
                     def reveal_current():
                         if self.epoch==epoch and self.source is source and not source.closed and self._allowed():
                             reveal_window(source.hwnd,source.ident)
                     self.pool.submit(reveal_current)
-                reply(ok=True)
+                profile=self.stream.expected_profile() if hasattr(self.stream,'expected_profile') else None
+                reply(ok=True,**({'size':profile[:2]} if profile else {}))
             return True
         kind=event.get('kind') if verb=='winAct' else None
         if kind=='scrollBy':
@@ -881,16 +963,13 @@ class WindowSession:
                                         and event.get('focus') is True and self.allow_reading(channel)):
                                     placement.allow_reading=lambda:self.allow_reading(channel)
                                 self.fit_owned(placement,event)
+                            if not current():raise ValueError('已取消切换窗口')
+                            if event.get('focus') is True:focus_window(hwnd,ident)
                             src=open_selected_window(hwnd,ident,placement,self.stream.wake if placement else None,current)
                         except BaseException:
                             if placement:placement.close()
                             raise
                         if not current():src.close();raise ValueError('已取消切换窗口')
-                        if event.get('focus') is True:
-                            try:focus_window(hwnd,ident)
-                            except ValueError:
-                                src.close()
-                                raise
                         return src,name
                     pending=asyncio.ensure_future(self.run(select))
                     try:
@@ -916,7 +995,8 @@ class WindowSession:
                     self.ime_enabled=event.get('ime') is True
                     if not native:self.desktop.set_video_enabled(False)
                     reply(window=self.token,name=name,video='shared' if native else False,
-                          refresh=native,**self.output_info(src))
+                          refresh=native,heartbeat=bool(native and getattr(self.stream,'heartbeat_interval',None)),
+                          **self.output_info(src))
                     if not self.separate and not native:self.task=asyncio.create_task(self.push(epoch))
                 finally:self.busy=False
             except ValueError as err:reply(error=str(err))

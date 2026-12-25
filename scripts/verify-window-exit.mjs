@@ -363,6 +363,15 @@ function createHarness({ storage = createStorage(), onIndexPageHide } = {}) {
     setChannel,
     openPickerAndSelect,
     presentFrame,
+    advance(ms) {
+      const until=nowMs+ms;
+      for(;;){
+        const next=[...timeouts.entries()].filter(([,t])=>t.due<=until).sort((a,b)=>a[1].due-b[1].due)[0];
+        if(!next)break;
+        const [id,t]=next;timeouts.delete(id);nowMs=Math.max(t.due,nowMs);t.fn();
+      }
+      nowMs=until;
+    },
     tickInterval,
     flushMicrotasks,
     lastSent,
@@ -371,6 +380,51 @@ function createHarness({ storage = createStorage(), onIndexPageHide } = {}) {
 
 const KEY_A = 'aaaaaaaaaaaaaaaaaaaa';
 const KEY_B = 'bbbbbbbbbbbbbbbbbbbb';
+
+// Stale/shared frames must not disarm the first-picture retry.
+{
+  const h=createHarness();
+  await h.openPickerAndSelect({key:KEY_A,name:'A'},
+    {window:'new-a',name:'A',video:'shared',size:[480,766],refresh:true,heartbeat:true});
+  h.presentFrame(800,600);
+  h.advance(500);h.presentFrame(1280,720);
+  assert.equal(h.win.diannowWindowActive,false);
+  h.advance(400);
+  const request=h.lastSent(h.channel,'winRefresh');
+  assert.equal(request?.window,'new-a');
+  assert.equal(request.reveal,undefined);
+  h.presentFrame(480,766);
+  assert.equal(h.win.diannowWindowActive,true);
+  assert.equal(h.win.diannowWindowHeartbeat(),true);
+  h.advance(11000);
+  assert.equal(h.channel.sent.filter(m=>m.type==='winRefresh').length,1);
+  assert.equal(h.lastSent(h.channel,'winEnd'),null);
+}
+{
+  const h=createHarness();
+  await h.openPickerAndSelect({key:KEY_A,name:'A'},
+    {window:'same',name:'A',video:'shared',size:[1280,720],refresh:true,heartbeat:true});
+  h.presentFrame();assert.equal(h.win.diannowWindowActive,false);
+  h.advance(120);h.presentFrame();assert.equal(h.win.diannowWindowActive,true);
+}
+{
+  const h=createHarness(),video=h.elements.get('screen');
+  delete video.requestVideoFrameCallback;video.readyState=1;
+  await h.openPickerAndSelect({key:KEY_B,name:'B'},
+    {window:'late',name:'B',video:'shared',size:[480,766],refresh:true,heartbeat:true});
+  h.advance(1050);assert.equal(h.win.diannowWindowActive,false);
+  video.readyState=2;video.videoWidth=480;video.videoHeight=766;
+  h.advance(190);assert.equal(h.win.diannowWindowActive,true);
+  h.advance(11000);assert.equal(h.lastSent(h.channel,'winEnd'),null);
+}
+{
+  const h=createHarness();
+  await h.openPickerAndSelect({key:KEY_B,name:'B'},
+    {window:'exit',name:'B',video:'shared',size:[480,766],refresh:true,heartbeat:true});
+  h.win.dispatchEvent({type:'pagehide',persisted:false});h.advance(12000);
+  assert.equal(h.lastSent(h.channel,'winRefresh'),null);
+  assert.equal(h.win.diannowWindowHeartbeat(),false);
+}
 
 // 1. pagehide synchronously sends winEnd BEFORE channel closes / disconnect, and clears saved window
 {

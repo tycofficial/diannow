@@ -633,6 +633,10 @@ class WindowPlacement:
 
 
 class NativeWindowFrames:
+    # A static image still has to drain delayed codecs and keep mobile
+    # decoders alive. Ordinary repeats are not keyframes or fresh captures.
+    heartbeat_interval = 1.0
+
     def __init__(self, relayed=False, session_id=None, *, settle_refresh=math.inf, refresh_interval=60,
                  idle_interval=1/12, clock=time.perf_counter):
         self.source = None
@@ -769,9 +773,13 @@ class NativeWindowFrames:
                 if self.flush_remaining > 0:
                     period = max(1 / 60, 1 / fps, self.capture_interval)
                     flush_step = .16 if self.relayed else min(1.5 * period, self.idle_interval)
+                    if self.capture_interval == 0 and not self.relayed:
+                        # Allow the second real capture to establish cadence.
+                        flush_step = min(.075, self.idle_interval)
                     idle_at = self.last_sent + flush_step
                 else:
-                    idle_at = math.inf if self.relayed else self.last_sent + self.idle_interval
+                    sparse = self.relayed or quiet is not None
+                    idle_at = self.last_sent + (self.heartbeat_interval if sparse else self.idle_interval)
                 refresh = now >= refresh_at or quality_changed or fps_changed or size_changed
                 ready = now + SAMPLE_TOLERANCE >= fresh_at if changed else now >= idle_at
                 if ready or refresh:
@@ -823,7 +831,7 @@ class NativeWindowFrames:
                         self.fresh_frames += 1
                         if self.last_capture is not None:
                             self.capture_interval = captured - self.last_capture
-                            self.flush_remaining = 1 if self.relayed else 2
+                        self.flush_remaining = 2 if self.last_capture is None or not self.relayed else 1
                         self.last_capture = captured
                     else:
                         self.repeated_frames += 1
