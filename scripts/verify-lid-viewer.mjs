@@ -80,4 +80,4 @@ assert.equal(timers.get(env.start),30000);
 lid.observe('control');
 assert.equal(lid.retryIn(),0);
 assert.equal(notice.textContent,'');
-console.log('PASS v98 lid status, v96 compatibility, input suppression, quality, recovery and bounded retries');
+console.log('PASS v99 lid status, v96 compatibility, input suppression, quality, recovery and bounded retries');

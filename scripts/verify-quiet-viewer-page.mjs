@@ -41,7 +41,7 @@ window.testPeer=()=>{
 `;
 const browser=await chromium.launch(process.env.CHROME_PATH?{executablePath:process.env.CHROME_PATH}:{});
 try{
- const page=await browser.newPage({viewport:{width:1024,height:740},serviceWorkers:'block'});
+ const page=await browser.newPage({viewport:{width:1024,height:740},hasTouch:true,serviceWorkers:'block'});
  page.setDefaultTimeout(9000);
  const failures=[];
  page.on('pageerror',error=>failures.push(error.message));
@@ -87,6 +87,75 @@ try{
  await page.evaluate(()=>fixture.power('fake_off'));
  assert.match(await panel.innerText(),/上限 480p/);
  assert.deepEqual(await page.evaluate(()=>fixture.calls),['1440','480']);
+ assert.deepEqual(failures,[]);
+ const picker=page.locator('#windowPicker');
+ await page.evaluate(()=>{
+   const events=fixture.windows=[];
+   const ch=window.diannowAppChannel(),send=ch.send.bind(ch);
+   window.diannowSharedWindow=()=>fixture.shared;
+   if(!window.diannowMode.touchTablet)throw Error('Touch layout not detected');
+   const video=document.getElementById('screen');
+   let frame;
+   video.requestVideoFrameCallback=cb=>{frame=cb;return 1;};
+   video.cancelVideoFrameCallback=()=>{frame=null;};
+   fixture.frame=(width,height)=>frame?.(performance.now()+500,{width,height});
+   ch.send=data=>{
+     const m=JSON.parse(data);
+     if(!['winList','winSelect','winEnd','winFit'].includes(m.type))return send(data);
+     events.push(m);
+     const reply={type:'appsReply',id:m.id,ok:true};
+     if(m.type==='winList')reply.items=Array.from({length:23},(_,i)=>({name:'应用窗口 '+(i+1)+' · 示例报告的长标题',key:'win'+i}));
+     if(m.type==='winSelect'||m.type==='winFit')Object.assign(reply,{window:'fixture',name:'示例',video:'shared',
+       size:[640,480],fitOwner:true,monitor:'virtual',monitorSize:[800,600],refresh:true});
+     queueMicrotask(()=>ch.dispatchEvent(new MessageEvent('message',{data:JSON.stringify(reply)})));
+   };
+ });
+ const open=page.locator('#windowWorkspace'), rows=picker.locator('.window-option');
+ for(const [width,height] of [[320,568],[390,844],[844,390],[768,1024],[1024,768]]){
+   await page.setViewportSize({width,height});
+   await page.evaluate(()=>{fixture.shared=false;});
+   await open.click();await rows.first().waitFor();
+   assert.equal(await rows.count(),23);
+   const first=await rows.first().boundingBox();
+   assert(first&&first.y>=0&&first.y+first.height<=height&&first.height>=40,JSON.stringify({width,height,first}));
+   assert(await picker.evaluate(p=>[p,...p.querySelectorAll('.window-picker-body,.window-library,.window-settings')].every(x=>x.scrollWidth<=x.clientWidth+1)),'horizontal overflow '+width);
+   if(process.env.DIANNOW_PICKER_PREVIEW && [390,844,768].includes(width))await page.screenshot({path:process.env.DIANNOW_PICKER_PREVIEW+'-'+width+'.png'});
+   await picker.locator('.glass-close').click({trial:true});
+   await rows.first().click({trial:true});
+   await page.evaluate(()=>fixture.shared=true);
+   await picker.locator('#windowFull').click();
+   await rows.last().click();
+   await page.waitForFunction(()=>fixture.windows.at(-1).type==='winSelect');
+   const choice=await page.evaluate(()=>fixture.windows.at(-1));
+   assert.equal(choice.renderProtocol,3);assert.equal(choice.matchAspect,true);assert.equal(choice.key,'win22');
+   assert(await page.locator('body').evaluate(b=>b.classList.contains('focusMode')));
+   await page.evaluate(()=>fixture.frame(640,480));
+   await page.locator('#restoreTools').click();
+   await open.click();await rows.first().waitFor();
+   if(width===390){
+     await picker.locator('.window-jump').click();
+     assert(await picker.locator('.window-settings').isVisible());
+     assert(await picker.getByText('屏幕适配').isVisible());
+     await page.evaluate(()=>fixture.probe());
+     await picker.getByRole('button',{name:'请求本次 2K'}).click();
+     await picker.getByText(/上限 2K/).waitFor();
+     await picker.locator('.glass-close').click();
+     await page.waitForFunction(()=>fixture.windows.at(-1).type==='winFit');
+     await page.evaluate(()=>fixture.frame(1182,2560));
+     await open.click();await picker.locator('.window-jump').click();
+     assert.match(await picker.locator('.quiet-dimensions').textContent(),/1182 × 2560/);
+     await picker.getByRole('button',{name:'恢复 480p'}).click();
+     await picker.getByText(/上限 480p/).waitFor();
+   }
+   await picker.getByRole('button',{name:'返回原桌面'}).click();
+   assert.equal(await page.evaluate(()=>window.diannowWindowActive),false);
+   console.log('Picker and fullscreen passed',width,height);
+ }
+ await page.evaluate(()=>window.diannowLid.observe('readonly'));
+ const before=await page.evaluate(()=>fixture.windows.length);
+ await open.click();
+ assert.match(await picker.innerText(),/只读/);
+ assert.equal(await page.evaluate(()=>fixture.windows.length),before);
  assert.deepEqual(failures,[]);
  console.log('PASS: built desktop and mobile layout, matched input probe, trusted 2K click, window sync, restore, timeline, no automatic request.');
 }finally{await browser.close();}

@@ -188,7 +188,8 @@
   },{capture:true});
   const clientKind=phone?'phone':/iPad/.test(navigator.userAgent)||navigator.platform==='MacIntel'&&navigator.maxTouchPoints>1?'iPad':'desktop';
   window.diannowWindowActive=false;
-  window.diannowMode={isPad,alias,clientKind,select(mode){
+  const touchTablet=!phone&&navigator.maxTouchPoints>0&&(/Android|Tablet/i.test(navigator.userAgent)||window.matchMedia?.('(pointer:coarse)')?.matches);
+  window.diannowMode={isPad,alias,clientKind,touchTablet,select(mode){
     if(!['pad','desktop'].includes(mode))return;
     try{localStorage.setItem('diannow.start-mode',mode);}catch{}
     location.reload();

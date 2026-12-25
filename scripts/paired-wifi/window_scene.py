@@ -403,6 +403,40 @@ class WindowSession:
     async def run(self,func,*args):
         return await asyncio.get_running_loop().run_in_executor(self.pool,func,*args)
 
+    def allow_window_2k(self):
+        desktop=self.desktop
+        owner=getattr(desktop,'owner',None)
+        # Neither winFit parameters nor stored settings authorize a mode switch.
+        return (self._allowed() and getattr(desktop,'quiet_quality',None)=='1440'
+                and getattr(desktop,'_quiet_2k_channel',None) is not None
+                and getattr(owner,'wifi_readonly',True) is False
+                and getattr(owner,'wifi_closed_lid',lambda:False)() is True
+                and not getattr(desktop,'extended_active',False)
+                and not any(s is not desktop and not s.closed for s in getattr(owner,'sessions',())))
+
+    def profile_changed(self):
+        # The ordered input channel may change quality with a picker open.
+        # Re-fit on the existing window worker, including when ICE drops.
+        src=self.source
+        place=getattr(src,'placement',None)
+        params=getattr(place,'last_fit',None)
+        if not params or self.disposed:return
+        epoch=self.epoch
+        def apply():
+            if self.source is not src or self.epoch!=epoch or not self._allowed():return
+            try:
+                self.fit_owned(place,place.last_fit)
+                if self.stream:self.stream.wake()
+            except (ValueError,RuntimeError,OSError):
+                place.mode_note='应用窗口尺寸变化，请重新选择'
+        self.pool.submit(apply)
+
+    def fit_owned(self,placement,event):
+        placement.last_fit={k:event.get(k) for k in ('width','height','quality','fps','phone','matchAspect') if k in event}
+        placement.quiet_fit=self.quiet_quality is not None
+        placement.allow_2k=self.allow_window_2k
+        self.fit_window(placement,event)
+
     @staticmethod
     def fit_window(placement,event):
         from window_viewport import DEFAULT_WINDOW_FPS, DEFAULT_WINDOW_QUALITY
@@ -416,7 +450,7 @@ class WindowSession:
             return {}
         return {'monitor':placement.output,'monitorSize':placement.monitor_size,
                 'windowSize':placement.fitted_window_size,'fitOwner':placement.fit_owner,
-                'targetFps':placement.target_fps}
+                'targetFps':placement.target_fps,'modeNote':getattr(placement,'mode_note','')}
 
     @property
     def quiet_quality(self):
@@ -799,7 +833,7 @@ class WindowSession:
                     if not placement:raise ValueError('此窗口使用原窗口尺寸')
                     def fit_current():
                         if epoch!=self.epoch or source is not self.source or not self._allowed():raise ValueError('应用窗口已经变化')
-                        self.fit_window(placement,event)
+                        self.fit_owned(placement,event)
                     await self.run(fit_current)
                     if epoch!=self.epoch or source is not self.source or not self._allowed():raise ValueError('应用窗口已经变化')
                     self.stream.wake()
@@ -830,7 +864,8 @@ class WindowSession:
                             restore_if_minimized(hwnd)
                             if not current():raise ValueError('已取消切换窗口')
                             if placement:
-                                self.fit_window(placement,event)
+                                placement.initial_high=self.allow_window_2k()
+                                self.fit_owned(placement,event)
                             src=open_selected_window(hwnd,ident,placement,self.stream.wake if placement else None,current)
                         except BaseException:
                             if placement:placement.close()
@@ -860,6 +895,8 @@ class WindowSession:
                         self.detach()
                         epoch=self.epoch
                     self.source=src;self.channel=channel;self.active=True;self.token=secrets.token_hex(8);self.seq=self.consumed=0
+                    if native and (replacement is not None or getattr(src.placement,'initial_high',None)!=self.allow_window_2k()):
+                        self.profile_changed()
                     self.separate=event.get('renderProtocol')==2
                     self.ime_enabled=event.get('ime') is True
                     if not native:self.desktop.set_video_enabled(False)

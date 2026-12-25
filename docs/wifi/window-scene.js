@@ -34,7 +34,37 @@
   qualityLabel.append(quality);rateLabel.append(rate);
   const profileHint=make('p','glass-hint','按窗口比例适配，实际帧率受源屏刷新率和浏览器限制。');
   renderLabel.append(rendering);back.type=zoom.type=refresh.type='button';back.hidden=zoom.hidden=refresh.hidden=true;
-  dialog.append(back,refresh,zoom,renderLabel,qualityLabel,rateLabel,profileHint,workspaceHint,hint,list);
+  const body=make('div','window-picker-body'),library=make('section','window-library'),options=make('section','window-settings');
+  const toolbar=make('div','window-picker-actions');
+  const full=make('button','window-return','全屏应用窗口'),reload=make('button','window-reload','刷新列表');
+  const heading=make('div','window-section-title'),count=make('strong','','选择程序');
+  let fullNext=false,listRequest=0;
+  full.type=reload.type='button';full.id='windowFull';full.setAttribute('aria-pressed','false');
+  full.onclick=()=>{
+    if(window.diannowLid?.restricted?.())return;
+    if(token&&!selecting){ui.closePanel();$('compact')?.click();return;}
+    fullNext=!fullNext;full.setAttribute('aria-pressed',String(fullNext));
+    full.textContent=fullNext?'已选全屏 · 请选择程序':'全屏应用窗口';
+  };
+  const fitLabel=make('label','window-render-label','屏幕适配'),fitChoice=make('select');
+  for(const [value,text] of [['contain','显示完整'],['cover','自动铺满']]){
+    const option=make('option','',text);option.value=value;fitChoice.append(option);
+  }
+  fitLabel.append(fitChoice);fitLabel.hidden=!window.diannowMediaLayout?.setFit;
+  fitChoice.onchange=()=>window.diannowMediaLayout?.setFit?.(fitChoice.value);
+  hint.setAttribute('role','status');hint.hidden=true;list.setAttribute('aria-label','正在运行的程序');
+  const jump=make('button','window-return window-jump','画质与适配');jump.type='button';
+  function settingsVisible(active){
+    dialog.dataset.settings=String(active);
+    jump.textContent=active?'选择程序':'画质与适配';
+    jump.setAttribute('aria-pressed',String(active));
+    body.scrollTop=0;
+  }
+  jump.onclick=()=>settingsVisible(dialog.dataset.settings!=='true');
+  toolbar.append(full,jump,back,zoom,refresh);
+  heading.append(count,reload);library.append(heading,hint,list);
+  options.append(make('strong','','画面与适配'),fitLabel,renderLabel,qualityLabel,rateLabel,profileHint,workspaceHint);
+  body.append(library,options);dialog.append(toolbar,body);
   const quietProfile=window.diannowQuietQuality?.mount(qualityLabel);
   rendering.onchange=()=>{
     const continuous=rendering.value==='video';
@@ -63,7 +93,7 @@
   let scrollTotal=0,scrollSequence=0,suppressTapUntil=0;
   let native=false,resizeTimer=0,frameCallback=null,layoutSignature='';
   let lastFullViewportPixels=null,fitFlight=null,fitOwner=false,correctionTimer=0,correctedFit=null;
-  let workspace='',workspaceDetails='';
+  let workspace='',workspaceDetails='',quietSource='';
   let cachedMainRect=null,cachedPaperRect=null;
   let refreshAvailable=false,refreshPending=null;
   let cursorPoint={x:.5,y:.5},padAnchor=null,drag=null,gestureSequence=0;
@@ -87,7 +117,7 @@
   function isQuiet(){return window.diannowQuiet?.mode?.()==='fake_off';}
   window.diannowWindowTargetFps=()=>isQuiet()?window.diannowQuietQuality?.targetFps?.():Number(rate.value);
   window.diannowWindowPresentation=value=>{
-    workspaceHint.textContent=[isQuiet()?workspace:workspaceDetails,value].filter(Boolean).join(' · ');
+    workspaceHint.textContent=[isQuiet()?(window.diannowQuietQuality?.cap?.()==='1440'&&typeof quietSource==='string'?quietSource:workspace):workspaceDetails,value].filter(Boolean).join(' · ');
   };
   function updateWorkspace(reply){
     const label=reply?.monitor==='virtual'?'独立屏':reply?.monitor==='desktop'?'主屏':'';
@@ -95,6 +125,7 @@
     const dimensions=Array.isArray(pixels)&&pixels.length===2&&pixels.every(n=>Number.isSafeInteger(n)&&n>0)?pixels.join(' × '):'';
     const limit=Number.isFinite(fps)&&fps>0&&Math.round(fps)<Number(rate.value)?'源端上限 '+Math.round(fps)+' fps':'';
     const changed=workspace!==label;workspace=label;
+    quietSource=[label,dimensions,reply?.modeNote].filter(Boolean).join(' · ');
     workspaceHint.hidden=!workspace;
     workspaceDetails=workspace?[label,dimensions,limit].filter(Boolean).join(' · '):'';
     window.diannowWindowPresentation('');
@@ -160,12 +191,12 @@
     const pixels=lastFullViewportPixels??dimensions;
     const scale=isQuiet()?Math.min(1,2560/Math.max(pixels.width,pixels.height),1440/Math.min(pixels.width,pixels.height)):1;
     const fit=n=>Math.max(2,2*Math.floor(n*scale/2));
-    return {width:fit(pixels.width),height:fit(pixels.height),phone:client==='phone',matchAspect:client==='phone'||client==='iPad',
+    return {width:fit(pixels.width),height:fit(pixels.height),phone:client==='phone',matchAspect:client==='phone'||client==='iPad'||!!window.diannowMode?.touchTablet,
       quality:!isQuiet()&&quality.value==='4k'?'4k':'2k',fps:rate.value==='60'?60:120};
   }
-  function fitSignature({width,height,quality,fps}){return quality+' '+fps+' '+width+'×'+height;}
+  function fitSignature({width,height,quality,fps}){return quality+' '+fps+' '+width+'×'+height+' '+(window.diannowQuietQuality?.cap?.()||'normal');}
   function canFit(){
-    return native&&!selecting&&token&&!document.hidden&&!main.closest('.with-panel');
+    return native&&!selecting&&token&&!document.hidden&&!main.closest('.with-panel:not(.with-window-picker)');
   }
   function needsCorrection(pixels){
     if(!fitOwner||!size||layoutSignature!==fitSignature(pixels))return false;
@@ -394,6 +425,7 @@
   }
   window.addEventListener('diannow-quiet-quality',()=>{
     if(token&&!native)advanceTileRevision(window.diannowQuietQuality?.revision?.());
+    if(token&&native)requestFit();
   });
   function consumeTile(packet){
     serial=packet.seq;
@@ -495,7 +527,8 @@
     if(preparingSwitch)return;
     savedWindow=null;
     const ch=window.diannowAppChannel?.();if(!ch){status('等待电脑连接');return;}
-    const wantNative=rendering.value==='video'&&window.diannowSharedWindow?.();
+    if(window.diannowLid?.restricted?.()){status(window.diannowLid.message());return;}
+    const wantNative=rendering.value==='video'&&window.diannowSharedWindow?.()===true;
     const pixels=targetPixels(),previous=[video.videoWidth,video.videoHeight];
     const options={key:item.key,renderProtocol:wantNative?3:2,focus,ime:window.diannowSupportsWindowIme?.()===true,...pixels};
     let prepared;
@@ -545,22 +578,53 @@
     };
   };
   back.onclick=()=>{ui.closePanel();window.diannowReturnToDesktop();};
-  button.onclick=async()=>{
-    if(preparingSwitch||!ui.openDialog(dialog))return;
-    window.diannowStopHostCamera?.();
-    savedWindow=null;
-    rendering.options[0].disabled=!window.diannowSharedWindow?.();
-    if(rendering.options[0].disabled)rendering.value='tiles';
-    rendering.onchange();
-    list.replaceChildren();hint.textContent='正在读取打开的 Windows 窗口…';
+  function unavailable(){
+    if(!window.diannowLid?.restricted?.())return false;
+    listRequest++;list.replaceChildren();hint.hidden=false;hint.textContent=window.diannowLid.message();
+    count.textContent='暂时无法选择程序';full.disabled=true;reload.disabled=true;
+    return true;
+  }
+  async function loadWindows(){
+    if(unavailable())return;
+    const seq=++listRequest;
+    full.disabled=false;reload.disabled=true;
+    count.textContent='选择程序';hint.hidden=false;hint.textContent='正在读取打开的窗口…';
+    list.replaceChildren();
     try{
-      const reply=await ui.request('winList');if(!dialog.open)return;
-      hint.textContent=reply.items.length?'':'电脑上没有打开的应用窗口';
+      const reply=await ui.request('winList');
+      if(!dialog.open||seq!==listRequest||unavailable())return;
+      count.textContent='选择程序 · '+reply.items.length;
+      hint.hidden=!!reply.items.length;
+      hint.textContent=hint.hidden?'':'电脑上没有打开的窗口，请先打开应用。';
       for(const item of reply.items){
         const row=make('button','window-option',item.name);row.type='button';
-        row.onclick=()=>{ui.closePanel();return select(item,true);};list.append(row);
+        row.setAttribute('aria-current',String(selected?.key===item.key));
+        row.onclick=()=>{
+          if(unavailable()||seq!==listRequest)return;
+          const goFull=fullNext;
+          ui.closePanel();
+          if(goFull)$('compact')?.click();
+          return select(item,true);
+        };
+        list.append(row);
       }
-    }catch(e){hint.textContent=e.message;}
+    }catch(e){if(seq===listRequest){hint.hidden=false;hint.textContent=e.message;}}
+    finally{if(seq===listRequest)reload.disabled=false;}
+  }
+  reload.onclick=loadWindows;
+  dialog.addEventListener?.('close',()=>{listRequest++;viewportChanged();});
+  window.addEventListener('diannow-lid-change',()=>{if(dialog.open)loadWindows();});
+  button.onclick=async()=>{
+    if(preparingSwitch||!ui.openDialog(dialog))return;
+    settingsVisible(false);body.scrollTop=library.scrollTop=options.scrollTop=0;
+    fullNext=false;full.setAttribute('aria-pressed','false');full.textContent='全屏应用窗口';
+    if(unavailable())return;
+    window.diannowStopHostCamera?.();
+    savedWindow=null;
+    if(!fitLabel.hidden)fitChoice.value=window.diannowMediaLayout.fit;
+    // A missing first pong is not a user preference for the tile renderer.
+    rendering.onchange();
+    await loadWindows();
   };
   function point(e,clipped=false,rect=null){
     const r=rect||paper.getBoundingClientRect();if(!r.width||!r.height)return null;

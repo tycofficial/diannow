@@ -348,6 +348,9 @@ class WindowPlacement:
 
     def __init__(self, hwnd, ident, *, access_allowed=None):
         self.access_allowed = access_allowed
+        self.allow_2k = None
+        self.quiet_fit = False
+        self.mode_note = ''
         self.hwnd, self.ident = hwnd, ident
         self.lease = None
         self.output = None
@@ -409,8 +412,29 @@ class WindowPlacement:
         if not access_permitted(self.access_allowed):
             raise ValueError('远控权限已变化，取消调整窗口')
 
+    def _exclusive_source(self):
+        # Do not resize another window's work area, even if the two clients
+        # share an authenticated connection. Recheck just before CDS apply.
+        with self.lock:
+            exclusive=(self.lease is not None and self.lease['viewers']==1
+                       and len(self.claimed)==1 and self.claimed.get((self.hwnd,self.ident)) is self.lease)
+        return (exclusive and self.allow_2k is not None and access_permitted(self.allow_2k)
+                and access_permitted(self.access_allowed) and identity(self.hwnd)==self.ident)
+
+    def _restore_mode(self, lease):
+        mode=lease.get('temporary_mode')
+        if not mode:return True
+        if not mode.restore():
+            self.mode_note='独立屏已变更，未覆盖当前设置'
+            return False
+        lease.pop('temporary_mode',None)
+        return True
+
     def _resize(self, width, height, *, fps, match_aspect=False):
         with physical_pixels():
+            self.mode_note=''
+            high=self.allow_2k is not None and access_permitted(self.allow_2k)
+            if not high:self._restore_mode(self.lease)
             reserved = _reserved_extended_names()
             outputs = [display for display in displays() if display['attached'] and min(display['bounds'][2:])>0]
             before = window_geometry(self.hwnd)
@@ -419,7 +443,7 @@ class WindowPlacement:
             independent = [display for display in outputs if display.get('independent') and not display['primary']]
             candidates = [display for display in independent if display.get('name') not in reserved]
             self._check_access()
-            if not independent and _try_restore_workspace():
+            if not independent and not self.quiet_fit and _try_restore_workspace():
                 for attempt in range(4):
                     reserved = _reserved_extended_names()
                     outputs = [display for display in displays() if display['attached'] and min(display['bounds'][2:])>0]
@@ -432,6 +456,22 @@ class WindowPlacement:
                 width_available, height_available = display['bounds'][2:]
                 return min(width_available / max(1, width), height_available / max(1, height))
             virtual = max(candidates, key=fit_rank, default=None)
+            if high:
+                from quiet_workspace import TemporaryMode, eligible
+                dedicated = [d for d in candidates if eligible(d)]
+                if len(dedicated)==1 and self._exclusive_source():
+                    lease_mode=self.lease.setdefault('temporary_mode',TemporaryMode())
+                    try:
+                        virtual=lease_mode.apply(dedicated[0],height>width,self._exclusive_source)
+                    except (OSError,RuntimeError,ValueError):
+                        self.mode_note='独立屏暂不能切换到 2K，已保留可用画面'
+                        self._check_access()
+                        # Never reuse stale coordinates after a rejected transition.
+                        virtual=next((d for d in displays() if d.get('name')==dedicated[0]['name']
+                                      and eligible(d) and d['name'] not in _reserved_extended_names()),None)
+                        if not virtual:raise ValueError('独立屏已不可用，请重新选择窗口')
+                else:
+                    self.mode_note='独立屏正忙或不可用，保留当前分辨率'
             screen = virtual or next((display for display in outputs if display['primary']), None)
             if not screen:
                 raise ValueError('当前没有可用显示器')
@@ -575,7 +615,10 @@ class WindowPlacement:
                 if lease['viewers'] > 0:
                     return
                 self.claimed.pop((self.hwnd, self.ident), None)
-            self._restore(lease)
+            try:
+                self._restore(lease)
+            finally:
+                self._restore_mode(lease)
 
 
 class NativeWindowFrames:

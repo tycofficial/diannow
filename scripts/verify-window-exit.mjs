@@ -320,7 +320,8 @@ function createHarness({ storage = createStorage(), onIndexPageHide } = {}) {
     activeChannel.receive({ type: 'appsReply', id: listReq.id, items: [item] });
     await clickPromise;
     await flushMicrotasks();
-    const listEl = dialog.children.find(el => el.className === 'window-list');
+    const findList=el=>el.className==='window-list'?el:Array.from(el.children||[],findList).find(Boolean);
+    const listEl = findList(dialog);
     assert.ok(listEl?.children.length === 1, 'expected window list row');
     const selectPromise = listEl.children[0].onclick();
     await flushMicrotasks();

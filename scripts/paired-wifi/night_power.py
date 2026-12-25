@@ -39,7 +39,7 @@ class NightPower:
         self.root = Path(directory)
         self.clock = clock
         self.backend = backend
-        self.plan = self.week = None
+        self.plan = self.week = self.paused_until = None
         self.error = None
         self.last = None
         self.alarm = None
@@ -48,7 +48,7 @@ class NightPower:
         self.path = self.root / 'night-power.json'
         self.record = self.root / 'night-power-last.json'
         try:
-            self.plan, self.week = self._read_plan()
+            self.plan, self.week, self.paused_until = self._read_plan()
             if self.plan and self.record.exists():
                 previous = json.loads(self.record.read_text(encoding='utf8'))
                 day = datetime.strptime(previous['evening'], '%Y-%m-%d').date().isoformat()
@@ -60,30 +60,42 @@ class NightPower:
                 if previous.get('failed') and self.last == (self.window(self.clock()) or (None,))[0]:
                     self.error = 'night-unavailable'
         except (ValueError, OSError, TypeError, AttributeError, KeyError):
-            self.plan = self.week = None
+            self.plan = self.week = self.paused_until = None
             self.error = 'invalid-night-config'
 
     def _read_plan(self):
         if not self.path.is_file():
-            return None, None
+            return None, None, None
         cfg = json.loads(self.path.read_text(encoding='utf8'))
         if cfg.get('enabled') is not True:
-            return None, None
+            return None, None, None
         if cfg.get('version') == 2:
             week = parse_week(cfg['awakeWindows'])
         elif cfg.get('version') == 1 and 'awakeWindows' not in cfg:
             week = None
         else:
             raise ValueError('unknown sleep policy')
-        return str(UUID(cfg['planGuid'])), week
+        # Local calendar boundary, independent of weekly time slots. An expired
+        # pause has no effect, including after a restart or a missed midnight.
+        pause = cfg.get('pauseUntil')
+        if pause is not None:
+            parsed = datetime.strptime(pause, '%Y-%m-%d')
+            if parsed.date().isoformat() != pause:
+                raise ValueError('invalid pause date')
+            pause = parsed.timestamp()
+        return str(UUID(cfg['planGuid'])), week, pause
 
     def window(self, timestamp):
+        if self.paused_until is not None and timestamp < self.paused_until:
+            return None
         if self.week is not None:
             return sleep_window(self.week, timestamp)
         return night_window(timestamp)
 
     def info(self, *, details=False):
         state = {'nightEnabled': bool(self.plan), 'nightError': self.error}
+        if self.paused_until is not None and self.clock() < self.paused_until:
+            state['nightPausedUntil'] = datetime.fromtimestamp(self.paused_until).strftime('%Y-%m-%d 00:00')
         if self.week is not None:
             state['nightWeekly'] = True
             if details:
@@ -106,7 +118,7 @@ class NightPower:
         self.last = period
 
     def _confirm(self, window, manager):
-        if (not manager.is_quiet or self._read_plan() != (self.plan, self.week)
+        if (not manager.is_quiet or self._read_plan() != (self.plan, self.week, self.paused_until)
                 or self.window(self.clock()) != window or window[1] - self.clock() < 60):
             raise RuntimeError('night-conditions-changed')
         caps = self.backend.probe_capabilities()

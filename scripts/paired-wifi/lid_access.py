@@ -148,6 +148,8 @@ class LidAccess:
             return (self.agent is agent and self._lid_permits(snapshot)
                     and getattr(agent, 'lid_source_valid', True) and not agent.closed)
         agent.wifi_access_allowed = allowed
+        agent.wifi_closed_lid = lambda: (not view and allowed() and self.lid_guard is not None
+                                        and self.lid_guard.lid_open is False)
         try:
             self._require_lid({}, snapshot)
             agent.wifi_peer_factory = self.take_peer

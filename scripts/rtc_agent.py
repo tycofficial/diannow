@@ -1537,6 +1537,9 @@ class DesktopSession:
         frames = getattr(self.track, 'window_frames', None)
         if frames is not None and getattr(frames, 'quiet_quality', None) != self.quiet_quality:
             frames.quiet_quality = self.quiet_quality
+            scene=getattr(self,'window_scene',None)
+            if scene is not None and hasattr(scene,'profile_changed'):
+                scene.profile_changed()
             frames.wake()
             return True
         return False

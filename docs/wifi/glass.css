@@ -481,3 +481,53 @@ body.glass-pad{display:flex!important;flex-direction:column;gap:8px;height:100dv
  #quietPowerPanel .qp-warning{padding:8px 10px;margin-bottom:10px;font-size:13px}
  #quietPowerPanel .qp-actions button{min-height:42px}
 }
+
+/* Keep the picker above the workspace. Its list must never compete with the
+   quality controls for a shrinking flex slot in the keyboard drawer. */
+#glassWorkspace.with-panel.with-window-picker{--panel-h:0px}
+#glassWorkspace.with-window-picker #glassPane{
+  position:absolute;z-index:18;grid-area:auto;inset:max(8px,env(safe-area-inset-top)) max(8px,env(safe-area-inset-right)) max(8px,env(safe-area-inset-bottom)) max(8px,env(safe-area-inset-left));
+  margin:auto;max-width:920px;max-height:670px;border:1px solid #aacde659;background:#142538!important;
+  box-shadow:0 16px 48px #020d2080,0 0 0 100vmax #050e1b66;border-radius:20px
+}
+#glassPane #windowPicker[open]{overflow:hidden;padding:12px 16px!important;box-sizing:border-box}
+#windowPicker :is(.glass-heading,.window-picker-actions){flex:none}
+#windowPicker .window-picker-actions,.window-section-title{display:flex;align-items:center;flex-wrap:wrap;gap:6px}
+#windowPicker .window-picker-actions{padding-bottom:9px}
+#windowPicker .window-section-title{justify-content:space-between;margin-bottom:8px}
+#windowPicker .window-picker-body{display:grid;grid-template-columns:minmax(0,1.28fr) minmax(265px,1fr);grid-template-rows:minmax(0,1fr);gap:16px;flex:1;min-height:0;min-width:0}
+#windowPicker :is(.window-library,.window-settings){overflow:auto;overscroll-behavior:contain;min-width:0;padding:2px 3px 10px;scroll-padding-block:10px}
+#windowPicker .window-settings{border-left:1px solid #94bad036;padding-left:16px;line-height:1.45}
+#windowPicker strong{font-size:14px;letter-spacing:.02em}
+#windowPicker .window-list{overflow:visible;grid-template-columns:repeat(auto-fit,minmax(min(100%,180px),1fr));gap:8px}
+#windowPicker .window-option{min-width:0;min-height:48px;line-height:1.35;overflow-wrap:anywhere;font-size:14px;touch-action:manipulation}
+#windowPicker :is(.window-option[aria-current=true],.window-return[aria-pressed=true]){background:#ceecff!important;color:#102a40;box-shadow:none!important}
+#windowPicker .window-return{min-height:40px;margin:0;font-size:13px;text-align:center}
+#windowPicker .window-reload{min-height:36px;border-radius:12px!important;background:#29425b;color:#dff3ff;padding:6px 12px;font-size:13px}
+#windowPicker :is(button,select):focus-visible{outline:2px solid #a4e5ff;outline-offset:1px}
+#windowPicker .window-render-label{min-height:42px;flex-wrap:wrap;font-size:13px}
+#windowPicker select{min-width:0;max-width:100%;font-size:14px}
+#windowPicker [hidden]{display:none!important}
+@media(max-width:655px){
+  #glassPane #windowPicker[open]{padding:10px 12px!important}
+  #windowPicker .window-picker-body{display:block;overflow:auto;overscroll-behavior:contain;scroll-padding-block:10px}
+  #windowPicker :is(.window-library,.window-settings){overflow:visible}
+  #windowPicker .window-settings{border:0;border-top:1px solid #94bad036;padding:12px 3px}
+  #windowPicker .window-list{grid-template-columns:1fr}
+}
+@media(max-height:480px){
+  #glassPane #windowPicker[open]{padding:6px 10px!important}
+  #windowPicker .glass-heading{margin:0 0 3px}
+  #windowPicker .window-picker-actions{flex-wrap:nowrap;overflow-x:auto;padding:0 0 5px}
+  #windowPicker .window-picker-actions button{flex:none;min-height:36px}
+}
+
+body.picking-window #quietSleepNow,body.focusMode #quietSleepNow{visibility:hidden!important;pointer-events:none!important}
+#windowPicker .window-jump{display:none}
+@media(max-width:655px){
+  #windowPicker .window-jump{display:inline-flex;align-items:center;justify-content:center}
+  #windowPicker .window-picker-actions{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:5px;overflow:visible}
+  #windowPicker .window-picker-actions .window-return{min-width:0;width:100%;padding:6px!important;line-height:1.3}
+  #windowPicker[data-settings=true] .window-library,#windowPicker:not([data-settings=true]) .window-settings{display:none}
+  #windowPicker .window-settings{padding-top:7px}
+}

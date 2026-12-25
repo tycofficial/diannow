@@ -413,6 +413,86 @@ verify_restore_maximized_origin_and_stale()
 verify_extended_pool_isolation()
 
 
+def verify_temporary_workspace():
+    """Use real window sizing and temporary-mode code, never an OS mode change."""
+    import quiet_workspace as temp
+    from window_scene import WindowSession
+    def mode(w,h,angle=0):
+        return SimpleNamespace(x=800,y=0,width=w,height=h,orientation=angle,frequency=30,bits=32)
+    primary=dict(name='main',primary=True,attached=True,virtual=True,independent=True,bounds=(0,0,800,600),refresh=30)
+    active=[mode(800,600)]
+    calls=[]
+    def display():
+        return dict(name='vdd',virtual=True,independent=True,primary=False,attached=True,
+                    refresh=30,bounds=temp.spec(active[0])[:4])
+    def outputs():
+        return [primary,display()]
+    def inspect(name):
+        assert name=='vdd'
+        return temp.Output(display(),('target','source','panel'),active[0],{'main':(800,600)})
+    def submit(name,change,*,test):
+        assert name=='vdd'
+        if not test:
+            calls.append(temp.spec(change)[2:4])
+            active[0]=change
+        return True
+    ui=Windows()
+    closed=[True]
+    owner=SimpleNamespace(wifi_readonly=False,wifi_closed_lid=lambda:closed[0])
+    desk=SimpleNamespace(owner=owner,quiet_quality='480',_quiet_2k_channel=None)
+    session=WindowSession.__new__(WindowSession)
+    session.__dict__.update(desktop=desk,stream=None,disposed=False)
+    event=dict(width=390,height=844,matchAspect=True,quality='2k')
+    from contextlib import ExitStack
+    with ExitStack() as stack:
+        for obj,key,value in (
+            (viewport,'physical_pixels',nullcontext),(viewport,'user',ui),(viewport,'identity',lambda _:42),
+            (viewport,'displays',outputs),(viewport,'monitor_work_area',lambda bounds:tuple(bounds)),
+            (temp,'physical_pixels',nullcontext),(temp,'inspect',inspect),(temp,'submit',submit),
+            (temp,'supported_modes',lambda _: [mode(1440,2560,1),mode(2560,1440)])):
+            stack.enter_context(patch.object(obj,key,value))
+        place=viewport.WindowPlacement(21,42)
+        try:
+            session.fit_owned(place,event)
+            assert not calls and place.monitor_size==(800,600)
+            desk.quiet_quality='1440'
+            session.fit_owned(place,event)
+            assert not calls, 'a claimed quality without an explicit ordered-channel grant must not switch'
+            desk._quiet_2k_channel=object()
+            closed[0]=False
+            session.fit_owned(place,event)
+            assert not calls
+            closed[0]=True
+            session.fit_owned(place,event)
+            assert calls==[(1440,2560)] and place.fitted_window_size==(1182,2560), (calls,place.fitted_window_size)
+            session.fit_owned(place,event)
+            assert len(calls)==1
+            session.fit_owned(place,dict(event,width=1280,height=720))
+            assert calls[-1]==(2560,1440) and place.fitted_window_size==(2560,1440)
+            desk.quiet_quality='480'
+            session.fit_owned(place,event)
+            assert calls[-1]==(800,600) and place.monitor_size==(800,600)
+            desk.quiet_quality='1440'
+            session.fit_owned(place,event)
+            assert calls[-1]==(1440,2560)
+            closed[0]=False
+            owner.wifi_access_allowed=lambda:False
+        finally:
+            place.close()
+        assert calls[-1]==(800,600) and primary['bounds']==(0,0,800,600)
+        # An unrelated change is never overwritten on exit.
+        lease=temp.TemporaryMode()
+        lease.apply(display(),False,lambda:True)
+        active[0]=mode(1920,1080)
+        assert not lease.restore() and calls[-1]==(2560,1440)
+        assert not any(temp.eligible(dict(display(),**reject)) for reject in
+                       [dict(primary=True),dict(virtual=False),dict(mirrored=True),dict(independent=False)])
+    print('PASS: explicit quiet-mode portrait, landscape, 480p restore, lid and stale display protection')
+
+
+verify_temporary_workspace()
+
+
 async def verify_still():
     def synthetic():
         return SimpleNamespace(latest=np.zeros((8, 12, 4), np.uint8), serial=0, captured=0.1,

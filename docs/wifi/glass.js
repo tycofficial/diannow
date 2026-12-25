@@ -42,6 +42,8 @@
     pane.hidden=!value;
     const workspace=$('glassWorkspace');
     workspace?.classList.toggle('with-panel',value);
+    workspace?.classList.toggle('with-window-picker',value&&activePanel?.id==='windowPicker');
+    body.classList.toggle('picking-window',value&&activePanel?.id==='windowPicker');
     workspace?.classList.toggle('with-accessories',value&&activePanel?.id==='accessoryPanel');
     window.diannowMediaLayout?.setInputPanel(value&&['accessoryPanel','keyboardbox'].includes(activePanel?.id));
   }
@@ -86,6 +88,8 @@
   function logo(){const block=make('span','glass-logo');block.setAttribute('aria-hidden','true');block.append(icon('logo'));return block;}
   const pending=new Map(),observed=new WeakSet();let seq=0;
   function request(type,data={}){
+    const lid=window.diannowLid;
+    if(lid?.restricted?.()&&type!=='winEnd')return Promise.reject(Error(lid.message()));
     const ch=window.diannowAppChannel?.();
     if(ch?.readyState!=='open')return Promise.reject(Error('电脑连接后即可读取应用'));
     if(!observed.has(ch)){
@@ -559,7 +563,7 @@
     window.diannowCleanupExtendedDesktop=reason=>cleanupExtended(reason);
     renderExt();
     const phone=window.diannowMode.clientKind==='phone';
-    if(phone||window.diannowMode.clientKind==='iPad'){
+    if(phone||window.diannowMode.clientKind==='iPad'||window.diannowMode.touchTablet){
       body.classList.toggle('glass-phone',phone);
       const label=make('label','glass-media-fit',phone?'画面适配':'应用窗口画面适配'),choice=make('select');
       const key=phone?'diannow.phone-media-fit':'diannow.ipad-window-fit';
@@ -601,7 +605,10 @@
         main.dataset.mediaFit=cover()?'cover':'contain';
         position(.5,.5);
       }
-      window.diannowMediaLayout={cover,rect,follow,setInputPanel(open){
+      window.diannowMediaLayout={cover,rect,follow,
+        get fit(){return choice.value;},
+        setFit(value){if(['contain','cover'].includes(value)){choice.value=value;choice.onchange();}},
+        setInputPanel(open){
         if(inputPanel===open)return;
         inputPanel=open;
         main.dataset.mediaFit=cover()?'cover':'contain';

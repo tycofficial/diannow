@@ -224,7 +224,7 @@
     const standby=(night?'在线待机时':'')+cadence+'，收到请求即可唤醒';
     const details=typeof state?.nightSchedule==='string'?state.nightSchedule.trim():'';
     const hours=details||(state?.nightWeekly===true?'按每周计划休眠':'23:00–08:00 系统休眠');
-    const schedule='主机当地时间 · '+hours.replace(/[。．.]+$/u,'')+'。系统休眠期间暂停检测，无法远程唤醒。能否按时恢复取决于设备。';
+    const schedule=(state?.nightPausedUntil?'自动休眠已暂停，'+state.nightPausedUntil+' 恢复。':'')+'主机当地时间 · '+hours.replace(/[。．.]+$/u,'')+'。系统休眠期间暂停检测，无法远程唤醒。能否按时恢复取决于设备。';
     const warning=state?.nightError?'休眠计划异常，请刷新状态。':'';
     optionDetails.fake_off.textContent=state?.quietVideoCapable===true?'默认 480p，可在画质面板请求本次 2K。两档均最高 15 帧/秒。':'关屏静音，合盖仍可远控。';
     optionDetails.light_sleep.textContent='暂停所有画面和声音。'+standby+'。';
@@ -258,7 +258,7 @@
     drawHistory(night?state?.nightHistory:null);
     note.textContent=night?schedule:'散热和电源指示灯由电脑硬件控制。';
     notice.dataset.error=String(!!problem||!!warning);
-    notice.textContent=problem||(restricted?lid.message()+'。合盖并解锁后可以远程操作。':'')||({
+    notice.textContent=problem||(state?.nightPausedUntil&&!pending?'自动休眠暂停至 '+state.nightPausedUntil+'（电脑当地时间）。':'')||(restricted?lid.message()+'。合盖并解锁后可以远程操作。':'')||({
       status:'正在读取电脑状态…',wake:'正在唤醒电脑，请等待连接恢复，勿再次点休眠。',normal:'正在恢复原设置…',
       fake_off:'正在应用节能设置…',light_sleep:'正在暂停画面和音频…'
     }[pending])||warning||(resuming?resumingLabel:'')||(parked?(mode==='light_sleep'?standby+'。恢复远控后仍保持伪关机和静音。':'正在确认电脑是否仍在深度伪关机…'):

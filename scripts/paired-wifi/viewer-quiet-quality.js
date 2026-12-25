@@ -74,7 +74,10 @@ const quietQuality=(()=>{
    (received?kind+'实收 '+frame.text:'等待画面');
   const detail=!supported?'桌面和窗口共用本次连接的画质设置。':
    embedded()?'最高 15 帧/秒。请在独立页面请求本次 2K。':
-   '桌面和窗口共用，最高 15 帧/秒。清晰度受源屏或窗口尺寸限制，重连恢复 480p。';
+   window.diannowLid?.restricted?.()?'只读连接保留当前分辨率，最高 15 帧/秒。':
+   kind==='图块'?'使用连续画面并重新选择程序，才能调整独立屏分辨率。':
+   kind==='窗口'?'2K 会临时调整独立屏，退出应用窗口后恢复。最高 15 帧/秒，实际尺寸以实收为准。':
+   '桌面保留原分辨率。请求 2K 后选择应用窗口，可临时提高独立屏分辨率。最高 15 帧/秒。';
   for(const panel of panels.values()){
    if(panel.status.textContent!==status)panel.status.textContent=status;
    if(panel.sizes.textContent!==sizes)panel.sizes.textContent=sizes;

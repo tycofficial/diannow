@@ -119,6 +119,19 @@ async def check_week():
             path.write_text(json.dumps({**config, 'awakeWindows': raw}), encoding='utf8')
             bad = NightPower(root)
             assert bad.plan is None and bad.error == 'invalid-night-config'
+        path.write_text(json.dumps({**config,'pauseUntil':'2026-12-28'}), encoding='utf8')
+        paused, p_mgr, p_night, p_fake, p_now = await with_host(root, enabled=False, hour='25 16:15')
+        for when in ('25 16:15','25 23:00','26 00:00','27 23:59:59'):
+            p_now[0] = stamp(when)
+            assert p_night.info()['nightPausedUntil'] == '2026-12-28 00:00'
+            assert NightPower(root).window(p_now[0]) is None
+            await paused._power_tick()
+            assert not p_fake.calls
+        p_now[0] = stamp('28 00:00')
+        assert 'nightPausedUntil' not in p_night.info()
+        await paused._power_tick()
+        assert p_fake.calls == [('arm',stamp('28 12:10')), ('S4',), ('closed',)]
+        assert p_night.window(stamp('29 08:00')) == ('2026-12-28T22:30',stamp('29 09:15'))
         path.write_text(json.dumps(config), encoding='utf8')
         (root / 'night-power-last.json').write_text('{"evening":"2026-12-18","failed":false}')
         service, mgr, night, fake, now = await with_host(root, enabled=False, hour='18 22:30')
