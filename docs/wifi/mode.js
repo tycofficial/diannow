@@ -19,6 +19,76 @@
     if(source.searchParams.has('v'))url.searchParams.set('v',source.searchParams.get('v'));
     if(url.origin===location.origin)window.diannowDirectoryRead={url:url.href,started:performance.now(),
       response:fetch(url,{cache:'no-store',credentials:'omit',referrerPolicy:'no-referrer'}).catch(()=>null)};
+    // Preflight the release in parallel with the other public assets. Never
+    // put a build selector into the address bar, or fetch pairing URLs.
+    if(source.origin===location.origin&&location.hostname.endsWith('.github.io')){
+      const build=Number(source.searchParams.get('v'));
+      const canonical=new URL(location.pathname,location.origin);
+      try{
+        const here=new URL(location.href);
+        if(here.searchParams.has('_release')){
+          here.searchParams.delete('_release');
+          history.replaceState(history.state,'',here.href);
+        }
+      }catch{}
+      const key='diannow.root-update-at';
+      let flight=null,refreshed=false,announced=0;
+      async function probe(){
+        try{
+          const manifest=new URL('version.json',source);
+          // This is an internal metadata request only. The page URL never changes.
+          manifest.searchParams.set('check',String(Math.floor(Date.now()/15000)));
+          const response=await fetch(manifest,{cache:'no-store',credentials:'omit',referrerPolicy:'no-referrer'});
+          if(!response.ok)return 0;
+          const latest=Number((await response.json()).build);
+          if(!Number.isSafeInteger(latest)||latest<=build)return 0;
+          const page=await fetch(canonical,{cache:'reload',credentials:'omit',referrerPolicy:'no-referrer'});
+          if(!page.ok||page.redirected)return 0;
+          const text=await page.text();
+          const actual=Number(text.match(/const VIEWER_BUILD=(\d+);/)?.[1]);
+          if(!(actual>=latest)||!text.includes('window-scene.js?v='+actual)||!text.includes('glass.js?v='+actual))return 0;
+          return actual;
+        }catch{return 0;}
+      }
+      function read(){
+        if(!flight)flight=probe().finally(()=>{flight=null;});
+        return flight;
+      }
+      const earliest=read();
+      async function apply(check,canReload,ready){
+        const latest=await check;
+        if(!latest||refreshed)return refreshed;
+        if(document.hidden||!canReload()){
+          if(ready&&announced!==latest&&!document.hidden){
+            announced=latest;ready(latest);
+          }
+          return false;
+        }
+        try{
+          const [last,at]=(sessionStorage.getItem(key)||'').split('/');
+          if(Number(last)===latest&&Date.now()-Number(at)<90000)return false;
+          sessionStorage.setItem(key,latest+'/'+Date.now());
+        }catch{
+          // No session storage: history state still fences repeated reloads.
+          if(history.state?.diannowPendingBuild===latest)return false;
+          try{history.replaceState({...history.state,diannowPendingBuild:latest},'');}catch{return false;}
+        }
+        refreshed=true;
+        try{location.reload();return true;}catch{refreshed=false;return false;}
+      }
+      window.diannowRelease={
+        beforeConnect(start,allowed){
+          let done=false;
+          const go=()=>{if(done)return;done=true;clearTimeout(timer);if(allowed())start();};
+          // A slow release check must not hold the remote connection hostage.
+          const timer=setTimeout(go,1200);
+          apply(earliest,()=>!done&&allowed()).then(reloading=>{
+            if(reloading){done=true;clearTimeout(timer);}else go();
+          },go);
+        },
+        check(allowed,ready){return apply(read(),allowed,ready);}
+      };
+    }
   }
   const directKey='diannow.direct-only';
   let policy='auto';

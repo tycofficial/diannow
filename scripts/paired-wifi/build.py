@@ -49,8 +49,8 @@ once('  const offer=active.localDescription;', r'''  const allowReverse=forceRel
   }''')
 once("let reply;\n try{reply=await api('/api/ice',{cache:'no-store'})}catch{return}","const reply=await api('/api/ice',{cache:'no-store'});")
 once("viewerRelayTransport:tcpFallback?'tcp':undefined", 'wifiRelay:fullGather')
-once('12.02 · 23</small>','v103 · 远程桌面</small>')
-once('const VIEWER_BUILD=24;','const VIEWER_BUILD=103;')
+once('12.02 · 23</small>','v104 · 远程桌面</small>')
+once('const VIEWER_BUILD=24;','const VIEWER_BUILD=104;')
 once("const mode=document.getElementById('deviceMode').value;pad.hidden=mode!=='trackpad';",
      """const mode=document.getElementById('deviceMode').value;
  if(mode==='trackpad'){window.diannowRecovery.discard();window.diannowMode.select('pad');return;}
@@ -1425,12 +1425,47 @@ once("window.diannowSetCameraView=active=>{", "window.diannowSetCameraView=activ
 once("  window.diannowRecovery.resetReceiverDelay?.(pc,video.srcObject?.getVideoTracks?.()[0]);", "  window.diannowRecovery.resetReceiverDelay?.(pc,video.srcObject?.getVideoTracks?.()[0]);\n  window.diannowMovieMode?.viewChanged();")
 once("async function closeConnection(){quietQuality.reset();", "async function closeConnection(){if(intentional)window.diannowMovieMode?.leave();else window.diannowMovieMode?.pause();quietQuality.reset();")
 once("window.diannowRecovery.tuneReceiver(statsPeer,videoTrack,inbound,receiverReport,observedRoute);", "window.diannowMovieMode?.update(receiverReport,inbound,audioInbound);\n   window.diannowRecovery.tuneReceiver(statsPeer,videoTrack,inbound,receiverReport,observedRoute);")
-once('</head>','<meta name="apple-mobile-web-app-capable" content="yes"><meta name="mobile-web-app-capable" content="yes"><link rel="stylesheet" href="./glass.css?v=103"><script defer src="./glass.js?v=103"></script><script defer src="./window-scene.js?v=103"></script><script src="./accessory-lock.js" defer></script><script src="./files.js" defer></script><script src="./camera.js" defer></script><script src="./speaker.js" defer></script></head>')
-page=re.sub(r'(<script src="\./[a-z-]+\.js)"',r'\1?v=103"',page)
+# Preserve the canonical page URL, including when an old cached page starts.
+update_start=page.index('let updateRequested=false;')
+update_end=page.index('setInterval(checkForUpdate,60000);',update_start)+len('setInterval(checkForUpdate,60000);')
+page=page[:update_start]+r'''
+let updateRequested=false;
+function releaseCanReplaceDesktop(){
+ return !connected&&(!connecting||attemptedMedia&&outageAt!==null&&performance.now()-outageAt>=18000);
+}
+function safeToReload(){
+ return !intentional&&!document.hidden&&releaseCanReplaceDesktop()&&!typing.value&&!oskHeld.size&&!touchGestures?.pointers.size&&!padGestures?.pointers.size;
+}
+async function checkForUpdate(){
+ if(updateRequested||intentional||document.hidden)return;
+ if(window.diannowRelease){
+  updateRequested=await window.diannowRelease.check(safeToReload,build=>{
+   if(connected&&!intentional)notice('新版 v'+build+' 已就绪，刷新原网页即可使用');
+  });
+  return;
+ }
+ if(!safeToReload())return;
+ try{
+  const reply=location.hostname.endsWith('.github.io')?await fetch(new URL('version.json',location.href).href,{cache:'no-store'}):await api('/api/version',{cache:'no-store'});
+  if(!reply.ok)return;
+  const info=await reply.json();
+  if(safeToReload()&&Number.isSafeInteger(Number(info.build))&&Number(info.build)>VIEWER_BUILD){
+   updateRequested=true;release();location.reload();
+  }
+ }catch{}
+}
+function connectCurrentViewer(){
+ if(window.diannowRelease){
+  window.diannowRelease.beforeConnect(connect,()=>!intentional&&!connecting&&!connected);
+ }else{checkForUpdate();connect();}
+}
+window.desktopBoot.stage('ready');if(quietPaused()){intentional=true;}else if(stoppedHistoryReturn()){intentional=true;showDesktopStopped();}else{rememberDesktopStop(false);connectCurrentViewer();}setInterval(checkForUpdate,60000);'''+page[update_end:]
+once('</head>','<meta name="apple-mobile-web-app-capable" content="yes"><meta name="mobile-web-app-capable" content="yes"><link rel="stylesheet" href="./glass.css?v=104"><script defer src="./glass.js?v=104"></script><script defer src="./window-scene.js?v=104"></script><script src="./accessory-lock.js" defer></script><script src="./files.js" defer></script><script src="./camera.js" defer></script><script src="./speaker.js" defer></script></head>')
+page=re.sub(r'(<script src="\./[a-z-]+\.js)"',r'\1?v=104"',page)
 for folder in (root/'wifi',root/'docs'/'wifi'):
     folder.mkdir(parents=True,exist_ok=True)
     (folder/'index.html').write_text(page,encoding='utf8',newline='\n')
-    (folder/'version.json').write_text('{"build":103}\n',encoding='utf8',newline='\n')
+    (folder/'version.json').write_text('{"build":104}\n',encoding='utf8',newline='\n')
     if folder != root/'wifi':
         for asset in ('signal.js','access.js','input-health.js','recovery.js','mode.js','quiet-power.js','pad.js','pad-gestures.js','host-directory.json','glass.js','glass.css','window-scene.js'):
             (folder/asset).write_bytes((root/'wifi'/asset).read_bytes())

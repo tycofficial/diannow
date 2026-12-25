@@ -350,5 +350,6 @@
     if(event.detail?.authenticatedAfterOffline!==true){confirmedRelay=null;usedRelay=false;}
     resumeLink();
   });
-  start();
+  if(window.diannowRelease)window.diannowRelease.beforeConnect(()=>start(),()=>!stopped&&!peer&&!attemptUntil);
+  else start();
 })();

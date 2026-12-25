@@ -85,3 +85,48 @@ for(const order of ['shown first','network first','visibility first']){
  assert.deepEqual(seen,[false,'discard',true]);assert.equal(ctx.observedRoute,null);
 }
 console.log('Cached desktop resumes once, a late online notification preserves a proven new connection, and Stop survives Back.');
+
+{
+ // Reproduce a cached root and a fresh release manifest on GitHub Pages.
+ const mode=fs.readFileSync(new URL('../wifi/mode.js',import.meta.url),'utf8');
+ async function load({build=103,latest=104,actual=104,block=false,connected=false,storage=new Map(),suffix=''}={}){
+  const base='https://test.github.io/diannow/',location=new URL(base+suffix);
+  const doc=Object.assign(new EventTarget(),{currentScript:{src:base+'wifi/mode.js?v='+build},hidden:false});
+  const win=new EventTarget(),events=[],requests=[];
+  let expire,resolve;
+  const history={state:{untouched:1},replaceState(state,_,next){this.state=state;if(next)location.href=next;}};
+  location.reload=()=>events.push('reload '+location.href);
+  const fetch=async(url,opts)=>{
+   url=new URL(url);requests.push([url.pathname,opts.cache]);
+   if(url.pathname.endsWith('host-directory.json'))return null;
+   if(url.pathname.endsWith('version.json')){
+    if(block)await new Promise(r=>resolve=r);
+    return {ok:true,json:async()=>({build:latest})};
+   }
+   assert.equal(url.href,base);
+   return {ok:true,text:async()=>'const VIEWER_BUILD='+actual+'; window-scene.js?v='+actual+' glass.js?v='+actual};
+  };
+  vm.runInNewContext(mode,{window:win,document:doc,URL,navigator:{},location,history,performance,fetch,
+    clearTimeout(){},setTimeout(fn){expire=fn;return 1;},localStorage:{getItem(){}},
+    sessionStorage:{getItem:k=>storage.get(k),setItem:(k,v)=>storage.set(k,v)}});
+  const r=win.diannowRelease;
+  assert(r);
+  if(connected)await r.check(()=>false,version=>events.push('ready '+version));
+  else r.beforeConnect(()=>events.push('connect'),()=>true);
+  if(block){expire();resolve();}
+  await new Promise(done=>setImmediate(done));
+  assert.equal(location.href,base);
+  assert.equal(history.state.untouched,1);
+  return {events,requests};
+ }
+ const storage=new Map();
+ const updated=await load({storage,suffix:'?_release=102'});
+ assert.deepEqual(updated.events,['reload https://test.github.io/diannow/']);
+ assert.deepEqual(updated.requests.at(-1),['/diannow/','reload']);
+ assert.deepEqual((await load({storage})).events,['connect'],'a stale edge cannot create a reload loop');
+ assert.deepEqual((await load({actual:103})).events,['connect'],'a partial publish must not be installed');
+ assert.deepEqual((await load({build:104})).events,['connect'],'current version starts once');
+ assert.deepEqual((await load({block:true})).events,['connect'],'a delayed check must not reload a started viewer');
+ assert.deepEqual((await load({connected:true})).events,['ready 104'],'active sessions must not be replaced');
+ console.log('Cached desktop reloads on the same root before connecting, with slow-network, active-session and stale-edge guards.');
+}
