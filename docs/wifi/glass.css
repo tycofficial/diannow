@@ -559,3 +559,13 @@ body.glass-desktop.focusMode #glassWorkspace{padding:0}
 #windowPicker .window-read-tip{font-size:12px;line-height:1.45;color:#c6daee;margin:0 0 10px}
 #windowPicker .window-read{font-weight:600;font-size:13px;min-height:46px;line-height:1.35;color:#102f44;background:#bfe6ff!important;border:1px solid #d3f2ff;border-radius:15px!important;touch-action:manipulation;padding:6px!important}
 #windowPicker .window-library:not(.with-reading) .window-read{display:none!important}
+
+/* One-tap playback control, also available while viewing a single app. */
+#glassWorkspace #channelsMode .glass-label{max-width:3.15em;overflow-wrap:anywhere;word-break:normal;text-wrap:balance}
+#glassWorkspace #channelsMode .glass-icon{color:#cbeaff}
+#glassWorkspace #channelsMode[aria-pressed="true"]{background:#195f80!important;color:#f2fcff!important;box-shadow:inset 0 0 0 1px #91e1ff!important;border-radius:16px}
+#glassWorkspace #channelsMode[aria-pressed="true"]::after{content:"";position:absolute;top:6px;right:6px;width:6px;height:6px;border-radius:50%;background:#91ffcf;box-shadow:0 0 5px #60efb5}
+.focusMode #glassWorkspace>#channelsMode{position:absolute!important;top:max(6px,env(safe-area-inset-top));right:max(6px,env(safe-area-inset-right));z-index:9;min-height:42px;width:44px;height:44px;border-radius:16px;background:#101827b8!important;border:1px solid #ffffff55!important;touch-action:manipulation}
+.focusMode #glassWorkspace>#channelsMode .glass-label{display:none!important}
+.focusMode #glassWorkspace>#channelsMode .glass-icon{width:23px;height:23px}
+#glassScreen #channelsPicture{position:absolute;inset:0;width:100%;height:100%;pointer-events:none!important;z-index:1;border-radius:inherit}

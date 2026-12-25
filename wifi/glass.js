@@ -5,6 +5,7 @@
   const make=(tag,cls,text)=>{const e=document.createElement(tag);if(cls)e.className=cls;if(text)e.textContent=text;return e;};
   const lines={
     logo:'M5 7.5 12 4l7 3.5v6.7L12 18l-7-3.8z M5 7.5 12 11l7-3.5 M12 11v7 M7.5 18.4l4.5 2.2 4.5-2.2',
+    channels:'M5 4.5h14a2 2 0 0 1 2 2v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-11a2 2 0 0 1 2-2z M10 8.5l5.5 3.5-5.5 3.5z',
     apps:'M4 4h6v6H4z M14 4h6v6h-6z M4 14h6v6H4z M14 14h6v6h-6z',
     screen:'M4 4.5h16a1 1 0 0 1 1 1v11a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1v-11a1 1 0 0 1 1-1z M12 18v3 M8.5 21h7',
     audio:'M3 10h4l5-4v12l-5-4H3z M15.5 8a6 6 0 0 1 0 8 M18.5 5.8a9 9 0 0 1 0 12.4',
@@ -129,7 +130,7 @@
     const online=()=>{status.dataset.ready=String(status.textContent.includes('操作可用'));};
     new MutationObserver(online).observe(status,{subtree:true,childList:true,characterData:true});online();
     top.append(brand,summary);body.prepend(workspace);
-    const right=$('tools');right.className='glass-rail';right.setAttribute('role','toolbar');right.setAttribute('aria-label','鼠标和键盘');
+    const right=$('tools');right.className='glass-rail';right.setAttribute('role','toolbar');right.setAttribute('aria-label','播放和操作工具');
     nav.className='glass-rail';nav.setAttribute('aria-label','桌面工具');nav.id='workspaceTools';
     const left=$('leftRail'),foot=right.closest('footer'),keys=$('keys');foot.id='glassFooter';
     const restore=$('restoreTools');decorate(restore,'close','退出无干扰');
@@ -647,7 +648,12 @@
     for(const [id,key,label] of [['pointerMode','pad',$('pointerMode').textContent],['right','pointer','鼠标右键'],['keyboard','keyboard','输入文字'],['webKeyboard','keyboard','屏幕键盘'],['microphone','microphone',$('microphone').textContent],['more','more','更多操作']])decorate($(id),key,label,true);
     const padButton=make('button');padButton.id='screenTrackpad';padButton.type='button';padButton.setAttribute('aria-controls','trackpad');
     decorate(padButton,'pad','触控板',true);right.append(padButton);
-    const primaryIds=['pointerMode','right','keyboard','webKeyboard','screenTrackpad','microphone','more'];
+    const channels=make('button');channels.type='button';channels.id='channelsMode';
+    decorate(channels,'channels','视频号模式',true);
+    channels.setAttribute('aria-pressed','false');
+    channels.onclick=()=>window.diannowMovieMode?.toggle();
+    right.append(channels);
+    const primaryIds=['channelsMode','pointerMode','right','keyboard','webKeyboard','screenTrackpad','microphone','more'];
     const extra=modal('更多操作'),actions=make('div','glass-other');extra.append(actions);
     for(const el of Array.from(right.children)){
       if(!primaryIds.includes(el.id))actions.append(el);
@@ -655,6 +661,14 @@
     if(keys){keys.classList.add('glass-extra-keys');actions.append(keys);}
     // Keep every original button node, including its input handler.
     for(const id of primaryIds)right.append($(id));
+    // One physical control in both layouts. Fullscreen hides the entire rail.
+    function placeChannels(){
+      const focus=body.classList.contains('focusMode');
+      if(focus&&channels.parentNode!==workspace)workspace.append(channels);
+      if(!focus&&channels.parentNode!==right)right.prepend(channels);
+    }
+    new MutationObserver(placeChannels).observe(body,{attributes:true,attributeFilter:['class']});
+    placeChannels();
     $('more').onclick=()=>openDialog(extra);
     function panelButton(button,panel,isOpen){
       const run=button.onclick;

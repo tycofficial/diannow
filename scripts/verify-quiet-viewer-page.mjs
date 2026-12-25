@@ -36,6 +36,15 @@ window.testPeer=()=>{
     nightHistory:{slept:'2026-05-01 23:00:00',planned:'2026-05-02 08:00:00',resumed:'2026-05-02 08:42:00'}
   }});
   window.fixture={power,calls,probe:()=>inputHealth.probe(control,true)};
+  // Stub only the WebRTC/AudioContext endpoints, never play device audio.
+  const vt={kind:'video'},at={kind:'audio',readyState:'live'},cam={kind:'video'};
+  const rxs=[{track:cam,jitterBufferTarget:7},{track:vt,jitterBufferTarget:0},{track:at,jitterBufferTarget:120}];
+  pc.getReceivers=()=>rxs;
+  Object.defineProperty(video,'srcObject',{configurable:true,value:{getVideoTracks:()=>[vt]}});
+  remoteAudioStream={getAudioTracks:()=>[at]};desktopAudioAvailable=true;
+  const node=()=>({connect(){},disconnect(){}});
+  audioContext={state:'running',destination:{},createMediaStreamSource:stream=>({...node(),mediaStream:stream}),createGain:()=>({...node(),gain:{value:0}})};
+  fixture.movieState=()=>[audioEnabled,window.diannowMovieMode.active(),...rxs.map(r=>r.jitterBufferTarget)];
   power('fake_off');
 };
 `;
@@ -65,6 +74,26 @@ try{
  const booted=await page.evaluate(()=>[typeof window.testPeer,typeof window.diannowQuiet?.receive,document.querySelectorAll('.quiet-quality').length,document.querySelector('#overlay')?.textContent?.slice(0,160)]);
  assert.deepEqual(booted.slice(0,3),['function','function',2],JSON.stringify([booted,failures]));
  await page.evaluate(()=>window.testPeer());
+  const channels=page.locator('#channelsMode');
+  const checkButton=async(focus=false)=>{
+    const box=await channels.evaluate((b,focus)=>{
+      const r=b.getBoundingClientRect();
+      return [focus?b.parentNode.id==='glassWorkspace':b===document.querySelector('#tools > button:first-of-type'),
+        r.y>=0&&r.bottom<=innerHeight&&r.left>innerWidth/2&&r.right<=innerWidth+.5&&r.height>=40,
+        b.contains(document.elementFromPoint(r.x+r.width/2,r.y+r.height/2)),b.scrollWidth<=b.clientWidth+1];
+    },focus);
+    assert.deepEqual(box,[true,true,true,true]);
+  };
+  await checkButton();
+  await channels.click();
+  assert.deepEqual(await page.evaluate(()=>fixture.movieState()),[true,true,7,250,200]);
+  await channels.click();
+  assert.deepEqual(await page.evaluate(()=>fixture.movieState()),[false,false,7,0,120]);
+  await page.locator('#audio').click();
+  await channels.click();await channels.click();
+  assert.deepEqual(await page.evaluate(()=>fixture.movieState()),[true,false,7,0,120]);
+  await page.locator('#audio').click();
+
  await page.locator('#settings').click();
  const panel=page.locator('#qualitybar .quiet-quality');
  await panel.waitFor();
@@ -122,6 +151,7 @@ try{
  for(const [width,height] of sizes){
    await page.setViewportSize({width,height});
    await page.evaluate(()=>{fixture.shared=false;});
+   await checkButton();
    if(width===375){
      if(!await page.locator('#settingsPanel').isVisible())await page.locator('#settings').click();
      await page.locator('#settingsPanel').evaluate(el=>el.scrollTop=0);
@@ -165,6 +195,11 @@ try{
    });
    assert(bounds.mode==='contain'&&Math.min(bounds.left,bounds.right,bounds.top,bounds.bottom)>=-1,JSON.stringify(bounds));
    if(width===375)assert(Math.abs(bounds.width-375)<1,JSON.stringify(bounds));
+   await checkButton(true);
+   if(width===375||width===768){
+     await channels.tap();assert.deepEqual(await page.evaluate(()=>fixture.movieState()),[true,true,7,250,200]);
+     await channels.tap();assert.deepEqual(await page.evaluate(()=>fixture.movieState()),[false,false,7,0,120]);
+   }
    await page.locator('#restoreTools').click();
    await open.click();await rows.first().waitFor();
    if(width===390){
@@ -193,7 +228,7 @@ try{
  assert.equal(await page.evaluate(()=>fixture.windows.length),before);
  if(phone){
    await page.evaluate(()=>localStorage.setItem('diannow.start-mode','pad'));
-   await page.goto(origin+'/?windows=1&_release=102');
+   await page.goto(origin+'/?windows=1&_release=103');
    await page.evaluate(()=>{
      window.testPeer();
      const ch=window.diannowAppChannel(),send=ch.send.bind(ch);

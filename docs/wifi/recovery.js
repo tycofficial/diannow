@@ -322,10 +322,126 @@
     return waitForCandidates(pc,{relay,pad:true});
   }
   const jitterTargets=new WeakMap();
-  function setReceiverDelay(receiver,target){
-    for(const [key,value] of [['jitterBufferTarget',target],['playoutDelayHint',target/1000]]){
-      try{if(key in receiver){receiver[key]=value;jitterTargets.set(receiver,target);return;}}catch{}
+  // Pair only the desktop and its sound. Never include the camera receiver.
+  const movieReceivers=new WeakSet();
+  function createMovieSync(){
+    let audio=null,picture=null,base=200,offset=50,lastSize='',lastAt=0;
+    const saved=new Map();
+    function target(rx,ms){
+      if(!saved.has(rx)){
+        saved.set(rx,jitterTargets.get(rx)??rx.jitterBufferTarget??Math.round((rx.playoutDelayHint||0)*1000));
+        movieReceivers.add(rx);
+      }
+      if(jitterTargets.get(rx)===ms)return true;
+      return setReceiverDelay(rx,ms,true);
     }
+    function reset(){
+      for(const [rx,prior] of saved){
+        movieReceivers.delete(rx);setReceiverDelay(rx,prior,true);
+      }
+      saved.clear();audio=picture=null;lastSize='';base=200;offset=50;lastAt=0;
+    }
+    function apply(peer,videoTrack,audioTrack,relay,stats,v,a){
+      const receivers=peer?.getReceivers?.()||[];
+      const vr=videoTrack&&receivers.find(r=>r.track===videoTrack);
+      const ar=audioTrack&&receivers.find(r=>r.track===audioTrack);
+      if(!ar||!vr||ar===vr){reset();return null;}
+      if(vr!==picture||ar!==audio){
+        reset();picture=vr;audio=ar;base=relay?240:200;
+      }
+      const now=performance.now(), size=stats?.frameWidth+'x'+stats?.frameHeight;
+      if(stats&&now-lastAt>=600){
+        const late=stats.videoFreezeDelta>0||stats.audioConcealedSamplesDelta>=480;
+        const jitter=Math.max(0,Number(v?.jitter)||0,Number(a?.jitter)||0)*1000;
+        const wanted=Math.min(370,Math.round((relay?240:200)+Math.max(0,jitter-12)*2+(late?55:0)));
+        base=Math.max(wanted,base-6);
+        // Use the sender clock if both reports expose it. Otherwise compensate
+        // for measured receiver and output latency. Ignore discontinuities.
+        const output=Math.min(155,Math.max(stats.audioPlayoutMs||0,(stats.audioBaseLatencyMs||0)+(stats.audioOutputLatencyMs||0)));
+        const va=v?.estimatedPlayoutTimestamp,aa=a?.estimatedPlayoutTimestamp;
+        let error=null;
+        if(Number.isFinite(va)&&Number.isFinite(aa)&&va>0&&aa>0&&Math.abs(va-aa)<350)error=va-aa;
+        else if(Number.isFinite(stats.bufferMs)&&Number.isFinite(stats.audioBufferMs)){
+          error=stats.audioBufferMs+output-stats.bufferMs-(stats.decodeMs||0);
+        }
+        if(size===lastSize&&error!==null&&Math.abs(error)>24&&Math.abs(error)<350&&stats.receivedFps>2&&!late){
+          offset=Math.round(Math.max(-90,Math.min(155,offset+Math.max(-12,Math.min(12,error*.22)))));
+        }
+        lastSize=size;lastAt=now;
+      }
+      const audioMs=base+Math.max(0,-offset),videoMs=base+Math.max(0,offset);
+      return {audioMs,videoMs,audioNative:target(ar,audioMs),videoNative:target(vr,videoMs)};
+    }
+    return {apply,reset};
+  }
+  // WebKit versions without receiver delay controls can keep a small queue
+  // of actual video frames. The original player stays live for input and stats.
+  function createMoviePicture(video){
+    let playing=false,call=null,timer=0,previous=-Infinity,delay=0,shown=null,lastSize='';
+    const queue=[],free=[];
+    function clear(){
+      clearTimeout(timer);timer=0;shown?.remove();shown=null;
+      for(const item of queue)item.canvas.width=1;
+      queue.length=free.length=0;previous=-Infinity;
+    }
+    function stop(){
+      playing=false;
+      if(call!==null){
+        if(video.requestVideoFrameCallback)video.cancelVideoFrameCallback?.(call);
+        else cancelAnimationFrame(call);
+      }
+      call=null;clear();lastSize='';
+    }
+    function release(){
+      timer=0;
+      if(!playing||document.hidden){stop();return;}
+      let next=null;
+      const now=performance.now();
+      while(queue.length&&queue[0].due<=now+2){
+        if(next)free.push(next);
+        next=queue.shift().canvas;
+      }
+      if(next){
+        const css=getComputedStyle(video);
+        next.style.cssText=video.style.cssText;
+        next.style.objectFit=css.objectFit;next.style.objectPosition=css.objectPosition;
+        next.id='channelsPicture';next.setAttribute('aria-hidden','true');
+        if(shown){shown.replaceWith(next);free.push(shown);}else video.after(next);
+        shown=next;
+      }
+      if(queue.length)timer=setTimeout(release,Math.max(1,queue[0].due-performance.now()));
+    }
+    function capture(now){
+      if(!playing||document.hidden){stop();return;}
+      const w=video.videoWidth,h=video.videoHeight;
+      if(w&&h&&video.readyState>=2&&now-previous>=48){
+        const size=w+'x'+h;
+        if(size!==lastSize){clear();lastSize=size;}
+        previous=now;
+        if(queue.length<12){
+          const canvas=free.pop()||document.createElement('canvas');
+          const scale=Math.min(1,Math.sqrt(680000/(w*h)));
+          const width=Math.max(1,Math.round(w*scale)),height=Math.max(1,Math.round(h*scale));
+          if(canvas.width!==width||canvas.height!==height){canvas.width=width;canvas.height=height;}
+          try{canvas.getContext('2d',{alpha:false}).drawImage(video,0,0,width,height);}
+          catch{stop();return;}
+          queue.push({canvas,due:now+delay});
+          if(!timer)timer=setTimeout(release,delay);
+        }
+      }
+      schedule();
+    }
+    function schedule(){
+      call=video.requestVideoFrameCallback?video.requestVideoFrameCallback(capture):requestAnimationFrame(capture);
+    }
+    return {start(ms){delay=ms;if(!playing){playing=true;schedule();}},stop};
+  }
+  function setReceiverDelay(receiver,target,movie=false){
+    if(!movie&&movieReceivers.has(receiver))return false;
+    for(const [key,value] of [['jitterBufferTarget',target],['playoutDelayHint',target/1000]]){
+      try{if(key in receiver){receiver[key]=value;jitterTargets.set(receiver,target);return true;}}catch{}
+    }
+    return false;
   }
   function resetReceiverDelay(peer,track){
     if(!track)return;
@@ -606,7 +722,7 @@
         zeroReceivedStreak,zeroDecodedStreak,decodeWithoutPresentStreak,recoveryAttempts,rebound,revealUsed})
     };
   }
-  window.diannowRecovery={take,canTake,prime,gather,gatherPad,newPeer,localOffer,nextRoute,afterMobileDrop,clearMobileDrops,iceDiagnostic,rememberDirectPath,hasRecentDirectPath,desktopInbound,tuneReceiver,tuneAudioReceiver,resetReceiverDelay,createWindowStallGuard,discard,healthy,holdStill,clearStill,watchHandshake,afterProof,prepareReconnect,preparedFor,cancelReconnect};
+  window.diannowRecovery={createMovieSync,createMoviePicture,take,canTake,prime,gather,gatherPad,newPeer,localOffer,nextRoute,afterMobileDrop,clearMobileDrops,iceDiagnostic,rememberDirectPath,hasRecentDirectPath,desktopInbound,tuneReceiver,tuneAudioReceiver,resetReceiverDelay,createWindowStallGuard,discard,healthy,holdStill,clearStill,watchHandshake,afterProof,prepareReconnect,preparedFor,cancelReconnect};
   window.addEventListener('pagehide',()=>{discard();clearStill();});
   window.addEventListener('offline',()=>{emptyUntil=0;rememberDirectPath(false);discard();});
   window.addEventListener('diannow-network-change',event=>{
