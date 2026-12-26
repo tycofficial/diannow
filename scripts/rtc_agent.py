@@ -1319,6 +1319,9 @@ class DesktopSession:
         return json.dumps({key:item for key,item in value.items() if item is not None},separators=(',',':'))
     def report_receiver(self,event,now=None):
         now=time.monotonic() if now is None else now
+        # Visibility must still arrive when the browser's getStats() hangs.
+        watching=event.get('viewerVideo')
+        if type(watching) is bool:self.visible_video_at=now if watching else None
         report=event.get('receiverReport')
         if not isinstance(report,dict):return
         fields=['fps','receivedFps','presentedFps','bufferMs','lossDelta','decodeMs','mbps','inputAckMs','inputAckAgeMs','audioRms','audioEnabled','audioContextState','audioOutputMode','audioElementMuted','audioBufferMs','audioTotalSamplesDuration','audioTotalSamplesReceived','audioConcealedSamplesDelta','audioTotalPlayoutDelay','audioTotalSamplesCount','audioPlayoutMs','audioPlayoutSamplesDuration','audioBaseLatencyMs','audioOutputLatencyMs','videoDecodedDelta','videoReceivedDelta','videoPresentedDelta','videoPresentationSource','videoPresentationAgeMs','viewerVisible','videoPaused','videoRequestedEnabled','videoKeyFramesDelta','videoPliDelta','videoNackDelta','videoFreezeDelta','videoDroppedDelta','playbackFramesDelta','playbackDroppedDelta']
@@ -1342,6 +1345,7 @@ class DesktopSession:
         # App video owns the same sender with desktop video deliberately
         # disabled. Keep pacing feedback alive without enabling desktop capture.
         receiving=values.get('viewerVisible')==1 and (requested!=0 or window_source is not None)
+        if type(watching) is not bool:self.visible_video_at=now if receiving else None
         if receiving and getattr(self,'track',None) and getattr(getattr(getattr(self,'owner',None),'quiet_power',None),'is_quiet',False):
             # A long text operation or an intentional movie buffer alone is
             # not congestion. Require two independent, slow control round trips.
@@ -1482,7 +1486,7 @@ class DesktopSession:
                 and channel is getattr(self, 'primary_input', None)
                 and self.quiet_transport_ready()
                 and channel.readyState == 'open' and not self.closed and not self.input_retired):
-            return '1440'
+            return getattr(self, '_quiet_tier', '1440')
         return '480'
 
     def quiet_transport_ready(self):
@@ -1510,7 +1514,7 @@ class DesktopSession:
     def viewer_power(self, state):
         if not self.quiet_video_available():
             return state
-        return {**state, 'quietQuality': True, 'quietQualityActive': self.quiet_quality,
+        return {**state, 'quietQuality': True, 'quietQuality1K': True, 'quietQualityActive': self.quiet_quality,
                 'quietRevision': self.sync_quiet_revision()}
 
     def reset_quiet_video(self):
@@ -1534,11 +1538,13 @@ class DesktopSession:
                   and self.quiet_video_available() and self.track is not None
                   and self.quiet_transport_ready()
                   and self.owner.quiet_power.mode == 'fake_off')
-        ok = (active and quality in ('480', '1440')
+        ok = (active and quality in ('480', '576', '1080', '1440')
               and request_id > self._quiet_request_id)
         if ok:
             self._quiet_request_id = request_id
-            self._quiet_2k_channel = channel if quality == '1440' else None
+            # Bind the exact tier to this authenticated, ordered input stream.
+            self._quiet_tier = quality
+            self._quiet_2k_channel = channel if quality != '480' else None
             try:
                 self.apply_state({'type': 'settings', **self.normal_video})
             except Exception:
@@ -1552,7 +1558,7 @@ class DesktopSession:
         try:
             channel.send(json.dumps(reply, ensure_ascii=False, separators=(',', ':')))
         except Exception:
-            if ok and quality == '1440':
+            if ok and quality != '480':
                 self.reset_quiet_video()
             raise
 

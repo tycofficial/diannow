@@ -28,6 +28,12 @@ const channel=()=>({label:'input',ordered:true,readyState:'open'});
 const clock=new Map(),writes=[],hint=element(),win=new EventTarget();
 let mode='normal',canWrite=true;
 win.diannowQuiet={mode:()=>mode};win.devicePixelRatio=2;
+let resize;
+const listen=win.addEventListener.bind(win);
+win.addEventListener=(name,fn,...options)=>{
+  if(name==='resize')resize=fn;
+  listen(name,fn,...options);
+};
 const env={
   document:{createElement:element,getElementById:()=>hint},window:win,Event,
   pc:Object.assign(new EventTarget(),{connectionState:'connected'}),control:channel(),connected:true,connecting:false,intentional:false,
@@ -54,7 +60,7 @@ vm.runInNewContext([
   'globalThis.api=quietQuality;',
 ].join('\n'),env);
 const desktop=env.qualitySelect.parentElement.previous,app=env.qualityLabel.previous;
-const [status,up,down,sizes]=desktop.children,[appStatus,appUp,appDown,appSizes]=app.children;
+const [status,auto,down,oneK,fullHD,up,sizes,detail]=desktop.children,[appStatus,,appDown,,,appUp,appSizes]=app.children;
 const quality=win.diannowQuietQuality,changes=[];
 win.addEventListener('diannow-quiet-quality',()=>changes.push(quality.cap()));
 assert.equal(quality.cap(),null);
@@ -66,7 +72,7 @@ const observe=(active='480',extra={},source)=>env.api.observe(env.pc,env.control
   {mode,quietQuality:true,quietQualityActive:active,...extra},source);
 const ack=(item=writes.at(-1),change={},pc=env.pc,control=env.control)=>env.api.acknowledge(pc,control,
   {type:'quietQualityAck',ok:true,requestId:item.requestId,quality:item.quality,fps:15,...change});
-const expire=()=>{assert.equal(clock.size,1);[...clock.keys()][0]();};
+const expire=()=>{assert.equal(clock.size,1);const [fn]=clock.keys();clock.delete(fn);fn();};
 assert(desktop.hidden&&app.hidden);
 assert.equal(env.targetPixels().quality,'4k');
 switchMode('fake_off');
@@ -76,14 +82,14 @@ assert.equal(sizes.textContent,'等待画面');
 assert(!desktop.hidden&&!app.hidden&&hint.hidden&&env.qualityLabel.hidden&&env.qualitySelect.parentElement.hidden);
 assert.deepEqual({...env.desktopProfile()},{quality:'2160',fps:120,fixedProfile:true});
 assert.equal(env.targetPixels().quality,'2k');
-assert.equal(env.targetPixels().width,2560);
-assert.equal(env.targetPixels().height,1440);
+assert.equal(env.targetPixels().width,1920);
+assert.equal(env.targetPixels().height,1080);
 assert.equal(win.diannowWindowTargetFps(),null);
 click(up);observe('480',{quietQuality:undefined});click(appUp);
 assert(up.disabled&&appUp.disabled);
 assert.equal(status.textContent,'主机未确认画质上限，请更新');
 assert.equal(win.diannowWindowTargetFps(),null);
-assert.doesNotMatch(desktop.children[4].textContent,/480p|15 帧/);
+assert.doesNotMatch(detail.textContent,/480p|15 帧/);
 const original=env.control;
 for(const bad of [{label:'state'},{ordered:false},{maxRetransmits:0},{maxPacketLifeTime:500}]){
   env.control={...original,...bad};observe();click(up);
@@ -161,12 +167,62 @@ canWrite=false;click(up);assert.match(status.textContent,/480p/);assert.equal(cl
 click(up);ack();assert.match(status.textContent,/上限 2K/);
 switchMode('normal');assert(desktop.hidden&&app.hidden&&!hint.hidden&&!env.qualityLabel.hidden);
 observe('480',{quietRevision:7});assert.equal(quality.revision(),7);assert.equal(quality.cap(),null);
-assert.equal(env.quality.value,'4k');assert.equal(env.targetPixels().width,3840);
+assert.equal(env.quality.value,'4k');assert.equal(env.targetPixels().width,1920);
 assert.equal(win.diannowWindowTargetFps(),120);
 assert.equal(env.qualitySelect.value,'2160');assert.match(hint.textContent,/4K · 120 fps/);
 switchMode('fake_off');observe();assert.match(appStatus.textContent,/上限 480p/);
 click(appUp);switchMode('light_sleep');ack();assert.equal(clock.size,0);
 switchMode('fake_off');observe();assert.match(status.textContent,/上限 480p/);
+// New tiers must be negotiated on this channel only. Selecting a window in
+// auto mode uses its CSS rectangle, while a manual choice is never overridden.
+assert(auto.hidden&&oneK.hidden&&fullHD.hidden);
+const modern={quietQuality1K:true};
+const autoAt=(width,height,isTrusted=true)=>quality.autoForWindow({isTrusted},{width,height});
+const logical={...env.targetPixels()};
+const count=writes.length;
+observe('480',modern);
+assert(!auto.hidden&&!oneK.hidden&&!fullHD.hidden&&!down.disabled);
+assert.equal(quality.cap(),'480');
+autoAt(1920,1080,false);
+env.document.hidden=true;autoAt(1920,1080);env.document.hidden=false;
+win.top={};autoAt(1920,1080);delete win.top;
+env.inputHealth.ready=()=>false;autoAt(1920,1080);env.inputHealth.ready=()=>true;
+autoAt(0,540);autoAt(NaN,1080);
+assert.equal(writes.length,count);
+autoAt(375,750);assert.equal(writes.at(-1).quality,'576');
+observe('576',modern);assert.equal(quality.cap(),'480');
+ack();assert.equal(quality.cap(),'576');assert.match(status.textContent,/自动 · 上限 1K/);
+quality.videoFrame(1024,576);assert.match(sizes.textContent,/1024 × 576/);
+autoAt(820,1180);assert.equal(writes.at(-1).quality,'1080');ack();
+assert.equal(quality.cap(),'1080');assert.match(status.textContent,/1080p/);
+assert.match(sizes.textContent,/1024 × 576/,'Do not label a request as a received resolution');
+autoAt(3840,2160);assert.equal(writes.length,count+2,'Automatic selection may not request 2K');
+click(oneK);assert.equal(writes.at(-1).quality,'576');ack();
+autoAt(2560,1440);assert.equal(quality.cap(),'576');assert.equal(writes.length,count+3);
+click(fullHD);assert.equal(writes.at(-1).quality,'1080');ack();
+click(appUp);assert.equal(writes.at(-1).quality,'1440');ack();
+assert.deepEqual({...env.targetPixels()},logical,'Changing quality must not alter window geometry');
+click(down);ack();assert.equal(quality.cap(),'480');
+autoAt(2560,1440);assert.equal(writes.length,count+6,'Explicit low mode survives selecting a window');
+click(auto);assert.equal(writes.at(-1).quality,'576');ack();
+click(fullHD);expire();assert.equal(writes.at(-1).quality,'480');ack();
+click(oneK);expire();assert.equal(writes.at(-1).quality,'480');ack();
+assert.equal(clock.size,0);
+env.api.reset();observe('1080',modern);
+assert.equal(quality.cap(),'480');assert.equal(writes.at(-1).quality,'480');ack();
+const afterReconnect=writes.length;observe('480',modern);assert.equal(writes.length,afterReconnect);
+win.diannowWindowActive=win.diannowWindowVideoActive=true;
+const resizeView=()=>resize({isTrusted:true});
+resizeView();assert.equal(clock.size,0,'Resize cannot authorize an upgrade on reconnect');
+autoAt(375,750);ack();env.innerWidth=1200;env.innerHeight=800;
+resizeView();expire();assert.equal(writes.at(-1).quality,'1080');ack();
+env.innerWidth=375;env.innerHeight=599;
+resizeView();expire();assert.equal(writes.at(-1).quality,'576');ack();
+quality.autoForWindow({isTrusted:true},null);
+resizeView();assert.equal(clock.size,0,'Phone reading opts out of automatic viewport updates');
+click(up);ack();resizeView();assert.equal(clock.size,0);
+win.diannowWindowActive=win.diannowWindowVideoActive=false;
+assert.equal(clock.size,0);
 assert(writes.every(({requestId},i)=>Number.isSafeInteger(requestId)&&requestId>(writes[i-1]?.requestId??0)));
 console.log('Verified offline quiet quality controls, connection lifetime, explicit requests, ACKs and timeout fallback.');
 

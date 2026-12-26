@@ -620,6 +620,7 @@
     const sustainedInteractWaitMs=options.sustainedInteractWaitMs??1400;
     const rebindWaitMs=options.rebindWaitMs??4500;
     const pausedRebindWaitMs=options.pausedRebindWaitMs??7000;
+    const retryWaitMs=options.retryWaitMs??12000;
     let active=false,enteredAt=0,lastPresentedAt=0,presentedCount=0,lastWidth=0,lastHeight=0;
     let lastInteractionAt=0,firstUnansweredAt=0,unansweredInteractions=0;
     let zeroReceivedStreak=0,zeroDecodedStreak=0,decodeWithoutPresentStreak=0;
@@ -666,16 +667,20 @@
         notePresented(now);
         return {action:'none',reason:'presenting',attempts:0};
       }
+      // A missing or blocked getStats() must not suppress a negotiated
+      // heartbeat watchdog. Require an independent presentation observer.
+      const observing=sample.expectHeartbeat===true&&(sample.presentationKnown||sample.frameObserverActive);
       if(received)zeroReceivedStreak=0;
-      else if(sample.receivedDelta===0||sample.inboundMissing)zeroReceivedStreak++;
+      else if(sample.receivedDelta===0||sample.inboundMissing||observing)zeroReceivedStreak++;
       if(decoded)zeroDecodedStreak=0;
-      else if(sample.decodedDelta===0||sample.inboundMissing)zeroDecodedStreak++;
+      else if(sample.decodedDelta===0||sample.inboundMissing||observing)zeroDecodedStreak++;
       if(decoded)decodeWithoutPresentStreak++;
       else decodeWithoutPresentStreak=0;
-      if(keyFrameArrived)lastRecoveryAt=Math.max(lastRecoveryAt,now);
+      if(keyFrameArrived&&!rebound&&!recoveryAttempts&&!decodeWithoutPresentStreak)lastRecoveryAt=Math.max(lastRecoveryAt,now);
+      const canRebind=!rebound||now-lastRecoveryAt>=retryWaitMs;
       const presentationAge=Math.max(0,now-(lastPresentedAt||enteredAt));
       if(sample.paused){
-        if(!rebound&&sample.hasTrack&&presentationAge>=pausedRebindWaitMs){
+        if(canRebind&&sample.hasTrack&&presentationAge>=pausedRebindWaitMs){
           rebound=true;lastRecoveryAt=now;lastPlayResumeAt=now;
           return {action:'rebind',reason:'paused-stuck',attempts:recoveryAttempts};
         }
@@ -687,7 +692,7 @@
       }
       if(decodeWithoutPresentStreak>=4&&presentationAge>=rebindWaitMs&&(sample.presentationKnown||sample.frameObserverActive)){
         if(decodeWithoutPresentStreak>=6){
-          if(!rebound&&sample.hasTrack){
+          if(canRebind&&sample.hasTrack){
             rebound=true;lastRecoveryAt=now;lastPlayResumeAt=now;
             return {action:'rebind',reason:'renderer-stuck',attempts:recoveryAttempts};
           }
@@ -711,12 +716,16 @@
       // An older relay can be intentionally silent on a static page. A new
       // sender promises a heartbeat even if Windows has no fresh pixels.
       const missingStream=sample.inboundMissing===true||sample.expectHeartbeat===true;
-      const idleStall=missingStream&&presentationAge>=4000&&zeroReceivedStreak>=2&&
+      const idleStall=missingStream&&presentationAge>=2900&&zeroReceivedStreak>=2&&
         zeroDecodedStreak>=2&&!received&&!decoded;
       if(!interactionStall&&!transitionStall&&!decoderFault&&!idleStall){
         return {action:'none',reason:'static-idle',attempts:recoveryAttempts};
       }
       if(recoveryAttempts>=maxAttempts){
+        if((missingStream||decoderFault)&&now-lastRecoveryAt>=retryWaitMs){
+          lastRecoveryAt=now;
+          return {action:sample.canWinRefresh?'win-refresh':'keyframe',reason:'still-stalled',attempts:recoveryAttempts};
+        }
         return {action:'none',reason:'attempts-exhausted',attempts:recoveryAttempts};
       }
       if(lastRecoveryAt&&now-lastRecoveryAt<cooldownMs){
@@ -726,7 +735,7 @@
       recoveryAttempts++;lastRecoveryAt=now;
       if(sample.canWinRefresh){
         if(recoveryAttempts===1)return {action:'win-refresh',reason,attempts:recoveryAttempts};
-        if(recoveryAttempts===2&&reason==='heartbeat-missing')return {action:'win-refresh',reason,attempts:recoveryAttempts};
+        if(recoveryAttempts===2&&(reason==='heartbeat-missing'||(missingStream&&!hasUnansweredInteraction)))return {action:'win-refresh',reason,attempts:recoveryAttempts};
         if(recoveryAttempts===2&&!revealUsed){revealUsed=true;return {action:'win-refresh-reveal',reason,attempts:recoveryAttempts};}
       }
       return {action:'keyframe',reason,attempts:recoveryAttempts};

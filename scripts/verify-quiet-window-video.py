@@ -38,7 +38,7 @@ def sample(width, height):
 
 
 def sizes():
-    for value, limits in (('480', (854, 480)), ('1440', (2560, 1440)), ('4k', (854, 480))):
+    for value, limits in (('480', (854, 480)), ('576', (1024, 576)), ('1080', (1920, 1080)), ('1440', (2560, 1440)), ('4k', (854, 480))):
         for width, height in [(3840, 2160), (2160, 3840), (5600, 700), (931, 1911),
                               (877, 877), (321, 171), (311, 512), (11, 7), (638, 1840)]:
             size = viewport.rendition_size(width, height, '4k', quiet_quality=value)
@@ -214,8 +214,44 @@ async def tile_path():
     assert len(times) == 18 and all(b - a >= 1 / 15 - 1e-9 for a, b in zip(times, times[1:]))
 
 
+async def idle_recovery():
+    source=scene.WindowSource.__new__(scene.WindowSource)
+    source.__dict__.update(vars(sample(100,100)),hwnd=123,ident=(1,2))
+    source.latest[:,:,3]=255  # opaque black, not a transparent transition frame
+    channel=SimpleNamespace(readyState='open')
+    session=scene.WindowSession.__new__(scene.WindowSession)
+    session.__dict__.update(source=source,epoch=1,channel=channel,_allowed=lambda:True)
+    clock=Clock()
+    paints,renews=[],[]
+    async def worker(callback,*args):
+        callback(*args)
+    def renew():
+        renews.append(clock.now)
+        if len(renews)==1:raise OSError('transient')
+        source.serial+=1
+        source.captured=clock.now
+    async def tick(interval):
+        clock.now+=interval
+        if 14<clock.now<23:
+            source.serial+=1
+            source.captured=clock.now
+        if clock.now>29:
+            session.epoch+=1
+    source.renew_capture=renew
+    session.run=worker
+    with patch.object(scene,'time',SimpleNamespace(perf_counter=clock)), \
+            patch.object(scene,'identity',return_value=source.ident), \
+            patch.object(scene,'request_paint',side_effect=lambda *_:paints.append(clock.now)), \
+            patch.object(scene,'reveal_window',side_effect=AssertionError), \
+            patch.object(scene.asyncio,'sleep',tick):
+        await session.watch_native(1)
+    assert 1.5<=paints[0]<=2.1 and len(renews)==3, (paints,renews)
+    assert 3.5<=renews[0]<=4.2 and 8.5<=renews[1]<=10 and 26<=renews[2]<28,renews
+
+
 async def main():
     sizes()
+    await idle_recovery()
     await still_and_pacing()
     await concurrent_resize()
     await selection_and_fit()

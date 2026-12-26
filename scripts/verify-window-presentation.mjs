@@ -62,6 +62,9 @@ env.window.diannowMediaLayout={rect(box,w,h){
 assert.equal(env.targetPixels().phone,true);
 for(const [width,height] of [[293,720],[704,300]]){
   bounds.width=width;bounds.height=height;env.fit();
+  const logical=env.targetPixels();
+  assert(logical.browserFit&&logical.matchAspect&&logical.width>=440);
+  assert.ok(Math.abs(logical.width/logical.height-width/height)<.01);
   const r=paper.getBoundingClientRect();
   assert.ok(r.width>=width-1e-8&&r.height>=height-1e-8,'Phone app fills both screen dimensions');
   near(r.width/r.height,786/1080);
@@ -77,6 +80,17 @@ const mismatched=paper.getBoundingClientRect();
 assert.ok(mismatched.width>bounds.width&&mismatched.height>=bounds.height,
   'An iPad with an old landscape source immediately fills the screen and can pan to its edges');
 assert.equal(env.targetPixels().phone,false);
+assert.equal(env.targetPixels().width,980,'High-DPI tablets retain readable controls');
+assert.equal(env.targetPixels().height,1004);
+env.window.diannowQuiet={mode:()=>'fake_off'};
+for(const profile of ['480','576','1080','1440']){
+  env.window.diannowQuietQuality={cap:()=>profile};
+  const layout=env.targetPixels();
+  assert.deepEqual([layout.width,layout.height,layout.matchAspect,layout.browserFit],[980,1004,true,true],
+    'Switching the transmission ceiling must not resize text or move app controls');
+}
+delete env.window.diannowQuiet;
+delete env.window.diannowQuietQuality;
 assert.equal(env.targetPixels().matchAspect,true,'The iPad requests aspect-matched native layout');
 env.setNativeSize(1634,1674);
 const fitted=paper.getBoundingClientRect();
@@ -95,12 +109,13 @@ assert.equal(timers.size,1);
 bounds.height=700;panel=true;env.fit();env.requestFit();
 assert.equal(timers.size,0,'Opening a local panel cancels pending host resize');
 near(paper.getBoundingClientRect().height,700);
-assert.equal(env.targetPixels().height,2180,'A local panel must not change the target used by a reopened app');
+assert.equal(env.targetPixels().height,1090,'A local panel must not change the target used by a reopened app');
 panel=false;bounds.width=1024;bounds.height=475;env.fit();env.requestFit();
 runTimers();
 assert.equal(sent.length,1);
 assert.equal(sent[0].type,'winFit');assert.equal(sent[0].event.window,'window-a');
-assert.equal(sent[0].event.width,2048);assert.equal(sent[0].event.height,950);
+assert.equal(sent[0].event.width,1024);assert.equal(sent[0].event.height,476);
+assert.equal(sent[0].event.matchAspect,true);assert.equal(sent[0].event.browserFit,true);
 assert.equal(sent[0].event.quality,'2k');assert.equal(sent[0].event.fps,120);
 await drain();
 assert.equal(env.workspaceHint.textContent,'独立屏 · 2160 × 3840 · 源端上限 60 fps');
@@ -123,7 +138,7 @@ assert.equal(saved.get('diannow.window-quality'),'4k');
 runTimers();await drain();
 assert.equal(sent.length,2,'Changing quality requests a fit even at unchanged geometry');
 assert.equal(sent[1].event.quality,'4k');
-assert.equal(sent[1].event.width,2048);assert.equal(sent[1].event.height,950);
+assert.equal(sent[1].event.width,1024);assert.equal(sent[1].event.height,476);
 env.quality.value='2k';env.quality.onchange();
 runTimers();await drain();
 assert.equal(sent[2].event.quality,'2k');
@@ -162,7 +177,7 @@ assert.equal(env.window.diannowWindowTargetFps(),120);
   near(visible.y,166+(1092-visible.height)/2);
   env.requestFit();await settle();
   assert.equal(requests.length,1);
-  assert.equal(requests[0].event.width,1636);assert.equal(requests[0].event.height,2184);
+  assert.equal(requests[0].event.width,818);assert.equal(requests[0].event.height,1092);
 
   Object.assign(bounds,{width:1092,height:818});
   env.requestFit();await settle();
@@ -172,7 +187,7 @@ assert.equal(env.window.diannowWindowTargetFps(),120);
   requests[0].resolve({monitor:'virtual',fitOwner:true});await drain();
   await settle();
   assert.equal(requests.length,2);
-  assert.equal(requests[1].event.width,2360);assert.equal(requests[1].event.height,1720);
+  assert.equal(requests[1].event.width,1180);assert.equal(requests[1].event.height,860);
 
   env.size=[1650,1200];
   requests[1].resolve({monitor:'virtual',fitOwner:true});await drain();
@@ -184,7 +199,7 @@ assert.equal(env.window.diannowWindowTargetFps(),120);
   assert.equal(requests.length,2);
   await settle();
   assert.equal(requests.length,3,'One attempt corrects a sustained aspect drift in the unchanged viewport');
-  assert.equal(requests[2].event.width,2360);assert.equal(requests[2].event.height,1720);
+  assert.equal(requests[2].event.width,1180);assert.equal(requests[2].event.height,860);
   requests[2].resolve({monitor:'virtual',fitOwner:true});await drain();
   env.setNativeSize(2134,2174);env.fit();await settle();
   assert.equal(requests.length,3,'A persistent mismatch cannot produce a resize loop');

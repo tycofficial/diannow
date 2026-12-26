@@ -118,10 +118,73 @@ async def rebind(agent, target, output, signature):
                       'backend': target.get('captureBackend', 'dxgi')}), flush=True)
 
 
+def _viewing(agent, now):
+    if (agent.closed or not agent.display.get('headless') or getattr(agent, 'display_changing', False)
+            or agent.display_switch.pending is not None or agent.display_switch.restarting
+            or getattr(agent.quiet_power, 'mode', None) != 'fake_off'
+            or not agent.wifi_closed_lid()):
+        return False
+    for session in tuple(agent.sessions):
+        seen = getattr(session, 'visible_video_at', None)
+        if (seen is not None and 0 <= now - seen < 8 and not session.closed
+                and not session.readonly and not session.input_retired
+                and not getattr(session, '_wifi_revoked', False)
+                and session.pc and session.pc.connectionState == 'connected'
+                and (session.video_enabled or
+                     getattr(getattr(session.track, 'window_frames', None), 'source', None) is not None)):
+            return True
+    return False
+
+
+def _pulse_virtual_display():
+    # One-shot display idle reset only. No continuous request, wake input,
+    # change to the power plan, or system sleep override.
+    import ctypes
+    return bool(ctypes.windll.kernel32.SetThreadExecutionState(0x00000002))
+
+
+def keep_virtual_video(agent, signature):
+    now = time.monotonic()
+    if not _viewing(agent, now):
+        agent._virtual_stamp = None
+        return
+    camera = agent.camera
+    stamp = getattr(camera, 'source_stamp', None) if agent.capture_ready_rate else None
+    previous = getattr(agent, '_virtual_stamp', None)
+    if not stamp or previous != stamp:
+        if stamp and previous and stamp[0] == previous[0]:
+            agent._virtual_retry = 0
+        agent._virtual_stamp = stamp
+        agent._virtual_since = now
+    stale = (stamp and now - agent._virtual_since >= 7 and
+             now >= getattr(agent, '_virtual_retry', 0))
+    if not stale and now < getattr(agent, '_next_display_pulse', 0):
+        return
+    with ccd.WORKSPACE_LOCK:
+        active = ccd.active_paths(ccd.paths())
+        if (not active or not all(ccd.target_model(p.target)[0] for p in active.values())
+                or topology() != signature or not outputs.interactive_desktop()
+                or not _viewing(agent, time.monotonic())):
+            return
+        if now >= getattr(agent, '_next_display_pulse', 0) and _pulse_virtual_display():
+            agent._next_display_pulse = now + 5
+        # DXGI and WGC can keep returning the very same present forever.
+        # Use the single reader to replace only the producer, never the peer.
+        # A static document should not trigger a tight restart cycle.
+        if stale and camera.reopen_if_unchanged(stamp):
+            agent._virtual_retry = now + (60 if getattr(agent, '_virtual_retry', 0) else 20)
+
+
 def probe(agent, state):
     signature = topology()
     stalled = False
     if signature == agent.desktop_topology:
+        if agent.display.get('headless') and getattr(agent, 'wifi_closed_lid', None):
+            try:
+                keep_virtual_video(agent, signature)
+            except (AttributeError, OSError, RuntimeError, ValueError, KeyError):
+                # A transient display query must never disable lid tracking.
+                pass
         # Screen-off can halt duplication without removing the panel from CCD.
         # Ignore a single stall, resource pressure and COM / access failures.
         if (not agent.capture_ready_rate or agent.display.get('captureBackend') == 'wgc'

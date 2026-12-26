@@ -314,38 +314,91 @@ def verify_cumulative_scroll_delivery():
 verify_cumulative_scroll_delivery()
 
 
-class FirstFrame:
-    def __init__(self, results, placement):
-        self.closed=False
-        self.placement=placement
-        self.first=SimpleNamespace(wait=lambda _:next(self.results))
-        self.results=iter(results)
-        self.latest=np.zeros((2,2,4),dtype=np.uint8)
+def verify_window_startup():
+    import windows_capture
+    now=[0.]
+    opened=[]
+    paints=[]
+    raises=[]
+    restored=[]
+    frame_at=[5.8]
+    interrupt=[False]
+    ident=(10,20)
+    placement=SimpleNamespace(close=lambda:restored.append(True))
+    raw_source=scene.WindowSource
+    class Capture:
+        def __init__(self,**options):
+            self.options=options
+            self.stopped=False
+            opened.append(self)
+        def event(self,fn):
+            setattr(self,fn.__name__,fn)
+            return fn
+        def start_free_threaded(self):
+            if interrupt[0]:self.on_closed()
+            return self
+        def stop(self):
+            self.stopped=True
+            self.on_closed()
+        def emit(self):
+            self.on_frame_arrived(SimpleNamespace(frame_buffer=np.full((64,80,4),80,np.uint8),timespan=1),self)
+    def source(*args,**kwargs):
+        result=raw_source(*args,**kwargs)
+        def wait(delay):
+            assert 0<=delay<=.12
+            now[0]+=delay
+            if now[0]>=frame_at[0]:result.capture.emit()
+            return result.first.is_set()
+        result.first.wait=wait
+        return result
+    def select(current=lambda:True):
+        return scene.open_selected_window(1,ident,placement,None,current)
+    def reset():
+        opened.clear();paints.clear();raises.clear();restored.clear()
+        now[0]=0.
+    with patch.object(windows_capture,'WindowsCapture',Capture),patch.object(scene,'WindowSource',side_effect=source), \
+         patch.object(scene,'time',SimpleNamespace(monotonic=lambda:now[0],perf_counter=lambda:now[0])), \
+         patch.object(scene,'identity',return_value=ident), \
+         patch.object(scene,'reveal_window',side_effect=lambda *args:raises.append(args)), \
+         patch.object(scene,'request_paint',side_effect=lambda *args:paints.append(args)):
+        result=select()
+        assert 5.8<=now[0]<6.5 and len(opened)==2 and opened[0].stopped and not restored
+        assert opened[0].options['secondary_window'] is True
+        assert opened[1].options==dict(window_hwnd=1,cursor_capture=False)
+        assert raises==[(1,ident)] and paints==[(1,ident)]*2
+        # A replacement may close during initialization. Its delayed callbacks
+        # must not terminate the restored source or the subsequent generation.
+        interrupt[0]=True
+        assert not result.renew_capture() and not result.closed and opened[2].stopped
+        interrupt[0]=False
+        assert result.renew_capture() and result.capture is opened[3]
+        opened[2].emit();opened[2].on_closed()
+        assert result.serial==1 and not result.closed
+        opened[3].emit()
+        assert result.serial==2
+        result.close()
+        assert restored==[True] and all(x.stopped for x in opened)
+        reset()
+        frame_at[0]=0.
+        result=select()
+        assert len(opened)==1 and not raises and not paints and now[0]<=.12
+        result.close()
+        # Cancellation and HWND reuse must both prevent reveal or replacement.
+        frame_at[0]=100.
+        for stale in ('cancel','identity','timeout'):
+            reset()
+            with patch.object(scene,'identity',side_effect=lambda hwnd:(3,4) if stale=='identity' and now[0]>.45 else ident):
+                try:select(lambda:stale!='cancel' or now[0]<.45)
+                except ValueError as exc:
+                    assert str(exc)=={'cancel':'已取消切换窗口','identity':'应用窗口已经关闭',
+                                      'timeout':'Windows 未提供此窗口的画面'}[stale]
+                else:raise AssertionError(stale)
+            if stale=='timeout':assert len(opened)==2 and now[0]==6.5
+            else:assert len(opened)==1 and not raises and now[0]<.6
+            assert all(x.stopped for x in opened) and restored==[True]
+    print('Same-HWND compatibility retry, delayed first frame, cancellation, stale callbacks and timeout verified.')
 
-    def close(self):
-        self.closed=True
-        if self.placement:self.placement.close()
-
-
-original=SimpleNamespace(closed=False)
-original.close=lambda:setattr(original,'closed',True)
-waiting, ready=FirstFrame([False,False],original),FirstFrame([True],original)
-with patch.object(scene,'WindowSource',side_effect=[waiting,ready]) as create,patch.object(scene,'reveal_window') as reveal:
-    assert scene.open_selected_window(1,(10,20),original,None,lambda:True) is ready
-    reveal.assert_called_once_with(1,(10,20))
-    assert waiting.closed and not original.closed and create.call_count==2
-with patch.object(scene,'WindowSource',return_value=FirstFrame([True],None)),patch.object(scene,'reveal_window') as reveal:
-    assert scene.open_selected_window(1,(10,20),None,None,lambda:True)
-    reveal.assert_not_called()
-with patch.object(scene,'WindowSource',return_value=FirstFrame([False],None)),patch.object(scene,'reveal_window') as reveal:
-    try:
-        scene.open_selected_window(1,(10,20),None,None,lambda:False)
-    except ValueError:
-        pass
-    else:
-        raise AssertionError('A cancelled selection must stop before raising the window')
-    reveal.assert_not_called()
-print('Covered-window retry raises only the selected current window, reopens capture once and preserves placement.')
+verify_window_startup()
 
 async def verify_stale_terminal_scroll_and_ended_track():
     import asyncio

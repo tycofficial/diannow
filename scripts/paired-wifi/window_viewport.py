@@ -127,7 +127,7 @@ def rendition_size(width, height, quality=DEFAULT_WINDOW_QUALITY, *, quiet_quali
     # The power limit belongs to the connection, never to a shared window
     # placement or a viewer-supplied winSelect/winFit preference.
     if quiet_quality is not None:
-        long_side, short_side = (2560, 1440) if quiet_quality == '1440' else (854, 480)
+        long_side, short_side = {'1440':(2560,1440),'1080':(1920,1080),'576':(1024,576)}.get(quiet_quality,(854,480))
     else:
         long_side, short_side = WINDOW_QUALITY[window_quality(quality)]
     scale = min(1, long_side / max(width, height), short_side / min(width, height))
@@ -348,7 +348,9 @@ class WindowPlacement:
 
     def __init__(self, hwnd, ident, *, access_allowed=None):
         self.access_allowed = access_allowed
-        self.allow_2k = self.allow_reading = None
+        self.allow_2k = self.allow_1080 = self.allow_1k = None
+        self.allow_reading = self.allow_layout = None
+        self.browser_fit = False
         self.quiet_fit = False
         self.mode_note = ''
         self.hwnd, self.ident = hwnd, ident
@@ -412,13 +414,15 @@ class WindowPlacement:
         if not access_permitted(self.access_allowed):
             raise ValueError('远控权限已变化，取消调整窗口')
 
-    def _exclusive_source(self, mobile=False):
+    def _exclusive_source(self, mobile=False, quality='1440'):
         # Do not resize another window's work area, even if the two clients
         # share an authenticated connection. Recheck just before CDS apply.
         with self.lock:
             exclusive=(self.lease is not None and self.lease['viewers']==1
                        and len(self.claimed)==1 and self.claimed.get((self.hwnd,self.ident)) is self.lease)
-        grant=self.allow_reading if mobile else self.allow_2k
+        grant=self.allow_reading if mobile else {
+            '480':self.allow_layout,'576':self.allow_1k,'1080':self.allow_1080,'1440':self.allow_2k
+        }.get(quality)
         return (exclusive and grant is not None and access_permitted(grant)
                 and access_permitted(self.access_allowed) and identity(self.hwnd)==self.ident)
 
@@ -434,7 +438,12 @@ class WindowPlacement:
     def _resize(self, width, height, *, fps, match_aspect=False):
         with physical_pixels():
             self.mode_note=''
-            high=self.allow_2k is not None and access_permitted(self.allow_2k)
+            tier=('1440' if self.allow_2k is not None and access_permitted(self.allow_2k)
+                  else '1080' if self.allow_1080 is not None and access_permitted(self.allow_1080)
+                  else '576' if self.allow_1k is not None and access_permitted(self.allow_1k)
+                  else '480' if self.browser_fit and self.allow_layout is not None and access_permitted(self.allow_layout)
+                  else None)
+            high=tier is not None
             reading=(not high and height>width and self.allow_reading is not None
                      and access_permitted(self.allow_reading))
             if not (high or reading):self._restore_mode(self.lease)
@@ -463,15 +472,18 @@ class WindowPlacement:
             if high or reading:
                 from quiet_workspace import TemporaryMode, eligible
                 dedicated = [d for d in candidates if eligible(d)]
-                valid=lambda:self._exclusive_source(mobile=reading)
+                valid=lambda:self._exclusive_source(mobile=reading,quality=tier)
                 if len(dedicated)==1 and valid():
                     lease_mode=self.lease.setdefault('temporary_mode',TemporaryMode())
                     try:
-                        virtual=lease_mode.apply(dedicated[0],height>width,valid,mobile=reading)
+                        virtual=lease_mode.apply(dedicated[0],height>width,valid,mobile=reading,quality=tier)
                         portrait_mode=reading
                         if reading:self.mode_note='手机适配 · 退出后恢复'
                     except (OSError,RuntimeError,ValueError):
-                        self.mode_note=('暂时无法启用手机竖屏' if reading else '独立屏暂不能切换到 2K')+'，已保留可用画面'
+                        # A rejected downshift must not leave a higher temporary mode running.
+                        self._restore_mode(self.lease)
+                        label={'480':'浏览器适配','576':'1K','1080':'1080p'}.get(tier,'2K')
+                        self.mode_note=('暂时无法启用手机竖屏' if reading else '独立屏暂不能切换到 '+label)+'，已保留可用画面'
                         self._check_access()
                         # Never reuse stale coordinates after a rejected transition.
                         virtual=next((d for d in displays() if d.get('name')==dedicated[0]['name']
@@ -508,7 +520,7 @@ class WindowPlacement:
                     # canvas height for browser bars or a long portrait view.
                     fit_usable_w = min(fit_usable_w,520)
             width, height = fitted_size(width, height, fit_usable_w, fit_usable_h,
-                                        minimum_width=minimum, maximize=virtual is not None)
+                                        minimum_width=minimum, maximize=virtual is not None and not self.browser_fit)
             self.source_fps = max(1, screen.get('sourceHz') or screen.get('refresh') or 60)
             self.target_fps = min(fps, self.source_fps)
             self.output = 'virtual' if virtual else 'desktop'
@@ -542,6 +554,23 @@ class WindowPlacement:
                 self._check_access()
                 if user.SetWindowPos(self.hwnd, None, *geometry, flags):
                     actual = wait_for_geometry(self.hwnd, geometry)
+            # Some desktop apps enforce a larger minimum width or height.
+            # Honor it and expand the other axis once, instead of issuing the
+            # same impossible resize on every fit or cropping the app UI.
+            if (self.browser_fit and match_aspect and virtual and virtual.get('virtual')
+                    and centered_on(actual, screen['bounds']) and width and height
+                    and not near_geometry(actual,geometry)
+                    and (actual[2] > width+WINDOW_RESIZE_TOLERANCE or actual[3] > height+WINDOW_RESIZE_TOLERANCE)
+                    and 0 < actual[2] <= usable_width and 0 < actual[3] <= usable_height):
+                factor=max(actual[2]/width,actual[3]/height)
+                w2=min(usable_width,math.ceil(width*factor/2)*2)
+                h2=min(usable_height,math.ceil(height*factor/2)*2)
+                if (max(w2,h2)<=MAX_CAPTURE_DIMENSION and w2*h2<=MAX_CAPTURE_PIXELS
+                        and abs(w2*height/h2/width-1)+.01<abs(actual[2]*height/actual[3]/width-1)):
+                    adjusted=(x-(w2-width)//2,y-(h2-height)//2,w2,h2)
+                    self._check_access()
+                    if identity(self.hwnd)==self.ident and user.SetWindowPos(self.hwnd,None,*adjusted,flags):
+                        actual=wait_for_geometry(self.hwnd,adjusted)
             self.lease['geometry'] = layout, geometry
             self.lease['actual'] = actual
 

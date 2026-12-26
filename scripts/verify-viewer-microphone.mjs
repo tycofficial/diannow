@@ -68,7 +68,7 @@ permission(inputStream);await flush();
 assert.equal(events.filter(item=>item==='open-host').length,1,'Late permission cannot reopen a cancelled mic');
 console.log('Verified microphone permission, early Windows open, gain, first PCM confirmation, silence and cancellation.');
 
-async function browserMic({ready=false,modeValue='speech',audioCapture,Audio,attach,disconnected=false}={}){
+async function browserMic({ready=false,modeValue='speech',audioCapture,Audio,attach,disconnected=false,setup}={}){
  const attributes=new Map(),button={dataset:{},setAttribute:(k,v)=>attributes.set(k,v)},info={},mode={value:modeValue};
  const tracks=[],actions=[],timers=new Set(),hooks=new Map(),notices=[];
  let time=100;
@@ -84,6 +84,7 @@ async function browserMic({ready=false,modeValue='speech',audioCapture,Audio,att
   send(e){actions.push(e.type==='ping'?'probe':e.enabled?'enable':'disable');return true;},
   setTimeout(fn,delay){const t={fn,delay};timers.add(t);return t;},clearTimeout:x=>timers.delete(x)
  });
+ setup?.(local);
  vm.runInContext(source,local);button.onclick();await flush();
  function fire(delay,elapsed=delay){
   const t=[...timers].find(t=>t.delay===delay);assert(t,'Missing timer '+delay);
@@ -121,6 +122,31 @@ assert.equal(raw.tracks[0].echoCancellation,false);assert.equal(raw.tracks[0].no
 const offline=await browserMic({disconnected:true});assert.equal(offline.tracks.length,0);
 assert.match(offline.notices[0],/连接.*重试/);
 assert.match(denied.notices[0],/允许麦克风.*重试/);
+const failure=name=>Object.assign(new Error('private exception message'),{name});
+const noMic=async(setup,expected)=>{
+ const result=await browserMic({setup});
+ assert.deepEqual(result.tracks,[]);assert.deepEqual(result.actions,[]);
+ assert.equal(result.attributes.get('aria-pressed'),'false');
+ assert.match(result.info.textContent,expected);assert.equal(result.info.textContent,result.notices[0]);
+};
+await noMic(env=>{env.window.isSecureContext=false;},/HTTPS/);
+await noMic(env=>{delete env.navigator.mediaDevices;},/未提供.*Safari.*Chrome/);
+await noMic(env=>{env.document.featurePolicy={features:()=>['microphone'],allowsFeature:()=>false};},/策略禁止/);
+const unknownPolicy=await browserMic({setup(env){env.document.permissionsPolicy={features:()=>[],allowsFeature:()=>false};}});
+assert.equal(unknownPolicy.button.dataset.state,'sending');
+const wps=await browserMic({setup(env){env.navigator.userAgent='Mobile WPSOffice/1.0';},
+ audioCapture(){return Promise.reject(failure('NotAllowedError'));}});
+assert.match(wps.notices[0],/WPS.*可能.*Safari.*Chrome/);assert.equal(wps.tracks.length,1);
+assert(!wps.actions.includes('enable'));assert.equal(wps.button.dataset.state,'denied');
+for(const [name,hint] of [['NotFoundError',/未检测到/],['NotReadableError',/可能被占用/],['SecurityError',/限制录音/],['NotSupportedError',/基础录音/]]){
+ const result=await browserMic({audioCapture(){throw failure(name);}});
+ assert.match(result.notices[0],hint);assert(!result.actions.includes('enable'));
+ assert.equal(result.tracks.length,name==='NotSupportedError'?2:1);
+}
+const rejected=await browserMic({attach(){throw failure('NotAllowedError');}});
+assert.equal(rejected.button.dataset.state,'failed');assert.equal(rejected.input.readyState,'ended');
+assert.match(rejected.notices[0],/传输失败/);assert.equal(rejected.actions.at(-1),'disable');
+assert.doesNotMatch(rejected.notices[0],/private exception|允许麦克风/);
 let late;
 const ignored=await browserMic({audioCapture:media=>new Promise(resolve=>{late=()=>resolve(media);})});
 ignored.fire(30000);late();await flush();

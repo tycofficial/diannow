@@ -50,7 +50,7 @@ def flat_label(region,name):
     return {'bg':hexcolor(bg),'fg':hexcolor(fg),'font':round(glyph_h*1.18),'indent':int(xs.min())}
 
 class WindowSource:
-    def __init__(self,hwnd,ident,placement=None,wake=None):
+    def __init__(self,hwnd,ident,placement=None,wake=None,*,compatible=False):
         import windows_capture
         self.hwnd=hwnd;self.ident=ident;self.latest=None;self.closed=False;self.lock=threading.Lock()
         self.placement=placement;self.captured=0;self.duplicate_frames=0
@@ -68,12 +68,20 @@ class WindowSource:
         # windows-capture 2.0.1 keeps the mapped texture alive through the
         # ndarray's buffer view. Older backends expose callback-only memory.
         mapped_frame = windows_capture.Frame if placement and hasattr(windows_capture,'NativeMappedFrame') else ()
-        self._capture_epoch=0
         def start_capture(include_secondary):
-            generation=self._capture_epoch
-            kwargs={'window_hwnd':hwnd,'cursor_capture':False,'minimum_update_interval':0 if placement else 32}
+            # Do not recycle generations on rollback. Late callbacks from a
+            # failed replacement must never close the next successful stream.
+            generation=object()
+            starting=True
+            interrupted=False
+            with self.lock:
+                self._capture_epoch=generation
+                self.capture_stamp=None
+            kwargs={'window_hwnd':hwnd,'cursor_capture':False}
             if include_secondary:
-                kwargs['secondary_window']=True
+                kwargs.update(secondary_window=True,minimum_update_interval=0 if placement else 32)
+            # Compatibility capture uses native WGC defaults for both optional
+            # properties, but stays bound to exactly the original HWND.
             capture=windows_capture.WindowsCapture(**kwargs)
             @capture.event
             def on_frame_arrived(frame,control):
@@ -100,14 +108,28 @@ class WindowSource:
                 if wake:wake()
             @capture.event
             def on_closed():
-                if generation==self._capture_epoch:
-                    self.closed=True;self.first.set()
-            return capture,capture.start_free_threaded()
+                nonlocal interrupted
+                with self.lock:
+                    if generation!=self._capture_epoch:return
+                    if starting:
+                        interrupted=True
+                    else:
+                        self.closed=True;self.first.set()
+            control=capture.start_free_threaded()
+            with self.lock:
+                if not interrupted:
+                    starting=False
+                    return capture,control
+            with contextlib.suppress(Exception):control.stop()
+            raise RuntimeError('Window capture closed during startup')
         self._start_capture=start_capture
         try:
-            self.capture,self.control=start_capture(True)
+            self.capture,self.control=start_capture(not compatible)
         except Exception:
-            self._capture_epoch+=1
+            if compatible:raise
+            with self.lock:
+                self._capture_epoch=None
+                self.latest=None;self.serial=0;self.first.clear()
             self.capture,self.control=start_capture(False)
 
     def renew_capture(self):
@@ -115,12 +137,13 @@ class WindowSource:
         # usable frame and placement alive through a stalled WGC replacement.
         if self.closed or not self.placement or identity(self.hwnd)!=self.ident:return False
         old=self.control
-        self._capture_epoch+=1
-        self.capture_stamp=None
+        previous=self._capture_epoch
         try:
             capture,control=self._start_capture(False)
         except Exception:
-            self._capture_epoch-=1
+            with self.lock:
+                self._capture_epoch=previous
+                self.capture_stamp=None
             return False
         self.capture,self.control=capture,control
         with contextlib.suppress(Exception):old.stop()
@@ -383,35 +406,58 @@ def request_paint(hwnd,ident):
         return False
 
 def open_selected_window(hwnd, ident, placement, wake, current):
-    deadline=time.monotonic()+3
+    # A mode change and application redraw can take several seconds on an
+    # idle GPU. Share one bounded budget across attempts, never wait it out
+    # if the user has left, locked the session or chosen another window.
+    deadline=time.monotonic()+6.5
+    def check():
+        if not current():raise ValueError('已取消切换窗口')
+        if identity(hwnd)!=ident:raise ValueError('应用窗口已经关闭')
     def ready(source, wait):
-        if not source.first.wait(max(0,min(wait,deadline-time.monotonic()))):return False
+        until=min(deadline,time.monotonic()+wait)
+        while True:
+            check()
+            if source.closed:return False
+            left=until-time.monotonic()
+            if source.first.wait(max(0,min(.12,left))):break
+            if time.monotonic()>=until:return False
+        check()
         if source.closed or source.latest is None:return False
         if not placement or not blank_preview(source.latest):return True
-        if not current():raise ValueError('已取消切换窗口')
         request_paint(hwnd,ident)
         until=min(deadline,time.monotonic()+.4)
         while time.monotonic()<until and not source.closed:
-            if not current():raise ValueError('已取消切换窗口')
+            check()
             if not blank_preview(source.latest):break
             time.sleep(.04)
+        check()
         return not source.closed and source.latest is not None
 
-    if not current():raise ValueError('已取消切换窗口')
+    check()
     source=WindowSource(hwnd,ident,placement,wake)
     try:
-        if ready(source,.85):return source
-        if not current():raise ValueError('已取消切换窗口')
-        reveal_window(hwnd,ident)
-        if ready(source,.65):return source
-        if not current():raise ValueError('已取消切换窗口')
-        # Keep the window placement while recreating the selected capture.
-        # The previous capture never owns the new capture's saved position.
+        if ready(source,.35):return source
+        check()
+        if not source.closed:
+            request_paint(hwnd,ident)
+            if ready(source,.65):return source
+            check()
+        if not source.closed:
+            reveal_window(hwnd,ident)
+            if ready(source,1.3):return source
+            check()
+        # Keep the placement across capture replacement. Do not substitute
+        # the desktop (even cropped) or another window with a matching title.
         source.placement=None
         source.close()
-        if not current():raise ValueError('已取消切换窗口')
-        source=WindowSource(hwnd,ident,placement,wake)
-        if ready(source,3):return source
+        check()
+        source=WindowSource(hwnd,ident,placement,wake,compatible=True)
+        if ready(source,.45):return source
+        check()
+        if not source.closed:
+            request_paint(hwnd,ident)
+            if ready(source,deadline-time.monotonic()):return source
+        check()
         raise ValueError('Windows 未提供此窗口的画面')
     except BaseException:
         source.close()
@@ -457,11 +503,16 @@ class WindowSession:
                 and not getattr(desktop,'extended_active',False)
                 and not any(s is not desktop and not s.closed for s in getattr(owner,'sessions',())))
 
+    def window_tier(self):
+        tier=getattr(self.desktop,'quiet_quality',None)
+        if (tier in ('576','1080','1440') and getattr(self.desktop,'_quiet_2k_channel',None) is not None
+                and self.private_workspace()):
+            return tier
+        return None
+
     def allow_window_2k(self):
         # Neither winFit parameters nor stored settings authorize a mode switch.
-        return (getattr(self.desktop,'quiet_quality',None)=='1440'
-                and getattr(self.desktop,'_quiet_2k_channel',None) is not None
-                and self.private_workspace())
+        return self.window_tier()=='1440'
 
     def allow_reading(self, channel):
         d=self.desktop
@@ -489,9 +540,12 @@ class WindowSession:
         self.pool.submit(apply)
 
     def fit_owned(self,placement,event):
-        placement.last_fit={k:event.get(k) for k in ('width','height','quality','fps','phone','matchAspect') if k in event}
+        placement.last_fit={k:event.get(k) for k in ('width','height','quality','fps','phone','matchAspect','browserFit') if k in event}
         placement.quiet_fit=self.quiet_quality is not None
         placement.allow_2k=self.allow_window_2k
+        placement.allow_1k=lambda:self.window_tier()=='576'
+        placement.allow_1080=lambda:self.window_tier()=='1080'
+        placement.browser_fit=event.get('browserFit') is True
         self.fit_window(placement,event)
 
     @staticmethod
@@ -724,8 +778,10 @@ class WindowSession:
             elif identity(source.hwnd)==source.ident:request_paint(source.hwnd,source.ident)
         start=time.perf_counter()
         check_blank=start+.7
-        paint_at=start+4
-        renew_at=start+7
+        paint_at=start+1.6
+        renew_at=start+3.6
+        retry_gap=5
+        last_renew_serial=None
         while current():
             if source.closed:
                 self.ended();return
@@ -733,18 +789,27 @@ class WindowSession:
             if isinstance(source,WindowSource):
                 with source.lock:serial,captured,image=source.serial,source.captured,source.latest
                 age=now-captured
-                # The RTP heartbeat can be healthy with the same frozen WGC
-                # image. Probe the selected HWND only, never a physical screen.
+                # New receiver frames may all contain the same old WGC image.
+                # Only sustained source activity resets the idle retry backoff.
+                if last_renew_serial is not None and serial-last_renew_serial>=4:
+                    last_renew_serial=None
+                    retry_gap=5
+                    renew_at=now
+                    paint_at=now
                 blank=now>=check_blank and blank_preview(image)
                 if now>=check_blank:check_blank=math.inf
-                if blank or (age>=7 and now>=renew_at):
-                    renew_at=now+45
-                    paint_at=now+4
-                    await self.run(recover,serial,True)
-                elif age>=4 and now>=paint_at:
-                    paint_at=now+5
-                    await self.run(recover,serial,False)
                 del image
+                renew=blank or (age>=3.6 and now>=renew_at)
+                if renew or (age>=1.6 and now>=paint_at):
+                    paint_at=now+(4 if renew else 5)
+                    if renew:
+                        last_renew_serial=serial
+                        renew_at=now+retry_gap
+                        retry_gap=min(30,retry_gap*2)
+                    # Only touch this HWND on its own serial worker. A
+                    # transient Win32 error must not terminate the watcher.
+                    try:await self.run(recover,serial,renew)
+                    except (OSError,ValueError,RuntimeError):pass
             await asyncio.sleep(.4)
         if epoch==self.epoch and self.source is not None:
             self.detach()
@@ -957,11 +1022,14 @@ class WindowSession:
                             restore_if_minimized(hwnd)
                             if not current():raise ValueError('已取消切换窗口')
                             if placement:
-                                placement.initial_high=self.allow_window_2k()
+                                placement.initial_high=self.window_tier()
                                 # One explicit selection, never a fit, page reload or restored window.
                                 if (event.get('mobileRead') is True and event.get('phone') is True
                                         and event.get('focus') is True and self.allow_reading(channel)):
                                     placement.allow_reading=lambda:self.allow_reading(channel)
+                                elif event.get('browserFit') is True and event.get('focus') is True:
+                                    # Only a selected app may keep its browser-sized layout at 480p.
+                                    placement.allow_layout=lambda:self.allow_reading(channel)
                                 self.fit_owned(placement,event)
                             if not current():raise ValueError('已取消切换窗口')
                             if event.get('focus') is True:focus_window(hwnd,ident)
@@ -989,7 +1057,7 @@ class WindowSession:
                         self.detach()
                         epoch=self.epoch
                     self.source=src;self.channel=channel;self.active=True;self.token=secrets.token_hex(8);self.seq=self.consumed=0
-                    if native and (replacement is not None or getattr(src.placement,'initial_high',None)!=self.allow_window_2k()):
+                    if native and (replacement is not None or getattr(src.placement,'initial_high',None)!=self.window_tier()):
                         self.profile_changed()
                     self.separate=event.get('renderProtocol')==2
                     self.ime_enabled=event.get('ime') is True

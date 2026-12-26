@@ -49,8 +49,8 @@ once('  const offer=active.localDescription;', r'''  const allowReverse=forceRel
   }''')
 once("let reply;\n try{reply=await api('/api/ice',{cache:'no-store'})}catch{return}","const reply=await api('/api/ice',{cache:'no-store'});")
 once("viewerRelayTransport:tcpFallback?'tcp':undefined", 'wifiRelay:fullGather')
-once('12.02 · 23</small>','v106 · 远程桌面</small>')
-once('const VIEWER_BUILD=24;','const VIEWER_BUILD=106;')
+once('12.02 · 23</small>','v107 · 远程桌面</small>')
+once('const VIEWER_BUILD=24;','const VIEWER_BUILD=107;')
 once("const mode=document.getElementById('deviceMode').value;pad.hidden=mode!=='trackpad';",
      """const mode=document.getElementById('deviceMode').value;
  if(mode==='trackpad'){window.diannowRecovery.discard();window.diannowMode.select('pad');return;}
@@ -959,6 +959,7 @@ function recoverWindowVideo(sample){
   return decision.action;
  }
  if(decision.action==='rebind'&&tracks?.length){
+  if(lastWindowPresentedFrame)window.diannowRecovery.holdStill?.(video);
   resetFrameObserver();
   remoteStream=new MediaStream(tracks);video.srcObject=remoteStream;
   observeVideoFrames();resumeVideoPlayback();
@@ -986,13 +987,15 @@ function recoverVideo(sample){
  if(videoPlaybackBlocked)return;
  const paused=video.paused===true;
  const decoderWorking=lastDecodedFrame>0&&now-lastDecodedFrame<3000;
- if((!paused&&(age<3000||!presentationKnown&&!frameObserverActive&&decoderWorking))||lastVideoRecovery&&now-lastVideoRecovery<4500)return;
+ const startup=!lastPresentedFrame&&!decoderRecoveryAttempts;
+ const cooldown=videoRebound||decoderRecoveryAttempts>=3?12000:4500;
+ if((!paused&&(age<(startup?1250:3000)||!presentationKnown&&!frameObserverActive&&decoderWorking))||lastVideoRecovery&&now-lastVideoRecovery<cooldown)return;
  lastVideoRecovery=now;
  let stage='video-playback-recover';
  const tracks=video.srcObject?.getVideoTracks?.();
  // Replacing a live player clears its last decoded picture. A stalled network
  // cannot be fixed by reattaching the same track. Rebind only a stuck renderer.
- if(!videoRebound&&age>=7000&&tracks?.length&&(decoderWorking||paused)){
+ if(age>=7000&&tracks?.length&&(decoderWorking||paused)){
   if(lastPresentedFrame)window.diannowRecovery.holdStill(video);
   resetFrameObserver();
   // Give WebKit and Chromium a new player source while retaining the exact
@@ -1000,13 +1003,13 @@ function recoverVideo(sample){
   remoteStream=new MediaStream(tracks);video.srcObject=remoteStream;
   videoRebound=true;observeVideoFrames();
  }
- if(!paused&&!decoderWorking&&decoderRecoveryAttempts<3){
+ if(!paused&&!decoderWorking){
   if(send({type:'video-recover'}))decoderRecoveryAttempts++;
   stage='video-recover';
  }
  resumeVideoPlayback();
  window.desktopBoot.stage(stage);
- overlay.textContent=age>=15000?'画面仍在恢复，可点「重新连接」':'正在恢复画面…';
+ if(age>=15000)overlay.textContent='画面仍未更新，可点「重新连接」';
 }
 """+page[end:]
 once("let inbound,audioInbound,audioPlayout,pair,pairCount=0;report.forEach(value=>{const kind=value.kind||value.mediaType;if(value.type==='inbound-rtp'&&kind==='video')inbound=value;",
@@ -1471,12 +1474,30 @@ once("touchTiming.ack(value);gestureReceipts.ack(channel,value);actionFeedback.a
 once(" if(changed||switchedVideo)window.diannowQuietQuality?.clearFrame?.();", " if(changed||switchedVideo){touchTiming.reset();actionFeedback.reset();window.diannowQuietQuality?.clearFrame?.();}")
 once("   receiverReport={...connectStages", "   const action=touchTiming.recent(),inputAckAt=action?.at??null,inputAckMs=action?.elapsed??null,lastHostApply=action?.apply??null,lastHostDispatch=action?.dispatch??null;\n   receiverReport={...connectStages")
 once("+' fps · 实显帧间隔 P95（5 秒） '+formatMs(receiverReport.videoGapP95Ms)+' ms · 心跳往返 '+formatMs(Date.now()-lastPong<=5000?pingRtt:null)+' ms · 操作通道往返 '+formatMs(inputHealth.rtt(control))+' ms · 最近操作确认 '+formatMs(inputAckMs)+' ms · 控制 ICE 往返 '", "+' fps · 最近操作确认 '+(inputAckMs===null?'暂无':formatMs(inputAckMs)+' ms')+' · 操作通道往返 '+formatMs(inputHealth.rtt(control))+' ms · 心跳往返 '+formatMs(Date.now()-lastPong<=5000?pingRtt:null)+' ms · 画面帧间隔 P95（5 秒，含保活） '+formatMs(receiverReport.videoGapP95Ms)+' ms'+(wantsWindowVideo()&&newFrameFps===0&&presentation.fps>0&&presentation.fps<=1.5?'（窗口暂无新帧）':'')+' · 控制 ICE 往返 '")
-once('</head>','<meta name="apple-mobile-web-app-capable" content="yes"><meta name="mobile-web-app-capable" content="yes"><link rel="stylesheet" href="./glass.css?v=106"><script defer src="./glass.js?v=106"></script><script defer src="./window-scene.js?v=106"></script><script src="./accessory-lock.js" defer></script><script src="./files.js" defer></script><script src="./camera.js" defer></script><script src="./speaker.js" defer></script></head>')
-page=re.sub(r'(<script src="\./[a-z-]+\.js)"',r'\1?v=106"',page)
+once("const ping={type:'ping',time:performance.now()},reportTime=Date.now();",
+     "const ping={type:'ping',time:performance.now(),viewerVideo:wantsDesktopVideo()||wantsWindowVideo()},reportTime=Date.now();")
+# Preserve the connection code and telemetry. The deferred header may load
+# after early negotiation stages; buffer only bounded, non-sensitive stage names.
+once('function report(next){stage=next;}', """function report(next){
+    stage=next;
+    const boot=window.desktopBoot;
+    if(boot.progress)boot.progress(next);
+    else if((boot.pendingSteps??=[]).length<32)boot.pendingSteps.push(next);
+  }""")
+once("  if(fullGatherNext)statusEl.textContent=attemptRoute==='tcp'?'正在尝试 TCP/TLS 中继…':'正在尝试直连或中继…';",
+     "  statusEl.textContent='正在连接';overlay.textContent='';window.desktopBoot.stage('access-ready');")
+once("  pc=slot.peer;active=pc;", "  pc=slot.peer;active=pc;window.desktopBoot.stage('route-ready');")
+once("   if(connectStages.offerAtMs!=null&&connectStages.answerMs==null)",
+     "   window.desktopBoot.stage('answer-received');\n   if(connectStages.offerAtMs!=null&&connectStages.answerMs==null)")
+once(" window.diannowQuietQuality?.videoFrame?.(width,height);",
+     """ if(!(wantsWindowVideo()?lastWindowPresentedFrame:lastPresentedFrame))window.desktopBoot?.stage?.('visible-frame');
+ window.diannowQuietQuality?.videoFrame?.(width,height);""")
+once('</head>','<meta name="apple-mobile-web-app-capable" content="yes"><meta name="mobile-web-app-capable" content="yes"><link rel="stylesheet" href="./glass.css?v=107"><script defer src="./glass.js?v=107"></script><script defer src="./window-scene.js?v=107"></script><script src="./accessory-lock.js" defer></script><script src="./files.js" defer></script><script src="./camera.js" defer></script><script src="./speaker.js" defer></script></head>')
+page=re.sub(r'(<script src="\./[a-z-]+\.js)"',r'\1?v=107"',page)
 for folder in (root/'wifi',root/'docs'/'wifi'):
     folder.mkdir(parents=True,exist_ok=True)
     (folder/'index.html').write_text(page,encoding='utf8',newline='\n')
-    (folder/'version.json').write_text('{"build":106}\n',encoding='utf8',newline='\n')
+    (folder/'version.json').write_text('{"build":107}\n',encoding='utf8',newline='\n')
     if folder != root/'wifi':
         for asset in ('signal.js','access.js','input-health.js','recovery.js','mode.js','quiet-power.js','pad.js','pad-gestures.js','host-directory.json','glass.js','glass.css','window-scene.js'):
             (folder/asset).write_bytes((root/'wifi'/asset).read_bytes())

@@ -1,4 +1,4 @@
-"""Temporary per-window reading or 1440p source mode for an already active secondary VDD.
+"""Temporary per-window reading, 1080p or 1440p source mode for an already active secondary VDD.
 
 The full desktop and a locked/open-lid viewer never call apply(). Do not
 save the mode to Windows or restore a whole topology after a lid change.
@@ -78,16 +78,21 @@ def submit(name, mode, *, test):
     return ccd.api.ChangeDisplaySettingsExW(name,c.byref(config),None,2 if test else 0,None) == 0
 
 
-def target_mode(portrait, mobile):
+def target_mode(portrait, mobile, quality='1440'):
     if mobile:
         if not portrait:
             raise ValueError('Reading mode requires a portrait screen')
         return 768,1366,1
+    # An app can occupy the same logical workspace at several encoder limits.
+    if quality in ('480','576','1080'):
+        return (1080,1920,1) if portrait else (1920,1080,0)
+    if quality!='1440':
+        raise ValueError('Unsupported temporary quality')
     return (1440,2560,1) if portrait else (2560,1440,0)
 
 
-def candidate(before, portrait, *, mobile=False):
-    w,h,orientation = target_mode(portrait,mobile)
+def candidate(before, portrait, *, mobile=False, quality='1440'):
+    w,h,orientation = target_mode(portrait,mobile,quality)
     old = before.mode
     # Retain the low idle refresh when available. Encoding remains capped at 15 fps.
     modes = [m for m in supported_modes(before.name)
@@ -122,7 +127,7 @@ class TemporaryMode:
     def __init__(self):
         self.original = self.expected = None
 
-    def apply(self, display, portrait, allowed, *, mobile=False):
+    def apply(self, display, portrait, allowed, *, mobile=False, quality='1440'):
         if not eligible(display) or not allowed():
             raise RuntimeError('Only an authorized private virtual output may change')
         with ccd.WORKSPACE_LOCK, physical_pixels():
@@ -131,10 +136,10 @@ class TemporaryMode:
                 raise RuntimeError('Outdated workspace')
             if self.original and (self.original.identity!=before.identity or spec(before.mode)!=self.expected):
                 raise RuntimeError('Workspace was changed externally')
-            target = target_mode(portrait,mobile)
+            target = target_mode(portrait,mobile,quality)
             if spec(before.mode)[2:5] == target:
                 return before.display
-            mode=candidate(before,portrait,mobile=mobile)
+            mode=candidate(before,portrait,mobile=mobile,quality=quality)
             checked=inspect(before.name)
             if (before.identity != checked.identity or spec(before.mode) != spec(checked.mode)
                     or before.others != checked.others or not allowed()):

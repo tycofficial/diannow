@@ -115,6 +115,66 @@
       }catch{done(Error('电脑未连接'));}
     });
   }
+  // Keep transport progress separate from the raw status/error channel.
+  // An ICE connection alone does not mean the viewer has a usable picture.
+  function mountConnectionMeter(summary,status,overlay,screen){
+    const boot=window.desktopBoot;
+    if(!boot)return;
+    const meter=make('span','link-meter'),track=make('span','link-track'),fill=make('span','link-fill');
+    const number=make('span','link-number'),ready=make('span','link-ready','已连接');
+    meter.id='connectionProgress';meter.setAttribute('role','progressbar');
+    meter.setAttribute('aria-label','连接进度');meter.setAttribute('aria-valuemin','0');meter.setAttribute('aria-valuemax','100');
+    ready.setAttribute('role','status');track.append(fill);meter.append(track,number);summary.append(meter,ready);
+    const steps=new Map([['access-ready',22],['route-ready',36],['offer-created',48],['offer-sent',60],
+                         ['answer-received',74],['connected',86]]);
+    let percent=5,linked=false,painted=false,finishTimer=0,finished=false;
+    function render(){
+      const message=status.textContent;
+      const confirmed=message==='已连接 · 操作可用';
+      const pending=confirmed||/^(正在连接|正在验证密码和设备|正在尝试|已连接电脑 · |画面已连 · |窗口已连 · |网络短时波动|连接失败，正在重试|连接超时，正在重试)/.test(message)
+        ||(message==='连接已断开'&&overlay.textContent==='连接中断，正在重试…');
+      const complete=confirmed&&linked&&painted;
+      const value=complete?100:Math.max(percent,linked&&(painted||confirmed)?94:0);
+      status.dataset.ready=String(complete);
+      // Keep permission prompts, access errors and manual disconnects visible.
+      status.dataset.compact=String(pending);
+      overlay.dataset.compact=String(pending&&/^(正在建立.*视频连接|连接中断，正在重试|正在恢复画面|TCP\/TLS 中继|电脑未提供 TCP\/TLS)/.test(overlay.textContent));
+      meter.hidden=!pending||complete&&finished;ready.hidden=!complete||!finished;
+      if(meter.getAttribute('aria-valuenow')!==String(value)){
+        meter.setAttribute('aria-valuenow',String(value));fill.style.width=value+'%';number.textContent=value+'%';
+      }
+      if(complete&&!finished&&!finishTimer){
+        finishTimer=setTimeout(()=>{finishTimer=0;finished=true;render();},550);
+      }
+    }
+    function advance(step){
+      if(step==='connecting'||step==='connection-error'){
+        clearTimeout(finishTimer);finishTimer=0;finished=linked=painted=false;
+        percent=step==='connecting'?9:5;
+      }else if(step==='visible-frame'){
+        if(painted)return;
+        painted=true;
+      }else if(steps.has(step)){
+        percent=Math.max(percent,steps.get(step));
+        if(step==='connected')linked=true;
+      }else return;
+      render();
+    }
+    const observer=new MutationObserver(render);
+    for(const el of [status,overlay])observer.observe(el,{subtree:true,childList:true,characterData:true});
+    // Older embedded engines may expose neither frame callbacks nor playback
+    // quality. Require an advancing, visible player with an actual video frame.
+    if(!screen.requestVideoFrameCallback&&!screen.getVideoPlaybackQuality){
+      screen.addEventListener('timeupdate',()=>{
+        if(linked&&!painted&&!document.hidden&&screen.srcObject&&!screen.paused&&screen.readyState>=2&&
+           screen.videoWidth>0&&screen.videoHeight>0&&screen.currentTime>0)advance('visible-frame');
+      });
+    }
+    boot.progress=advance;
+    for(const step of boot.pendingSteps||[])advance(step);
+    delete boot.pendingSteps;
+    render();
+  }
   const isPad=window.diannowMode.isPad,body=document.body;
   body.classList.add(isPad?'glass-pad':'glass-desktop');
   const side=make('nav','glass-side');side.setAttribute('aria-label','快捷操作');
@@ -127,8 +187,7 @@
     const title=header.querySelector('h1');title.textContent='DIANNOW';brand.append(logo(),title);
     const status=$('status'),overlay=$('overlay'),receipt=make('span');
     receipt.id='actionReceipt';summary.append(status,receipt,overlay,$('notice'));
-    const online=()=>{status.dataset.ready=String(status.textContent.includes('操作可用'));};
-    new MutationObserver(online).observe(status,{subtree:true,childList:true,characterData:true});online();
+    mountConnectionMeter(summary,status,overlay,$('screen'));
     top.append(brand,summary);body.prepend(workspace);
     const right=$('tools');right.className='glass-rail';right.setAttribute('role','toolbar');right.setAttribute('aria-label','播放和操作工具');
     nav.className='glass-rail';nav.setAttribute('aria-label','桌面工具');nav.id='workspaceTools';
@@ -564,10 +623,11 @@
     window.diannowCleanupExtendedDesktop=reason=>cleanupExtended(reason);
     renderExt();
     const phone=window.diannowMode.clientKind==='phone';
-    if(phone||window.diannowMode.clientKind==='iPad'||window.diannowMode.touchTablet){
+    {
+      const tablet=window.diannowMode.clientKind==='iPad'||window.diannowMode.touchTablet;
       body.classList.toggle('glass-phone',phone);
       const label=make('label','glass-media-fit',phone?'画面适配':'应用窗口画面适配'),choice=make('select');
-      const key=phone?'diannow.phone-fit-v2':'diannow.tablet-fit-v2';
+      const key=phone?'diannow.phone-fit-v2':tablet?'diannow.tablet-fit-v2':'diannow.desktop-fit-v2';
       for(const [value,text] of [['contain','完整显示 · 不裁切'],['cover','铺满 · 可能裁边']]){
         const option=make('option','',text);option.value=value;choice.append(option);
       }
@@ -661,11 +721,93 @@
     if(keys){keys.classList.add('glass-extra-keys');actions.append(keys);}
     // Keep every original button node, including its input handler.
     for(const id of primaryIds)right.append($(id));
+    // Keep focus controls independent from the video element and its remote
+    // pointer handlers. Store relative positions so rotation keeps them in reach.
+    function floatingTools(workspace,buttons){
+      const items=buttons.map((button,i)=>({button,u:i,v:i,x:0,y:0}));
+      let enabled=false,drag=null,bounds;
+      const clamp=(n,min,max)=>Math.max(min,Math.min(max,n));
+      function place(item,x,y,other){
+        const {left,top,right,bottom,step}=bounds;
+        x=clamp(x,left,right);y=clamp(y,top,bottom);
+        if(other&&Math.abs(x-other.x)<step&&Math.abs(y-other.y)<step){
+          // Pick the nearest available edge of the other button's hit area.
+          const choices=[[other.x-step,y],[other.x+step,y],[x,other.y-step],[x,other.y+step]]
+            .filter(([a,b])=>a>=left&&a<=right&&b>=top&&b<=bottom);
+          const cost=([a,b])=>Math.abs(a-x)+Math.abs(b-y);
+          if(choices.length)[x,y]=choices.sort((a,b)=>cost(a)-cost(b))[0];
+        }
+        item.x=x;item.y=y;
+        item.button.style.inset=y+'px auto auto '+x+'px';
+      }
+      function layout(){
+        if(!enabled)return;
+        const box=workspace.getBoundingClientRect(),style=getComputedStyle(workspace),vv=window.visualViewport;
+        const inset=edge=>Math.max(6,parseFloat(style.getPropertyValue('--float-'+edge))||0);
+        const size=Math.max(...items.map(({button})=>Math.max(button.offsetWidth,button.offsetHeight)));
+        const left=Math.max(0,(vv?.offsetLeft||0)-box.left)+inset('left');
+        const top=Math.max(0,(vv?.offsetTop||0)-box.top)+inset('top');
+        const width=vv?Math.min(box.width,vv.offsetLeft+vv.width-box.left):box.width;
+        const height=vv?Math.min(box.height,vv.offsetTop+vv.height-box.top):box.height;
+        const right=Math.max(left,width-size-inset('right')),bottom=Math.max(top,height-size-inset('bottom'));
+        bounds={left,top,right,bottom,step:size+4};
+        items.forEach((item,i)=>place(item,left+item.u*(right-left),top+item.v*(bottom-top),i?items[0]:null));
+      }
+      items.forEach((item,index)=>{
+        const {button}=item;
+        let suppress=false;
+        function move(e){
+          if(drag?.id!==e.pointerId||drag.item!==item)return;
+          e.stopPropagation();
+          const dx=e.clientX-drag.x,dy=e.clientY-drag.y;
+          if(!suppress&&Math.hypot(dx,dy)<6)return;
+          suppress=true;
+          place(item,drag.left+dx,drag.top+dy,items[1-index]);
+          const {left,top,right,bottom}=bounds;
+          item.u=(item.x-left)/Math.max(1,right-left);
+          item.v=(item.y-top)/Math.max(1,bottom-top);
+        }
+        button.addEventListener('pointerdown',e=>{
+          if(!enabled||e.button!==0||!e.isPrimary||drag)return;
+          e.stopPropagation();
+          suppress=false;
+          button.setPointerCapture(e.pointerId);
+          drag={id:e.pointerId,item,x:e.clientX,y:e.clientY,left:item.x,top:item.y};
+        });
+        button.addEventListener('pointermove',move);
+        for(const type of ['pointerup','pointercancel','lostpointercapture']){
+          button.addEventListener(type,e=>{
+            if(drag?.id!==e.pointerId||drag.item!==item)return;
+            if(type==='pointerup')move(e);else suppress=true;
+            e.stopPropagation();
+            drag=null;
+          });
+        }
+        button.addEventListener('click',e=>{
+          // Suppress the compatibility click only. Keyboard activation and
+          // restoreTools.click() on window exit must still work after a drag.
+          if(enabled&&suppress&&(e.detail||e.pointerType)){
+            e.preventDefault();e.stopImmediatePropagation();
+          }
+        },true);
+        button.addEventListener('contextmenu',e=>{if(enabled)e.preventDefault();});
+      });
+      new ResizeObserver(layout).observe(workspace);
+      for(const type of ['scroll','resize'])window.visualViewport?.addEventListener(type,layout,{passive:true});
+      return focus=>{
+        if(focus===enabled)return;
+        enabled=focus;drag=null;
+        if(enabled)layout();
+        else for(const {button} of items)button.style.removeProperty('inset');
+      };
+    }
+    const toggleFloating=floatingTools(workspace,[restore,channels]);
     // One physical control in both layouts. Fullscreen hides the entire rail.
     function placeChannels(){
       const focus=body.classList.contains('focusMode');
       if(focus&&channels.parentNode!==workspace)workspace.append(channels);
       if(!focus&&channels.parentNode!==right)right.prepend(channels);
+      toggleFloating(focus);
     }
     new MutationObserver(placeChannels).observe(body,{attributes:true,attributeFilter:['class']});
     placeChannels();
@@ -719,8 +861,8 @@
         if(fullElement())await (document.exitFullscreen||document.webkitExitFullscreen).call(document);
         else if(document.documentElement.requestFullscreen)await document.documentElement.requestFullscreen({navigationUI:'hide'});
         else if(document.documentElement.webkitRequestFullscreen)await document.documentElement.webkitRequestFullscreen();
-        else $('notice').textContent='此浏览器未提供网页全屏。可选“无干扰”，或在 Safari 中添加到主屏幕。';
-      }catch{$('notice').textContent='浏览器未进入全屏，可再次点按或选择“无干扰”。';}
+        else compact.click();
+      }catch{if(!fullElement())compact.click();}
       showFull();
     };
     document.addEventListener('fullscreenchange',showFull);document.addEventListener('webkitfullscreenchange',showFull);showFull();

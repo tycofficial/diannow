@@ -206,6 +206,19 @@ class RecoveringCamera:
                 self._failed(RuntimeError('Desktop capture producer stopped delivering frames'))
             return frame
 
+    def reopen_if_unchanged(self, expected):
+        """Request a replacement on the reader thread only for this stale present."""
+        with self._lock:
+            if (not expected or expected != self.source_stamp or not self._requested
+                    or self._invalid or self._released or not self._camera
+                    or self._stats['generation'] != expected[0]
+                    or self._stats['lastError'] is not None):
+                return False
+            self._invalid = True
+            self._retry_at = self._clock()
+            self.source_stamp = None
+            return True
+
     def stop(self):
         with self._lock:
             self._requested = False

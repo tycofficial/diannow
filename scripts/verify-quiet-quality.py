@@ -113,6 +113,15 @@ async def check():
         assert request(a, 10 + ix, '1440')['ok']
     fresh = make('reconnected')
     assert fresh.quiet_quality == '480'
+    assert json.loads(fresh.pong({'time':1}))['power']['quietQuality1K'] is True
+    assert not request(fresh,1,'720')['ok']
+    for i,(tier,w,h) in enumerate([('576',1024,576),('1080',1920,1080),('1440',2560,1440),('480',852,480)],1):
+        ack=request(fresh,i,tier)
+        assert ack['ok'] and ack['quality']==tier and size(fresh)==(w,h,15),ack
+        assert size(b)==(852,480,15)
+    fresh.source_width,fresh.source_height=2160,3840
+    assert request(fresh,5,'576')['ok'] and size(fresh)==(576,1024,15)
+    assert request(fresh,6,'1080')['ok'] and size(fresh)==(1080,1920,15)
     power.mode = 'light_sleep'
     DesktopAgent.notify_power_state(owner, {'mode': 'light_sleep'})
     assert not request(a, 12, '1440')['ok']

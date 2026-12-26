@@ -31,7 +31,7 @@ window.testPeer=()=>{
   bindChannel(control);
   inputHealth.probe(control,true);
   const power=(mode,limit='480')=>reply({type:'powerState',state:{
-    mode,quietQuality:true,quietQualityActive:limit,quietRevision:++revision,
+    mode,quietQuality:true,quietQuality1K:true,quietQualityActive:limit,quietRevision:++revision,
     nightEnabled:true,quietVideoCapable:true,nightWeekly:true,
     nightHistory:{slept:'2026-05-01 23:00:00',planned:'2026-05-02 08:00:00',resumed:'2026-05-02 08:42:00'}
   }});
@@ -50,10 +50,10 @@ window.testPeer=()=>{
 `;
 const browser=await chromium.launch(process.env.CHROME_PATH?{executablePath:process.env.CHROME_PATH}:{});
 try{
- const phone=process.env.DIANNOW_PHONE==='1';
- const page=await browser.newPage({viewport:phone?{width:375,height:599}:{width:1024,height:740},hasTouch:true,serviceWorkers:'block',
+ const phone=process.env.DIANNOW_PHONE==='1',desktop=process.env.DIANNOW_PC==='1';
+ const page=await browser.newPage({viewport:phone?{width:375,height:599}:{width:1024,height:740},hasTouch:!desktop,serviceWorkers:'block',
   ...(phone?{isMobile:true,deviceScaleFactor:3,userAgent:'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1'}:{})});
- page.setDefaultTimeout(9000);
+ page.setDefaultTimeout(16000);
  const failures=[];
  page.on('pageerror',error=>failures.push(error.message));
  await page.route('**/*',async route=>{
@@ -74,6 +74,29 @@ try{
  const booted=await page.evaluate(()=>[typeof window.testPeer,typeof window.diannowQuiet?.receive,document.querySelectorAll('.quiet-quality').length,document.querySelector('#overlay')?.textContent?.slice(0,160)]);
  assert.deepEqual(booted.slice(0,3),['function','function',2],JSON.stringify([booted,failures]));
  await page.evaluate(()=>window.testPeer());
+  // Use the same stage dispatcher as the connection, without a real peer.
+  await page.evaluate(()=>{
+    window.desktopBoot.stage('connecting');
+    document.querySelector('#status').textContent='正在连接';
+    window.desktopBoot.stage('access-ready');
+    window.desktopBoot.stage('route-ready');
+    window.desktopBoot.stage('offer-sent');
+  });
+  const meter=page.locator('#connectionProgress');
+  await meter.waitFor();
+  assert.equal(await meter.getAttribute('aria-valuenow'),'60');
+  assert(await meter.evaluate(el=>{
+    const track=el.querySelector('.link-track').getBoundingClientRect(),power=document.querySelector('#quietSleepNow')?.getBoundingClientRect();
+    return track.width>=24 && track.height>=5 && (!power?.width||el.getBoundingClientRect().right<=power.left+2);
+  }),'the power shortcut must not cover the progress bar');
+  await page.evaluate(()=>{
+    window.desktopBoot.stage('connected');
+    document.querySelector('#status').textContent='已连接 · 操作可用';
+  });
+  assert.equal(await meter.getAttribute('aria-valuenow'),'94');
+  await page.evaluate(()=>window.desktopBoot.stage('visible-frame'));
+  await page.locator('.link-ready').waitFor();
+  assert.equal(await meter.getAttribute('aria-valuenow'),'100');
   const channels=page.locator('#channelsMode');
   const checkButton=async(focus=false)=>{
     const box=await channels.evaluate((b,focus)=>{
@@ -103,12 +126,17 @@ try{
  assert.match(await page.locator('.qp-history').textContent(),/计划唤醒.*08:00:00\n实际恢复.*08:42:00/);
  const up=panel.getByRole('button',{name:'请求本次 2K'}),down=panel.getByRole('button',{name:'恢复 480p'});
  await page.evaluate(()=>fixture.probe());
+ for(const [name,tier] of [['1K','576'],['1080p','1080']]){
+   await panel.getByRole('button',{name,exact:true}).click();
+   await panel.getByText(new RegExp('上限 '+name)).waitFor();
+   assert.equal(await page.evaluate(()=>fixture.calls.at(-1)),tier);
+ }
  await up.click();
  await panel.getByText(/上限 2K/).waitFor();
  assert.match(await page.locator('#windowPicker .quiet-quality').textContent(),/上限 2K/);
  await down.click();
  await panel.getByText(/上限 480p/).waitFor();
- assert.deepEqual(await page.evaluate(()=>fixture.calls),['1440','480']);
+ assert.deepEqual(await page.evaluate(()=>fixture.calls),['576','1080','1440','480']);
  await page.setViewportSize({width:390,height:740});
  await page.evaluate(()=>fixture.probe());
  await up.scrollIntoViewIfNeeded();
@@ -121,14 +149,14 @@ try{
  assert(await panel.isHidden()&&await page.locator('#quality').isVisible());
  await page.evaluate(()=>fixture.power('fake_off'));
  assert.match(await panel.innerText(),/上限 480p/);
- assert.deepEqual(await page.evaluate(()=>fixture.calls),['1440','480']);
+ assert.deepEqual(await page.evaluate(()=>fixture.calls),['576','1080','1440','480']);
  assert.deepEqual(failures,[]);
  const picker=page.locator('#windowPicker');
  await page.evaluate(()=>{
    const events=fixture.windows=[];
    const ch=window.diannowAppChannel(),send=ch.send.bind(ch);
    window.diannowSharedWindow=()=>fixture.shared;
-   if(!window.diannowMode.touchTablet&&window.diannowMode.clientKind!=='phone')throw Error('Touch layout not detected');
+   if(!window.diannowMediaLayout)throw Error('No browser viewport adapter');
    const video=document.getElementById('screen');
    let frame;
    video.requestVideoFrameCallback=cb=>{frame=cb;return 1;};
@@ -147,7 +175,7 @@ try{
  });
  const open=page.locator('#windowWorkspace'), rows=picker.locator('.window-option');
  assert.match(await page.locator('.window-build').textContent(),/^v[0-9]+$/);
- const sizes=phone?[[375,599],[320,480],[812,300]]:[[320,568],[390,844],[844,390],[768,1024],[1024,768]];
+ const sizes=desktop?[[1366,768],[1920,1080]]:phone?[[375,599],[320,480],[812,300]]:[[320,568],[390,844],[844,390],[768,1024],[1024,768]];
  for(const [width,height] of sizes){
    await page.setViewportSize({width,height});
    await page.evaluate(()=>{fixture.shared=false;});
@@ -171,8 +199,7 @@ try{
    await picker.locator('.glass-close').click({trial:true});
    await rows.first().click({trial:true});
    await page.evaluate(()=>fixture.shared=true);
-   if(phone)assert.equal(await picker.locator('#windowFull').getAttribute('aria-pressed'),'true');
-   else await picker.locator('#windowFull').click();
+   assert.equal(await picker.locator('#windowFull').getAttribute('aria-pressed'),'true');
    if(width===375){
      assert.equal(await picker.locator('.window-read').count(),23);
      await picker.locator('.window-read').last().tap();
@@ -180,7 +207,7 @@ try{
    await page.waitForFunction(()=>fixture.windows.at(-1).type==='winSelect');
    const choice=await page.evaluate(()=>fixture.windows.at(-1));
    assert.equal(!!choice.mobileRead,width===375);
-   assert.equal(choice.renderProtocol,3);assert.equal(choice.matchAspect,true);assert.equal(choice.key,'win22');
+   assert.equal(choice.browserFit,true);assert.equal(choice.renderProtocol,3);assert.equal(choice.matchAspect,true);assert.equal(choice.key,'win22');
    assert(await page.locator('body').evaluate(b=>b.classList.contains('focusMode')));
    assert(Math.abs(choice.width/choice.height-width/height)<0.02,JSON.stringify(choice));
    await page.evaluate(()=>fixture.frame(640,480));
@@ -196,6 +223,20 @@ try{
    assert(bounds.mode==='contain'&&Math.min(bounds.left,bounds.right,bounds.top,bounds.bottom)>=-1,JSON.stringify(bounds));
    if(width===375)assert(Math.abs(bounds.width-375)<1,JSON.stringify(bounds));
    await checkButton(true);
+   if([375,768,1366].includes(width)){
+     for(const [el,x,y] of [[page.locator('#restoreTools'),width*.31,height*.3],[channels,width*.67,height*.72]]){
+       const a=await el.boundingBox();
+       await page.mouse.move(a.x+a.width/2,a.y+a.height/2);
+       await page.mouse.down();
+       await page.mouse.move(x,y,{steps:4});
+       await page.mouse.up();
+       const b=await el.boundingBox();
+       assert(Math.abs(b.x+b.width/2-x)<5&&Math.abs(b.y+b.height/2-y)<5,JSON.stringify({a,b,x,y}));
+       assert(await page.locator('body').evaluate(b=>b.classList.contains('focusMode')));
+       assert.equal(await page.evaluate(()=>fixture.movieState()[1]),false);
+     }
+     if(desktop)await page.locator('#restoreTools').click().then(()=>page.locator('#compact').click());
+   }
    if(width===375||width===768){
      await channels.tap();assert.deepEqual(await page.evaluate(()=>fixture.movieState()),[true,true,7,250,200]);
      await channels.tap();assert.deepEqual(await page.evaluate(()=>fixture.movieState()),[false,false,7,0,120]);
@@ -228,7 +269,7 @@ try{
  assert.equal(await page.evaluate(()=>fixture.windows.length),before);
  if(phone){
    await page.evaluate(()=>localStorage.setItem('diannow.start-mode','pad'));
-   await page.goto(origin+'/?windows=1&_release=106');
+   await page.goto(origin+'/?windows=1&_release=107');
    await page.evaluate(()=>{
      window.testPeer();
      const ch=window.diannowAppChannel(),send=ch.send.bind(ch);

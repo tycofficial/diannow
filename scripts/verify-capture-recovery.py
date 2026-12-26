@@ -280,4 +280,22 @@ finally:
         source.reader.join(.5)
         assert not source.reader.is_alive()
 
+# The virtual desktop observer must not race a fresh present or reopen a
+# stopped camera, and the observer thread never releases GPU resources.
+monitor = RecoveringCamera(factory, clock=clock)
+monitor.start(target_fps=15, video_mode=True)
+held = instances[-1]
+held.latest_frame_time = 2
+held.value = ('old', 2)
+assert monitor.get_latest_frame() == 'old'
+stamp = monitor.source_stamp
+held.value = ('new', 3)
+assert monitor.get_latest_frame() == 'new'
+assert not monitor.reopen_if_unchanged(stamp)
+assert monitor.reopen_if_unchanged(monitor.source_stamp)
+assert not held.is_released and not monitor.reopen_if_unchanged(stamp)
+assert monitor.get_latest_frame() is instances[-1].value and held.is_released
+monitor.release()
+assert not monitor.reopen_if_unchanged(stamp)
+
 print('Verified disposed DXGI/failed producer recreation, stable camera identity, normal stop/start reuse, bounded failed retries and stale polling, concurrent starts, stop/read wakeup, failed-start cleanup, failed-release ownership, real SharedFrameSource recovery and permanent cleanup. No desktop or network IO.')

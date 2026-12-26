@@ -2,6 +2,7 @@
 // an offer, a saved profile or SessionStateSync (which replays settings).
 const quietQuality=(()=>{
  const panels=new Map();
+ const labels={auto:'自动',480:'480p',576:'1K',1080:'1080p',1440:'2K'};
  let serial=0,session=null,pending=null,frame=null,lastCap=null;
  let version=null,lastRevision=0;
  const quiet=()=>window.diannowQuiet?.mode?.()==='fake_off';
@@ -24,7 +25,7 @@ const quietQuality=(()=>{
  }
  function cap(){
   if(!quiet())return null;
-  return session?.high&&!session.uncertain&&live(session.peer,session.channel)?'1440':'480';
+  return session?.supported&&!session.uncertain&&live(session.peer,session.channel)?session.tier:'480';
  }
  function targetFps(){
   return session?.supported&&live(session.peer,session.channel)?15:null;
@@ -58,32 +59,39 @@ const quietQuality=(()=>{
  function draw(){
   const ready=session&&live(session.peer,session.channel);
   const supported=ready&&session.supported;
+  const modern=!!(supported&&session.modern);
   const verified=supported&&inputHealth.ready(control);
-  const high=supported&&session.high;
   const uncertain=supported&&session.uncertain;
+  const tier=cap()||'480',auto=modern&&session.choice==='auto';
   const status=!ready?'伪关机 · 等待主机确认':
    !supported?'主机未确认画质上限，请更新':
-   pending?(pending.quality==='1440'?'正在请求本次 2K…':'正在恢复 480p…'):
+   pending?(pending.quality==='480'?'正在恢复 480p…':'正在请求 '+labels[pending.quality]+'…'):
    uncertain?'480p 未确认，请再次恢复':
-   !verified&&!high?'上限 480p · 正在确认连接':
-   session.error?'未能切换，当前上限 480p':
-   '伪关机 · 上限 '+(high?'2K（1440p）':'480p');
+   !verified&&tier==='480'?'上限 480p · 正在确认连接':
+   session.error?'未能切换，当前上限 '+labels[tier]:
+   (auto?'自动':'伪关机')+' · 上限 '+labels[tier];
   const kind=ready?view():'';
   const received=kind&&frame?.kind===kind&&frame.peer===session.peer&&frame.channel===session.channel;
-  const sizes=(ready&&session.source?'桌面源屏 '+session.source+' · ':'')+
+  const sizes=(ready&&session.source&&kind==='桌面'?'桌面源屏 '+session.source+' · ':'')+
    (received?kind+'实收 '+frame.text:'等待画面');
   const detail=!supported?'桌面和窗口共用本次连接的画质设置。':
-   embedded()?'最高 15 帧/秒。请在独立页面请求本次 2K。':
+   embedded()?'请在独立页面调整画质。':
    window.diannowLid?.restricted?.()?'只读连接保留当前分辨率，最高 15 帧/秒。':
-   kind==='图块'?'使用连续画面并重新选择程序，才能调整独立屏分辨率。':
-   kind==='窗口'?'2K 会临时调整独立屏，退出应用窗口后恢复。最高 15 帧/秒，实际尺寸以实收为准。':
-   '桌面保留原分辨率。请求 2K 后选择应用窗口，可临时提高独立屏分辨率。最高 15 帧/秒。';
+   kind==='图块'?'切换到连续画面并重新选择程序，可调整独立屏。':
+   !modern?'最高 15 帧/秒。重连恢复 480p。':
+   auto?'按浏览器尺寸和像素密度匹配，自动最高 1080p。':
+   (tier==='576'?'1K 为 1024 × 576。':'')+'实收受源画面限制，最高 15 帧/秒。';
   for(const panel of panels.values()){
    if(panel.status.textContent!==status)panel.status.textContent=status;
    if(panel.sizes.textContent!==sizes)panel.sizes.textContent=sizes;
    if(panel.hint.textContent!==detail)panel.hint.textContent=detail;
-   panel.high.disabled=!verified||embedded()||!!pending||high||uncertain;
-   panel.low.disabled=!supported||!!pending||(!high&&!uncertain);
+   for(const [choice,btn] of panel.buttons){
+    btn.hidden=!modern&&choice!=='480'&&choice!=='1440';
+    const selected=!!supported&&!uncertain&&(auto?choice==='auto':tier===choice);
+    btn.setAttribute('aria-pressed',String(selected));
+    btn.disabled=btn.hidden||!supported||!!pending||
+     (choice==='480'?selected:(!verified||embedded()||uncertain||(selected&&choice!=='auto')));
+   }
   }
   const next=cap(),number=revision();
   if(next!==lastCap||number!==lastRevision){
@@ -91,25 +99,72 @@ const quietQuality=(()=>{
    if(typeof Event==='function')window.dispatchEvent?.(new Event('diannow-quiet-quality'));
   }
  }
+ function screenRect(){
+  return document.getElementById('glassScreen')?.getBoundingClientRect?.()||
+   {width:innerWidth,height:innerHeight};
+ }
+ function automaticTier(rect){
+  const {width,height}=rect||{};
+  if(!Number.isFinite(width)||!Number.isFinite(height)||Math.min(width,height)<=0)return null;
+  // CSS geometry determines the layout elsewhere. Limit oversampling on
+  // high-DPI phones and allow for a little browser chrome near a boundary.
+  const density=Math.min(1.5,Math.max(1,Number(window.devicePixelRatio)||1));
+  const w=Math.max(width,height)*density,h=Math.min(width,height)*density;
+  return w<=875&&h<=500?'480':w<=1200&&h<=650?'576':'1080';
+ }
+ function choose(event,choice,rect){
+  if(!event?.isTrusted||document.hidden||pending||!session?.supported||
+     !live(session.peer,session.channel))return;
+  if(choice!=='480'&&(embedded()||session.uncertain||!inputHealth.ready(control)))return;
+  if(!session.modern&&choice!=='480'&&choice!=='1440')return;
+  const tier=choice==='auto'?automaticTier(rect):choice;
+  if(!tier)return;
+  session.choice=choice;session.adapt=choice==='auto';session.error=false;
+  if(tier===session.tier&&!session.uncertain){draw();return;}
+  request(tier);
+ }
+ function autoForWindow(event,rect){
+  if(session?.choice!=='auto'||!event?.isTrusted||document.hidden)return;
+  if(!rect){session.adapt=false;return;} // Explicit phone reading stays at 480p.
+  choose(event,'auto',rect);
+ }
+ // A page resize alone never authorizes an upgrade. Follow the live app
+ // viewport only after a trusted Auto or app-selection gesture on this peer.
+ let resizeTimer=null;
+ window.addEventListener('resize',event=>{
+  clearTimeout(resizeTimer);
+  const owner=session;
+  if(!event.isTrusted||!owner?.adapt||owner.choice!=='auto'||document.hidden||
+     !window.diannowWindowVideoActive||window.diannowWindowSelecting?.())return;
+  resizeTimer=setTimeout(()=>{
+   resizeTimer=null;
+   if(owner!==session||!owner.adapt||owner.choice!=='auto'||!window.diannowWindowVideoActive||
+      window.diannowCameraActive||window.diannowWindowSelecting?.()||
+      document.getElementById('glassScreen')?.closest?.('.with-panel'))return;
+   choose(event,'auto',screenRect());
+  },450);
+ },{passive:true});
  function mount(anchor){
   if(panels.has(anchor))return panels.get(anchor).box;
   const box=document.createElement('div'),status=document.createElement('strong'),hint=document.createElement('span');
   const sizes=document.createElement('span');sizes.className='quiet-dimensions';
   box.className='quiet-quality';box.hidden=true;
   status.setAttribute('role','status');
-  function button(label,quality){
+  const buttons=new Map();
+  for(const choice of ['auto','480','576','1080','1440']){
    const btn=document.createElement('button');
-   btn.type='button';btn.textContent=label;
+   btn.type='button';btn.textContent=labels[choice];
+   if(choice==='auto')btn.className='quiet-auto';
+   if(choice==='1440'||choice==='480')btn.setAttribute('aria-label',choice==='1440'?'请求本次 2K':'恢复 480p');
+   if(choice==='576')btn.title='1024 × 576';
    btn.addEventListener('click',event=>{
-    if(!event.isTrusted||btn.disabled||box.hidden||document.hidden||pending||!session?.supported)return;
-    if(!live(session.peer,session.channel)||(quality==='1440'&&!inputHealth.ready(control))){draw();return;}
-    request(quality);
+    if(btn.disabled||btn.hidden||box.hidden)return;
+    choose(event,choice,choice==='auto'?screenRect():null);
    });
-   return btn;
+   buttons.set(choice,btn);
   }
-  const high=button('请求本次 2K','1440'),low=button('恢复 480p','480');
-  box.append(status,high,low,sizes,hint);anchor.before(box);
-  panels.set(anchor,{box,status,high,low,sizes,hint});draw();
+  box.append(status,...buttons.values(),sizes,hint);anchor.before(box);
+  panels.set(anchor,{box,status,buttons,sizes,hint});draw();
   return box;
  }
  function clearPending(){
@@ -117,16 +172,17 @@ const quietQuality=(()=>{
   pending=null;
  }
  function reset(){
+  clearTimeout(resizeTimer);resizeTimer=null;
   if(version&&(version.peer!==pc||version.channel!==control||version.channel.readyState==='closed'))version=null;
   clearPending();session=null;frame=null;draw();
  }
  function request(quality){
   if(!session?.supported||pending||!live(session.peer,session.channel)||serial>=Number.MAX_SAFE_INTEGER)return;
-  if(quality==='1440'&&embedded())return;
+  if(quality!=='480'&&(embedded()||document.hidden||!inputHealth.ready(control)))return;
   const requestId=++serial;
   const sent=writeInput(control,{type:'quietQuality',requestId,quality});
   if(!sent){
-   session.error=true;session.uncertain=quality==='480';draw();return;
+   session.error=true;session.adapt=false;session.uncertain=quality==='480';draw();return;
   }
   pending={requestId,quality,timer:setTimeout(()=>{
    if(pending?.requestId!==requestId)return;
@@ -134,8 +190,8 @@ const quietQuality=(()=>{
    if(!live(session.peer,session.channel)){reset();return;}
    // A lost reply does not mean the host missed the request. Revoke once,
    // with a larger ID, and never automatically retry an upgrade.
-   session.high=false;session.uncertain=true;
-   if(quality==='1440')request('480');
+   session.tier='480';session.uncertain=true;session.choice='480';
+   if(quality!=='480')request('480');
    draw();
   },6000)};
   draw();
@@ -144,15 +200,16 @@ const quietQuality=(()=>{
   if(!current(peer,channel)||!power||!rememberRevision(peer,channel,power.quietRevision))return;
   if(!quiet()||power.mode!=='fake_off'){draw();return;}
   const supported=power.quietQuality===true;
-  if(session?.peer!==peer||session.channel!==channel||session.supported!==supported){
-   clearPending();session={peer,channel,supported,high:false,uncertain:false,error:false};
+  const modern=supported&&power.quietQuality1K===true;
+  if(session?.peer!==peer||session.channel!==channel||session.supported!==supported||session.modern!==modern){
+   clearPending();session={peer,channel,supported,modern,choice:modern?'auto':'480',tier:'480',uncertain:false,error:false};
   }
   if(source!==undefined&&view()==='桌面')session.source=dimensions(source?.width,source?.height);
   if(supported&&!pending){
    if(power.quietQualityActive==='480'){
-    session.high=false;session.uncertain=false;
-   }else if(power.quietQualityActive==='1440'&&!session.high&&!session.uncertain){
-    // A heartbeat must never grant 2K after a reconnect or lost reply.
+    session.tier='480';session.uncertain=false;
+   }else if(['576','1080','1440'].includes(power.quietQualityActive)&&power.quietQualityActive!==session.tier&&!session.uncertain){
+    // A heartbeat cannot approve an upgrade, including after a lost reply.
     session.uncertain=true;request('480');
    }
   }
@@ -161,17 +218,18 @@ const quietQuality=(()=>{
  function acknowledge(peer,channel,reply){
   if(!pending||peer!==session.peer||channel!==session.channel||!live(peer,channel)||
      reply.requestId!==pending.requestId||reply.fps!==15||typeof reply.ok!=='boolean'||
-     !['480','1440'].includes(reply.quality)||!rememberRevision(peer,channel,reply.quietRevision))return;
+     !(session.modern?['480','576','1080','1440']:['480','1440']).includes(reply.quality)||!rememberRevision(peer,channel,reply.quietRevision))return;
   const accepted=reply.ok&&reply.quality===pending.quality;
   clearPending();
-  session.high=accepted&&reply.quality==='1440';
+  session.tier=accepted?reply.quality:'480';
+  if(!accepted)session.choice='480';
   session.error=!accepted;
   session.uncertain=!accepted&&reply.quality!=='480';
   draw();
  }
  window.addEventListener('diannow-quiet-mode',reset);
  window.addEventListener('diannow-quiet-sleep',reset);
- window.diannowQuietQuality=Object.freeze({mount,cap,revision,targetFps,videoFrame,tileFrame,clearFrame});
+ window.diannowQuietQuality=Object.freeze({mount,cap,revision,targetFps,videoFrame,tileFrame,clearFrame,autoForWindow});
  return {mount,reset,observe,acknowledge,draw};
 })();
 const quietDesktopProfile=quietQuality.mount(qualitySelect.parentElement);

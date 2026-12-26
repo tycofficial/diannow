@@ -224,18 +224,21 @@
     checkWindowFit();
   }
   function targetPixels(){
-    const r=main.getBoundingClientRect(),dpr=Math.min(window.devicePixelRatio||1,4);
-    const dimensions={width:Math.max(2,2*Math.round(r.width*dpr/2)),height:Math.max(2,2*Math.round(r.height*dpr/2))};
+    const r=main.getBoundingClientRect(),client=window.diannowMode?.clientKind;
+    const mobile=client==='phone'||client==='iPad'||window.diannowMode?.touchTablet;
+    // Size the Windows layout in CSS pixels. A new stream cap must not shrink
+    // text or move controls. A narrow phone needs room for desktop app chrome.
+    const density=mobile?Math.min(1.2,Math.max(1,window.devicePixelRatio||1)):1;
+    const scale=Math.max(density,client==='phone'&&r.width>0?440/r.width:1);
+    const even=n=>Math.max(2,2*Math.round(n*scale/2));
+    const dimensions={width:even(r.width),height:even(r.height)};
     if(r.width>0&&r.height>0&&!main.closest('.with-panel'))lastFullViewportPixels=dimensions;
-    const client=window.diannowMode?.clientKind;
-    // The workspace protocol uses 2K/4K and 60/120. Only the host's encoder
-    // applies the separate 480p/1440p, 15 fps transmission limit.
-    // The focus button changes the canvas before ResizeObserver runs.
-    // Measure it now, retaining a previous size only under a docked keyboard.
+    // Measure immediately after focus mode expands the canvas. A docked
+    // keyboard changes the visible box only, never the remote window layout.
     const pixels=main.closest('.with-panel:not(.with-window-picker)')?(lastFullViewportPixels??dimensions):dimensions;
-    const scale=isQuiet()?Math.min(1,2560/Math.max(pixels.width,pixels.height),1440/Math.min(pixels.width,pixels.height)):1;
-    const fit=n=>Math.max(2,2*Math.floor(n*scale/2));
-    return {width:fit(pixels.width),height:fit(pixels.height),phone:client==='phone',matchAspect:client==='phone'||client==='iPad'||!!window.diannowMode?.touchTablet,
+    const limit=isQuiet()?Math.min(1,2560/Math.max(pixels.width,pixels.height),1440/Math.min(pixels.width,pixels.height)):1;
+    const fit=n=>Math.max(2,2*Math.floor(n*limit/2));
+    return {width:fit(pixels.width),height:fit(pixels.height),phone:client==='phone',matchAspect:true,browserFit:true,
       quality:!isQuiet()&&quality.value==='4k'?'4k':'2k',fps:rate.value==='60'?60:120};
   }
   function fitSignature({width,height,quality,fps}){return quality+' '+fps+' '+width+'×'+height+' '+(window.diannowQuietQuality?.cap?.()||'normal');}
@@ -703,23 +706,25 @@
       for(const item of reply.items){
         const row=make('button','window-option',item.name);row.type='button';
         row.setAttribute('aria-current',String(selected?.key===item.key));
-        const choose=async reading=>{
+        const choose=async (reading,event)=>{
           if(unavailable()||seq!==listRequest)return;
           if(reading&&window.diannowSharedWindow?.()!==true){
             hint.hidden=false;hint.textContent='正在确认连续画面，请稍后再点「手机适配」。';return;
           }
           const goFull=reading||fullNext;
           ui.closePanel();
-          if(reading&&window.diannowMediaLayout?.fit!=='contain')window.diannowMediaLayout?.setFit?.('contain');
           if(goFull)$('compact')?.click();
+          if(event?.isTrusted&&isQuiet()&&rendering.value==='video'){
+            window.diannowQuietQuality?.autoForWindow?.(event,reading?null:main.getBoundingClientRect());
+          }
           return select(item,true,undefined,reading);
         };
-        row.onclick=()=>choose(false);
+        row.onclick=event=>choose(false,event);
         if(!phoneLayout){list.append(row);continue;}
         const line=make('div','window-row'),read=make('button','window-read','手机适配');
         read.type='button';read.setAttribute('aria-label','手机适配 · '+item.name);
         read.onclick=event=>{
-          if(event.isTrusted&&!readTip.hidden&&dialog.open&&!document.hidden)return choose(true);
+          if(event.isTrusted&&!readTip.hidden&&dialog.open&&!document.hidden)return choose(true,event);
         };
         line.append(row,read);list.append(line);
       }
@@ -734,7 +739,7 @@
     if(preparingSwitch||!ui.openDialog(dialog))return;
     settingsVisible(false);body.scrollTop=library.scrollTop=options.scrollTop=dialog.scrollTop=0;
     const pane=$('glassPane');if(pane)pane.scrollTop=0;
-    markFullscreen(phoneLayout&&!token);
+    markFullscreen(!token);
     if(unavailable())return;
     window.diannowStopHostCamera?.();
     savedWindow=null;

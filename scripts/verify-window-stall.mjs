@@ -60,16 +60,16 @@ function loadRecovery() {
   assert.match(signal, /const\s+rotatedHostBuild\s*=\s*65\s*;/);
   assert.match(signal, /const\s+previousHostBuild\s*=\s*94\s*;/);
   assert.match(signal, /const\s+currentHostBuild\s*=\s*95\s*;/);
-  assert.match(signal, /const\s+viewerBuild\s*=\s*106\s*;/);
+  assert.match(signal, /const\s+viewerBuild\s*=\s*107\s*;/);
 
   const hostPy = read('scripts/paired-wifi/host.py');
   assert.match(hostPy, /MEDIA_BUILD\s*=\s*95\b/);
   assert.match(hostPy, /--rolling-slot[\s\S]*?\b94,MEDIA_BUILD\b/);
 
   const buildPy = read('scripts/paired-wifi/build.py');
-  assert.match(buildPy, /VIEWER_BUILD=106/);
-  assert.match(buildPy, /\?v=106/);
-  assert.match(buildPy, /\{"build":106\}/);
+  assert.match(buildPy, /VIEWER_BUILD=107/);
+  assert.match(buildPy, /\?v=107/);
+  assert.match(buildPy, /\{"build":107\}/);
   assert.ok(buildPy.includes('createWindowStallGuard'), 'build.py must wire createWindowStallGuard');
   assert.ok(buildPy.includes('recoverWindowVideo'), 'build.py must wire recoverWindowVideo');
   assert.ok(buildPy.includes('recoverVideo(windowStatsSample)'), 'stats loop must pass windowStatsSample to recoverVideo');
@@ -103,7 +103,7 @@ function baseSample(now, overrides = {}) {
 
 // No input is required to recover a missing stream. A negotiated
 // one-second heartbeat makes a zero-packet stall distinguishable from idle.
-for(const proof of [{inboundMissing:true},{expectHeartbeat:true}]){
+for(const proof of [{inboundMissing:true},{expectHeartbeat:true},{expectHeartbeat:true,receivedDelta:null,decodedDelta:null,presentedDelta:null}]){
   const guard=recovery.createWindowStallGuard();
   guard.enter(1000);guard.notePresented(1100);
   const actions=[];
@@ -111,7 +111,7 @@ for(const proof of [{inboundMissing:true},{expectHeartbeat:true}]){
     const result=guard.evaluate(baseSample(1100+i*1000,proof));
     if(result.action!=='none')actions.push([i,result.action]);
   }
-  assert.deepEqual(actions,[[4,'win-refresh'],[9,'win-refresh'],[14,'keyframe']]);
+  assert.deepEqual(actions,[[3,'win-refresh'],[8,'win-refresh'],[13,'keyframe'],[25,'win-refresh']]);
   guard.notePresented(34000);
   for(let i=1;i<=32;i++){
     const result=guard.evaluate(baseSample(34000+i*1000,{expectHeartbeat:true,receivedDelta:1,decodedDelta:1,presentedDelta:1}));
@@ -276,6 +276,7 @@ for(const proof of [{inboundMissing:true},{expectHeartbeat:true}]){
   const after = guard2.evaluate(baseSample(9000, { receivedDelta: 30, decodedDelta: 30 }));
   assert.equal(after.action, 'none');
   assert.equal(after.reason, 'rebind-exhausted');
+  assert.equal(guard2.evaluate(baseSample(20000,{receivedDelta:8,decodedDelta:8})).action,'rebind');
 }
 
 // 7. Decoder fault (frames received > 0, decoded == 0) triggers bounded recovery even without interaction

@@ -456,7 +456,7 @@ def verify_temporary_workspace():
             (viewport,'physical_pixels',nullcontext),(viewport,'user',ui),(viewport,'identity',lambda _:42),
             (viewport,'displays',outputs),(viewport,'monitor_work_area',lambda bounds:tuple(bounds)),
             (temp,'physical_pixels',nullcontext),(temp,'inspect',inspect),(temp,'submit',submit),
-            (temp,'supported_modes',lambda _: [mode(768,1366,1),mode(1440,2560,1),mode(2560,1440)])):
+            (temp,'supported_modes',lambda _: [mode(768,1366,1),mode(1440,2560,1),mode(2560,1440),mode(1080,1920,1),mode(1920,1080)])):
             stack.enter_context(patch.object(obj,key,value))
         place=viewport.WindowPlacement(21,42)
         try:
@@ -521,6 +521,33 @@ def verify_temporary_workspace():
             assert calls[-1]==(1440,2560)
         finally:
             reader.close()
+        assert calls[-1]==(800,600)
+        # The same logical window must survive tier changes on a small VDD.
+        stable=viewport.WindowPlacement(21,42)
+        stable.allow_layout=lambda:session.allow_reading(ch)
+        try:
+            for w,h in ((1080,720),(440,894),(996,1018)):
+                for tier in ('480','576','1080','1440','480'):
+                    desk.quiet_quality=tier
+                    desk._quiet_2k_channel=None if tier=='480' else ch
+                    session.fit_owned(stable,dict(event,width=w,height=h,browserFit=True))
+                    assert stable.fitted_window_size==(w,h), (tier,stable.fitted_window_size)
+                    assert max(stable.monitor_size)==(2560 if tier=='1440' else 1920)
+            # A native app with a 640 px minimum width still gets a portrait
+            # canvas, not a clipped center or a 640x880 letterboxed image.
+            stable.resize(490,944,match_aspect=True)
+            ui.resize_override=(1000,500,640,880)
+            session.fit_owned(stable,dict(event,width=440,height=880,browserFit=True))
+            assert stable.fitted_window_size==(640,1280),stable.fitted_window_size
+            count=len(ui.placed)
+            session.fit_owned(stable,dict(event,width=440,height=880,browserFit=True))
+            assert len(ui.placed)==count
+            ch.ordered=False
+            session.fit_owned(stable,dict(event,browserFit=True))
+            assert calls[-1]==(800,600)
+            ch.ordered=True
+        finally:
+            stable.close()
         assert calls[-1]==(800,600)
         # An unrelated change is never overwritten on exit.
         lease=temp.TemporaryMode()

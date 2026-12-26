@@ -150,6 +150,53 @@ async def verify():
         for session in agent.sessions:
             session.video_sender._encoded_pipeline.invalidate.assert_called_once()
 
+        # A fresh visible receiver and a verified all-virtual, unlocked desktop
+        # are both required. This test must not call any real power API.
+        viewer=agent.sessions[0]
+        viewer.report_receiver({'viewerVideo':False},now=9)
+        assert viewer.visible_video_at is None
+        viewer.report_receiver({'viewerVideo':True},now=10)
+        assert viewer.visible_video_at==10
+        agent.wifi_closed_lid=lambda:True
+        agent.quiet_power=SimpleNamespace(mode='fake_off')
+        with patch.object(lid,'_pulse_virtual_display',return_value=True) as pulse, \
+                patch.object(lid,'time',SimpleNamespace(monotonic=lambda: clock[0])), \
+                patch.object(agent.camera,'reopen_if_unchanged',return_value=True) as resume:
+            clock=[10]
+            agent.camera.source_stamp=(1,123)
+            sig=lid.topology()
+            lid.keep_virtual_video(agent,sig)
+            lid.keep_virtual_video(agent,sig)
+            assert pulse.call_count==1 and not resume.called
+            clock[0]=18
+            lid.keep_virtual_video(agent,sig)
+            assert pulse.call_count==1, 'expired reports must release display idle'
+            viewer.visible_video_at=18
+            unlocked.return_value=False
+            lid.keep_virtual_video(agent,sig)
+            unlocked.return_value=True
+            agent.wifi_closed_lid=lambda:False
+            lid.keep_virtual_video(agent,sig)
+            agent.wifi_closed_lid=lambda:True
+            devices.append(panel)
+            lid.keep_virtual_video(agent,lid.topology())
+            devices.pop()
+            agent.quiet_power.mode='light_sleep'
+            lid.keep_virtual_video(agent,sig)
+            agent.quiet_power.mode='fake_off'
+            assert pulse.call_count==1 and not resume.called
+            lid.keep_virtual_video(agent,sig)
+            clock[0]=viewer.visible_video_at=26
+            lid.keep_virtual_video(agent,sig)
+            assert pulse.call_count==3
+            resume.assert_called_once_with((1,123))
+            clock[0]=viewer.visible_video_at=34
+            lid.keep_virtual_video(agent,sig)
+            assert resume.call_count==1
+        viewer.visible_video_at=None
+        del agent.wifi_closed_lid,agent.quiet_power
+        agent.camera.source_stamp=None
+
         live.side_effect = lid.outputs.OutputMissing()
         fallback, adapter, output = lid.desktop_target(state)
         assert fallback['captureBackend'] == 'wgc' and adapter is None and output is None

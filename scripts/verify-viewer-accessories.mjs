@@ -61,9 +61,12 @@ try{
     for(const native of [false,true]){
       if(native){
         await click('windowWorkspace');
+        await click('windowFull'); // Exercise the deliberately docked keyboard controls.
         await page.locator('.window-option').first().evaluate(el=>el.click());
         await page.evaluate(()=>window.nextFrame(performance.now(),{width:2560,height:1440}));
       }
+      assert.equal(await page.locator('#glassScreen').getAttribute('data-media-fit'),'contain');
+      await page.evaluate(()=>window.diannowMediaLayout.setFit('cover'));
       await click('webKeyboard');
       for(const [width,height] of [[w,h],[h,w]]){
         await page.setViewportSize({width,height});await settle();
@@ -87,6 +90,7 @@ try{
       assert.equal(await page.locator('#glassScreen').getAttribute('data-media-fit'),'contain');
       await click('screenTrackpad');await settle();
       assert.equal(await page.locator('#glassScreen').getAttribute('data-media-fit'),native||kind==='phone'?'cover':'contain');
+      await page.evaluate(()=>window.diannowMediaLayout.setFit('contain'));
     }
     assert.deepEqual(errors,[]);await page.close();
   }

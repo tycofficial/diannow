@@ -5,11 +5,11 @@ const micMode=document.getElementById('micMode');
 const micInfo=document.getElementById('micInfo');
 let micCapture=null;
 try{if(localStorage.getItem('diannow.micMode')==='original')micMode.value='original';}catch{}
-const micLabels={off:'已关闭',waiting:'等待授权',starting:'连接中',sending:'等待电脑接收',on:'已开启',muted:'输入暂停',lost:'连接中断',failed:'点按重试',denied:'权限未开启',unavailable:'设备不可用'};
+const micLabels={off:'已关闭',waiting:'等待授权',starting:'连接中',sending:'等待电脑接收',on:'已开启',muted:'输入暂停',lost:'连接中断',failed:'点按重试',denied:'未获授权',unavailable:'无法收音'};
 micButton.setAttribute('aria-describedby','micInfo');
-function micState(state,detail=''){
- const label='麦克风 · '+micLabels[state];
- if(micButton.dataset.state!==state){
+function micState(state,detail='',shortLabel=micLabels[state]){
+ const label='麦克风 · '+shortLabel;
+ if(micButton.dataset.state!==state||micButton.textContent!==label){
   micButton.dataset.state=state;micButton.textContent=label;
   micButton.setAttribute('aria-pressed',String(['waiting','starting','sending','on','muted'].includes(state)));
  }
@@ -132,19 +132,41 @@ function micTrack(capture,source){
  }
  discardMicProcessing(capture);return input;
 }
+const micExternalHint='请用 Safari 或 Chrome 打开原网址，允许麦克风后重试。';
+function micEnvironmentFailure(){
+ if(window.isSecureContext===false)return ['unavailable','当前页面不安全，请用 HTTPS 打开原网址。','需 HTTPS'];
+ // Unknown features also return false in some engines. Only diagnose a
+ // Permissions Policy block when the browser recognises the directive.
+ try{
+  const policy=document.permissionsPolicy||document.featurePolicy;
+  if(policy?.features?.().includes('microphone')&&policy.allowsFeature('microphone')===false)
+   return ['denied','当前页面策略禁止麦克风。请在 Safari 或 Chrome 直接打开原网址。','网页受限'];
+ }catch{}
+ try{
+  if(typeof navigator.mediaDevices?.getUserMedia==='function')return null;
+ }catch(error){return micFailure(error);}
+ return ['unavailable','此浏览器未提供网页录音功能。请用 Safari 或 Chrome 打开原网址。','浏览器受限'];
+}
 function micFailure(error){
  switch(error?.name){
-  case 'NotAllowedError':case 'SecurityError':return ['denied','请在浏览器的网站设置中允许麦克风，再点按重试'];
-  case 'NotFoundError':return ['unavailable','没有可用的麦克风，请检查本机音频输入后点按重试'];
-  case 'NotReadableError':case 'AbortError':return ['unavailable','无法读取本机麦克风，请结束其他通话或录音后点按重试'];
+  case 'NotAllowedError':case 'PermissionDeniedError':
+   return ['denied',/\b(?:wps|kingsoftoffice)/i.test(navigator.userAgent||'')
+    ?'已给 WPS 授权时，内置网页仍可能受限。'+micExternalHint
+    :'请在系统和网站设置中允许麦克风后重试。应用内网页可改用 Safari 或 Chrome。'];
+  case 'SecurityError':return ['denied','当前浏览环境限制录音。请在 Safari 或 Chrome 打开原网址并允许麦克风。','网页受限'];
+  case 'NotFoundError':case 'DevicesNotFoundError':return ['unavailable','未检测到麦克风，请检查本机音频输入后重试。','无输入设备'];
+  case 'NotReadableError':case 'TrackStartError':case 'AbortError':
+   return ['unavailable','麦克风可能被占用或暂时无法读取，请结束通话或其他录音后重试。','读取失败'];
+  case 'OverconstrainedError':case 'NotSupportedError':case 'TypeError':
+   return ['unavailable','当前浏览器无法启动基础录音。请用 Safari 或 Chrome 打开原网址重试。','无法录音'];
   case 'InvalidStateError':return ['failed','请回到当前网页，等电脑连接后点按重试'];
-  case 'InvalidModificationError':return ['failed','当前音频连接不支持麦克风，请重新连接后点按重试'];
-  default:return ['failed','麦克风未开启 · '+(error?.message||'请再次点按重试')];
+  default:return ['failed','本机麦克风启动失败。'+micExternalHint];
  }
 }
 async function startMic(){
  if(!connected||!pc||!microphoneSender){micState('lost','电脑音频连接尚未就绪，请连接后点按重试');return;}
- if(window.isSecureContext===false||!navigator.mediaDevices?.getUserMedia){micState('unavailable','请用 Safari 等浏览器打开 HTTPS 主入口，再点按麦克风');return;}
+ const blocked=micEnvironmentFailure();
+ if(blocked){micState(...blocked);return;}
  const sender=microphoneSender,peer=pc,generation=++microphoneGeneration;
  const capture={peer,original:micMode.value==='original',source:null,output:null,context:null};
  micCapture=capture;microphoneBusy=true;micState('waiting','请允许浏览器使用麦克风，再次点按可取消');
@@ -156,7 +178,7 @@ async function startMic(){
  };
  peer.addEventListener('connectionstatechange',capture.onConnection);
  try{
-  micDeadline(capture,30000,()=> '等待麦克风授权超时，请检查网站权限后重新点按');
+  micDeadline(capture,30000,()=> '等待麦克风授权超时。'+micExternalHint);
   let source;
   try{
    // Keep both calls in the original click. Do not wait for Web Audio,
@@ -202,14 +224,19 @@ async function startMic(){
   micFeedback();checkFirstMicAudio(capture,sender);
  }catch(e){
   if(current()){
+   // An identically named exception from replaceTrack is a connection
+   // failure. The microphone may already have been authorised and live.
+   const failure=!capture.source?micFailure(e):capture.source.getAudioTracks()[0]?.readyState!=='live'
+    ?['unavailable','设备未提供有效麦克风输入，请检查本机录音设备后重试。','输入中断']
+    :['failed','本机已获授权，但音频传输失败。请重新连接电脑后重试。','传输失败'];
    turnMicOff();
-   micState(...micFailure(e));
+   micState(...failure);
   }
  }finally{if(current())microphoneBusy=false;}
 }
 function turnMicOff(){
  const sender=microphoneSender;resetMicrophone(false);
- if(sender)Promise.resolve(sender.replaceTrack(null)).catch(()=>{});
+ if(sender)try{Promise.resolve(sender.replaceTrack(null)).catch(()=>{});}catch{}
  if(connected)send({type:'microphoneState',enabled:false});
 }
 micButton.onclick=()=>{if(micCapture)turnMicOff();else startMic();};
