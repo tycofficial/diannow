@@ -36,4 +36,20 @@ const profile=quality=>({type:'settings',quality,fps:60,fixedProfile:true});
   assert.equal(h.sync.acknowledge({type:'stateAck',stateType:'settings',revision:sent.revision,appliedRevision:sent.revision,error:'temporary device failure'}),false);
   h.advance(150);assert.equal(h.wire.length,2);
 }
+{
+  const h=harness(),view={type:'videoState',enabled:true};
+  h.sync.enable();h.sync.send(view);
+  const initial=h.wire[0];
+  h.sync.send({...view,reassert:true});
+  assert.equal(h.wire.length,1,'pending revision remains responsible for retries');
+  assert(h.ack(initial));
+  h.sync.send(view);assert.equal(h.wire.length,1,'ordinary samples remain deduplicated');
+  h.sync.send({...view,reassert:true});
+  assert.equal(h.wire.length,2,'a confirmed host mismatch must trigger a new revision');
+  const correction=h.wire[1];
+  assert(correction.revision>initial.revision);
+  assert.deepEqual(correction.state,view,'local recovery flag is not a wire setting');
+  assert(!h.ack(initial));assert(h.ack(correction));
+  assert.equal(h.timers.size,0);
+}
 console.log('Session state: bounded loss/ACK retry, latest wins, reset, action exclusion, and legacy fallback passed.');

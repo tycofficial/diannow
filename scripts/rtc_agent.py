@@ -637,9 +637,11 @@ class SharedFrameSource:
                 self.reader=threading.Thread(target=self._capture,name='LatestDesktopFrame',daemon=True);self.reader.start()
             # Leave headroom for bounded output-loss recovery before the
             # track's eight-second frame watchdog tears down a healthy peer.
-            if not self.condition.wait_for(lambda:self.closed or (self.raw is not None and (after is None or self.captured_at>after) and self.clock()-self.captured_at<2),timeout=6):
+            epoch=self.capture_epoch
+            if not self.condition.wait_for(lambda:self.closed or self.capture_epoch!=epoch or (self.raw is not None and (after is None or self.captured_at>after) and self.clock()-self.captured_at<2),timeout=6):
                 raise DesktopCaptureUnavailable(self.reader_error or 'Desktop capture is temporarily unavailable.')
             if self.closed:raise RuntimeError('Desktop frame source is closed.')
+            if epoch!=self.capture_epoch:raise DesktopCaptureUnavailable('Desktop capture was replaced.')
             return self.raw,self.captured_at,self.generation
     def get_yuv(self,width,height,after=None):
         started=self.clock();key=(width,height)
@@ -687,6 +689,7 @@ class SharedFrameSource:
             self.camera.stop()
             with self.condition:
                 self.capture_epoch+=1;self.raw=None;self.captured_at=None
+                self.condition.notify_all()
             self.tick=None;self.converted.clear()
 
 class DesktopTrack(VideoStreamTrack):
@@ -696,6 +699,7 @@ class DesktopTrack(VideoStreamTrack):
         super().__init__();self.camera=camera;self.width=width;self.height=height;self.fps=fps;self.fixed_profile=bool(fixed_profile);self.session_id=session_id;self.delivery=DeliveryPolicy(fps,fixed=self.fixed_profile);self.last_delivery=0;self.first=None;self.sent=0;self.frame_samples=deque(maxlen=1024);self.frame_source=frame_source or SharedFrameSource(camera,max(60,fps));self.owns_frame_source=frame_source is None;self.capture_pool=concurrent.futures.ThreadPoolExecutor(max_workers=1,thread_name_prefix='FrameRead')
         self.streaming=asyncio.Event();self.streaming.set()
         self.desktop_streaming=True
+        self._source_changed=None
         self.window_frames=None
         self.last_output_pts=-1
         self.present_samples=deque(maxlen=1024)
@@ -713,6 +717,11 @@ class DesktopTrack(VideoStreamTrack):
             self.invalidate_source()
     def invalidate_source(self):
         self.stream_epoch = getattr(self, 'stream_epoch', 0) + 1
+        # Wake recv immediately. A Windows grab can outlive the source, and
+        # cancelling its executor Future alone cannot interrupt native code.
+        changed=getattr(self,'_source_changed',None)
+        self._source_changed=None
+        if changed is not None and not changed.done():changed.set_result(None)
         if hasattr(self,'present_samples'):
             self.present_samples.clear()
             self.frame_samples.clear()
@@ -764,7 +773,9 @@ class DesktopTrack(VideoStreamTrack):
         actual=(samples[-1][1]-samples[0][1])/(samples[-1][0]-samples[0][0]) if len(samples)>1 and samples[-1][0]>samples[0][0] else 0
         return {'deliveryFps':self.delivery.fps,'estimatedMbps':round(self.delivery.bandwidth/1e6,3),'avgFrameKB':round(self.delivery.frame_bytes/1024,2),'actualFps':round(actual,1),'deliveryTargetFps':self.delivery.max_fps,'deliveryReason':self.delivery.reason}
     def read_frame(self):
+        epoch=getattr(self,'stream_epoch',0)
         pixels,captured_at,read_time,convert_time=self.frame_source.get_yuv(self.width,self.height,getattr(self,'previous_capture',None))
+        if epoch!=getattr(self,'stream_epoch',0):return None
         self.previous_capture=captured_at
         now=time.perf_counter();self.first=self.first or now
         # Never share AVFrame metadata/pict_type across encoder threads.
@@ -856,11 +867,17 @@ class DesktopTrack(VideoStreamTrack):
         # worker callback. Give it one short, bounded chance to drain.
         started=time.perf_counter()
         try:
-            done,_=await asyncio.wait((pending,),timeout=self.frame_timeout)
+            if self._source_changed is None:self._source_changed=asyncio.get_running_loop().create_future()
+            changed=self._source_changed
+            waiting=(pending,changed)
+            done,_=await asyncio.wait(waiting,timeout=self.frame_timeout,return_when=asyncio.FIRST_COMPLETED)
             if not done:
                 now=time.perf_counter()
                 if now-started>=self.frame_timeout+.25 or now<getattr(self,'loop_grace_until',0):
-                    await asyncio.wait((pending,),timeout=1)
+                    await asyncio.wait(waiting,timeout=1,return_when=asyncio.FIRST_COMPLETED)
+            if changed.done():
+                if pending.done() and not pending.cancelled():pending.exception()
+                return None
             if not pending.done():
                 raise RuntimeError('Desktop frame preparation stalled; reconnecting.')
             return pending.result()
@@ -1372,6 +1389,10 @@ class DesktopSession:
             if timing and values.get('viewerVisible')==1:
                 extra=dict(report)
                 extra['hostLoopMaxMs']=self.loop_peak_ms()
+                extra['hostVideoEnabled']=int(bool(getattr(self,'video_enabled',False)))
+                extra['hostDisplayChanging']=int(bool(getattr(self.owner,'display_changing',False)))
+                scene=getattr(self,'window_scene',None)
+                extra['hostWindowPending']=int(bool(scene and getattr(scene,'active',False) and not getattr(scene,'task',None)))
                 if getattr(getattr(self,'camera_send',None),'enabled',False):
                     extra['cameraActive']=1
                     audio=getattr(self,'audio_track',None)
@@ -2340,13 +2361,16 @@ class DesktopAgent:
                 rebind=output!=self.capture_output or tuple(target['bounds'])!=tuple(self.display['bounds'])
             if rebind:
                 target,output,rate=await self.reconfigure_display_capture(lambda:apply(True))
-                self.capture_rate=self.capture_ready_rate=rate
-                self.frame_source.refresh=rate or target.get('refresh') or 60
-                self.frame_source.video_profiles=SharedVideoProfiles()
-            self.adopt_capture_display(target,output,rebind)
-            if rebind:
-                self.display_changing=False
-                self.update_capture_demand()
+            try:
+                if rebind:
+                    self.capture_rate=self.capture_ready_rate=rate
+                    self.frame_source.refresh=rate or target.get('refresh') or 60
+                    self.frame_source.video_profiles=SharedVideoProfiles()
+                self.adopt_capture_display(target,output,rebind)
+            finally:
+                if rebind:
+                    self.display_changing=False
+                    self.update_capture_demand()
             return False
         self.display_switch=None if self.wifi_readonly else DisplaySwitchCoordinator(refresh=refresh_displays,apply=apply_display)
         self.camera=RecoveringCamera(self._open_desktop,log=lambda event:print(json.dumps(event),flush=True))
@@ -2582,10 +2606,31 @@ class DesktopAgent:
                 and not getattr(session,'_wifi_revoked',False) for session in self.sessions)):
             self.input.enabled=True
         else:self.input.disable()
+    async def wait_for_display(self,deadline):
+        # A reconnect can overlap a virtual display rebind. Keep the old
+        # viewer intact until capture can be admitted. Never cancel Win32
+        # teardown or wait indefinitely behind a hung driver.
+        while getattr(self,'display_changing',False):
+            if self.closed or not DesktopAgent.access_allowed(self):
+                raise RuntimeError('桌面连接权限已变更，请重新连接。')
+            left=deadline-time.monotonic()
+            if left<=0:raise RuntimeError('显示器切换中，请等待新画面')
+            pending=getattr(getattr(self,'display_switch',None),'pending',None)
+            task=pending.get('task') if isinstance(pending,dict) else None
+            if isinstance(task,asyncio.Future) and not task.done() and task is not asyncio.current_task():
+                await asyncio.wait((task,),timeout=min(left,.25))
+            else:
+                await asyncio.sleep(min(left,.05))
+        if self.closed or not DesktopAgent.access_allowed(self):
+            raise RuntimeError('桌面连接权限已变更，请重新连接。')
+
     async def answer(self,offer,session_id=None,accessory_device=None):
         if self.closed:
             raise RuntimeError('Desktop capture service is closing.')
         if not DesktopAgent.access_allowed(self):raise RuntimeError('桌面连接权限已变更，请重新连接。')
+        display_deadline=time.monotonic()+3
+        if getattr(self,'display_changing',False):
+            await DesktopAgent.wait_for_display(self,display_deadline)
         viewer=offer.get('viewerId')
         has_viewer=isinstance(viewer,str) and len(viewer)<=80
         retiring=[s for s in self.sessions if not s.closed and (s.expired() or
@@ -2603,7 +2648,9 @@ class DesktopAgent:
             closing=asyncio.gather(*(s.close() for s in retiring),return_exceptions=True)
             try:await asyncio.wait_for(asyncio.shield(closing),.5)
             except asyncio.TimeoutError:pass
-        if not DesktopAgent.access_allowed(self):raise RuntimeError('桌面连接权限已变更，请重新连接。')
+        if getattr(self,'display_changing',False):
+            await DesktopAgent.wait_for_display(self,display_deadline)
+        if self.closed or not DesktopAgent.access_allowed(self):raise RuntimeError('桌面连接权限已变更，请重新连接。')
         if session_id:
             for session in self.sessions:
                 if (session.session_id==session_id and session.answer_result is not None

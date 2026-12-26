@@ -759,6 +759,29 @@ def verify_window_placement_restore():
     print('WindowPlacement restore (normal, maximized, virtual/invalid fallback, leases, identity/visibility, non-blocking) verified.')
 
 
+async def verify_priority_desktop_return():
+    import asyncio
+    import json
+    replies,states=[],[]
+    channel=SimpleNamespace(label='input',readyState='open',send=lambda m:replies.append(json.loads(m)))
+    desktop=SimpleNamespace(track=None,session_id='return',set_video_enabled=states.append,
+                            input=SimpleNamespace(release_owner=lambda *_:None))
+    session=scene.WindowSession(desktop)
+    pending=[asyncio.get_running_loop().create_future() for _ in range(8)]
+    session.jobs.update(pending)
+    try:
+        session.active=True
+        desktop.track=SimpleNamespace(width=640,height=480)
+        assert session.dispatch({'type':'winEnd','id':'e','resume':True},channel)
+        await asyncio.gather(*(session.jobs-set(pending)))
+        assert states==[True] and not session.active
+        assert replies==[{'type':'appsReply','id':'e','ok':True,'desktopSize':[640,480]}]
+        assert all(not f.done() for f in pending)
+    finally:
+        for f in pending:f.cancel()
+        session.close()
+
+
 async def verify_disconnect_cleanup_closes_placement():
     import asyncio
     import json
@@ -822,5 +845,6 @@ if __name__=='__main__':
     asyncio.run(verify_stale_terminal_scroll_and_ended_track())
     asyncio.run(verify_coalesced_scroll_session())
     asyncio.run(verify_transactional_app_switch())
+    asyncio.run(verify_priority_desktop_return())
     asyncio.run(verify_disconnect_cleanup_closes_placement())
     print('Late reliable scroll tails are discarded and a stopped native track can safely return to desktop.')

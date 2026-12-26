@@ -6,7 +6,7 @@ from threading import Event
 from types import SimpleNamespace
 import av
 import numpy as np
-from rtc_agent import DesktopAgent,DesktopCaptureUnavailable,DesktopSession,DesktopTrack
+from rtc_agent import DesktopAgent,DesktopCaptureUnavailable,DesktopSession,DesktopTrack,SharedFrameSource
 
 def session():
     value=DesktopSession.__new__(DesktopSession)
@@ -113,7 +113,90 @@ async def verify_capture_shutdown():
     assert order == ['source closed', 'camera stopped', 'camera released']
 
 
+async def verify_fast_source_handoff():
+    # The old desktop worker stays blocked until AFTER a new window was sent.
+    entered,release=Event(),Event()
+    class StuckDesktop:
+        def get_yuv(self,*_):
+            entered.set()
+            assert release.wait(3)
+            raise DesktopCaptureUnavailable('old desktop stopped')
+    class WindowFrames:
+        source=None
+        def attach(self,src):self.source=src
+        async def next_frame(self,src):
+            assert src is self.source
+            return av.VideoFrame(36,60,'yuv420p')
+    for hardware in (False,True):
+        entered.clear();release.clear()
+        track=DesktopTrack(object() if hardware else None,64,48,60,frame_source=StuckDesktop())
+        track.window_frames=WindowFrames()
+        pending=asyncio.create_task(track.recv())
+        try:
+            assert await asyncio.to_thread(entered.wait,1)
+            track.set_streaming(False)
+            track.set_window_source(object())
+            frame=await asyncio.wait_for(pending,.75)
+            assert (frame.width,frame.height)==(36,60) and track.sent==1
+            assert not release.is_set() and track.capture_recovery_started is None
+        finally:
+            release.set()
+            track.stop()
+            await asyncio.gather(pending,return_exceptions=True)
+            await asyncio.to_thread(track.capture_pool.shutdown)
+
+    # Stopping the shared producer also releases its condition wait.
+    source=SharedFrameSource(SimpleNamespace(stop=lambda:None))
+    source.reader=object()
+    waiting=Event()
+    wait_for=source.condition.wait_for
+    def wait(*args,**kwargs):
+        waiting.set()
+        return wait_for(*args,**kwargs)
+    source.condition.wait_for=wait
+    snapshot=asyncio.create_task(asyncio.to_thread(source.snapshot))
+    try:
+        assert await asyncio.to_thread(waiting.wait,1)
+        source.stop_capture()
+        try:await asyncio.wait_for(snapshot,.75)
+        except DesktopCaptureUnavailable:pass
+        else:raise AssertionError('stopped source served an old frame')
+    finally:source.close()
+
+
+async def verify_display_admission():
+    agent=DesktopAgent.__new__(DesktopAgent)
+    agent.closed=False
+    agent.display_changing=True
+    agent.wifi_access_allowed=lambda:True
+    loop=asyncio.get_running_loop()
+    pending=loop.create_future()
+    agent.display_switch=SimpleNamespace(pending={'task':pending})
+    waiter=asyncio.create_task(agent.wait_for_display(time.monotonic()+1))
+    await asyncio.sleep(0)
+    assert not waiter.done()
+    agent.display_changing=False
+    pending.set_result(None)
+    await asyncio.wait_for(waiter,.75)
+    agent.display_changing=True
+    pending=agent.display_switch.pending['task']=loop.create_future()
+    try:await agent.wait_for_display(time.monotonic()+.03)
+    except RuntimeError as err:assert '显示器切换' in str(err)
+    else:raise AssertionError('stuck driver admitted a new viewer')
+    assert not pending.done(),'an offer timeout must never cancel display teardown'
+    waiter=asyncio.create_task(agent.wait_for_display(time.monotonic()+1))
+    await asyncio.sleep(0)
+    agent.wifi_access_allowed=lambda:False
+    agent.display_changing=False
+    pending.set_result(None)
+    try:await waiter
+    except RuntimeError as err:assert '权限' in str(err)
+    else:raise AssertionError('access changed while waiting')
+
+
 async def main():
+    await verify_display_admission()
+    await verify_fast_source_handoff()
     verify_native_window()
     await verify_capture_shutdown()
     closed_agent = DesktopAgent.__new__(DesktopAgent)

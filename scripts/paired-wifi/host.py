@@ -547,6 +547,8 @@ class Service(LidAccess):
         if isinstance(action,dict):
             for name in ('firstFrameMs','recoveryGapMs','actionPeakMs','actionLocalQueueMs','actionHostApplyMs','actionHostReplyMs','actionSamples','bufferMs','decodeMs','receivedFps','mbps','controlIceRttMs','videoIceRttMs','videoRttMs','encodeMs','hostLoopMaxMs','controlProbeSamples','controlProbeP50Ms','controlProbeP95Ms','actionPercentileSamples','actionP50Ms','actionP95Ms',
                          'windowActive','qualityTier','targetFps','newFrameFps','frameWidth','frameHeight',
+                         'videoRequestedEnabled','videoPaused','videoPresentationAgeMs',
+                         'hostVideoEnabled','hostDisplayChanging','hostWindowPending',
                          'pageReadyMs','accessMs','offerAtMs','answerMs',
                          'audioBufferMs','audioPlayoutMs','audioOutputLatencyMs','audioBaseLatencyMs','audioConcealedSamplesDelta',
                          'cameraActive','cameraWidth','cameraHeight','cameraFps','cameraBufferMs','cameraMbps','cameraLoss',

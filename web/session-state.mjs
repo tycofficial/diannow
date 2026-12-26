@@ -11,7 +11,10 @@ export class SessionStateSync {
     if(!this.accepts(event))return false;
     const state=event.type==='settings'?{type:'settings',quality:String(event.quality),fps:Number(event.fps),fixedProfile:event.fixedProfile===true}:{type:event.type,enabled:event.enabled===true};
     const previous=this.desired.get(state.type);
-    if(previous&&!previous.failed&&JSON.stringify(previous.state)===JSON.stringify(state))return this.supported||this.writeLegacy(state);
+    // A view handoff can change host video independently of the last ACK.
+    // Reassert it only on a mismatch, never replace an outstanding retry.
+    const reassert=event.type==='videoState'&&event.reassert===true&&!this.pending.has(state.type);
+    if(!reassert&&previous&&!previous.failed&&JSON.stringify(previous.state)===JSON.stringify(state))return this.supported||this.writeLegacy(state);
     if(previous?.timer!==undefined)this.clearTimer(previous.timer);
     const entry={state,revision:++this.revision,attempts:0};
     this.desired.set(state.type,entry);this.pending.set(state.type,entry);

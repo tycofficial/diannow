@@ -971,7 +971,9 @@ class WindowSession:
         release=kind in ('up','cancel')
         # Reserve space for an in-flight drag to release even when the
         # window worker is processing text and other window requests.
-        if not keyboard and len(jobs)>=(8 if release else 6):reply(error='请等待上一次窗口操作');return True
+        # Returning to the desktop invalidates queued window actions. Never
+        # reject it behind the obsolete work the viewer is trying to stop.
+        if verb!='winEnd' and not keyboard and len(jobs)>=(8 if release else 6):reply(error='请等待上一次窗口操作');return True
         async def handle():
             try:
                 if not self._allowed():return
@@ -982,7 +984,12 @@ class WindowSession:
                     if isinstance(anchor,dict):
                         self.desktop.input.submit({'type':'relativeAnchor','_owner':self.desktop.session_id,
                                                    'seq':anchor.get('seq'),'totalX':anchor.get('totalX'),'totalY':anchor.get('totalY')})
-                    self.detach();self.desktop.set_video_enabled(event.get('resume') is not False);reply(ok=True);return
+                    self.detach()
+                    resume=event.get('resume') is not False
+                    self.desktop.set_video_enabled(resume)
+                    track=getattr(self.desktop,'track',None)
+                    size=[getattr(track,'width',0),getattr(track,'height',0)]
+                    reply(ok=True,**({'desktopSize':size} if resume and all(size) else {}));return
                 if verb in ('winAct','winFit'):
                     if event.get('window')!=self.token or self.source is None:raise ValueError('应用窗口已经变化')
                     if verb=='winAct':

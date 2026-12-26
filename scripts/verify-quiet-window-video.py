@@ -120,6 +120,45 @@ async def still_and_pacing():
                 assert abs(clock.now - previous - 1 / expected) < 1e-9
 
 
+async def detach_during_resize():
+    stream = viewport.NativeWindowFrames()
+    source = sample(960, 540)
+    stream.quiet_quality = '480'
+    stream.attach(source)
+    started = asyncio.Event()
+    blocked = asyncio.Event()
+    old_buffers = []
+
+    async def resizing(*args, dst, **kw):
+        old_buffers.append(dst)
+        started.set()
+        await blocked.wait()
+        return dst
+
+    with patch.object(asyncio, 'to_thread', resizing):
+        reader = asyncio.create_task(stream.next_frame(source))
+        await asyncio.wait_for(started.wait(), 1)
+        stream.attach(None)
+        assert await asyncio.wait_for(reader, .75) is None
+        assert stream.fresh_frames == 0 and stream.scaled is None
+        assert not any(item is old_buffers[0] for item in stream._scale_pool)
+        # Normal sender cancellation must propagate, including during resize.
+        stream.attach(source)
+        started.clear()
+        reader = asyncio.create_task(stream.next_frame(source))
+        await asyncio.wait_for(started.wait(), 1)
+        reader.cancel()
+        try:
+            await reader
+        except asyncio.CancelledError:
+            pass
+        else:
+            raise AssertionError('sender cancellation swallowed during resize')
+        finally:
+            blocked.set()
+            stream.attach(None)
+
+
 async def concurrent_resize():
     # A high-quality resize finishes after a downgrade. Never hand that
     # intermediate frame to the encoder, including for a static capture.
@@ -292,6 +331,7 @@ async def main():
     await idle_recovery()
     await still_and_pacing()
     await concurrent_resize()
+    await detach_during_resize()
     await selection_and_fit()
     await tile_path()
     print('PASS: offline quiet 480p/1440p window limits, cadence, profile changes, fit, replacement and tile fallback.')

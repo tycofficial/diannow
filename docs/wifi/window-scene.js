@@ -423,12 +423,120 @@
     video.setAttribute('aria-label',on&&native?'Windows 应用窗口画面':'远程电脑完整桌面，支持点击和拖动');
     window.diannowSetWindowView(on,native);
   }
+  // One shared media track carries both views. Keep the handoff local to
+  // that view, independent of connection progress and its retry button.
+  let handoff=null,switchScene,switchCaption,switchDetail,switchAction;
+  function finishSwitch(turn=handoff){
+    if(!turn||turn!==handoff)return;
+    handoff=null;
+    clearInterval(turn.tick);clearTimeout(turn.poll);clearTimeout(turn.retry);
+    if(turn.frame!=null)video.cancelVideoFrameCallback?.(turn.frame);
+    switchScene.hidden=true;
+    switchAction.onclick=null;
+    main.setAttribute('aria-busy','false');
+  }
+  function updateSwitch(turn,step){
+    if(!turn||turn!==handoff)return;
+    if(step)turn.step=step;
+    if(document.hidden||turn.ch.readyState!=='open'||window.diannowCameraActive){
+      finishSwitch(turn);return;
+    }
+    const seconds=Math.floor((performance.now()-turn.start)/1000);
+    switchDetail.textContent=turn.step+(seconds>=1?' · '+seconds+' 秒':'');
+    switchAction.hidden=seconds<3||turn.mode==='desktop';
+    switchScene.hidden=/轻点画面|点击画面/.test($('overlay')?.textContent||'');
+  }
+  function startSwitch(mode,ch){
+    finishSwitch();
+    if(!ch||ch.readyState!=='open'||document.hidden)return null;
+    if(!switchScene){
+      switchScene=make('div','link-scene view-transition');switchScene.id='viewTransition';
+      const block=make('div','link-content'),orbit=make('div','link-orbit');
+      orbit.setAttribute('aria-hidden','true');
+      orbit.append(make('i','link-halo'),make('i','link-ribbon'),make('i','link-ribbon link-inner'),make('i','view-symbol'));
+      switchCaption=make('div','link-caption');switchCaption.setAttribute('role','status');
+      switchDetail=make('div','link-detail');
+      switchAction=make('button','link-retry','返回桌面');switchAction.type='button';
+      block.append(orbit,switchCaption,switchDetail,switchAction);switchScene.append(block);
+      main.append(switchScene);
+    }
+    const turn=handoff={mode,ch,start:performance.now()};
+    switchScene.dataset.mode=mode;
+    switchCaption.textContent=mode==='desktop'?'返回电脑桌面':mode==='reading'?'切换到阅读模式':'切换到应用窗口';
+    switchAction.onclick=()=>{if(turn===handoff)desktop();};
+    main.setAttribute('aria-busy','true');
+    updateSwitch(turn,mode==='desktop'?'正在恢复桌面':'正在调整窗口');
+    turn.tick=setInterval(()=>updateSwitch(turn),500);
+    return turn;
+  }
+  window.diannowViewChanging=()=>!!handoff;
+  window.diannowSwitchGrace=ch=>!!handoff&&handoff.ch===ch&&ch?.readyState==='open'&&
+    performance.now()-handoff.start<8000;
+  const playedFrames=()=>{
+    const q=video.getVideoPlaybackQuality?.();
+    return q?q.totalVideoFrames-(q.droppedVideoFrames||0):video.webkitDecodedFrameCount;
+  };
+  function watchDesktop(turn,previous){
+    if(!turn||turn!==handoff)return;
+    let count=playedFrames(),time=video.currentTime,lastKey='',observations=0;
+    const current=()=>handoff===turn&&!document.hidden&&!window.diannowCameraActive;
+    function accept(width,height){
+      if(!current()||!(width>0&&height>0))return;
+      const age=performance.now()-turn.start;
+      // winEnd is ordered on the input channel, but media can still have
+      // pictures from the previous window in flight when the reply arrives.
+      if(!turn.ack&&age<1800)return;
+      const key=width+'x'+height;
+      observations=key===lastKey?observations+1:1;lastKey=key;
+      const changed=width!==previous[0]||height!==previous[1];
+      const expected=turn.ack?.desktopSize;
+      if(expected&&(width!==expected[0]||height!==expected[1])){
+        if(!changed||age<1500||observations<2)return;
+      }
+      if(!changed&&(age<90||observations<2&&age<600))return;
+      if(!turn.ack&&observations<2)return;
+      finishSwitch(turn);
+    }
+    function observe(){
+      if(!current()||!video.requestVideoFrameCallback)return;
+      try{turn.frame=video.requestVideoFrameCallback((_,meta)=>{
+        turn.frame=null;
+        if(!current())return;
+        accept(meta?.width||video.videoWidth,meta?.height||video.videoHeight);
+        observe();
+      });}catch{turn.frame=null;}
+    }
+    function poll(){
+      if(!current())return;
+      const age=performance.now()-turn.start,now=playedFrames();
+      const advanced=Number.isFinite(now)&&Number.isFinite(count)?now>count:video.currentTime>time;
+      count=now;time=video.currentTime;
+      if(video.readyState>=2&&advanced&&(turn.frame==null||age>1100))accept(video.videoWidth,video.videoHeight);
+      if(!current())return;
+      if(age>=8000){
+        // Hand a genuinely stalled desktop back to normal playback recovery.
+        finishSwitch(turn);status('桌面画面尚未更新，正在重试');return;
+      }
+      turn.poll=setTimeout(poll,160);
+    }
+    observe();turn.poll=setTimeout(poll,160);
+    turn.retry=setTimeout(()=>{
+      if(!current())return;
+      if(!turn.ack&&turn.ch===window.diannowAppChannel?.())sendWinEnd(true,turn.ch,turn);
+      window.diannowRetryDesktopFrame?.();
+      updateSwitch(turn,'正在重新请求画面');
+    },1800);
+  }
   let endSeq=0;
-  function sendWinEnd(resume,ch){
+  function sendWinEnd(resume,ch,turn=null){
     const payload={resume,anchor:window.diannowWindowPadAnchor?.()};
     const current=window.diannowAppChannel?.();
     if(current?.readyState==='open'&&(!ch||ch===current)){
-      ui.request('winEnd',payload).catch(()=>{});
+      ui.request('winEnd',payload).then(reply=>{
+        if(!turn||turn!==handoff||!reply?.ok)return;
+        turn.ack=reply;
+        updateSwitch(turn,'正在接收桌面画面');
+      }).catch(()=>{});
       return true;
     }
     const target=ch?.readyState==='open'?ch:current?.readyState==='open'?current:null;
@@ -440,16 +548,23 @@
   }
   function desktop(message=''){
     const activeChannel=connection;
+    const previous=native&&size?size.slice():[video.videoWidth,video.videoHeight];
+    const resume=!document.hidden&&!window.diannowCameraActive;
+    const returning=resume&&!!(selected||token||selecting||window.diannowWindowActive);
+    finishSwitch();
+    const turn=returning?startSwitch('desktop',activeChannel):null;
     savedWindow=null;
     ++mutation;clearTimeout(firstFrameTimer);selecting=false;selected=null;token='';connection=null;renderChannel=null;
     $('desktopInput').inert=false;
     remember(null);
-    sendWinEnd(!document.hidden&&!window.diannowCameraActive,activeChannel);
+    sendWinEnd(resume,activeChannel,turn);
     mode(false);clear();status(message);
+    if(turn)watchDesktop(turn,previous);
     if(document.body.classList.contains('focusMode'))$('restoreTools')?.click();
     if(!window.diannowCameraActive)$('desktopInput').focus({preventScroll:true});
   }
   function leavePage(){
+    finishSwitch();
     const activeChannel=connection,hadWindow=Boolean(selected||token||selecting);
     savedWindow=null;
     remember(null);
@@ -464,6 +579,7 @@
     desktop();
   };
   function pauseWindow(){
+    finishSwitch();
     if(!selected)return;
     savedWindow=selected.key;
     ++mutation;clearTimeout(firstFrameTimer);selecting=false;selected=null;token='';connection=null;renderChannel=null;
@@ -594,7 +710,7 @@
     if(selecting){
       clearTimeout(firstFrameTimer);
       if(packet.moreTiles){const active=token;firstFrameTimer=setTimeout(()=>{if(token===active)desktop('窗口画面超时，已返回桌面');},10000);return;}
-      selecting=false;$('desktopInput').inert=false;mode(true);fit();viewport.focus({preventScroll:true});
+      selecting=false;$('desktopInput').inert=false;mode(true);fit();finishSwitch();viewport.focus({preventScroll:true});
     }
     if(!packet.moreTiles&&size)window.diannowQuietQuality?.tileFrame?.(connection,canvas.width,canvas.height);
     if(!info.textContent||info.textContent==='正在读取窗口…')status(selected?.name||'应用窗口');
@@ -603,6 +719,7 @@
   function observe(ch){
     if(!ch||watched.has(ch))return;watched.add(ch);
     ch.addEventListener('close',()=>{
+      if(handoff?.ch===ch)finishSwitch();
       if(ch===connection){pauseWindow();return;}
       if(ch===renderChannel&&token&&selected){token='';status('正在恢复窗口图块');}
     },{once:true});
@@ -627,16 +744,15 @@
     const started=performance.now(),selectedToken=token,ch=connection;
     const current=()=>id===mutation&&native&&token===selectedToken&&!!token&&connection===ch&&!document.hidden;
     let expected=reply.size;
-    const playbackCount=()=>video.getVideoPlaybackQuality?.()?.totalVideoFrames??video.webkitDecodedFrameCount;
-    let lastCount=playbackCount(),lastTime=video.currentTime,hadData=video.readyState>=2;
+    let lastCount=playedFrames(),lastTime=video.currentTime,hadData=video.readyState>=2;
     let candidate='',observations=0,usingCallbacks=typeof video.requestVideoFrameCallback==='function';
-    function present(now,metadata){
+    function present(now,metadata,observed=true){
       if(!current())return;
       const width=metadata?.width??video.videoWidth,height=metadata?.height??video.videoHeight;
       if(!(width>0&&height>0))return;
       if(selecting){
         const elapsed=now-started,key=width+'x'+height;
-        observations=key===candidate?observations+1:1;candidate=key;
+        if(observed){observations=key===candidate?observations+1:1;candidate=key;}
         const same=width===previous[0]&&height===previous[1];
         const hasExpected=expected?.[0]>0&&expected?.[1]>0;
         const match=hasExpected&&width===expected[0]&&height===expected[1];
@@ -647,7 +763,7 @@
         if(hasExpected&&!match&&(elapsed<1600||observations<2))return;
         clearTimeout(firstFrameTimer);clearTimeout(firstFrameRetry);clearTimeout(firstFramePoll);
         selecting=false;$('desktopInput').inert=false;
-        mode(true);setNativeSize(width,height);
+        mode(true);setNativeSize(width,height);finishSwitch();
         viewport.focus({preventScroll:true});requestFit();
       }else setNativeSize(width,height);
       lastSceneAt=now;
@@ -666,7 +782,7 @@
     }
     function poll(){
       if(!current()||!selecting)return;
-      const now=performance.now(),count=playbackCount();
+      const now=performance.now(),count=playedFrames();
       const advanced=Number.isFinite(count)&&Number.isFinite(lastCount)?count>lastCount:video.currentTime>lastTime;
       const resized=video.videoWidth!==previous[0]||video.videoHeight!==previous[1];
       if(video.readyState>=2&&(!usingCallbacks||now-started>1100)&&
@@ -680,9 +796,20 @@
       if(!current()||!selecting||ch?.readyState!=='open')return;
       if(video.paused)window.diannowResumeWindowPlayback?.();
       if(refreshAvailable&&!(ch.bufferedAmount>=4096)){
+        // The host starts the shared track only after this idempotent
+        // acknowledgement. A refresh alone cannot start a pending track.
+        try{ch.send(JSON.stringify({type:'winConsumed',window:selectedToken,seq:0}));}catch{return;}
         ui.request('winRefresh',{window:selectedToken,...(reveal?{reveal:true}:{})}).then(result=>{
           // An app can finish laying out at a new size after the initial reply.
-          if(current()&&selecting&&result?.ok&&result.size?.[0]>0&&result.size?.[1]>0)expected=result.size;
+          if(current()&&selecting&&result?.ok&&result.size?.[0]>0&&result.size?.[1]>0){
+            expected=result.size;
+            // A layout update can arrive after several compositor callbacks
+            // at the final size. Recheck that evidence, never count the ACK
+            // itself as an additional frame.
+            if(observations>=2&&candidate===expected[0]+'x'+expected[1]){
+              present(performance.now(),{width:expected[0],height:expected[1]},false);
+            }
+          }
         }).catch(()=>{});
       }
       if(!reveal)firstFrameRetry=setTimeout(()=>retry(true),3300);
@@ -707,16 +834,18 @@
     const pixels=targetPixels(),previous=[video.videoWidth,video.videoHeight];
     const options={key:item.key,renderProtocol:wantNative?3:2,focus,ime:window.diannowSupportsWindowIme?.()===true,...pixels};
     if(mobileRead&&wantNative&&pixels.phone&&pixels.height>pixels.width)options.mobileRead=true;
-    let prepared;
+    let prepared,turn;
     if(replacement){
+      turn=startSwitch('window',ch);
       preparingSwitch=true;
       status('正在切换到 '+item.name+'…');
       try{prepared=await ui.request('winSelect',{...options,replaceWindow:token});}
-      catch(e){if(replacement())status(e.message+'，已保留当前窗口');return;}
+      catch(e){finishSwitch(turn);if(replacement())status(e.message+'，已保留当前窗口');return;}
       finally{preparingSwitch=false;}
-      if(!replacement())return;
+      if(!replacement()){finishSwitch(turn);return;}
     }
     window.diannowStopHostCamera?.();
+    if(!replacement)turn=startSwitch(options.mobileRead?'reading':'window',ch);
     const id=++mutation;
     observe(ch);connection=ch;renderChannel=wantNative?null:window.diannowRenderChannel?.();if(renderChannel)observe(renderChannel);
     clearTimeout(firstFrameTimer);token='';selected=item;clear();selecting=true;
@@ -726,7 +855,10 @@
       const reply=prepared??await ui.request('winSelect',options);
       if(id!==mutation||ch!==connection)return;
       token=reply.window;lastSceneAt=performance.now();item.name=reply.name;remember(item.key);
-      firstFrameTimer=setTimeout(()=>{if(id===mutation)desktop('窗口首帧超时，已返回桌面');},10000);
+      updateSwitch(turn,'正在接收窗口画面');
+      // Share a 14s budget with winSelect instead of adding another 10s.
+      const age=turn?performance.now()-turn.start:0;
+      firstFrameTimer=setTimeout(()=>{if(id===mutation)desktop('窗口首帧超时，已返回桌面');},Math.max(900,Math.min(10000,14000-age)));
       if(reply.video==='shared'){
         fitOwner=reply.fitOwner===true;
         updateWorkspace(reply);
@@ -1148,6 +1280,7 @@
     if(token&&hardwareKeys()&&!viewport.contains(e.relatedTarget))act({kind:'releaseKeys'},true);
   });
   document.addEventListener('visibilitychange',()=>{
+    if(document.hidden)finishSwitch();
     if(document.hidden&&selected&&connection){
       sendWinEnd(false,connection);
       pauseWindow();
@@ -1157,7 +1290,7 @@
   // A remembered window may no longer exist. Keep the desktop usable while
   // looking it up, and ignore a reply from a replaced session or user choice.
   setInterval(async()=>{
-    if(selecting||recovering||document.hidden)return;
+    if(selecting||handoff||recovering||document.hidden)return;
     const ch=window.diannowAppChannel?.();if(!ch||!window.diannowInputHealth.ready(ch))return;
     if(dialog.open){
       if(ch!==listChannel&&!window.diannowLid?.restricted?.())await loadWindows();

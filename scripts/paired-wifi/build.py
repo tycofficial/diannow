@@ -50,7 +50,7 @@ once('  const offer=active.localDescription;', r'''  const allowReverse=forceRel
 once("let reply;\n try{reply=await api('/api/ice',{cache:'no-store'})}catch{return}","const reply=await api('/api/ice',{cache:'no-store'});")
 once("viewerRelayTransport:tcpFallback?'tcp':undefined", 'wifiRelay:fullGather')
 once('12.02 · 23</small>','v108 · 远程桌面</small>')
-once('const VIEWER_BUILD=24;','const VIEWER_BUILD=110;')
+once('const VIEWER_BUILD=24;','const VIEWER_BUILD=111;')
 once("const mode=document.getElementById('deviceMode').value;pad.hidden=mode!=='trackpad';",
      """const mode=document.getElementById('deviceMode').value;
  if(mode==='trackpad'){window.diannowRecovery.discard();window.diannowMode.select('pad');return;}
@@ -336,10 +336,13 @@ function checkInput(){
  // A video or window update proves the existing transport is still alive.
  // Give the replacement stream a chance before tearing down the decoder.
  const repairBudget=videoActive||window.diannowWindowAlive?.(control,2500)?(window.diannowRoute?.mobileLink?.()?7800:6200):4200;
- if(now-repairStarted<=repairBudget||!primed&&now-inputConnectedAt<12000)return;
+ if(now-repairStarted<=repairBudget||!primed&&now-inputConnectedAt<12000||window.diannowSwitchGrace?.(control))return;
  if(!primed)advanceConnectionRoute();
- const started=repairStarted;
- queueReconnect(()=>repairStarted===started);
+ const started=repairStarted,ch=control;
+ // An input receipt can arrive between this check and the reconnect timer.
+ const recovered=stream=>fenced?inputHealth.confirmedSince(stream,started):inputHealth.ready(stream);
+ queueReconnect(()=>repairStarted===started&&control===ch&&!document.hidden&&!window.diannowSwitchGrace?.(ch)
+   &&!recovered(ch)&&!(repairChannel&&recovered(repairChannel)));
 }
 """+page[end:]
 once('resetInputRepair();lastInputRepair=0;', 'resetInputRepair();')
@@ -438,8 +441,10 @@ once("function syncVideoState(force=false){const enabled=!document.hidden,now=Da
   }else windowStallGuard.reset();
  }
  if(active){window.diannowRecovery.discard();window.diannowRecovery.clearStill();}
- syncVideoState(true);
- if(changed&&!active)resumeDesktopView();
+ const switching=window.diannowViewChanging?.();
+ syncVideoState(!switching);
+ // winEnd already resumes the sender and invalidates old encoded frames.
+ if(!active&&!window.diannowWindowSelecting?.()&&(changed||switching))resumeDesktopView(!switching);
 };
 function syncVideoState(force=false){const enabled=!document.hidden&&!window.diannowWindowActive,now=Date.now();
  if(!enabled&&firstFrameMs===null)frameTimingStart=null;
@@ -455,17 +460,29 @@ once("function syncVideoState(force=false){const enabled=!document.hidden&&!wind
  syncVideoState(true);
  if(!active)resumeDesktopView();
 };
-function wantsDesktopVideo(){return !document.hidden&&!window.diannowWindowActive&&!window.diannowCameraActive;}
-function resumeDesktopView(){
+function wantsDesktopVideo(){return !document.hidden&&!window.diannowWindowActive&&!window.diannowWindowSelecting?.()&&!window.diannowCameraActive;}
+function resumeDesktopView(refresh=true){
  if(!connected||!wantsDesktopVideo())return;
- beginVideoWatch();resumeVideoPlayback();send({type:'video-recover'});
+ beginVideoWatch();resumeVideoPlayback();
+ if(refresh)send({type:'video-recover'});
 }
+window.diannowRetryDesktopFrame=()=>{
+ if(!connected||!primed||!wantsDesktopVideo()||videoPlaybackBlocked||intentional)return;
+ if(video.paused)resumeVideoPlayback();
+ if(!lastVideoRecovery||Date.now()-lastVideoRecovery>1500){
+  syncVideoState(true,true);
+  if(send({type:'video-recover'}))lastVideoRecovery=Date.now();
+ }
+};
 function syncVideoState(force=false){const enabled=wantsDesktopVideo(),now=Date.now();""")
-once("value.videoEnabled!==!document.hidden","value.videoEnabled!==wantsDesktopVideo()")
+once("value.videoEnabled!==!document.hidden)syncVideoState(true)", "value.videoEnabled!==wantsDesktopVideo()&&Date.now()-lastVideoStateSentAt>=1000)syncVideoState(true,true)")
+once("function syncVideoState(force=false){const enabled=wantsDesktopVideo()", "function syncVideoState(force=false,reassert=false){const enabled=wantsDesktopVideo()")
+once("if(!send({type:'videoState',enabled}))return false;", "if(!send({type:'videoState',enabled,reassert}))return false;")
 once("videoRequestedEnabled:document.hidden?0:1", "videoRequestedEnabled:wantsDesktopVideo()?1:0")
 once("function send(event,fast=false,legacyState=false){","""function send(event,fast=false,legacyState=false){
  if(window.diannowLid?.restricted?.()&&['move','relative','touch','button','wheel','key','keyState','text'].includes(event.type))return false;
  if(window.diannowExtendedBusy?.()&&!['videoState','audioState','microphoneState','ping','disconnect','release','dropPendingInput'].includes(event.type))return false;
+ if(window.diannowViewChanging?.()&&['move','relative','touch','button','wheel','key','keyState','text'].includes(event.type))return false;
  if(window.diannowWindowActive&&['relative','move','release'].includes(event.type)&&window.diannowWindowInput?.(event))
   return event.type==='release'?writeInput(control,event):true;
  if(window.diannowWindowSelecting?.()&&['key','keyState','text'].includes(event.type))return false;
@@ -1004,7 +1021,8 @@ function recoverVideo(sample){
   remoteStream=new MediaStream(tracks);video.srcObject=remoteStream;
   videoRebound=true;observeVideoFrames();
  }
- if(!paused&&!decoderWorking){
+ if(!decoderWorking&&(!paused||age>=3000)){
+  syncVideoState(true,true);
   if(send({type:'video-recover'}))decoderRecoveryAttempts++;
   stage='video-recover';
  }
@@ -1239,7 +1257,8 @@ once(" const stale=Date.now()-Math.max(lastPong||0,lastPresentedFrame||0)>5500;\
  inputHealth.confirm(ch,wait).then(ok=>{
   if(silenceProbe===peer)silenceProbe=null;
   if(pc===peer&&!connecting&&(ok||!silent()))window.diannowRecovery.cancelReconnect?.(peer);
-  if(!ok&&pc===peer&&control===ch&&connected&&!connecting&&!document.hidden&&silent())queueReconnect(()=>control===ch&&silent());
+  if(!ok&&pc===peer&&control===ch&&connected&&!connecting&&!document.hidden&&silent()&&!window.diannowSwitchGrace?.(ch))
+   queueReconnect(()=>control===ch&&silent()&&!window.diannowSwitchGrace?.(ch));
  });''')
 once("}previousStats=inbound;", """windowStatsSample={inboundMissing:false,receivedDelta:videoReceived,decodedDelta:decoded,presentedDelta:presentation.delta,keyFramesDelta:receiverReport.videoKeyFramesDelta,pliDelta:receiverReport.videoPliDelta,freezeDelta:receiverReport.videoFreezeDelta,droppedDelta:receiverReport.videoDroppedDelta};
    if(!document.hidden&&Number.isFinite(firstFrameMs)&&Number.isFinite(sessionConnectMs)){
@@ -1277,6 +1296,10 @@ gestures=(root/'web/gestures.mjs').read_text(encoding='utf8')
 begin=page.index('class MotionQueue {')
 end=page.index('class SessionStateSync {',begin)
 page=page[:begin]+gestures.replace('export class ','class ')+'\n'+page[end:]
+session_sync=(root/'web/session-state.mjs').read_text(encoding='utf8')
+begin=page.index('class SessionStateSync {')
+end=page.index('const VIEWER_BUILD=',begin)
+page=page[:begin]+session_sync[session_sync.index('class SessionStateSync {'):].rstrip()+'\n'+page[end:]
 once("const channel=fast&&inputHealth.ready(motion)?motion:control;", """const channel=fast&&inputHealth.ready(motion)?motion:control;
  if(fast&&(!channel||channel.readyState!=='open'||channel.bufferedAmount>256))return false;
  const fallbackMotion=fast&&channel===control;
@@ -1538,12 +1561,12 @@ once("   if(connectStages.offerAtMs!=null&&connectStages.answerMs==null)",
 once(" window.diannowQuietQuality?.videoFrame?.(width,height);",
      """ if(window.desktopBoot?.awaitingFrame||!(wantsWindowVideo()?lastWindowPresentedFrame:lastPresentedFrame))window.desktopBoot?.stage?.('visible-frame');
  window.diannowQuietQuality?.videoFrame?.(width,height);""")
-once('</head>','<meta name="apple-mobile-web-app-capable" content="yes"><meta name="mobile-web-app-capable" content="yes"><link rel="stylesheet" href="./glass.css?v=110"><script defer src="./glass.js?v=110"></script><script defer src="./window-scene.js?v=110"></script><script src="./accessory-lock.js" defer></script><script src="./files.js" defer></script><script src="./camera.js" defer></script><script src="./speaker.js" defer></script></head>')
-page=re.sub(r'(<script src="\./[a-z-]+\.js)"',r'\1?v=110"',page)
+once('</head>','<meta name="apple-mobile-web-app-capable" content="yes"><meta name="mobile-web-app-capable" content="yes"><link rel="stylesheet" href="./glass.css?v=111"><script defer src="./glass.js?v=111"></script><script defer src="./window-scene.js?v=111"></script><script src="./accessory-lock.js" defer></script><script src="./files.js" defer></script><script src="./camera.js" defer></script><script src="./speaker.js" defer></script></head>')
+page=re.sub(r'(<script src="\./[a-z-]+\.js)"',r'\1?v=111"',page)
 for folder in (root/'wifi',root/'docs'/'wifi'):
     folder.mkdir(parents=True,exist_ok=True)
     (folder/'index.html').write_text(page,encoding='utf8',newline='\n')
-    (folder/'version.json').write_text('{"build":110}\n',encoding='utf8',newline='\n')
+    (folder/'version.json').write_text('{"build":111}\n',encoding='utf8',newline='\n')
     if folder != root/'wifi':
         for asset in ('signal.js','access.js','input-health.js','recovery.js','mode.js','quiet-power.js','pad.js','pad-gestures.js','host-directory.json','glass.js','glass.css','window-scene.js'):
             (folder/asset).write_bytes((root/'wifi'/asset).read_bytes())

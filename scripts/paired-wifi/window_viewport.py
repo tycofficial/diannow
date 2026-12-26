@@ -703,6 +703,7 @@ class NativeWindowFrames:
         self.next_sample = -math.inf
         self._scale_pool = []
         self._scale_shape = None
+        self._resize_job = None
 
     def wake(self):
         if self._quiet_waiting and self.quiet_quality is not None:
@@ -713,6 +714,11 @@ class NativeWindowFrames:
             self.loop.call_soon_threadsafe(self.changed.set)
 
     def attach(self, source):
+        if source is not self.source and self._resize_job is not None:
+            # cv2 may keep writing after its asyncio wrapper was cancelled.
+            # Drop this pool rather than share that destination with a new view.
+            self._scale_pool = []
+            self._resize_job.cancel()
         self.source = source
         self.previous, self.serial = None, -1
         self.scaled = self.quality = self.fps = self.encode_size = None
@@ -833,8 +839,18 @@ class NativeWindowFrames:
                                     self._scale_pool.append(dst)
                             else:
                                 dst.setflags(write=True)
-                            scaled=await asyncio.to_thread(cv2.resize,pixels,(encode_width,encode_height),
-                                                           dst=dst,interpolation=cv2.INTER_LINEAR)
+                            job = self._resize_job = asyncio.create_task(asyncio.to_thread(
+                                cv2.resize, pixels, (encode_width, encode_height),
+                                dst=dst, interpolation=cv2.INTER_LINEAR))
+                            try:
+                                scaled = await job
+                            except asyncio.CancelledError:
+                                if source is self.source or asyncio.current_task().cancelling():
+                                    raise
+                                return None
+                            finally:
+                                if self._resize_job is job:
+                                    self._resize_job = None
                             if source is not self.source or source.closed:
                                 return None
                             if (quiet != self.quiet_quality or

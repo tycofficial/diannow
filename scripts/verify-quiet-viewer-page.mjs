@@ -217,6 +217,7 @@ try{
      if(!['winList','winSelect','winEnd','winFit'].includes(m.type))return send(data);
      events.push(m);
      const reply={type:'appsReply',id:m.id,ok:true};
+     if(m.type==='winEnd')reply.desktopSize=[640,480];
      if(m.type==='winList')reply.items=Array.from({length:23},(_,i)=>({name:'应用窗口 '+(i+1)+' · 示例报告的长标题',key:'win'+i}));
      if(m.type==='winSelect'||m.type==='winFit')Object.assign(reply,{window:'fixture',name:'示例',video:'shared',
        size:[480,552],fitOwner:true,monitor:'virtual',monitorSize:[800,600],refresh:true,heartbeat:true});
@@ -272,9 +273,23 @@ try{
    assert.equal(choice.browserFit,true);assert.equal(choice.renderProtocol,3);assert.equal(choice.matchAspect,true);assert.equal(choice.key,'win22');
    assert(await page.locator('body').evaluate(b=>b.classList.contains('focusMode')));
    assert(Math.abs(choice.width/choice.height-width/height)<0.02,JSON.stringify(choice));
+   const transition=page.locator('#viewTransition');
+   await transition.waitFor({timeout:2500});
+   assert.equal(await transition.getAttribute('data-mode'),width===375?'reading':'window');
+   assert.equal(await transition.locator('.link-ribbon').count(),2);
+   assert.equal(await transition.locator('.link-percent').count(),0);
+   assert(await transition.evaluate(el=>{
+     const box=el.getBoundingClientRect();
+     return [...el.querySelectorAll('.link-orbit,.link-caption,.link-detail')].every(node=>{
+       const r=node.getBoundingClientRect();
+       return r.width>0&&r.left>=box.left-1&&r.right<=box.right+1&&r.top>=box.top-1&&r.bottom<=box.bottom+1;
+     });
+   }),'transition must fit '+width+'x'+height);
    await page.evaluate(()=>fixture.frame(640,480));
+   assert(await transition.isVisible(),'old desktop must not dismiss the handoff');
    assert.equal(await page.evaluate(()=>!!window.diannowWindowVideoActive),false,'a stale desktop frame must not enable the new window');
    await page.evaluate(()=>fixture.frame(480,552));
+   assert(await transition.isHidden(),'release the first valid app frame without a timer');
    assert.equal(await page.evaluate(()=>window.diannowWindowHeartbeat()),true);
    const bounds=await page.evaluate(()=>{
      const view=document.querySelector('#windowSurface').getBoundingClientRect();
@@ -337,7 +352,12 @@ try{
    }
    await picker.getByRole('button',{name:'返回原桌面'}).click();
    assert.equal(await page.evaluate(()=>window.diannowWindowActive),false);
-   console.log('Picker and fullscreen passed',width,height);
+   assert.equal(await transition.getAttribute('data-mode'),'desktop');
+   await page.evaluate(()=>fixture.frame(480,552));
+   assert(await transition.isVisible(),'old window must not be treated as the desktop');
+   await page.evaluate(()=>fixture.frame(640,480));
+   assert(await transition.isHidden(),'return only after a fresh desktop frame');
+   console.log('Picker, handoff and fullscreen passed',width,height);
  }
  await page.evaluate(()=>window.diannowLid.observe('readonly'));
  const before=await page.evaluate(()=>fixture.windows.length);
@@ -346,7 +366,7 @@ try{
  assert.equal(await page.evaluate(()=>fixture.windows.length),before);
  if(phone){
    await page.evaluate(()=>localStorage.setItem('diannow.start-mode','pad'));
-   await page.goto(origin+'/?windows=1&_release=110');
+   await page.goto(origin+'/?windows=1&_release=111');
    await page.evaluate(()=>{
      window.testPeer();
      const ch=window.diannowAppChannel(),send=ch.send.bind(ch);

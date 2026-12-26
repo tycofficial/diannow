@@ -116,6 +116,7 @@ class MockElement extends EventBus {
       }
     }
   }
+  before() {}
   after() {}
   replaceChildren(...nodes) {
     this.children = [...nodes];
@@ -619,4 +620,92 @@ const KEY_B = 'bbbbbbbbbbbbbbbbbbbb';
   assert.equal(ch.sent.filter(m => m.type === 'winEnd').length, 0, 'desktop pagehide must not send spurious winEnd');
 }
 
-console.log('verify-window-exit: all 7 scenarios passed');
+// 8. View progress is independent of connectivity. Only a post-ack frame
+// from the target desktop can release the cover over the old window.
+{
+  const h=createHarness();
+  const {selectReq,selectPromise}=await h.openPickerAndSelect({key:KEY_A,name:'A'});
+  const scene=h.elements.get('viewTransition');
+  assert.equal(scene.dataset.mode,'window');
+  assert.equal(scene.hidden,false);
+  assert.equal(h.win.diannowSwitchGrace(h.channel),true);
+  assert.equal(h.win.diannowSwitchGrace({readyState:'open'}),false);
+  h.channel.receive({type:'appsReply',id:selectReq.id,window:'a',name:'A',video:'shared',size:[440,820],heartbeat:true});
+  await selectPromise;
+  h.presentFrame(1280,720);
+  assert.equal(scene.hidden,false);
+  h.presentFrame(440,820);
+  assert.equal(scene.hidden,true);
+  h.win.diannowReturnToDesktop();
+  assert.equal(scene.dataset.mode,'desktop');
+  assert.equal(scene.hidden,false);
+  const end=h.lastSent(h.channel,'winEnd');
+  h.presentFrame(1280,720);
+  assert.equal(scene.hidden,false,'do not uncover in-flight video before the reply');
+  h.channel.receive({type:'appsReply',id:end.id,ok:true,desktopSize:[1280,720]});
+  await h.flushMicrotasks();
+  h.presentFrame(440,820);
+  assert.equal(scene.hidden,false);
+  h.presentFrame(1280,720);
+  assert.equal(scene.hidden,true);
+  h.advance(4000);
+  assert.equal(h.channel.sent.filter(m=>m.type==='winEnd').length,1);
+}
+
+// 9. A late return receipt cannot dismiss a newer application handoff.
+{
+  const h=createHarness();
+  await h.openPickerAndSelect({key:KEY_A,name:'A'},{window:'a',name:'A',video:'shared',size:[440,820]});
+  h.presentFrame(440,820);
+  h.win.diannowReturnToDesktop();
+  const end=h.lastSent(h.channel,'winEnd');
+  const {selectReq,selectPromise}=await h.openPickerAndSelect({key:KEY_B,name:'B'});
+  h.channel.receive({type:'appsReply',id:end.id,ok:true,desktopSize:[1280,720]});
+  await h.flushMicrotasks();
+  h.advance(8100);
+  assert.equal(h.win.diannowSwitchGrace(h.channel),false,'a dead connection must still recover');
+  assert.equal(h.win.diannowViewChanging(),true);
+  assert.equal(h.channel.sent.filter(m=>m.type==='winEnd').length,1);
+  h.channel.receive({type:'appsReply',id:selectReq.id,window:'b',name:'B',video:'shared',size:[800,600]});
+  await selectPromise;
+  h.presentFrame(800,600);
+  assert.equal(h.win.diannowWindowActive,true);
+  assert.equal(h.win.diannowViewChanging(),false);
+}
+
+// 10. Returning to a desktop of the same resolution still waits for fresh
+// video. A real close clears pending observers, even without a media callback.
+{
+  const h=createHarness();
+  await h.openPickerAndSelect({key:KEY_A,name:'A'},{window:'a',name:'A',video:'shared',size:[1280,720]});
+  h.presentFrame();
+  h.win.diannowReturnToDesktop();
+  const end=h.lastSent(h.channel,'winEnd');
+  h.channel.receive({type:'appsReply',id:end.id,ok:true,desktopSize:[1280,720]});
+  await h.flushMicrotasks();h.presentFrame();
+  assert(h.win.diannowViewChanging());
+  h.advance(120);h.presentFrame();
+  assert(!h.win.diannowViewChanging());
+  await h.openPickerAndSelect({key:KEY_B,name:'B'},{window:'b',name:'B',video:'shared',size:[440,820]});
+  h.channel.close();
+  assert(!h.win.diannowViewChanging());
+  h.presentFrame(440,820);
+  assert.equal(h.win.diannowWindowActive,false);
+}
+
+{
+  const h=createHarness();
+  await h.openPickerAndSelect({key:KEY_A,name:'A'},
+    {window:'layout',name:'A',video:'shared',size:[440,820],refresh:true,heartbeat:true});
+  h.presentFrame(1280,720);h.advance(200);h.presentFrame(1280,720);
+  assert(h.win.diannowViewChanging());
+  h.advance(700);
+  const refresh=h.lastSent(h.channel,'winRefresh');
+  assert.equal(h.channel.sent.filter(m=>m.type==='winConsumed'&&m.seq===0&&m.window==='layout').length,2);
+  h.channel.receive({type:'appsReply',id:refresh.id,ok:true,size:[1280,720]});
+  await h.flushMicrotasks();
+  assert.equal(h.win.diannowWindowActive,true,'validated frames should not wait for another interaction');
+  assert.equal(h.win.diannowViewChanging(),false);
+}
+
+console.log('verify-window-exit: exit, handoff and cancellation passed');
