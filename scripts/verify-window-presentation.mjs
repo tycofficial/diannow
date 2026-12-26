@@ -23,7 +23,7 @@ const paper={style:{},getBoundingClientRect(){
     left:bounds.x+parseFloat(this.style.left),top:bounds.y+parseFloat(this.style.top),
     width:parseFloat(this.style.width)*scale,height:parseFloat(this.style.height)*scale};
 }};
-const env={paper,size:[1508,1080],native:true,fill:false,viewport:{getBoundingClientRect:()=>bounds},
+const env={fontScale:{value:'auto'},paper,size:[1508,1080],native:true,fill:false,viewport:{getBoundingClientRect:()=>bounds},
   main:{getBoundingClientRect:()=>bounds,closest:selector=>['.with-panel','.with-panel:not(.with-window-picker)'].includes(selector)&&panel},
   window:{devicePixelRatio:2,diannowNotice:message=>notices.push(message)},document:{hidden:false},performance:{now:()=>now},
   paintCursor(){},fitCandidate(){},selecting:false,token:'window-a',layoutSignature:'',resizeTimer:0,
@@ -89,6 +89,22 @@ for(const profile of ['480','576','1080','1440']){
   assert.deepEqual([layout.width,layout.height,layout.matchAspect,layout.browserFit],[980,1004,true,true],
     'Switching the transmission ceiling must not resize text or move app controls');
 }
+env.window.diannowMode={clientKind:'desktop',touchTablet:false};
+env.window.screen={width:1440};
+Object.assign(bounds,{width:1440,height:824});
+for(const tier of ['480','576','1080','1440']){
+  env.window.diannowQuietQuality={cap:()=>tier};
+  const auto=env.targetPixels();
+  assert.deepEqual([auto.width,auto.height],[1066,610]);
+  env.fontScale.value='150';
+  assert.equal(env.targetPixels().width,960);
+  env.fontScale.value='100';
+  assert.equal(env.targetPixels().width,1440);
+  env.fontScale.value='auto';
+}
+env.window.diannowMode={clientKind:'iPad'};
+delete env.window.screen;
+Object.assign(bounds,{width:817,height:837});
 delete env.window.diannowQuiet;
 delete env.window.diannowQuietQuality;
 assert.equal(env.targetPixels().matchAspect,true,'The iPad requests aspect-matched native layout');

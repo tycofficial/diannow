@@ -34,7 +34,7 @@ win.addEventListener=(name,fn,...options)=>{
   if(name==='resize')resize=fn;
   listen(name,fn,...options);
 };
-const env={
+const env={fontScale:{value:'auto'},fontLabel:element(),
   document:{createElement:element,getElementById:()=>hint},window:win,Event,
   pc:Object.assign(new EventTarget(),{connectionState:'connected'}),control:channel(),connected:true,connecting:false,intentional:false,
   inputHealth:{ready:()=>true},setTimeout(fn,ms){assert(ms>0);clock.set(fn,ms);return fn;},

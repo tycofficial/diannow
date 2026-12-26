@@ -243,6 +243,21 @@ try{
    }
    await page.locator('#restoreTools').click();
    await open.click();await rows.first().waitFor();
+   if(desktop){
+     const scale=picker.locator('#windowTextScale');
+     assert.equal(await scale.inputValue(),'auto');
+     const ratio=await page.evaluate(()=>window.screen.width<=1680?1.35:window.screen.width<=1920?1.25:1.1);
+     assert(Math.abs(choice.width*ratio-width)<3,JSON.stringify({choice,width,ratio}));
+     const actual=await page.evaluate(()=>fixture.windows.length);
+     await scale.selectOption('150');
+     await page.waitForFunction(n=>fixture.windows.slice(n).some(e=>e.type==='winFit'),actual);
+     const enlarged=await page.evaluate(()=>fixture.windows.filter(e=>e.type==='winFit').at(-1));
+     assert(enlarged.width<choice.width,JSON.stringify({enlarged,choice}));
+     await open.click();await rows.first().waitFor();
+     assert.equal(await scale.inputValue(),'150');
+     await scale.selectOption('auto');
+     await open.click();await rows.first().waitFor();
+   }
    if(width===390){
      await picker.locator('.window-jump').click();
      assert(await picker.locator('.window-settings').isVisible());
@@ -269,7 +284,7 @@ try{
  assert.equal(await page.evaluate(()=>fixture.windows.length),before);
  if(phone){
    await page.evaluate(()=>localStorage.setItem('diannow.start-mode','pad'));
-   await page.goto(origin+'/?windows=1&_release=107');
+   await page.goto(origin+'/?windows=1&_release=108');
    await page.evaluate(()=>{
      window.testPeer();
      const ch=window.diannowAppChannel(),send=ch.send.bind(ch);

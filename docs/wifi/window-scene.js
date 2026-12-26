@@ -76,6 +76,27 @@
     if(token&&!selecting){ui.closePanel();$('compact')?.click();return;}
     markFullscreen(!fullNext);
   };
+  const fontLabel=make('label','window-render-label','窗口字号'),fontScale=make('select');
+  const fontKey='diannow.window-text.'+(window.diannowMode?.touchTablet?'tablet':window.diannowMode?.clientKind||'desktop');
+  fontScale.id='windowTextScale';fontScale.setAttribute('aria-label','窗口字号');
+  for(const value of ['auto','100','115','125','135','150','175','200']){
+    const label=value==='auto'?'自动 · '+Math.round(defaultTextZoom()*100)+'%':value+'%';
+    const option=make('option','',label);option.value=value;fontScale.append(option);
+  }
+  fontScale.value='auto';
+  try{
+    const saved=localStorage.getItem(fontKey);
+    if(['100','115','125','135','150','175','200'].includes(saved))fontScale.value=saved;
+  }catch{}
+  fontLabel.append(fontScale);
+  fontScale.onchange=()=>{
+    try{localStorage.setItem(fontKey,fontScale.value);}catch{}
+    lastFullViewportPixels=null;correctedFit=null;
+    if(native&&token&&!selecting){
+      ui.closePanel();requestFit();
+      window.diannowNotice?.('窗口重新排版，画质保持不变');
+    }
+  };
   const fitLabel=make('label','window-render-label','屏幕适配'),fitChoice=make('select');
   for(const [value,text] of [['contain','完整显示 · 不裁切'],['cover','铺满 · 可能裁边']]){
     const option=make('option','',text);option.value=value;fitChoice.append(option);
@@ -102,12 +123,13 @@
   heading.append(count,reload);library.append(heading,readTip,hint,list);
   window.addEventListener('resize',showReading,{passive:true});
   window.addEventListener('diannow-quiet-quality',showReading);
-  options.append(make('strong','','画面与适配'),fitLabel,renderLabel,qualityLabel,rateLabel,profileHint,workspaceHint);
+  options.append(make('strong','','画面与适配'),fontLabel,fitLabel,renderLabel,qualityLabel,rateLabel,profileHint,workspaceHint);
   body.append(library,options);dialog.append(toolbar,body);
   const quietProfile=window.diannowQuietQuality?.mount(qualityLabel);
   rendering.onchange=()=>{
     showReading();
     const continuous=rendering.value==='video';
+    fontLabel.hidden=!continuous;
     qualityLabel.hidden=rateLabel.hidden=profileHint.hidden=!continuous||isQuiet();
     if(quietProfile)quietProfile.hidden=!isQuiet();
   };
@@ -229,7 +251,9 @@
     // Size the Windows layout in CSS pixels. A new stream cap must not shrink
     // text or move controls. A narrow phone needs room for desktop app chrome.
     const density=mobile?Math.min(1.2,Math.max(1,window.devicePixelRatio||1)):1;
-    const scale=Math.max(density,client==='phone'&&r.width>0?440/r.width:1);
+    const textZoom=fontScale.value==='auto'?defaultTextZoom():Number(fontScale.value)/100;
+    const base=Math.max(density,client==='phone'&&r.width>0?440/r.width:1);
+    const scale=base/textZoom;
     const even=n=>Math.max(2,2*Math.round(n*scale/2));
     const dimensions={width:even(r.width),height:even(r.height)};
     if(r.width>0&&r.height>0&&!main.closest('.with-panel'))lastFullViewportPixels=dimensions;
@@ -240,6 +264,14 @@
     const fit=n=>Math.max(2,2*Math.floor(n*limit/2));
     return {width:fit(pixels.width),height:fit(pixels.height),phone:client==='phone',matchAspect:true,browserFit:true,
       quality:!isQuiet()&&quality.value==='4k'?'4k':'2k',fps:rate.value==='60'?60:120};
+  }
+  function defaultTextZoom(){
+    const mode=window.diannowMode;
+    if(mode?.clientKind!=='desktop'||mode.touchTablet)return 1;
+    // The browser reports logical screen pixels, not physical inches. Use
+    // the screen so opening a side panel cannot change the selected zoom.
+    const width=window.screen?.width||window.innerWidth||1440;
+    return width<=1680?1.35:width<=1920?1.25:1.1;
   }
   function fitSignature({width,height,quality,fps}){return quality+' '+fps+' '+width+'×'+height+' '+(window.diannowQuietQuality?.cap?.()||'normal');}
   function canFit(){
