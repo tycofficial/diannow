@@ -1164,11 +1164,13 @@ class Service(LidAccess):
         # No power transition is permitted from a rolling/secondary instance.
         while not self.rolling:
             try:
+                if await self.quiet_power.check_cpu_limit(time.time()):
+                    self.status(quietPower=self.quiet_power.compact_snapshot())
                 await self._power_tick()
             except (OSError, ValueError, RuntimeError):
                 self.night_power.error = 'night-unavailable'
             delay = check_delay(time.time(), self.standby_check_interval, self.night_power.week)
-            await asyncio.sleep(delay)
+            await asyncio.sleep(self.quiet_power.cpu_check_delay(time.time(), delay))
 
     async def maintain(self, ws):
         last_announcement=time.monotonic()

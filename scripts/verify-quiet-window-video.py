@@ -102,6 +102,23 @@ async def still_and_pacing():
         frame = await stream.next_frame(source)
         assert frame.opaque['fps'] == 10 and clock.now - previous >= .1 - 1e-9
 
+        # A 120 Hz source must actually deliver the negotiated cadence, not
+        # just advertise the new rate while the old 15 fps timer keeps running.
+        for rate, hz in ((60, 120), (120, 120), (120, 60), (30, 120), (15, 120)):
+            stream.quiet_fps = rate
+            source = sample(128, 64)
+            source.placement.source_fps = source.placement.target_fps = hz
+            stream.attach(source)
+            expected = min(rate, hz)
+            assert stream.expected_profile() == (128, 64, expected, True)
+            for _ in range(8):
+                previous = clock.now
+                source.serial += 1
+                source.captured = clock.now
+                frame = await stream.next_frame(source)
+                assert frame.opaque['windowFresh'] and frame.opaque['fps'] == expected
+                assert abs(clock.now - previous - 1 / expected) < 1e-9
+
 
 async def concurrent_resize():
     # A high-quality resize finishes after a downgrade. Never hand that
@@ -126,6 +143,20 @@ async def concurrent_resize():
     assert attempted == [(2560, 1440), (854, 480)]
     assert (frame.width, frame.height) == (854, 480)
     assert frame.to_ndarray()[0, 0, 0] == 73 and stream.fresh_frames == 1
+
+    # The quality can remain unchanged during a rate downgrade.
+    stream.quiet_fps = 120
+    source.serial += 1
+
+    async def lower_rate(function, pixels, size, *, dst, interpolation):
+        stream.quiet_fps = 15
+        stream.wake()
+        dst.fill(74)
+        return dst
+
+    with patch.object(asyncio, 'to_thread', lower_rate):
+        frame = await stream.next_frame(source)
+    assert frame.opaque['fps'] == 15, 'A completed resize must respect a concurrent fps downgrade'
 
 
 async def selection_and_fit():
@@ -210,8 +241,15 @@ async def tile_path():
 
     session.run, session.send = run, send
     with patch.object(scene, 'time', SimpleNamespace(perf_counter=clock)), patch.object(asyncio, 'sleep', clock.sleep):
-        await session.push(1)
-    assert len(times) == 18 and all(b - a >= 1 / 15 - 1e-9 for a, b in zip(times, times[1:]))
+        for rate, hz, expected in ((None, 120, 15), (60, 120, 60), (120, 120, 120), (120, 60, 60)):
+            times.clear()
+            channel.readyState = 'open'
+            if rate is not None:
+                session.desktop.quiet_fps = rate
+                source.placement = SimpleNamespace(target_fps=hz)
+            await session.push(1)
+            assert len(times) == 18
+            assert all(abs(b - a - 1 / expected) < 1e-9 for a, b in zip(times, times[1:]))
 
 
 async def idle_recovery():

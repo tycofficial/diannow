@@ -91,14 +91,16 @@ def target_mode(portrait, mobile, quality='1440'):
     return (1440,2560,1) if portrait else (2560,1440,0)
 
 
-def candidate(before, portrait, *, mobile=False, quality='1440'):
+def candidate(before, portrait, *, mobile=False, quality='1440', fps=15):
     w,h,orientation = target_mode(portrait,mobile,quality)
     old = before.mode
-    # Retain the low idle refresh when available. Encoding remains capped at 15 fps.
+    # Match the requested cap where supported, then try lower refreshes.
+    # Only use a higher refresh if all lower choices are unavailable.
     modes = [m for m in supported_modes(before.name)
              if (m.width,m.height,m.orientation,m.bits)==(w,h,orientation,32)
-             and m.frequency in (30,60)]
-    for m in sorted(modes,key=lambda m:m.frequency):
+             and m.frequency in (30,60,90,120)]
+    target=max(30,min(fps,120))
+    for m in sorted(modes,key=lambda m:(m.frequency>target,abs(m.frequency-target))):
         m.x,m.y = old.x,old.y
         if old.x+old.width<=0:
             m.x+=old.width-w
@@ -127,7 +129,7 @@ class TemporaryMode:
     def __init__(self):
         self.original = self.expected = None
 
-    def apply(self, display, portrait, allowed, *, mobile=False, quality='1440'):
+    def apply(self, display, portrait, allowed, *, mobile=False, quality='1440', fps=15):
         if not eligible(display) or not allowed():
             raise RuntimeError('Only an authorized private virtual output may change')
         with ccd.WORKSPACE_LOCK, physical_pixels():
@@ -137,9 +139,14 @@ class TemporaryMode:
             if self.original and (self.original.identity!=before.identity or spec(before.mode)!=self.expected):
                 raise RuntimeError('Workspace was changed externally')
             target = target_mode(portrait,mobile,quality)
-            if spec(before.mode)[2:5] == target:
-                return before.display
-            mode=candidate(before,portrait,mobile=mobile,quality=quality)
+            same=spec(before.mode)[2:5] == target
+            if same and before.mode.frequency==max(30,fps):return before.display
+            try:
+                mode=candidate(before,portrait,mobile=mobile,quality=quality,fps=fps)
+            except RuntimeError:
+                if same:return before.display
+                raise
+            if spec(before.mode)==spec(mode):return before.display
             checked=inspect(before.name)
             if (before.identity != checked.identity or spec(before.mode) != spec(checked.mode)
                     or before.others != checked.others or not allowed()):

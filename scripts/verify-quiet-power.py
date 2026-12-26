@@ -280,10 +280,37 @@ async def interrupted(state):
     assert backend.active == QUIET and all(backend.outputs.values())
 
 
+async def temporary_cpu(state):
+    for active in (QUIET, BASE):
+        backend = Backend(active=active, reused=True)
+        path = state / 'temporary-cpu.json'
+        path.write_text(json.dumps(dict(plan=QUIET, before=[5, 5], limit=[40, 30], until=100)))
+        limits = [40, 30 if active == QUIET else 18]
+        backend.cpu_limits = lambda guid: list(limits)
+        def apply(flag, guid, group, key, value):
+            assert (guid, group, key) == (QUIET, power.SUB_PROCESSOR, power.PROCTHROTTLEMAX)
+            limits[('/setacvalueindex', '/setdcvalueindex').index(flag)] = int(value)
+        backend._powercfg = apply
+        manager = power.QuietPowerManager(backend=backend, state_dir=state)
+        assert manager.cpu_check_delay(98, 60) == 2
+        await manager.check_cpu_limit(99)
+        assert limits[0] == 40 and not backend.calls
+        backend.fail.add('list')
+        await manager.check_cpu_limit(100)
+        assert path.exists() and manager.cpu_check_delay(101, 60) == 60
+        backend.fail.clear()
+        manager = power.QuietPowerManager(backend=backend, state_dir=state)
+        await manager.check_cpu_limit(101)
+        assert limits == [5, 5 if active == QUIET else 18]
+        assert not path.exists() and backend.active == active
+        assert (('switch', QUIET) in backend.calls) == (active == QUIET)
+        assert manager.cpu_check_delay(102, 60) == 60
+
+
 async def main():
     with patch.object(power.subprocess, 'run', side_effect=AssertionError('real command forbidden')):
         check_windows_adapter()
-        for test in (transitions, manual_plan, errors, interrupted):
+        for test in (transitions, manual_plan, errors, interrupted, temporary_cpu):
             with TemporaryDirectory() as folder:
                 await test(Path(folder))
     print('PASS: simulated normal / fake-off / standby / authenticated wake / restart / restore / failures.')

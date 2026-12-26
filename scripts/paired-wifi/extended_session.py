@@ -326,7 +326,7 @@ class ExtendedSession:
         if not self.active or self.camera is None or self.frame_source is None or self.display is None:
             return
         limit = getattr(self.desktop, 'quiet_quality', None)
-        rate = 15 if limit else max(15, min(120, _effective_refresh(self.display), int(fps)))
+        rate = max(15, min(120, _effective_refresh(self.display), getattr(self.desktop,'quiet_fps',15) if limit else int(fps)))
         # The rate may be lowered on entering quiet mode even if the source is
         # a 120 Hz virtual display. Serialize a rapid mode reversal as well.
         if self._pending_rate == (self.epoch, rate):
@@ -557,7 +557,7 @@ class ExtendedSession:
                     pass
 
             hardware = bool(getattr(getattr(getattr(self.desktop, 'owner', None), 'frame_source', None), 'hardware', False))
-            requested_fps = 15 if getattr(self.desktop, 'quiet_quality', None) else int(getattr(self.desktop, 'requested_fps', 60) or 60)
+            requested_fps = getattr(self.desktop,'quiet_fps',15) if getattr(self.desktop, 'quiet_quality', None) else int(getattr(self.desktop, 'requested_fps', 60) or 60)
             cancelled = threading.Event()
             holder = {}
             worker_future = asyncio.ensure_future(
@@ -661,7 +661,7 @@ class ExtendedSession:
                 self.desktop.source_height,
                 self.desktop.requested_quality,
             )
-            fps = 15 if limit else max(15, min(120, refresh, int(getattr(self.desktop, 'requested_fps', 60) or 60)))
+            fps = max(15,min(refresh,getattr(self.desktop,'quiet_fps',15))) if limit else max(15, min(120, refresh, int(getattr(self.desktop, 'requested_fps', 60) or 60)))
             if rate != fps:
                 self.update_fps(fps)
             track = getattr(self.desktop, 'track', None)
@@ -753,7 +753,7 @@ class ExtendedSession:
                 self.desktop.source_height,
                 getattr(self.desktop, 'requested_quality', '1440'),
             )
-            fps = 15 if limit else max(15, min(120, self.desktop.refresh, int(getattr(self.desktop, 'requested_fps', 60) or 60)))
+            fps = max(15,min(self.desktop.refresh,getattr(self.desktop,'quiet_fps',15))) if limit else max(15, min(120, self.desktop.refresh, int(getattr(self.desktop, 'requested_fps', 60) or 60)))
             track = getattr(self.desktop, 'track', None)
             if track is not None:
                 track.switch_source(

@@ -771,7 +771,11 @@
           if(!enabled||e.button!==0||!e.isPrimary||drag)return;
           e.stopPropagation();
           suppress=false;
-          button.setPointerCapture(e.pointerId);
+          // Touch already has implicit capture. Some embedded WebKit views
+          // reject explicit capture when the pointer type has just changed.
+          if(e.pointerType!=='touch'){
+            try{button.setPointerCapture(e.pointerId);}catch{return;}
+          }
           drag={id:e.pointerId,item,x:e.clientX,y:e.clientY,left:item.x,top:item.y};
         });
         button.addEventListener('pointermove',move);

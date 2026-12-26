@@ -50,21 +50,21 @@ once('  const offer=active.localDescription;', r'''  const allowReverse=forceRel
 once("let reply;\n try{reply=await api('/api/ice',{cache:'no-store'})}catch{return}","const reply=await api('/api/ice',{cache:'no-store'});")
 once("viewerRelayTransport:tcpFallback?'tcp':undefined", 'wifiRelay:fullGather')
 once('12.02 · 23</small>','v108 · 远程桌面</small>')
-once('const VIEWER_BUILD=24;','const VIEWER_BUILD=108;')
+once('const VIEWER_BUILD=24;','const VIEWER_BUILD=109;')
 once("const mode=document.getElementById('deviceMode').value;pad.hidden=mode!=='trackpad';",
      """const mode=document.getElementById('deviceMode').value;
  if(mode==='trackpad'){window.diannowRecovery.discard();window.diannowMode.select('pad');return;}
  pad.hidden=true;""")
 begin=page.index('<label>清晰度 <select id="quality">')
 end=page.index('</select> fps</label>',begin)+len('</select> fps</label>')
-page=page[:begin]+'''<label>桌面清晰度 <select id="quality"><option value="1440" selected>2K · 2560 × 1440</option><option value="2160">4K · 3840 × 2160</option></select></label> <label>桌面目标帧率 <select id="framerate"><option value="120" selected>120 fps</option><option value="60">60 fps</option></select></label>'''+page[end:]
-once('固定目标 480P / 60fps</span>','桌面目标 2K · 120 fps</span>')
+page=page[:begin]+'''<label>桌面清晰度 <select id="quality"><option value="1440" selected>2K · 2560 × 1440</option><option value="2160">4K · 3840 × 2160</option></select></label> <label>桌面目标帧率 <select id="framerate"><option value="60" selected>60 fps</option><option value="120">120 fps</option></select></label>'''+page[end:]
+once('固定目标 480P / 60fps</span>','桌面目标 2K · 60 fps</span>')
 once('function updateQualityLabels(){', '''let observedRoute=null,routeDescription='线路测量中';
-qualitySelect.value='1440';fpsSelect.value='120';
+qualitySelect.value='1440';fpsSelect.value='60';
 try{
  const quality=sessionStorage.getItem('diannow.wifi.quality'),fps=sessionStorage.getItem('diannow.wifi.fps');
  if(quality==='2160'||sessionStorage.getItem('diannow.mirror-fit')==='adaptive4k')qualitySelect.value='2160';
- if(fps==='60')fpsSelect.value='60';
+ if(fps==='120')fpsSelect.value='120';
  if(quality&&quality!==qualitySelect.value)sessionStorage.setItem('diannow.wifi.quality',qualitySelect.value);
  if(fps&&fps!==fpsSelect.value)sessionStorage.setItem('diannow.wifi.fps',fpsSelect.value);
 }catch{}
@@ -130,7 +130,7 @@ once('async function connect(){',"""function primeRecovery(){
  if(!video.videoWidth||Date.now()-lastPresentedFrame>1800||performance.now()-inputConnectedAt<(inputHealth.rtt(control)>200?4000:1000))return;
  window.diannowRecovery.prime(async()=>{const config=await window.diannowWifi.waitForRelay(pairingKey);return config&&normalizeIceServers(config.iceServers)},async (desc,separate)=>{
   const id=viewerId.slice(0,43)+'-reserve-'+crypto.randomUUID().slice(0,12);
-  const payload={viewerId:id,viewerVersion:'wifi-'+VIEWER_BUILD,clientKind:window.diannowMode.clientKind,separateControl:separate,wifiFast:true,wifiCamera:true,wifiSharedWindow:true,type:desc.type,sdp:desc.sdp,
+  const payload={viewerId:id,viewerVersion:'wifi-'+VIEWER_BUILD,clientKind:window.diannowMode.clientKind,separateControl:separate,wifiFast:true,wifiCamera:true,wifiSharedWindow:true,quietRate:true,type:desc.type,sdp:desc.sdp,
    preferences:{display:desiredDisplay,...desktopProfile(),videoEnabled:false,wifiRelay:true}};
   const reply=await api('/api/offer',{method:'POST',body:JSON.stringify(payload)});if(!reply.ok)throw Error('备用线路尚未就绪');return reply.json();
  }).catch(()=>{});
@@ -371,7 +371,7 @@ once("function bindChannel(channel){const peer=pc;", """function bindChannel(cha
 once("connected=state==='connected';","connected=state==='connected';if(!connected)quietQuality.reset();")
 once("if(connecting)return;connecting=true;intentional=false;clearTimeout(autoRetry);",
      "if(connecting)return;if(outageAt===null)outageAt=performance.now();frameTimingStart=outageAt;firstFrameMs=null;sessionConnectMs=null;const routeLost=transportLost()||!!pc&&!inputHealth.ready(control);connecting=true;intentional=false;clearTimeout(autoRetry);")
-once("viewerVersion:'12.02.'+VIEWER_BUILD,separateControl:slot.separate","viewerVersion:'12.02.'+VIEWER_BUILD,clientKind:window.diannowMode.clientKind,separateControl:slot.separate,wifiCamera:true,wifiSharedWindow:true")
+once("viewerVersion:'12.02.'+VIEWER_BUILD,separateControl:slot.separate","viewerVersion:'12.02.'+VIEWER_BUILD,clientKind:window.diannowMode.clientKind,separateControl:slot.separate,wifiCamera:true,wifiSharedWindow:true,quietRate:true")
 once("pc.ontrack=event=>{if(!current())return;", "pc.ontrack=event=>{if(!current()||event.track===slot.camera?.receiver.track)return;")
 once('receiverReport={receivedFps:', 'receiverReport={connectMs:sessionConnectMs,heartbeatMs:pingRtt,controlAckMs:inputHealth.rtt(control),receivedFps:')
 once("const iceReady=await loadIce();","const iceReady=window.diannowRecovery.canTake(routeLost)||await loadIce();")
@@ -1425,6 +1425,27 @@ once("window.desktopBoot.stage('ready');if(stoppedHistoryReturn())", "window.des
 once("let observedRoute=null,routeDescription='线路测量中';", "let observedRoute=null,routeDescription='线路测量中';\n// Video Channels is opt-in for this viewer only. No resolution, input,\n// microphone, camera, Windows endpoint or connection settings change.\nwindow.diannowMovieMode=(()=>{\n const sync=window.diannowRecovery.createMovieSync?.();\n const picture=window.diannowRecovery.createMoviePicture?.(video);\n const button=()=>document.getElementById('channelsMode');\n let active=false,openedSound=false,delay=null,output=null;\n function indicate(on){\n  const el=button();if(!el)return;\n  el.setAttribute('aria-pressed',String(on));\n  el.title=on?'退出视频号模式，恢复原设置':'视频号模式 · 同时缓冲画面和声音';\n }\n function soundDelay(ms){\n  const node=audioLimiter||audioGain;\n  if(delay&&(!ms||node!==output)){\n   try{output.disconnect(delay);delay.disconnect();if(output===node)node.connect(audioContext.destination);}catch{}\n   delay=output=null;\n  }\n  if(!ms||!node||!audioContext?.createDelay||audioOutputMode!=='webaudio')return;\n  if(!delay){\n   const next=audioContext.createDelay(.8);\n   next.delayTime.value=ms/1000;\n   next.connect(audioContext.destination);\n   node.connect(next);\n   try{node.disconnect(audioContext.destination);}\n   catch{node.disconnect();node.connect(next);}\n   output=node;delay=next;\n  }\n }\n function pause(){\n  sync?.reset();picture?.stop();soundDelay(0);\n }\n function leave(restore=true){\n  if(!active)return;\n  active=false;indicate(false);pause();\n  if(restore&&openedSound&&audioEnabled){\n   audioEnabled=false;\n   if(connected)send({type:'audioState',enabled:false});\n   resetAudioOutput();\n  }\n  openedSound=false;\n }\n function update(stats,v,a){\n  if(!active)return;\n  if(!audioEnabled||window.diannowCameraActive){leave(false);return;}\n  if(!connected||document.hidden||window.diannowWindowActive&&!window.diannowWindowVideoActive){\n   pause();return;\n  }\n  const pair=sync?.apply(pc,video.srcObject?.getVideoTracks?.()[0],remoteAudioStream?.getAudioTracks?.()[0],observedRoute,stats,v,a);\n  if(!pair){pause();return;}\n  soundDelay(pair.audioNative?0:pair.audioMs);\n  if(pair.videoNative)picture?.stop();\n  else picture?.start(pair.videoMs);\n }\n async function toggle(){\n  if(active){leave();notice('已退出视频号模式，恢复原设置');return;}\n  if(!connected||!pc||!desktopAudioAvailable||!audioTracksReady()||!video.srcObject?.getVideoTracks?.().length){\n   notice('请等待电脑画面和声音通道就绪');return;\n  }\n  if(window.diannowCameraActive||window.diannowWindowActive&&!window.diannowWindowVideoActive){\n   notice('请在远程桌面或视频窗口使用视频号模式');return;\n  }\n  active=true;openedSound=!audioEnabled;indicate(true);\n  if(openedSound||audioOutputMode==='webaudio-suspended'){\n   audioEnabled=true;\n   const starting=enableAudio(true);\n   update();await starting;\n  }\n  if(!active)return;\n  if(!audioEnabled){leave(false);return;}\n  update();notice('视频号模式已开启 · 画面和声音同步缓冲');\n }\n document.addEventListener('visibilitychange',()=>{if(active)document.hidden?pause():update();});\n window.addEventListener('pagehide',()=>leave(),{capture:true});\n return {toggle,leave,pause,update,active:()=>active,viewChanged(){picture?.stop();update();}};\n})();\n")
 once("document.getElementById('audio').onclick=async()=>{if(audioEnabled)", "document.getElementById('audio').onclick=async()=>{window.diannowMovieMode?.leave(false);if(audioEnabled)")
 once("document.getElementById('audioMode').onchange=async()=>{audioFallbackPreferred=", "document.getElementById('audioMode').onchange=async()=>{window.diannowMovieMode?.leave(false);audioFallbackPreferred=")
+# Only an authenticated paired control connection may start remote playback.
+# A rejection waits for an explicit gesture instead of retrying on each pong.
+once('function speakerState(state,label){', """let firstSoundPending=true;
+function startViewerSound(){
+ if(!firstSoundPending||!connected||intentional||!pairingKey||document.hidden||window.top!==window.self||
+    pc?.connectionState!=='connected'||control?.readyState!=='open'||!inputHealth.ready(control)||
+    window.diannowLid?.restricted?.()!==false||!desktopAudioAvailable||!audioTracksReady()||
+    window.diannowCameraActive||window.diannowMovieMode?.active?.())return;
+ firstSoundPending=false;
+ if(!audioEnabled){audioEnabled=true;void enableAudio(false);}
+}
+function speakerState(state,label){""")
+once("desktopAudioAvailable=Boolean(value.audio);displayPong(value);", """desktopAudioAvailable=Boolean(value.audio);
+ if(channel===control&&value.lidViewOnly===false){
+   startViewerSound();
+   window.diannowAutoMicrophone?.(value);
+ }
+ displayPong(value);""")
+once("speakerState('off','声音关闭');notice('请再次点击开启声音，允许浏览器播放')", """speakerState('waiting','点按开声');notice('浏览器暂停了播放，点一下「点按开声」即可听到电脑声音')""")
+once("window.diannowMovieMode?.leave(false);if(audioEnabled)", "window.diannowMovieMode?.leave(false);if(audioEnabled||connected&&desktopAudioAvailable&&audioTracksReady())firstSoundPending=false;if(audioEnabled)")
+once("window.diannowMovieMode?.leave(false);audioFallbackPreferred=", "window.diannowMovieMode?.leave(false);if(connected&&desktopAudioAvailable&&audioTracksReady())firstSoundPending=false;audioFallbackPreferred=")
 once("window.diannowSetCameraView=active=>{", "window.diannowSetCameraView=active=>{\n if(active)window.diannowMovieMode?.leave();")
 once("  window.diannowRecovery.resetReceiverDelay?.(pc,video.srcObject?.getVideoTracks?.()[0]);", "  window.diannowRecovery.resetReceiverDelay?.(pc,video.srcObject?.getVideoTracks?.()[0]);\n  window.diannowMovieMode?.viewChanged();")
 once("async function closeConnection(){quietQuality.reset();", "async function closeConnection(){if(intentional)window.diannowMovieMode?.leave();else window.diannowMovieMode?.pause();quietQuality.reset();")
@@ -1492,12 +1513,12 @@ once("   if(connectStages.offerAtMs!=null&&connectStages.answerMs==null)",
 once(" window.diannowQuietQuality?.videoFrame?.(width,height);",
      """ if(!(wantsWindowVideo()?lastWindowPresentedFrame:lastPresentedFrame))window.desktopBoot?.stage?.('visible-frame');
  window.diannowQuietQuality?.videoFrame?.(width,height);""")
-once('</head>','<meta name="apple-mobile-web-app-capable" content="yes"><meta name="mobile-web-app-capable" content="yes"><link rel="stylesheet" href="./glass.css?v=108"><script defer src="./glass.js?v=108"></script><script defer src="./window-scene.js?v=108"></script><script src="./accessory-lock.js" defer></script><script src="./files.js" defer></script><script src="./camera.js" defer></script><script src="./speaker.js" defer></script></head>')
-page=re.sub(r'(<script src="\./[a-z-]+\.js)"',r'\1?v=108"',page)
+once('</head>','<meta name="apple-mobile-web-app-capable" content="yes"><meta name="mobile-web-app-capable" content="yes"><link rel="stylesheet" href="./glass.css?v=109"><script defer src="./glass.js?v=109"></script><script defer src="./window-scene.js?v=109"></script><script src="./accessory-lock.js" defer></script><script src="./files.js" defer></script><script src="./camera.js" defer></script><script src="./speaker.js" defer></script></head>')
+page=re.sub(r'(<script src="\./[a-z-]+\.js)"',r'\1?v=109"',page)
 for folder in (root/'wifi',root/'docs'/'wifi'):
     folder.mkdir(parents=True,exist_ok=True)
     (folder/'index.html').write_text(page,encoding='utf8',newline='\n')
-    (folder/'version.json').write_text('{"build":108}\n',encoding='utf8',newline='\n')
+    (folder/'version.json').write_text('{"build":109}\n',encoding='utf8',newline='\n')
     if folder != root/'wifi':
         for asset in ('signal.js','access.js','input-health.js','recovery.js','mode.js','quiet-power.js','pad.js','pad-gestures.js','host-directory.json','glass.js','glass.css','window-scene.js'):
             (folder/asset).write_bytes((root/'wifi'/asset).read_bytes())

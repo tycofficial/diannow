@@ -352,6 +352,7 @@ class WindowPlacement:
         self.allow_reading = self.allow_layout = None
         self.browser_fit = False
         self.quiet_fit = False
+        self.quiet_fps = None
         self.mode_note = ''
         self.hwnd, self.ident = hwnd, ident
         self.lease = None
@@ -476,7 +477,8 @@ class WindowPlacement:
                 if len(dedicated)==1 and valid():
                     lease_mode=self.lease.setdefault('temporary_mode',TemporaryMode())
                     try:
-                        virtual=lease_mode.apply(dedicated[0],height>width,valid,mobile=reading,quality=tier)
+                        virtual=lease_mode.apply(dedicated[0],height>width,valid,mobile=reading,quality=tier,
+                                                 fps=self.quiet_fps or QUIET_WINDOW_FPS)
                         portrait_mode=reading
                         if reading:self.mode_note='手机适配 · 退出后恢复'
                     except (OSError,RuntimeError,ValueError):
@@ -522,7 +524,7 @@ class WindowPlacement:
             width, height = fitted_size(width, height, fit_usable_w, fit_usable_h,
                                         minimum_width=minimum, maximize=virtual is not None and not self.browser_fit)
             self.source_fps = max(1, screen.get('sourceHz') or screen.get('refresh') or 60)
-            self.target_fps = min(fps, self.source_fps)
+            self.target_fps = min(self.quiet_fps or fps, self.source_fps)
             self.output = 'virtual' if virtual else 'desktop'
             self.monitor_size = tuple(screen['bounds'][2:])
             x += (usable_width - width) // 2
@@ -691,6 +693,7 @@ class NativeWindowFrames:
         # Keep both values across attach() so replacing the selected window
         # cannot reset the per-connection quality or bypass its cadence.
         self.quiet_quality = None
+        self.quiet_fps = QUIET_WINDOW_FPS
         self.last_output_at = -math.inf
         self._quiet_waiting = False
         self.scaled = None
@@ -737,7 +740,7 @@ class NativeWindowFrames:
         quality = window_quality(getattr(source.placement, 'quality', DEFAULT_WINDOW_QUALITY)) if quiet is None else quiet
         size = rendition_size(width, height, quality, quiet_quality=quiet)
         fps = int(source.placement.target_fps)
-        return quality, size, fps if quiet is None else min(fps, QUIET_WINDOW_FPS)
+        return quality, size, fps if quiet is None else min(fps, self.quiet_fps)
 
     def expected_profile(self):
         source = self.source
@@ -834,7 +837,8 @@ class NativeWindowFrames:
                                                            dst=dst,interpolation=cv2.INTER_LINEAR)
                             if source is not self.source or source.closed:
                                 return None
-                            if quiet != self.quiet_quality:
+                            if (quiet != self.quiet_quality or
+                                    (quality, (encode_width, encode_height), fps) != self._output_profile(source, pixels)):
                                 # Never return a completed resize from the old
                                 # power mode after a concurrent downgrade.
                                 continue

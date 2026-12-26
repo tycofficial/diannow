@@ -60,16 +60,16 @@ function loadRecovery() {
   assert.match(signal, /const\s+rotatedHostBuild\s*=\s*65\s*;/);
   assert.match(signal, /const\s+previousHostBuild\s*=\s*94\s*;/);
   assert.match(signal, /const\s+currentHostBuild\s*=\s*95\s*;/);
-  assert.match(signal, /const\s+viewerBuild\s*=\s*108\s*;/);
+  assert.match(signal, /const\s+viewerBuild\s*=\s*109\s*;/);
 
   const hostPy = read('scripts/paired-wifi/host.py');
   assert.match(hostPy, /MEDIA_BUILD\s*=\s*95\b/);
   assert.match(hostPy, /--rolling-slot[\s\S]*?\b94,MEDIA_BUILD\b/);
 
   const buildPy = read('scripts/paired-wifi/build.py');
-  assert.match(buildPy, /VIEWER_BUILD=108/);
-  assert.match(buildPy, /\?v=108/);
-  assert.match(buildPy, /\{"build":108\}/);
+  assert.match(buildPy, /VIEWER_BUILD=109/);
+  assert.match(buildPy, /\?v=109/);
+  assert.match(buildPy, /\{"build":109\}/);
   assert.ok(buildPy.includes('createWindowStallGuard'), 'build.py must wire createWindowStallGuard');
   assert.ok(buildPy.includes('recoverWindowVideo'), 'build.py must wire recoverWindowVideo');
   assert.ok(buildPy.includes('recoverVideo(windowStatsSample)'), 'stats loop must pass windowStatsSample to recoverVideo');

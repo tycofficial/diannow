@@ -8,7 +8,7 @@ function section(start,end){
   assert(i>=0&&j>i,start);
   return html.slice(i,j);
 }
-for(const [id,values] of [['quality',['1440','2160']],['framerate',['120','60']]]){
+for(const [id,values] of [['quality',['1440','2160']],['framerate',['60','120']]]){
   const options=section('<select id="'+id+'">','</select>');
   assert.deepEqual([...options.matchAll(/<option value="([^"]+)"/g)].map(m=>m[1]),values);
   assert(options.includes('value="'+values[0]+'" selected'));
@@ -16,9 +16,9 @@ for(const [id,values] of [['quality',['1440','2160']],['framerate',['120','60']]
 assert(!html.includes('recordQuality('));
 assert.equal(html.match(/preferences:\{display:desiredDisplay,\.\.\.desktopProfile\(\)/g)?.length,2,
   'The primary offer and standby route must use the same profile');
-const setup=section("qualitySelect.value='1440';fpsSelect.value='120';","window.addEventListener('diannow-network-change'")+
+const setup=section("qualitySelect.value='1440';fpsSelect.value='60';","window.addEventListener('diannow-network-change'")+
   section('function desktopProfile()','function formatMs(');
-for(const [old,oldFps,next,fps] of [[null,null,'1440',120],['auto','30','1440',120],['480','30','1440',120],
+for(const [old,oldFps,next,fps] of [[null,null,'1440',60],['auto','30','1440',60],['480','30','1440',60],
   ['720','60','1440',60],['1080','120','1440',120],['2160','60','2160',60]]){
   const prefs=new Map([['diannow.wifi.quality',old],['diannow.wifi.fps',oldFps]]);
   const sent=[],label={};

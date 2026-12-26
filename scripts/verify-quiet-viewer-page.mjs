@@ -25,13 +25,13 @@ window.testPeer=()=>{
       if(m.type==='relative'&&m.id)queueMicrotask(()=>reply({type:'inputAck',id:m.id}));
       if(m.type==='quietQuality'){
         calls.push(m.quality);
-        queueMicrotask(()=>reply({...m,type:'quietQualityAck',ok:true,fps:15,quietRevision:++revision}));
+        queueMicrotask(()=>reply({...m,type:'quietQualityAck',ok:true,fps:m.fps??15,quietRevision:++revision}));
       }
     }});
   bindChannel(control);
   inputHealth.probe(control,true);
   const power=(mode,limit='480')=>reply({type:'powerState',state:{
-    mode,quietQuality:true,quietQuality1K:true,quietQualityActive:limit,quietRevision:++revision,
+    mode,quietRate:true,quietFps:60,quietQuality:true,quietQuality1K:true,quietQualityActive:limit,quietRevision:++revision,
     nightEnabled:true,quietVideoCapable:true,nightWeekly:true,
     nightHistory:{slept:'2026-05-01 23:00:00',planned:'2026-05-02 08:00:00',resumed:'2026-05-02 08:42:00'}
   }});
@@ -44,6 +44,17 @@ window.testPeer=()=>{
   remoteAudioStream={getAudioTracks:()=>[at]};desktopAudioAvailable=true;
   const node=()=>({connect(){},disconnect(){}});
   audioContext={state:'running',destination:{},createMediaStreamSource:stream=>({...node(),mediaStream:stream}),createGain:()=>({...node(),gain:{value:0}})};
+  // Only synthetic audio. The paired page must not request device access in this fixture.
+  fixture.soundPong=(flag=false)=>{
+    pairingKey='paired-test';primed=true;
+    reply({type:'pong',lidViewOnly:flag,audio:true,microphoneReady:false,time:performance.now()});
+  };
+  fixture.testPlayer=blocked=>{
+    audioContext=null;
+    fixture.plays=0;
+    desktopAudio.play=async()=>{fixture.plays++;if(blocked)throw new DOMException('gesture required','NotAllowedError')};
+    fixture.allowPlay=()=>{desktopAudio.play=async()=>{fixture.plays++}};
+  };
   fixture.movieState=()=>[audioEnabled,window.diannowMovieMode.active(),...rxs.map(r=>r.jitterBufferTarget)];
   power('fake_off');
 };
@@ -74,6 +85,27 @@ try{
  const booted=await page.evaluate(()=>[typeof window.testPeer,typeof window.diannowQuiet?.receive,document.querySelectorAll('.quiet-quality').length,document.querySelector('#overlay')?.textContent?.slice(0,160)]);
  assert.deepEqual(booted.slice(0,3),['function','function',2],JSON.stringify([booted,failures]));
  await page.evaluate(()=>window.testPeer());
+  // The real main page sees a real pong handler, but never opens a device.
+  if(desktop){
+    for(const blocked of [false,true]){
+      await page.evaluate(blocked=>{fixture.testPlayer(blocked);fixture.soundPong(true)},blocked);
+      assert.equal(await page.evaluate(()=>fixture.plays),0,'read-only must not enable sound');
+      await page.evaluate(()=>{fixture.probe();fixture.soundPong()});
+      await page.waitForFunction(()=>fixture.plays===1);
+      if(blocked){
+        assert.match(await page.locator('#audio').textContent(),/点按开声/);
+        await page.evaluate(()=>{fixture.soundPong();fixture.allowPlay();document.querySelector('#audioMode').value='compatible'});
+        assert.equal(await page.evaluate(()=>fixture.plays),1,'no autoplay retry loop');
+        await page.locator('#audio').click();
+      }
+      assert.equal(await page.locator('#audio').getAttribute('aria-pressed'),'true');
+      await page.locator('#audio').click();
+      await page.evaluate(()=>fixture.soundPong());
+      assert.equal(await page.evaluate(()=>fixture.movieState()[0]),false,'manual mute survives a pong');
+      await page.goto(origin+'/');
+      await page.evaluate(()=>window.testPeer());
+    }
+  }
   // Use the same stage dispatcher as the connection, without a real peer.
   await page.evaluate(()=>{
     window.desktopBoot.stage('connecting');
@@ -126,6 +158,12 @@ try{
  assert.match(await page.locator('.qp-history').textContent(),/计划唤醒.*08:00:00\n实际恢复.*08:42:00/);
  const up=panel.getByRole('button',{name:'请求本次 2K'}),down=panel.getByRole('button',{name:'恢复 480p'});
  await page.evaluate(()=>fixture.probe());
+ assert.equal(await page.evaluate(()=>window.diannowQuietQuality.targetFps()),60);
+ for(const rate of [120,60]){
+   await panel.getByRole('button',{name:rate+' 帧/秒',exact:true}).click();
+   await page.waitForFunction(n=>window.diannowQuietQuality.targetFps()===n,rate);
+ }
+ assert.deepEqual(await page.evaluate(()=>fixture.calls.splice(0)),['480','480']);
  for(const [name,tier] of [['1K','576'],['1080p','1080']]){
    await panel.getByRole('button',{name,exact:true}).click();
    await panel.getByText(new RegExp('上限 '+name)).waitFor();
@@ -158,10 +196,10 @@ try{
    window.diannowSharedWindow=()=>fixture.shared;
    if(!window.diannowMediaLayout)throw Error('No browser viewport adapter');
    const video=document.getElementById('screen');
-   let frame;
-   video.requestVideoFrameCallback=cb=>{frame=cb;return 1;};
-   video.cancelVideoFrameCallback=()=>{frame=null;};
-   fixture.frame=(width,height)=>frame?.(performance.now()+500,{width,height});
+   let next=0;const frames=new Map();
+    video.requestVideoFrameCallback=cb=>{frames.set(++next,cb);return next;};
+    video.cancelVideoFrameCallback=id=>frames.delete(id);
+    fixture.frame=(width,height)=>{for(const [id,cb] of [...frames])if(frames.delete(id))cb(performance.now()+500,{width,height})};
    ch.send=data=>{
      const m=JSON.parse(data);
      if(!['winList','winSelect','winEnd','winFit'].includes(m.type))return send(data);
@@ -180,6 +218,14 @@ try{
    await page.setViewportSize({width,height});
    await page.evaluate(()=>{fixture.shared=false;});
    await checkButton();
+   if(desktop){
+     const pct=page.locator('#windowTextAuto'),plus=page.locator('#windowTextPlus');
+     const initial=await pct.textContent();
+     await plus.click();assert(parseInt(await pct.textContent())>parseInt(initial));
+     await page.locator('#windowTextMinus').click();
+     await pct.click();assert.equal(await pct.textContent(),initial);
+     assert.equal(await pct.getAttribute('aria-pressed'),'true');
+   }
    if(width===375){
      if(!await page.locator('#settingsPanel').isVisible())await page.locator('#settings').click();
      await page.locator('#settingsPanel').evaluate(el=>el.scrollTop=0);
@@ -189,7 +235,11 @@ try{
      assert(b&&b.y>=0&&b.y+b.height<=height&&b.height>=40,JSON.stringify(b));
      if(process.env.DIANNOW_PICKER_PREVIEW)await page.screenshot({path:process.env.DIANNOW_PICKER_PREVIEW+'-settings.png'});
      await quick.tap();
-   }else await open.click();
+   }else {
+     const quick=page.locator('#quickWindowPicker');
+     assert(await quick.isVisible());
+     await quick.click();
+   }
    await rows.first().waitFor();
    assert.equal(await rows.count(),23);
    const first=await rows.first().boundingBox();
@@ -284,7 +334,7 @@ try{
  assert.equal(await page.evaluate(()=>fixture.windows.length),before);
  if(phone){
    await page.evaluate(()=>localStorage.setItem('diannow.start-mode','pad'));
-   await page.goto(origin+'/?windows=1&_release=108');
+   await page.goto(origin+'/?windows=1&_release=109');
    await page.evaluate(()=>{
      window.testPeer();
      const ch=window.diannowAppChannel(),send=ch.send.bind(ch);

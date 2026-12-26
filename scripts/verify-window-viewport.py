@@ -417,8 +417,8 @@ def verify_temporary_workspace():
     """Use real window sizing and temporary-mode code, never an OS mode change."""
     import quiet_workspace as temp
     from window_scene import WindowSession
-    def mode(w,h,angle=0):
-        return SimpleNamespace(x=800,y=0,width=w,height=h,orientation=angle,frequency=30,bits=32)
+    def mode(w,h,angle=0,hz=30):
+        return SimpleNamespace(x=800,y=0,width=w,height=h,orientation=angle,frequency=hz,bits=32)
     portrait=mode(1440,2560,1)
     visible=(800,0,1440,2560)
     assert temp.same_geometry(portrait,visible,(800,0,2560,1440),2)
@@ -431,7 +431,7 @@ def verify_temporary_workspace():
     calls=[]
     def display():
         return dict(name='vdd',virtual=True,independent=True,primary=False,attached=True,
-                    refresh=30,bounds=temp.spec(active[0])[:4])
+                    refresh=active[0].frequency,bounds=temp.spec(active[0])[:4])
     def outputs():
         return [primary,display()]
     def inspect(name):
@@ -474,6 +474,23 @@ def verify_temporary_workspace():
             assert calls==[(1440,2560)] and place.fitted_window_size==(1182,2560), (calls,place.fitted_window_size)
             session.fit_owned(place,event)
             assert len(calls)==1
+            # A rate change alone can require a new VDD mode. Unavailable
+            # refreshes must fall back without claiming a faster source.
+            for requested, offered, selected in (
+                (60, (120,30,60), 60), (120, (30,120,60), 120),
+                (60, (90,30,120), 30), (120, (60,90,30), 90),
+                (60, (120,90), 90), (15, (60,30,120), 30),
+            ):
+                desk.quiet_fps=requested
+                choices=[mode(1440,2560,1,hz) for hz in offered]
+                with patch.object(temp,'supported_modes',return_value=choices):
+                    count=len(calls)
+                    session.fit_owned(place,event)
+                    assert active[0].frequency==place.source_fps==selected, (requested,offered,active[0])
+                    assert place.target_fps==min(requested,selected)
+                    session.fit_owned(place,event)
+                    assert len(calls)<=count+1, 'Repeated fits must not reapply an unchanged mode'
+            del desk.quiet_fps
             session.fit_owned(place,dict(event,width=1280,height=720))
             assert calls[-1]==(2560,1440) and place.fitted_window_size==(2560,1440)
             desk.quiet_quality='480'
@@ -487,6 +504,7 @@ def verify_temporary_workspace():
         finally:
             place.close()
         assert calls[-1]==(800,600) and primary['bounds']==(0,0,800,600)
+        assert active[0].frequency==30
         closed[0]=True
         owner.wifi_access_allowed=lambda:True
         owner.quiet_power=SimpleNamespace(mode='fake_off')

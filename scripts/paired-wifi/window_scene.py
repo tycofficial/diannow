@@ -542,6 +542,7 @@ class WindowSession:
     def fit_owned(self,placement,event):
         placement.last_fit={k:event.get(k) for k in ('width','height','quality','fps','phone','matchAspect','browserFit') if k in event}
         placement.quiet_fit=self.quiet_quality is not None
+        placement.quiet_fps=getattr(self.desktop,'quiet_fps',15) if placement.quiet_fit else None
         placement.allow_2k=self.allow_window_2k
         placement.allow_1k=lambda:self.window_tier()=='576'
         placement.allow_1080=lambda:self.window_tier()=='1080'
@@ -577,7 +578,8 @@ class WindowSession:
         quiet=self.quiet_quality
         if quiet is not None:
             from window_viewport import QUIET_WINDOW_FPS
-            result['targetFps']=min(result.get('targetFps',QUIET_WINDOW_FPS),QUIET_WINDOW_FPS)
+            rate=getattr(self.desktop,'quiet_fps',QUIET_WINDOW_FPS)
+            result['targetFps']=min(result.get('targetFps',rate),rate)
         if fitting and quiet is None:
             return result
         if placement is None and quiet is None:
@@ -845,7 +847,10 @@ class WindowSession:
                     if quiet is not None:
                         from window_viewport import QUIET_WINDOW_FPS
                         previous=getattr(self.stream,'last_output_at',self._last_tile_at)
-                        delay=previous+1/QUIET_WINDOW_FPS-clock()
+                        rate=getattr(self.desktop,'quiet_fps',QUIET_WINDOW_FPS)
+                        placement=getattr(source,'placement',None)
+                        rate=min(rate,getattr(placement,'target_fps',rate))
+                        delay=previous+1/max(1,rate)-clock()
                         if delay>0:
                             await asyncio.sleep(delay)
                             continue

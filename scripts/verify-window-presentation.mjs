@@ -165,7 +165,7 @@ for(const [savedValue,expected] of [[null,'2k'],['unexpected','2k'],['auto','2k'
   const initial={rendering:{append(){}},make:()=>({append(){}}),sessionStorage:{getItem:()=>savedValue,setItem(){}}};
   vm.createContext(initial);vm.runInContext(optionSetup,initial);
   assert.equal(vm.runInContext('quality.value',initial),expected);
-  assert.equal(vm.runInContext('rate.value',initial),'120');
+  assert.equal(vm.runInContext('rate.value',initial),'60');
 }
 const selection=section('async function select(', '  back.onclick=');
 assert.match(selection,/const pixels=targetPixels\(\)/);

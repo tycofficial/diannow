@@ -226,7 +226,7 @@
     const hours=details||(state?.nightWeekly===true?'按每周计划休眠':'23:00–08:00 系统休眠');
     const schedule=(state?.nightPausedUntil?'自动休眠已暂停，'+state.nightPausedUntil+' 恢复。':'')+'主机当地时间 · '+hours.replace(/[。．.]+$/u,'')+'。系统休眠期间暂停检测，无法远程唤醒。能否按时恢复取决于设备。';
     const warning=state?.nightError?'休眠计划异常，请刷新状态。':'';
-    optionDetails.fake_off.textContent=state?.quietVideoCapable===true?'重连从 480p 开始，可在画质面板选择，最高 15 帧/秒。':'关屏静音，合盖仍可远控。';
+    optionDetails.fake_off.textContent=state?.quietVideoCapable===true?'重连从 480p 开始，可在画质面板选择清晰度和主机支持的帧率。':'关屏静音，合盖仍可远控。';
     optionDetails.light_sleep.textContent='暂停所有画面和声音。'+standby+'。';
     optionDetails.normal.textContent='恢复原电源和音频设置'+(night?'，退出定时休眠':'');
     quick.title='暂停画面和声音。'+standby+'。'+(night?'系统休眠期间无法远程唤醒。':'');

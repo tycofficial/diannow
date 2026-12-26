@@ -48,11 +48,11 @@
   for(const value of ['120','60']){
     const option=make('option','',value+' fps');option.value=value;rate.append(option);
   }
-  quality.value='2k';rate.value='120';
+  quality.value='2k';rate.value='60';
   try{
     const saved=sessionStorage.getItem(qualityKey),fps=sessionStorage.getItem(rateKey);
     if(saved==='4k')quality.value='4k';
-    if(fps==='60')rate.value='60';
+    if(fps==='120')rate.value='120';
     if(saved&&saved!==quality.value)sessionStorage.setItem(qualityKey,quality.value);
     if(fps&&fps!==rate.value)sessionStorage.setItem(rateKey,rate.value);
   }catch{}
@@ -78,18 +78,55 @@
   };
   const fontLabel=make('label','window-render-label','窗口字号'),fontScale=make('select');
   const fontKey='diannow.window-text.'+(window.diannowMode?.touchTablet?'tablet':window.diannowMode?.clientKind||'desktop');
+  const textSteps=[100,115,125,135,150,175,200];
   fontScale.id='windowTextScale';fontScale.setAttribute('aria-label','窗口字号');
-  for(const value of ['auto','100','115','125','135','150','175','200']){
+  for(const value of ['auto',...textSteps.map(String)]){
     const label=value==='auto'?'自动 · '+Math.round(defaultTextZoom()*100)+'%':value+'%';
     const option=make('option','',label);option.value=value;fontScale.append(option);
   }
   fontScale.value='auto';
   try{
     const saved=localStorage.getItem(fontKey);
-    if(['100','115','125','135','150','175','200'].includes(saved))fontScale.value=saved;
+    if(textSteps.some(n=>String(n)===saved))fontScale.value=saved;
   }catch{}
   fontLabel.append(fontScale);
+  const railPicker=make('button'),scaleGroup=make('div','window-scale-group');
+  railPicker.type='button';railPicker.id='quickWindowPicker';
+  ui.decorate(railPicker,'screen','窗口',true);
+  railPicker.title='选择应用窗口';railPicker.setAttribute('aria-label',railPicker.title);
+  railPicker.setAttribute('aria-controls','windowPicker');railPicker.setAttribute('aria-haspopup','dialog');
+  railPicker.onclick=()=>button.click();
+  scaleGroup.setAttribute('role','group');scaleGroup.setAttribute('aria-label','窗口字号');
+  const effectiveSize=()=>fontScale.value==='auto'?Math.round(defaultTextZoom()*100):Number(fontScale.value);
+  function scaleControl(id,label,title,direction){
+    const control=make('button','',label);control.id=id;control.type='button';
+    control.title=title;control.setAttribute('aria-label',title);
+    control.onclick=()=>{
+      const current=effectiveSize();
+      const next=direction===0?'auto':(direction>0?textSteps.find(n=>n>current):[...textSteps].reverse().find(n=>n<current));
+      if(next==null||String(next)===fontScale.value)return;
+      fontScale.value=String(next);fontScale.onchange();
+    };
+    scaleGroup.append(control);
+    return control;
+  }
+  const larger=scaleControl('windowTextPlus','A＋','调大窗口字号',1);
+  const sizeReadout=scaleControl('windowTextAuto','','恢复自动字号',0);
+  const smaller=scaleControl('windowTextMinus','A−','调小窗口字号',-1);
+  function showTextScale(){
+    const value=effectiveSize(),auto=fontScale.value==='auto';
+    larger.disabled=value>=textSteps[textSteps.length-1];smaller.disabled=value<=textSteps[0];
+    sizeReadout.textContent=value+'%';
+    sizeReadout.setAttribute('aria-label','窗口字号 '+value+'%，点按恢复自动');
+    sizeReadout.setAttribute('aria-pressed',String(auto));
+    fontScale.options[0].textContent='自动 · '+Math.round(defaultTextZoom()*100)+'%';
+  }
+  // This anchor stays in the right rail when the movie button floats.
+  $('pointerMode')?.before(railPicker,scaleGroup);
+  showTextScale();
+  window.addEventListener('resize',showTextScale,{passive:true});
   fontScale.onchange=()=>{
+    showTextScale();
     try{localStorage.setItem(fontKey,fontScale.value);}catch{}
     lastFullViewportPixels=null;correctedFit=null;
     if(native&&token&&!selecting){
@@ -263,7 +300,7 @@
     const limit=isQuiet()?Math.min(1,2560/Math.max(pixels.width,pixels.height),1440/Math.min(pixels.width,pixels.height)):1;
     const fit=n=>Math.max(2,2*Math.floor(n*limit/2));
     return {width:fit(pixels.width),height:fit(pixels.height),phone:client==='phone',matchAspect:true,browserFit:true,
-      quality:!isQuiet()&&quality.value==='4k'?'4k':'2k',fps:rate.value==='60'?60:120};
+      quality:!isQuiet()&&quality.value==='4k'?'4k':'2k',fps:window.diannowWindowTargetFps()===120?120:60};
   }
   function defaultTextZoom(){
     const mode=window.diannowMode;

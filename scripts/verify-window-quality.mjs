@@ -96,14 +96,14 @@ try{
   await page.getByRole('button',{name:'选择程序',exact:true}).click();
   const rate=picker.locator('label').filter({hasText:'窗口目标帧率'}).locator('select');
   assert.equal(await quality.inputValue(),'2k');
-  assert.equal(await rate.inputValue(),'120');
+  assert.equal(await rate.inputValue(),'60');
   assert.deepEqual(await quality.locator('option').evaluateAll(options=>options.map(o=>o.value)),['2k','4k']);
   assert.deepEqual(await rate.locator('option').evaluateAll(options=>options.map(o=>o.value)),['120','60']);
   await quality.selectOption('4k');
   await picker.getByRole('button',{name:'Quality fixture',exact:true}).click();
   await page.waitForFunction(()=>window.qualityFixture.requests.some(item=>item.type==='winSelect'));
   assert.equal(await page.evaluate(()=>window.qualityFixture.requests.find(x=>x.type==='winSelect').payload.quality),'4k');
-  assert.equal(await page.evaluate(()=>window.qualityFixture.requests.find(x=>x.type==='winSelect').payload.fps),120);
+  assert.equal(await page.evaluate(()=>window.qualityFixture.requests.find(x=>x.type==='winSelect').payload.fps),60);
   await frame('4k');
   await page.waitForFunction(()=>document.getElementById('windowState').textContent.includes('3840 × 2160'));
   assert.deepEqual(await fits(),[]);
@@ -118,13 +118,13 @@ try{
   await page.waitForFunction(()=>document.getElementById('windowState').textContent.includes('2560 × 1440'));
 
   await page.getByRole('button',{name:'选择程序',exact:true}).click();
-  await rate.selectOption('60');
+  await rate.selectOption('120');
   await pendingFits(2);
   assert.deepEqual(await fits(),['2k','2k']);
-  assert.deepEqual(await page.evaluate(()=>window.qualityFixture.requests.filter(x=>x.type==='winFit').map(x=>x.payload.fps)),[120,60]);
+  assert.deepEqual(await page.evaluate(()=>window.qualityFixture.requests.filter(x=>x.type==='winFit').map(x=>x.payload.fps)),[60,120]);
   await page.evaluate(()=>window.qualityFixture.ack());
   await frame('2k');
-  assert.equal(await page.evaluate(()=>sessionStorage.getItem('diannow.window-fps')),'60');
+  assert.equal(await page.evaluate(()=>sessionStorage.getItem('diannow.window-fps')),'120');
   assert.equal(await page.evaluate(()=>sessionStorage.getItem('diannow.window-quality')),'2k');
   console.log('Window profile migration, 2K/4K dimensions, and independent 120/60 fps changes verified.');
 }finally{await browser.close();}

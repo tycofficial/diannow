@@ -986,7 +986,7 @@ class DesktopSession:
         self.loop_delays=deque(maxlen=60)
         self.input_retired=False
         self._paired_device = isinstance(accessory_device, str) and accessory_device.startswith('d-')
-        self._quiet_2k_channel = None
+        self._quiet_2k_channel = self._quiet_rate_channel = None
         self._quiet_request_id = 0
         self.quiet_revision = 0
         self._last_quiet_limit = None
@@ -1009,7 +1009,7 @@ class DesktopSession:
         if self.closed or not self.wifi_allowed() or not isinstance(state,dict):
             return False
         if state.get('mode') != 'fake_off':
-            self._quiet_2k_channel = None
+            self._quiet_2k_channel = self._quiet_rate_channel = None
         state = self.viewer_power(state)
         ch=getattr(self,'primary_input',None)
         if ch is None or getattr(ch,'readyState',None)!='open':
@@ -1050,7 +1050,7 @@ class DesktopSession:
         except Exception:
             pass
         self._wifi_revoked = True
-        self._quiet_2k_channel = None
+        self._quiet_2k_channel = self._quiet_rate_channel = None
         # Stop pending media and dedicated file/speaker streams without
         # waiting for the next idle check or a potentially slow peer close.
         for name in ('video_sender','camera_sender','audio_sender'):
@@ -1387,7 +1387,7 @@ class DesktopSession:
                     extra['windowActive']=int(src is not None)
                     limit = self.quiet_quality
                     rate = src.placement.target_fps if src else self.track.fps
-                    extra['targetFps'] = min(15, rate) if limit else rate
+                    extra['targetFps'] = min(self.quiet_fps, rate) if limit else rate
                     if limit:
                         extra['qualityTier'] = int(limit)
                     elif src:
@@ -1489,6 +1489,20 @@ class DesktopSession:
             return getattr(self, '_quiet_tier', '1440')
         return '480'
 
+    @property
+    def quiet_fps(self):
+        # Legacy viewers and read-only connections keep the old low-power
+        # ceiling. A new paired viewer chooses the rate independently of size.
+        if (not getattr(self, 'rate_capable', False) or self.readonly or not self.quiet_video_available()
+                or getattr(self.owner.quiet_power, 'mode', None) != 'fake_off'):
+            return 15
+        channel = getattr(self, '_quiet_rate_channel', None)
+        if (channel is not None and channel is getattr(self, 'primary_input', None)
+                and self.quiet_transport_ready() and channel.readyState == 'open'
+                and not self.closed and not self.input_retired):
+            return self._quiet_fps
+        return 60
+
     def quiet_transport_ready(self):
         pc = getattr(self, 'pc', None)
         return (getattr(pc, 'connectionState', None) == 'connected'
@@ -1496,12 +1510,12 @@ class DesktopSession:
 
     def quiet_transport_changed(self):
         # A short ICE outage can leave the very same data channel open.
-        if getattr(self, '_quiet_2k_channel', None) is not None and not self.quiet_transport_ready():
+        if (getattr(self, '_quiet_2k_channel', None) is not None or getattr(self, '_quiet_rate_channel', None) is not None) and not self.quiet_transport_ready():
             self.reset_quiet_video()
 
     def sync_quiet_revision(self):
         # The tile stream and input ACKs travel on independent channels.
-        limit = self.quiet_quality
+        limit = (self.quiet_quality,self.quiet_fps) if self.quiet_quality is not None else None
         if limit != getattr(self, '_last_quiet_limit', None):
             self.quiet_revision = getattr(self, 'quiet_revision', 0) + 1
             self._last_quiet_limit = limit
@@ -1514,11 +1528,12 @@ class DesktopSession:
     def viewer_power(self, state):
         if not self.quiet_video_available():
             return state
-        return {**state, 'quietQuality': True, 'quietQuality1K': True, 'quietQualityActive': self.quiet_quality,
+        rates = {'quietRate': True, 'quietFps': self.quiet_fps} if getattr(self,'rate_capable',False) and not self.readonly else {}
+        return {**state, **rates, 'quietQuality': True, 'quietQuality1K': True, 'quietQualityActive': self.quiet_quality,
                 'quietRevision': self.sync_quiet_revision()}
 
     def reset_quiet_video(self):
-        self._quiet_2k_channel = None
+        self._quiet_2k_channel = self._quiet_rate_channel = None
         if not self.closed and self.track is not None and getattr(self, 'normal_video', None):
             self.apply_state({'type': 'settings', **self.normal_video})
 
@@ -1538,12 +1553,17 @@ class DesktopSession:
                   and self.quiet_video_available() and self.track is not None
                   and self.quiet_transport_ready()
                   and self.owner.quiet_power.mode == 'fake_off')
+        fps = event.get('fps', self.quiet_fps)
+        allowed_rates = (15,30,60,120) if getattr(self,'rate_capable',False) and not self.readonly else (15,)
         ok = (active and quality in ('480', '576', '1080', '1440')
+              and type(fps) is int and fps in allowed_rates
               and request_id > self._quiet_request_id)
         if ok:
             self._quiet_request_id = request_id
             # Bind the exact tier to this authenticated, ordered input stream.
             self._quiet_tier = quality
+            self._quiet_rate_channel = channel if getattr(self,'rate_capable',False) else None
+            self._quiet_fps = fps
             self._quiet_2k_channel = channel if quality != '480' else None
             try:
                 self.apply_state({'type': 'settings', **self.normal_video})
@@ -1551,22 +1571,24 @@ class DesktopSession:
                 self.reset_quiet_video()
                 ok = False
         reply = {'type': 'quietQualityAck', 'requestId': request_id, 'ok': ok,
-                 'quality': self.quiet_quality or '480', 'fps': 15,
+                 'quality': self.quiet_quality or '480', 'fps': self.quiet_fps,
                  'quietRevision': self.sync_quiet_revision()}
         if not ok:
             reply['error'] = '请在伪关机模式下通过当前远控连接选择画质。'
         try:
             channel.send(json.dumps(reply, ensure_ascii=False, separators=(',', ':')))
         except Exception:
-            if ok and quality != '480':
+            if ok and (quality != '480' or self._quiet_rate_channel is not None):
                 self.reset_quiet_video()
             raise
 
     def _update_window_limit(self):
         self.sync_quiet_revision()
         frames = getattr(self.track, 'window_frames', None)
-        if frames is not None and getattr(frames, 'quiet_quality', None) != self.quiet_quality:
+        if frames is not None and (getattr(frames, 'quiet_quality', None) != self.quiet_quality
+                                   or getattr(frames,'quiet_fps',15) != self.quiet_fps):
             frames.quiet_quality = self.quiet_quality
+            frames.quiet_fps = self.quiet_fps
             scene=getattr(self,'window_scene',None)
             if scene is not None and hasattr(scene,'profile_changed'):
                 scene.profile_changed()
@@ -1598,9 +1620,9 @@ class DesktopSession:
         self.normal_video = normal
         limit = self.quiet_quality
         if limit is not None:
-            profile.update(quality=limit, fps=15, fixedProfile=True)
+            profile.update(quality=limit, fps=self.quiet_fps, fixedProfile=True)
         else:
-            self._quiet_2k_channel = None
+            self._quiet_2k_channel = self._quiet_rate_channel = None
         return profile
 
     def apply_state(self,event):
@@ -1767,6 +1789,7 @@ class DesktopSession:
         print(json.dumps({'sessionId':self.session_id,'offerVersion':str(offer.get('viewerVersion','legacy'))[:32],'separateControlRequested':bool(offer.get('separateControl')),'offeredMedia':[{'kind':media.kind,'mid':media.rtp.muxId,'port':media.port,'candidateTypes':sorted({candidate.type for candidate in media.ice_candidates})} for media in offered.media]}),flush=True)
         preferences=offer.get('preferences',{})
         self.wifi_monitor=bool(offer.get('wifiFast'))
+        self.rate_capable=self.wifi_monitor and offer.get('quietRate') is True and not self.readonly
         if self.wifi_monitor or self.quiet_quality is not None:
             preferences = self.paired_video_profile(preferences)
         self.video_enabled=preferences.get('videoEnabled') is not False
@@ -1796,6 +1819,7 @@ class DesktopSession:
             from window_viewport import NativeWindowFrames
             track.window_frames=NativeWindowFrames(session_id=self.session_id)
             track.window_frames.quiet_quality = self.quiet_quality
+            track.window_frames.quiet_fps = self.quiet_fps
         track.share_video=bool(offer.get('wifiFast'))
         track.set_streaming(False)
         cnames={'video':self.session_id+'-video','audio':self.session_id+'-audio'}
@@ -1864,7 +1888,8 @@ class DesktopSession:
         def primary_input(channel):
             if getattr(self, 'primary_input', None) is not channel:
                 self.primary_input = channel
-                if getattr(self, '_quiet_2k_channel', None) is not None:
+                if (getattr(self, '_quiet_2k_channel', None) is not None or
+                        getattr(self, '_quiet_rate_channel', None) is not None):
                     self.reset_quiet_video()
         @pc.on('datachannel')
         def on_channel(channel):
@@ -2047,7 +2072,8 @@ class DesktopSession:
                     if getattr(self,'extended_session',None):self.extended_session.release_held_input()
                 if channel.label=='input':
                     self.input_channels.discard(channel)
-                    if getattr(self, '_quiet_2k_channel', None) is channel:
+                    if (getattr(self, '_quiet_2k_channel', None) is channel or
+                            getattr(self, '_quiet_rate_channel', None) is channel):
                         self.reset_quiet_video()
                     if not self.readonly and not any(ch.readyState=='open' for ch in self.input_channels):
                         self.microphone_requested=False
@@ -2465,9 +2491,9 @@ class DesktopAgent:
     def wanted_capture_rate(self):
         if not DesktopAgent.access_allowed(self):return 0
         wanted = max((getattr(s.track, 'fps', 0) or getattr(s, 'starting_capture_fps', 0)
-                      for s in self.sessions if not s.closed and s.video_enabled and not getattr(s,'_wifi_revoked',False)
+                      for s in tuple(self.sessions) if not s.closed and getattr(s,'video_enabled',True) and not getattr(s,'_wifi_revoked',False)
                       and not getattr(getattr(s, 'extended_session', None), 'uses_own_capture', False)
-                      and getattr(s.pc, 'connectionState', None) not in ('disconnected', 'failed', 'closed')), default=0)
+                      and getattr(getattr(s, 'pc', None), 'connectionState', None) not in ('disconnected', 'failed', 'closed')), default=0)
         return min(120, self.refresh, wanted)
 
     def update_capture_tracks(self):
@@ -2495,7 +2521,7 @@ class DesktopAgent:
         self.update_capture_tracks()
         if self.closed or getattr(self, 'display_changing', False) or self.capture_job is not None:
             return self.capture_job
-        lower_for_quiet = (0 < wanted <= 15 < self.capture_ready_rate and
+        lower_for_quiet = (0 < wanted < self.capture_ready_rate and
                            getattr(getattr(self, 'quiet_power', None), 'is_quiet', False))
         if (wanted and wanted <= self.capture_ready_rate and not lower_for_quiet) or (not wanted and not self.capture_ready_rate):
             return None
@@ -2512,7 +2538,7 @@ class DesktopAgent:
         try:
             while not self.closed and not getattr(self, 'display_changing', False):
                 wanted = self.wanted_capture_rate()
-                if (0 < wanted <= 15 < self.capture_ready_rate and
+                if (0 < wanted < self.capture_ready_rate and
                         getattr(getattr(self, 'quiet_power', None), 'is_quiet', False)):
                     # Only an explicit low-power mode change can lower a live producer.
                     self.capture_ready_rate = self.capture_rate = 0
@@ -2543,7 +2569,7 @@ class DesktopAgent:
         # a 60fps stream. Keep one shared producer at the highest requested
         # viewer rate. Never lower it during an active session or restart it
         # because of network feedback; a new session after idle starts fresh.
-        rate=min(120,self.refresh,max([int(requested),*(getattr(session.track,'fps',0) for session in self.sessions if not session.closed and getattr(session,'video_enabled',True) and not getattr(getattr(session,'extended_session',None),'uses_own_capture',False) and session.track is not None)]))
+        rate=min(120,self.refresh,max(int(requested),self.wanted_capture_rate()))
         if self.camera.is_capturing and rate<=getattr(self,'capture_rate',0):return
         self.camera.start(target_fps=rate,video_mode=True)
         self.capture_rate=rate

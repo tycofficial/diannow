@@ -1,7 +1,7 @@
 // This approval belongs to one live ordered input channel. Never include it in
 // an offer, a saved profile or SessionStateSync (which replays settings).
 const quietQuality=(()=>{
- const panels=new Map();
+ const panels=new Map(),rates=[15,30,60,120];
  const labels={auto:'自动',480:'480p',576:'1K',1080:'1080p',1440:'2K'};
  let serial=0,session=null,pending=null,frame=null,lastCap=null;
  let version=null,lastRevision=0;
@@ -28,7 +28,7 @@ const quietQuality=(()=>{
   return session?.supported&&!session.uncertain&&live(session.peer,session.channel)?session.tier:'480';
  }
  function targetFps(){
-  return session?.supported&&live(session.peer,session.channel)?15:null;
+  return session?.supported&&live(session.peer,session.channel)?session.fps:null;
  }
  function view(){
   if(document.hidden||window.diannowCameraActive||window.diannowWindowSelecting?.())return '';
@@ -60,11 +60,14 @@ const quietQuality=(()=>{
   const ready=session&&live(session.peer,session.channel);
   const supported=ready&&session.supported;
   const modern=!!(supported&&session.modern);
+  const adjustable=!!(supported&&session.adjustable);
+  const restricted=window.diannowLid?.restricted?.()===true;
   const verified=supported&&inputHealth.ready(control);
   const uncertain=supported&&session.uncertain;
   const tier=cap()||'480',auto=modern&&session.choice==='auto';
   const status=!ready?'伪关机 · 等待主机确认':
    !supported?'主机未确认画质上限，请更新':
+   pending?.rateOnly?'正在请求 '+pending.fps+' 帧/秒…':
    pending?(pending.quality==='480'?'正在恢复 480p…':'正在请求 '+labels[pending.quality]+'…'):
    uncertain?'480p 未确认，请再次恢复':
    !verified&&tier==='480'?'上限 480p · 正在确认连接':
@@ -76,20 +79,25 @@ const quietQuality=(()=>{
    (received?kind+'实收 '+frame.text:'等待画面');
   const detail=!supported?'桌面和窗口共用本次连接的画质设置。':
    embedded()?'请在独立页面调整画质。':
-   window.diannowLid?.restricted?.()?'只读连接保留当前分辨率，最高 15 帧/秒。':
+   restricted?'只读连接保留当前画质和帧率。':
    kind==='图块'?'切换到连续画面并重新选择程序，可调整独立屏。':
-   !modern?'最高 15 帧/秒。重连恢复 480p。':
-   auto?'按浏览器尺寸和像素密度匹配，自动最高 1080p。':
-   (tier==='576'?'1K 为 1024 × 576。':'')+'实收受源画面限制，最高 15 帧/秒。';
+   (auto?'按浏览器自动匹配，最高 1080p。':tier==='576'?'1K 为 1024 × 576。':'')+
+   (adjustable?'实际帧率受源屏、电脑性能和网络限制。':'最高 15 帧/秒。重连恢复 480p。');
   for(const panel of panels.values()){
    if(panel.status.textContent!==status)panel.status.textContent=status;
    if(panel.sizes.textContent!==sizes)panel.sizes.textContent=sizes;
    if(panel.hint.textContent!==detail)panel.hint.textContent=detail;
+   panel.rateBox.hidden=!adjustable;
+   for(const [fps,btn] of panel.rates){
+    const selected=adjustable&&!uncertain&&fps===session.fps;
+    btn.setAttribute('aria-pressed',String(selected));
+    btn.disabled=!adjustable||!verified||restricted||embedded()||!!pending||uncertain||selected;
+   }
    for(const [choice,btn] of panel.buttons){
     btn.hidden=!modern&&choice!=='480'&&choice!=='1440';
     const selected=!!supported&&!uncertain&&(auto?choice==='auto':tier===choice);
     btn.setAttribute('aria-pressed',String(selected));
-    btn.disabled=btn.hidden||!supported||!!pending||
+    btn.disabled=btn.hidden||!supported||restricted||!!pending||
      (choice==='480'?selected:(!verified||embedded()||uncertain||(selected&&choice!=='auto')));
    }
   }
@@ -113,7 +121,7 @@ const quietQuality=(()=>{
   return w<=875&&h<=500?'480':w<=1200&&h<=650?'576':'1080';
  }
  function choose(event,choice,rect){
-  if(!event?.isTrusted||document.hidden||pending||!session?.supported||
+  if(!event?.isTrusted||document.hidden||window.diannowLid?.restricted?.()||pending||!session?.supported||
      !live(session.peer,session.channel))return;
   if(choice!=='480'&&(embedded()||session.uncertain||!inputHealth.ready(control)))return;
   if(!session.modern&&choice!=='480'&&choice!=='1440')return;
@@ -163,8 +171,22 @@ const quietQuality=(()=>{
    });
    buttons.set(choice,btn);
   }
-  box.append(status,...buttons.values(),sizes,hint);anchor.before(box);
-  panels.set(anchor,{box,status,buttons,sizes,hint});draw();
+  const rateBox=document.createElement('div'),rateTitle=document.createElement('span'),rateButtons=new Map();
+  rateBox.className='quiet-rate';rateBox.setAttribute('role','group');rateBox.setAttribute('aria-label','目标帧率');
+  rateTitle.textContent='目标帧率 · 帧/秒';rateBox.append(rateTitle);
+  for(const fps of rates){
+   const btn=document.createElement('button');
+   btn.type='button';btn.textContent=String(fps);btn.setAttribute('aria-label',fps+' 帧/秒');
+   btn.addEventListener('click',event=>{
+    if(!event?.isTrusted||btn.disabled||box.hidden||rateBox.hidden||document.hidden||
+       !session?.adjustable||session.uncertain||pending||embedded()||!inputHealth.ready(control)||
+       !live(session.peer,session.channel)||window.diannowLid?.restricted?.()||session.fps===fps)return;
+    request(session.tier,fps);
+   });
+   rateButtons.set(fps,btn);rateBox.append(btn);
+  }
+  box.append(status,...buttons.values(),rateBox,sizes,hint);anchor.before(box);
+  panels.set(anchor,{box,status,buttons,rateBox,rates:rateButtons,sizes,hint});draw();
   return box;
  }
  function clearPending(){
@@ -176,22 +198,23 @@ const quietQuality=(()=>{
   if(version&&(version.peer!==pc||version.channel!==control||version.channel.readyState==='closed'))version=null;
   clearPending();session=null;frame=null;draw();
  }
- function request(quality){
+ function request(quality,fps=session?.fps,revoking=false){
   if(!session?.supported||pending||!live(session.peer,session.channel)||serial>=Number.MAX_SAFE_INTEGER)return;
   if(quality!=='480'&&(embedded()||document.hidden||!inputHealth.ready(control)))return;
   const requestId=++serial;
-  const sent=writeInput(control,{type:'quietQuality',requestId,quality});
+  const rateOnly=!revoking&&quality===session.tier&&fps!==session.fps;
+  const sent=writeInput(control,{type:'quietQuality',requestId,quality,...(session.adjustable?{fps}:{})});
   if(!sent){
    session.error=true;session.adapt=false;session.uncertain=quality==='480';draw();return;
   }
-  pending={requestId,quality,timer:setTimeout(()=>{
+  pending={requestId,quality,fps,rateOnly,timer:setTimeout(()=>{
    if(pending?.requestId!==requestId)return;
    clearPending();
    if(!live(session.peer,session.channel)){reset();return;}
    // A lost reply does not mean the host missed the request. Revoke once,
    // with a larger ID, and never automatically retry an upgrade.
    session.tier='480';session.uncertain=true;session.choice='480';
-   if(quality!=='480')request('480');
+   if(!revoking&&(quality!=='480'||rateOnly))request('480',Math.min(session.fps,fps),true);
    draw();
   },6000)};
   draw();
@@ -201,11 +224,14 @@ const quietQuality=(()=>{
   if(!quiet()||power.mode!=='fake_off'){draw();return;}
   const supported=power.quietQuality===true;
   const modern=supported&&power.quietQuality1K===true;
-  if(session?.peer!==peer||session.channel!==channel||session.supported!==supported||session.modern!==modern){
-   clearPending();session={peer,channel,supported,modern,choice:modern?'auto':'480',tier:'480',uncertain:false,error:false};
+  const adjustable=supported&&power.quietRate===true;
+  if(session?.peer!==peer||session.channel!==channel||session.supported!==supported||session.modern!==modern||session.adjustable!==adjustable){
+   clearPending();session={peer,channel,supported,modern,adjustable,fps:adjustable?60:15,
+    choice:modern?'auto':'480',tier:'480',uncertain:false,error:false};
   }
   if(source!==undefined&&view()==='桌面')session.source=dimensions(source?.width,source?.height);
   if(supported&&!pending){
+   if(adjustable&&rates.includes(power.quietFps))session.fps=power.quietFps;
    if(power.quietQualityActive==='480'){
     session.tier='480';session.uncertain=false;
    }else if(['576','1080','1440'].includes(power.quietQualityActive)&&power.quietQualityActive!==session.tier&&!session.uncertain){
@@ -217,10 +243,12 @@ const quietQuality=(()=>{
  }
  function acknowledge(peer,channel,reply){
   if(!pending||peer!==session.peer||channel!==session.channel||!live(peer,channel)||
-     reply.requestId!==pending.requestId||reply.fps!==15||typeof reply.ok!=='boolean'||
+     reply.requestId!==pending.requestId||typeof reply.ok!=='boolean'||
+     !(session.adjustable?rates.includes(reply.fps):reply.fps===15)||(reply.ok&&reply.fps!==pending.fps)||
      !(session.modern?['480','576','1080','1440']:['480','1440']).includes(reply.quality)||!rememberRevision(peer,channel,reply.quietRevision))return;
   const accepted=reply.ok&&reply.quality===pending.quality;
   clearPending();
+  session.fps=reply.fps;
   session.tier=accepted?reply.quality:'480';
   if(!accepted)session.choice='480';
   session.error=!accepted;

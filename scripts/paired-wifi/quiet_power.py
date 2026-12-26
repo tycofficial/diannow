@@ -170,6 +170,13 @@ class WindowsPowerBackend:
         self._powercfg('/setacvalueindex', guid, subgroup, setting, text)
         self._powercfg('/setdcvalueindex', guid, subgroup, setting, text)
 
+    def cpu_limits(self, guid):
+        result = self._powercfg('/query', guid, SUB_PROCESSOR, PROCTHROTTLEMAX)
+        values = re.findall(r'0x[0-9a-fA-F]+', result)
+        if len(values) < 5:
+            raise QuietPowerError('无法读取处理器上限。')
+        return [int(v, 16) for v in values[-2:]]
+
     def set_active_plan(self, guid):
         self._powercfg('/setactive', guid)
         if self.get_active_plan() != guid:
@@ -313,6 +320,8 @@ class QuietPowerManager:
         self.night = None
         self._started = False
         self._configured_here = False
+        self._cpu_lease = self._read_temporary_cpu()
+        self._cpu_retry = False
         self._updated_at = int(time.time())
 
     @property
@@ -378,6 +387,7 @@ class QuietPowerManager:
 
     def compact_snapshot(self):
         return {
+            **({'cpuLimitUntil': self._cpu_lease['until'], 'cpuRestoreRetry': self._cpu_retry} if self._cpu_lease else {}),
             'supported': True,
             'build': self.build,
             'mode': self._mode,
@@ -394,6 +404,69 @@ class QuietPowerManager:
             'lastWakeReason': self._last_wake_reason,
             'error': self._last_error,
         }
+
+    def _read_temporary_cpu(self):
+        # Local-only lease. Never accept plan changes from a viewer.
+        if not self.state_dir:
+            return None
+        try:
+            value = json.loads((self.state_dir / 'temporary-cpu.json').read_text(encoding='utf-8'))
+            if (isinstance(value, dict) and isinstance(value.get('plan'), str)
+                    and _GUID_RE.fullmatch(value['plan']) and value['plan'] != BALANCED_SCHEME
+                    and type(value.get('until')) is int and 0 < value['until'] < 2**34
+                    and all(isinstance(value.get(k), list) and len(value[k]) == 2
+                            and all(type(n) is int and 0 < n <= 100 for n in value[k])
+                            for k in ('before', 'limit'))
+                    and all(old <= new for old, new in zip(value['before'], value['limit']))):
+                return value
+        except (OSError, ValueError):
+            pass
+        return None
+
+    def _restore_cpu(self, lease):
+        guid = lease['plan']
+        if dict(self.backend.list_plans()).get(guid) != PLAN_NAME:
+            raise QuietPowerError('无法确认临时上限所在的电源计划。')
+        current = self.backend.cpu_limits(guid)
+        expected = list(current)
+        for i, flag in enumerate(('/setacvalueindex', '/setdcvalueindex')):
+            # Keep subsequent manual changes, including a change to just one supply.
+            if current[i] == lease['limit'][i]:
+                expected[i] = lease['before'][i]
+                self.backend._powercfg(flag, guid, SUB_PROCESSOR, PROCTHROTTLEMAX, str(expected[i]))
+        if list(self.backend.cpu_limits(guid)) != expected:
+            raise QuietPowerError('未能确认处理器上限。')
+        if self.backend.get_active_plan() == guid and any(
+                expected[i] == lease['before'][i] for i in range(2)):
+            self.backend.set_active_plan(guid)
+        return True
+
+    async def check_cpu_limit(self, now):
+        lease = self._cpu_lease
+        if not lease or now < lease['until']:
+            return False
+        async with self._lock:
+            if self._cpu_lease is not lease:
+                return False
+            try:
+                current = self._read_temporary_cpu()
+                if current != lease:
+                    self._cpu_lease = current
+                    self._cpu_retry = False
+                    return True
+                await asyncio.to_thread(self._restore_cpu, lease)
+                if self._read_temporary_cpu() == lease:
+                    (self.state_dir / 'temporary-cpu.json').unlink()
+                self._cpu_lease = self._read_temporary_cpu()
+                self._cpu_retry = False
+            except (OSError, QuietPowerError):
+                self._cpu_retry = True
+            return True
+
+    def cpu_check_delay(self, now, delay):
+        if self._cpu_lease and not self._cpu_retry:
+            return min(delay, max(.1, self._cpu_lease['until'] - now))
+        return delay
 
     def _read_recovery(self):
         path = _recovery_path(self.state_dir)

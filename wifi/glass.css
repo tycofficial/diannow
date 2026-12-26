@@ -318,6 +318,9 @@ body.glass-pad{display:flex!important;flex-direction:column;gap:8px;height:100dv
 .window-render-label{display:flex;align-items:center;gap:10px;justify-content:space-between}
 .quiet-quality[hidden],.quiet-quality button[hidden]{display:none!important}
 .quiet-quality .quiet-auto{grid-column:1/-1}
+.quiet-quality .quiet-rate{grid-column:1/-1;display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:5px;min-width:0;padding-top:6px;border-top:1px solid #a4c6ea35}
+.quiet-quality .quiet-rate[hidden]{display:none!important}
+.quiet-quality .quiet-rate button{font-variant-numeric:tabular-nums;white-space:nowrap}
 .glass-pane .quiet-quality button[aria-pressed=true]:is(:disabled,:enabled){background:#c2ebff;color:#102c40;border:1px solid #e5f8ff;opacity:1}
 .quiet-quality{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:7px;flex:none;margin:6px 0 10px;padding:10px;background:#80cfff12;border:1px solid #9bd6ff55;border-radius:16px}
 .quiet-quality :is(strong,span){grid-column:1/-1;line-height:1.45}
@@ -577,6 +580,18 @@ body.glass-desktop.focusMode #glassWorkspace{padding:0}
 /* One-tap playback control, also available while viewing a single app. */
 #glassWorkspace #channelsMode .glass-label{max-width:3.15em;overflow-wrap:anywhere;word-break:normal;text-wrap:balance}
 #glassWorkspace #channelsMode .glass-icon{color:#cbeaff}
+#glassWorkspace #glassFooter{overflow-x:hidden;overflow-y:auto;-webkit-overflow-scrolling:touch;touch-action:pan-y}
+#glassWorkspace #quickWindowPicker .glass-icon{color:#cbeaff}
+#glassWorkspace #tools .window-scale-group{display:grid;grid-template-columns:minmax(0,1fr);position:relative;z-index:1;flex:none;margin:2px 0;padding:2px;gap:1px;border-radius:16px;background:#0a1f3561;box-shadow:inset 0 0 0 1px #9cd8ff42;font-variant-numeric:tabular-nums}
+#glassWorkspace #tools .window-scale-group button{min-height:42px;font-size:15px!important;white-space:nowrap;letter-spacing:0;padding:0!important;border-radius:13px!important;touch-action:manipulation}
+#glassWorkspace #tools .window-scale-group button:disabled{opacity:.38;cursor:default}
+#glassWorkspace #tools .window-scale-group button:enabled:active{background:#8dceff42!important}
+#glassWorkspace #tools #windowTextAuto{min-height:36px;font-size:12px!important;color:#d1edff!important;line-height:1.1}
+#glassWorkspace #tools #windowTextAuto[aria-pressed=true]{background:#7ed0ff29!important;box-shadow:none!important}
+@media(max-height:530px){
+  #glassWorkspace #tools .window-scale-group button{min-height:38px}
+  #glassWorkspace #tools #windowTextAuto{min-height:32px;font-size:11px!important}
+}
 #glassWorkspace #channelsMode[aria-pressed="true"]{background:#195f80!important;color:#f2fcff!important;box-shadow:inset 0 0 0 1px #91e1ff!important;border-radius:16px}
 #glassWorkspace #channelsMode[aria-pressed="true"]::after{content:"";position:absolute;top:6px;right:6px;width:6px;height:6px;border-radius:50%;background:#91ffcf;box-shadow:0 0 5px #60efb5}
 .focusMode #glassWorkspace{--float-top:env(safe-area-inset-top,0px);--float-bottom:env(safe-area-inset-bottom,0px);--float-left:env(safe-area-inset-left,0px);--float-right:env(safe-area-inset-right,0px)}

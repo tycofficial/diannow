@@ -3,7 +3,7 @@
 const micButton=document.getElementById('microphone');
 const micMode=document.getElementById('micMode');
 const micInfo=document.getElementById('micInfo');
-let micCapture=null;
+let micCapture=null,micAttempted=false;
 try{if(localStorage.getItem('diannow.micMode')==='original')micMode.value='original';}catch{}
 const micLabels={off:'已关闭',waiting:'等待授权',starting:'连接中',sending:'等待电脑接收',on:'已开启',muted:'输入暂停',lost:'连接中断',failed:'点按重试',denied:'未获授权',unavailable:'无法收音'};
 micButton.setAttribute('aria-describedby','micInfo');
@@ -163,14 +163,38 @@ function micFailure(error){
   default:return ['failed','本机麦克风启动失败。'+micExternalHint];
  }
 }
-async function startMic(){
+function canAutoStartMic(){
+ return window.top===window.self&&!!pairingKey&&!intentional&&connected&&pc?.connectionState==='connected'&&
+  control?.readyState==='open'&&inputHealth.ready(control)&&!!microphoneSender&&
+  !document.hidden&&document.visibilityState==='visible'&&!micButton.disabled&&
+  window.diannowLid?.restricted?.()===false;
+}
+// Only the current control channel's authenticated pong calls this hook.
+// A manual attempt also consumes the one automatic request for this page.
+window.diannowAutoMicrophone=value=>{
+ if(micAttempted||micCapture||microphoneBusy||value?.type!=='pong'||value.lidViewOnly!==false||
+    value.microphoneReady!==true||value.microphoneError||!canAutoStartMic())return;
+ void startMic(control);
+};
+window.addEventListener?.('diannow-lid-change',()=>{
+ if(micCapture&&window.diannowLid?.restricted?.())turnMicOff();
+});
+async function startMic(autoChannel=null){
  if(!connected||!pc||!microphoneSender){micState('lost','电脑音频连接尚未就绪，请连接后点按重试');return;}
+ if(window.diannowLid?.restricted?.()){micState('unavailable','当前连接不允许使用麦克风');return;}
+ micAttempted=true;
  const blocked=micEnvironmentFailure();
  if(blocked){micState(...blocked);return;}
  const sender=microphoneSender,peer=pc,generation=++microphoneGeneration;
  const capture={peer,original:micMode.value==='original',source:null,output:null,context:null};
  micCapture=capture;microphoneBusy=true;micState('waiting','请允许浏览器使用麦克风，再次点按可取消');
- const current=()=>micCapture===capture&&generation===microphoneGeneration&&peer===pc&&connected&&sender===microphoneSender;
+ const current=()=>{
+  if(micCapture!==capture||generation!==microphoneGeneration||peer!==pc||!connected||sender!==microphoneSender)return false;
+  if(autoChannel&&!capture.attached&&(control!==autoChannel||!canAutoStartMic())){
+   turnMicOff();return false;
+  }
+  return true;
+ };
  capture.onConnection=()=>{
   if(['disconnected','failed','closed'].includes(peer.connectionState)&&micCapture===capture){
    turnMicOff();micState('lost','连接中断，本机麦克风已关闭');
@@ -181,8 +205,7 @@ async function startMic(){
   micDeadline(capture,30000,()=> '等待麦克风授权超时。'+micExternalHint);
   let source;
   try{
-   // Keep both calls in the original click. Do not wait for Web Audio,
-   // permission queries, or a Windows readiness report before capture.
+   // Manual retries must reach getUserMedia in the original click.
    const requested=navigator.mediaDevices.getUserMedia({audio:micSettings(capture.original),video:false});
    if(!capture.original){
     const Audio=window.AudioContext||window.webkitAudioContext;

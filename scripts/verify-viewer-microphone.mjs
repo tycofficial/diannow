@@ -68,7 +68,7 @@ permission(inputStream);await flush();
 assert.equal(events.filter(item=>item==='open-host').length,1,'Late permission cannot reopen a cancelled mic');
 console.log('Verified microphone permission, early Windows open, gain, first PCM confirmation, silence and cancellation.');
 
-async function browserMic({ready=false,modeValue='speech',audioCapture,Audio,attach,disconnected=false,setup}={}){
+async function browserMic({ready=false,modeValue='speech',audioCapture,Audio,attach,disconnected=false,setup,click=true}={}){
  const attributes=new Map(),button={dataset:{},setAttribute:(k,v)=>attributes.set(k,v)},info={},mode={value:modeValue};
  const tracks=[],actions=[],timers=new Set(),hooks=new Map(),notices=[];
  let time=100;
@@ -85,7 +85,7 @@ async function browserMic({ready=false,modeValue='speech',audioCapture,Audio,att
   setTimeout(fn,delay){const t={fn,delay};timers.add(t);return t;},clearTimeout:x=>timers.delete(x)
  });
  setup?.(local);
- vm.runInContext(source,local);button.onclick();await flush();
+ vm.runInContext(source,local);if(click)button.onclick();await flush();
  function fire(delay,elapsed=delay){
   const t=[...timers].find(t=>t.delay===delay);assert(t,'Missing timer '+delay);
   time+=elapsed;timers.delete(t);t.fn();
@@ -173,3 +173,56 @@ assert.equal(retry.tracks.length,2);retry.button.onclick();
 const basic=await browserMic({audioCapture:(stream,n)=>n===1?Promise.reject(new TypeError('constraint')):Promise.resolve(stream)});
 assert.equal(basic.tracks[1],true);assert.equal(basic.button.dataset.state,'sending');
 console.log('Verified first-tap startup before Windows readiness, distinct permission refusal, native and basic-constraints fallback, raw recording, closed-session privacy and PCM-only confirmation.');
+
+async function openMicPage(audioCapture){
+ const listeners=new Map();
+ const page=await browserMic({click:false,audioCapture,setup(env){
+  env.pairingKey={};env.intentional=false;env.pc.connectionState='connected';
+  env.control={readyState:'open'};env.inputHealth={ready:channel=>channel===env.control&&!env.stale};
+  env.document.hidden=false;env.document.visibilityState='visible';
+  env.window.diannowLid={restricted:()=>!!env.locked};
+  env.window.addEventListener=(name,fn)=>listeners.set(name,fn);
+ }});
+ const {local}=page;
+ function pong(changes={}){
+  local.window.diannowAutoMicrophone({type:'pong',lidViewOnly:false,microphoneReady:true,...changes});
+ }
+ function reconnect(){
+  local.resetMicrophone();local.pc={...local.pc};local.control={readyState:'open'};pong();
+ }
+ return {...page,pong,reconnect,listeners};
+}
+const auto=await openMicPage();
+for(const changes of [{type:'other'},{lidViewOnly:true},{lidViewOnly:undefined},{microphoneReady:false},{microphoneError:true}])auto.pong(changes);
+for(const [object,key,value] of [
+ [auto.local.window,'top',{}],[auto.local,'connected',false],[auto.local,'pairingKey',null],[auto.local,'intentional',true],
+ [auto.local.pc,'connectionState','connecting'],[auto.local.control,'readyState','closed'],
+ [auto.local,'stale',true],[auto.local,'locked',true],[auto.local,'microphoneSender',null],
+ [auto.local.document,'hidden',true],[auto.local.document,'visibilityState','prerender'],[auto.button,'disabled',true]
+]){
+ const before=object[key];object[key]=value;auto.pong();object[key]=before;
+ assert.equal(auto.tracks.length,0,'No automatic capture while blocked by '+key);
+}
+auto.pong();auto.pong();
+assert.equal(auto.tracks.length,1);assert.deepEqual(auto.actions,[],'Wait for browser authorization');
+await flush();assert.equal(auto.button.dataset.state,'sending');assert(auto.actions.includes(auto.input));
+auto.button.onclick();auto.reconnect();assert.equal(auto.tracks.length,1,'Manual off survives reconnect');
+const refused=await openMicPage(()=>Promise.reject(failure('NotAllowedError')));
+refused.pong();await flush();assert.equal(refused.button.dataset.state,'denied');
+refused.pong();refused.reconnect();assert.equal(refused.tracks.length,1);assert(!refused.actions.includes('enable'));
+const manual=await openMicPage();
+manual.button.onclick();await flush();manual.button.onclick();manual.reconnect();
+assert.equal(manual.tracks.length,1,'Manual use before a ready pong consumes the automatic request');
+for(const cancel of [p=>p.button.onclick(),p=>p.reconnect(),p=>{p.local.document.hidden=true;},
+ p=>{p.local.locked=true;},p=>{p.local.control={readyState:'open'};}]){
+ let allow;
+ const pending=await openMicPage(stream=>new Promise(resolve=>{allow=()=>resolve(stream);}));
+ pending.pong();cancel(pending);allow();await flush();
+ assert.equal(pending.input.readyState,'ended');assert(!pending.actions.includes('enable'));
+ pending.reconnect();assert.equal(pending.tracks.length,1);
+}
+const reopened=await openMicPage();
+reopened.pong();await flush();assert.equal(reopened.tracks.length,1,'A new document can ask once again');
+reopened.local.locked=true;reopened.listeners.get('diannow-lid-change')();
+assert.equal(reopened.input.readyState,'ended');assert.equal(reopened.actions.at(-1),'disable');
+console.log('Verified one foreground request per authenticated page, lock checks, refusal, manual off and late permission across reconnects.');
