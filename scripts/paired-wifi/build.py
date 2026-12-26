@@ -50,7 +50,7 @@ once('  const offer=active.localDescription;', r'''  const allowReverse=forceRel
 once("let reply;\n try{reply=await api('/api/ice',{cache:'no-store'})}catch{return}","const reply=await api('/api/ice',{cache:'no-store'});")
 once("viewerRelayTransport:tcpFallback?'tcp':undefined", 'wifiRelay:fullGather')
 once('12.02 · 23</small>','v108 · 远程桌面</small>')
-once('const VIEWER_BUILD=24;','const VIEWER_BUILD=109;')
+once('const VIEWER_BUILD=24;','const VIEWER_BUILD=110;')
 once("const mode=document.getElementById('deviceMode').value;pad.hidden=mode!=='trackpad';",
      """const mode=document.getElementById('deviceMode').value;
  if(mode==='trackpad'){window.diannowRecovery.discard();window.diannowMode.select('pad');return;}
@@ -142,6 +142,7 @@ function queueReconnect(stillNeeded){
   if(!intentional&&!connecting&&pc===previous&&(!stillNeeded||stillNeeded()))connect();
  },100);
 }
+let missedAnswers=0,lastManualRetry=-Infinity;
 let attemptUntil=0,attemptedMedia=false,resumeProbe=0,attemptRoute='direct',nextAutomaticRoute=null;
 function advanceConnectionRoute(){
  const {directOnly,relayOnly}=window.diannowRoute;
@@ -1102,14 +1103,21 @@ once("if(usedRelayRecently())fullGatherNext=true;observedRoute=null;", """const 
   const separateOnRetry=attemptedMedia&&!retryDirect;
   const mobile=window.diannowRoute.mobileLink();
   const budget=mobile?6800:attemptedMedia?7500:9000;attemptedMedia=true;
+  let waitingForAnswer=false;
   function armDeadline(ms,resetSignal=false){
    if(!current()||attemptConnected)return;
    clearTimeout(connectionDeadline);
    attemptUntil=Date.now()+ms;
-   connectionDeadline=setTimeout(()=>{if(current()&&!attemptConnected)restartPending(resetSignal);},ms);
+   connectionDeadline=setTimeout(()=>{
+      if(!current()||attemptConnected)return;
+      // Changing the media route alone does not refresh a silent signal socket.
+      if(waitingForAnswer&&++missedAnswers>=2){missedAnswers=0;resetSignal=true;}
+      restartPending(resetSignal);
+    },ms);
   }
   function startHandshake(answer){
    if(!current()||attemptConnected)return;
+   waitingForAnswer=false;missedAnswers=0;
    if(connectStages.offerAtMs!=null&&connectStages.answerMs==null)connectStages.answerMs=Math.max(0,performance.now()-frameTimingStart-connectStages.offerAtMs);
    window.diannowRecovery.watchHandshake(active,answer,fullGather,ms=>armDeadline(ms,false),
      ()=>current()&&!attemptConnected&&connecting,()=>restartPending(false),mobile&&!window.diannowRoute.directOnly);
@@ -1149,6 +1157,8 @@ once("  const response=await api('/api/offer',{method:'POST',", """  armDeadline
   const offerDeadline=attemptUntil;
   function onAnswerPreparing(){
    if(!current()||!connecting||attemptConnected||active.remoteDescription||attemptUntil!==offerDeadline)return;
+   waitingForAnswer=false;missedAnswers=0;
+   window.desktopBoot.stage('answer-preparing');
    const left=offerDeadline-Date.now();
    // Only a verified progress reply near this offer's deadline earns one grace.
    if(left>0&&left<=2500){armDeadline(left+(fullGather?2500:1500));return true;}
@@ -1156,7 +1166,13 @@ once("  const response=await api('/api/offer',{method:'POST',", """  armDeadline
   const offerAbort=typeof AbortController==='function'?new AbortController():null;
   window.diannowMediaOfferAbort=offerAbort;
   connectStages.offerAtMs=Math.max(0,performance.now()-frameTimingStart);
-  const response=await api('/api/offer',{method:'POST',signal:offerAbort?.signal,onAnswerPreparing,""")
+  function onSent(){
+   if(!current()||!connecting||attemptConnected||active.remoteDescription)return;
+   waitingForAnswer=true;
+   window.desktopBoot.stage('offer-sent');
+  }
+  const response=await api('/api/offer',{method:'POST',signal:offerAbort?.signal,onAnswerPreparing,onSent,""")
+once("  window.desktopBoot.stage('offer-sent');\n  if(result.sdp)", "  if(result.sdp)")
 once("if(result.sdp){await active.setRemoteDescription(result);", "if(result.sdp){startHandshake(result);await active.setRemoteDescription(result);")
 once("if(!current())return;await active.setRemoteDescription(answer);", "if(!current())return;startHandshake(answer);await active.setRemoteDescription(answer);")
 once("if(active.connectionState==='connected'){active.onconnectionstatechange();", "if(active.connectionState!=='connected')startHandshake(active.remoteDescription);\n   if(active.connectionState==='connected'){active.onconnectionstatechange();")
@@ -1507,18 +1523,27 @@ once('function report(next){stage=next;}', """function report(next){
   }""")
 once("  if(fullGatherNext)statusEl.textContent=attemptRoute==='tcp'?'正在尝试 TCP/TLS 中继…':'正在尝试直连或中继…';",
      "  statusEl.textContent='正在连接';overlay.textContent='';window.desktopBoot.stage('access-ready');")
+once(" if(manualCheck||connecting)return;\n rememberDesktopStop(false);", """ if(manualCheck)return;
+ if(connecting){
+   if(!intentional&&!connected&&pairingKey&&attemptUntil&&performance.now()-lastManualRetry>=1200){
+     lastManualRetry=performance.now();missedAnswers=0;
+     restartPending(true);
+   }
+   return;
+ }
+ rememberDesktopStop(false);""")
 once("  pc=slot.peer;active=pc;", "  pc=slot.peer;active=pc;window.desktopBoot.stage('route-ready');")
 once("   if(connectStages.offerAtMs!=null&&connectStages.answerMs==null)",
      "   window.desktopBoot.stage('answer-received');\n   if(connectStages.offerAtMs!=null&&connectStages.answerMs==null)")
 once(" window.diannowQuietQuality?.videoFrame?.(width,height);",
-     """ if(!(wantsWindowVideo()?lastWindowPresentedFrame:lastPresentedFrame))window.desktopBoot?.stage?.('visible-frame');
+     """ if(window.desktopBoot?.awaitingFrame||!(wantsWindowVideo()?lastWindowPresentedFrame:lastPresentedFrame))window.desktopBoot?.stage?.('visible-frame');
  window.diannowQuietQuality?.videoFrame?.(width,height);""")
-once('</head>','<meta name="apple-mobile-web-app-capable" content="yes"><meta name="mobile-web-app-capable" content="yes"><link rel="stylesheet" href="./glass.css?v=109"><script defer src="./glass.js?v=109"></script><script defer src="./window-scene.js?v=109"></script><script src="./accessory-lock.js" defer></script><script src="./files.js" defer></script><script src="./camera.js" defer></script><script src="./speaker.js" defer></script></head>')
-page=re.sub(r'(<script src="\./[a-z-]+\.js)"',r'\1?v=109"',page)
+once('</head>','<meta name="apple-mobile-web-app-capable" content="yes"><meta name="mobile-web-app-capable" content="yes"><link rel="stylesheet" href="./glass.css?v=110"><script defer src="./glass.js?v=110"></script><script defer src="./window-scene.js?v=110"></script><script src="./accessory-lock.js" defer></script><script src="./files.js" defer></script><script src="./camera.js" defer></script><script src="./speaker.js" defer></script></head>')
+page=re.sub(r'(<script src="\./[a-z-]+\.js)"',r'\1?v=110"',page)
 for folder in (root/'wifi',root/'docs'/'wifi'):
     folder.mkdir(parents=True,exist_ok=True)
     (folder/'index.html').write_text(page,encoding='utf8',newline='\n')
-    (folder/'version.json').write_text('{"build":109}\n',encoding='utf8',newline='\n')
+    (folder/'version.json').write_text('{"build":110}\n',encoding='utf8',newline='\n')
     if folder != root/'wifi':
         for asset in ('signal.js','access.js','input-health.js','recovery.js','mode.js','quiet-power.js','pad.js','pad-gestures.js','host-directory.json','glass.js','glass.css','window-scene.js'):
             (folder/asset).write_bytes((root/'wifi'/asset).read_bytes())

@@ -9,7 +9,7 @@ assert(meterSource,'missing desktop connection meter');
 const build=readFileSync('scripts/paired-wifi/build.py','utf8');
 const report=build.match(/"""(function report\(next\)\{[\s\S]*?\n  \})"""/)?.[1];
 assert(report);
-assert.match(build,/if\(!\(wantsWindowVideo\(\)\?lastWindowPresentedFrame:lastPresentedFrame\)\)window\.desktopBoot\?\.stage\?\.\('visible-frame'\)/);
+assert.match(build,/if\(window\.desktopBoot\?\.awaitingFrame\|\|!\(wantsWindowVideo\(\)\?lastWindowPresentedFrame:lastPresentedFrame\)\)window\.desktopBoot\?\.stage\?\.\('visible-frame'\)/);
 assert.match(build,/if\(age>=15000\)overlay\.textContent/);
 
 const make=(tag,cls='',textContent='')=>({
@@ -58,7 +58,7 @@ for(const paintFirst of [false,true]){
   context.finish();assert.equal(ready.hidden,false);assert.equal(ready.textContent,'已连接');
   assert.equal(meter.hidden,true);assert.equal(status.dataset.ready,'true');
   step('connection-error');change('连接失败，正在重试','TCP/TLS 中继未提供可用地址');
-  assert.equal(overlay.dataset.compact,'true');assert.equal(progress(),5);assert.equal(ready.hidden,true);
+  assert.equal(overlay.dataset.compact,'true');assert.equal(progress(),0);assert.equal(ready.hidden,true);
   step('connecting');step('connected');change(ok);
   assert.equal(progress(),94,'reconnect needs its own first frame');
   change(ok,'轻点画面恢复播放');assert.equal(overlay.dataset.compact,'false');
@@ -76,5 +76,59 @@ for(const paintFirst of [false,true]){
   screen.events.timeupdate();assert.equal(progress(),94);
   context.document.hidden=false;
   screen.events.timeupdate();assert.equal(progress(),100);
+}
+{
+  const {step,progress,meter,context,change,screen}=mount(['connecting','access-ready','route-ready']);
+  let time=0,seq=0;
+  const frames=new Map();
+  context.window.performance={now:()=>time};
+  context.window.requestAnimationFrame=cb=>{frames.set(++seq,cb);return seq};
+  context.window.cancelAnimationFrame=id=>frames.delete(id);
+  const tick=t=>{time=t;for(const [id,fn] of [...frames])if(frames.delete(id))fn(t);};
+  step('offer-created');
+  tick(95);
+  const mid=parseInt(meter.children[1].textContent);
+  assert(mid>36&&mid<48,'Percentage and fill must animate through intermediate values');
+  tick(500);tick(7000);
+  assert.equal(meter.children[1].textContent,'48%','Waiting must never invent progress');
+  for(let i=0;i<3;i++){
+    step('connection-error');step('connecting');step('access-ready');step('route-ready');
+    assert.equal(progress(),48,'Retry on same outage cannot rewind 48 to 36');
+    assert.match(meter.attrs['aria-valuetext'],/最远 48/);
+  }
+  step('offer-sent');step('answer-preparing');assert.equal(progress(),68);
+  step('answer-received');step('connected');change(ok);tick(8000);
+  assert.equal(progress(),94);
+  step('visible-frame');tick(9000);assert.equal(progress(),100);
+  assert.equal(meter.children[1].textContent,'100%');
+  assert.equal(context.window.desktopBoot.awaitingFrame,false);
+  step('connection-error');change('连接失败，正在重试');
+  assert.equal(context.window.desktopBoot.awaitingFrame,true);
+  assert.equal(progress(),0);
+}
+
+// Drive the actual built callbacks with a fake clock. No real session is opened.
+{
+  const html=readFileSync('wifi/index.html','utf8');
+  function part(a,b){const i=html.indexOf(a),j=html.indexOf(b,i+1);assert(i>=0&&j>i,a);return html.slice(i,j);}
+  const sent=part('  function onSent(){','  const response=await api(\'/api/offer\'');
+  const deadline=part('  function armDeadline(ms','  function startHandshake(answer)');
+  const preparing=part('  function onAnswerPreparing(){','  const offerAbort=');
+  const retry=part(' if(manualCheck)return;\n if(connecting){',' rememberDesktopStop(false);');
+  const stages=[],resets=[];let timer,clock=5000;
+  const env={current:()=>true,connecting:true,attemptConnected:false,connected:false,active:{},attemptUntil:0,
+    pairingKey:{},intentional:false,manualCheck:false,missedAnswers:0,lastManualRetry:-Infinity,window:{desktopBoot:{stage:s=>stages.push(s)}},
+    waitingForAnswer:false,connectionDeadline:0,Date:{now:()=>clock},performance:{now:()=>clock},clearTimeout(){},
+    setTimeout:fn=>{timer=fn;return 1;},restartPending:reset=>resets.push(reset)};
+  vm.createContext(env);vm.runInContext(deadline+sent+preparing+'\nfunction press(){'+retry+'}',env);
+  env.armDeadline(6800);env.onSent();assert.deepEqual(stages,['offer-sent']);timer();
+  env.armDeadline(6800);env.onSent();timer();
+  assert.deepEqual(resets,[false,true],'two unacknowledged send deadlines must refresh signaling');
+  env.armDeadline(6800);env.onSent();env.offerDeadline=env.attemptUntil;env.onAnswerPreparing();
+  assert.equal(stages.at(-1),'answer-preparing');assert.equal(env.waitingForAnswer,false);
+  assert.equal(env.missedAnswers,0);env.press();env.press();
+  assert.deepEqual(resets,[false,true,true],'a deliberate click interrupts waiting only once');
+  clock+=2000;env.current=()=>false;timer();env.pairingKey=null;env.press();
+  assert.equal(resets.length,3,'stale timers and login prompts cannot initiate a restart');
 }
 console.log('PASS: progress, first presented frame + input confirmation, retries, prompts, older embedded browser.');

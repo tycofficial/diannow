@@ -4,6 +4,7 @@ import asyncio
 import base64
 import contextlib
 import gzip
+import zlib
 import ctypes
 from ctypes import wintypes
 import hashlib
@@ -64,6 +65,24 @@ def interactive_priority():
 
 def candidate_types(sdp):
     return sorted(set(re.findall(r'^a=candidate:[^\r\n]+\btyp (host|srflx|prflx|relay)\b', sdp, re.M)))
+
+
+def unpack_offer_json(plain, paired):
+    """Decode only after device authentication. Bound both input and inflated data."""
+    compressed = plain.startswith(b'DZ\x01')
+    if compressed:
+        if not paired or len(plain) > 131072:
+            raise ValueError('Invalid compressed offer')
+        stream = zlib.decompressobj(16 + zlib.MAX_WBITS)
+        plain = stream.decompress(plain[3:], 131073)
+        if len(plain) > 131072 or not stream.eof or stream.unused_data or stream.unconsumed_tail:
+            raise ValueError('Invalid compressed offer length')
+    obj = json.loads(plain)
+    if compressed:
+        value = obj.get('value') if isinstance(obj, dict) else None
+        if not isinstance(value, dict) or value.get('type') != 'epoch-offer':
+            raise ValueError('Unexpected compressed message')
+    return obj
 
 
 def transport_summary(desc):
@@ -585,7 +604,7 @@ class Service(LidAccess):
             return self._reject_unpack('missing_handle_for_epoch', src=src, req=req)
         ciphertext=dec(packet.get('box'))
         plain = offer_key.decrypt(iv, ciphertext, aad('OFFER', src, self.host, req))
-        obj = json.loads(plain)
+        obj = unpack_offer_json(plain, isinstance(handle, str) and handle.startswith('d-'))
         now_ms = time.time()*1000
         diff_ms = (now_ms-obj['at']) if isinstance(obj, dict) and type(obj.get('at')) in (int, float) and math.isfinite(obj['at']) else None
         if diff_ms is None:
@@ -641,6 +660,7 @@ class Service(LidAccess):
         self.seen[(src, req)] = now + 245
         self.diag('unpack_ok', kind=desc['type'], mode='pad' if desc.get('mode')=='pad' else None,
                   src=src[:14], req=req[:12], handle=(handle[:10] if isinstance(handle, str) else None),
+                  **({'offerBytes': len(ciphertext), 'offerCompressed': plain.startswith(b'DZ\x01')} if desc['type']=='offer' else {}),
                   **transport_summary(desc))
         return src, req, desc, handle, answer_key,packet.get('pub')
 
@@ -1073,6 +1093,8 @@ class Service(LidAccess):
             if (desc['type'] in ('runtime-query','ice-config','pad-config') and not enrollment_only
                     and isinstance(handle,str) and handle.startswith('d-')):
                 outcome['value']['lidAccess']=self._lid_access()
+                if outcome['value'].get('offerReplayEpoch'):
+                    outcome['value']['offerGzip']=1
         except LidDenied as error:
             outcome={'error':str(error)}
         except Exception as error:

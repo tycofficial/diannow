@@ -125,45 +125,105 @@
     meter.id='connectionProgress';meter.setAttribute('role','progressbar');
     meter.setAttribute('aria-label','连接进度');meter.setAttribute('aria-valuemin','0');meter.setAttribute('aria-valuemax','100');
     ready.setAttribute('role','status');track.append(fill);meter.append(track,number);summary.append(meter,ready);
+    const scene=make('div','link-scene'),content=make('div','link-content'),orbit=make('div','link-orbit');
+    const label=make('span','link-percent'),caption=make('div','link-caption'),detail=make('div','link-detail');
+    const retry=make('button','link-retry','立即重试');
+    retry.type='button';retry.hidden=true;retry.onclick=()=>document.getElementById('connect')?.click();
+    orbit.setAttribute('aria-hidden','true');caption.setAttribute('role','status');
+    orbit.append(make('i','link-halo'),make('i','link-ribbon'),make('i','link-ribbon link-inner'),label);
+    content.append(orbit,caption,detail,retry);scene.append(content);scene.hidden=true;
+    screen.closest?.('main')?.append(scene);
     const steps=new Map([['access-ready',22],['route-ready',36],['offer-created',48],['offer-sent',60],
-                         ['answer-received',74],['connected',86]]);
-    let percent=5,linked=false,painted=false,finishTimer=0,finished=false;
+                         ['answer-preparing',68],['answer-received',74],['connected',86]]);
+    const titles={'connecting':'正在验证设备','access-ready':'正在选择线路','route-ready':'正在准备连接',
+      'offer-created':'正在发送请求','offer-sent':'等待电脑应答','answer-preparing':'电脑正在准备画面',
+      'answer-received':'正在建立连接','connected':'正在接收画面','connection-error':'正在恢复连接'};
+    let peak=0,phase='connecting',linked=false,painted=false,finishTimer=0,finished=false,completed=false;
+    let retries=0,began=false,started=0,ticker=0,frame=0,shown=0,target=-1;
+    const reduce=window.matchMedia?.('(prefers-reduced-motion: reduce)');
+    const now=()=>window.performance?.now?.()??Date.now();
+    function draw(value){
+      shown=value;
+      const text=Math.round(value)+'%';
+      fill.style.width=value+'%';
+      if(number.textContent!==text)label.textContent=number.textContent=text;
+    }
+    // Interpolate between two real milestones only. Time never raises the target.
+    function move(value){
+      if(value===target)return;
+      const from=shown,at=now(),duration=Math.min(490,240+(value-from)*8);
+      target=value;
+      meter.setAttribute('aria-valuenow',String(value));
+      if(frame)window.cancelAnimationFrame(frame);
+      frame=0;
+      if(value<=from||!window.requestAnimationFrame||document.hidden||reduce?.matches){draw(value);return;}
+      const tick=stamp=>{
+        frame=0;
+        const t=Math.max(0,Math.min(1,(stamp-at)/duration));
+        if(t>=1||document.hidden||reduce?.matches){draw(value);return;}
+        draw(Math.max(from,Math.min(value-.51,from+(value-from)*(1-(1-t)**3))));
+        frame=window.requestAnimationFrame(tick);
+      };
+      frame=window.requestAnimationFrame(tick);
+    }
+    function updateDetail(){
+      const seconds=began?Math.max(0,Math.floor((now()-started)/1000)):0;
+      const time=seconds<60?seconds+' 秒':Math.floor(seconds/60)+' 分 '+seconds%60+' 秒';
+      detail.textContent=(retries?'第 '+retries+' 次重试 · ':'')+'已用 '+time;
+      retry.hidden=seconds<8||phase==='connecting'||linked;
+    }
     function render(){
       const message=status.textContent;
       const confirmed=message==='已连接 · 操作可用';
       const pending=confirmed||/^(正在连接|正在验证密码和设备|正在尝试|已连接电脑 · |画面已连 · |窗口已连 · |网络短时波动|连接失败，正在重试|连接超时，正在重试)/.test(message)
         ||(message==='连接已断开'&&overlay.textContent==='连接中断，正在重试…');
       const complete=confirmed&&linked&&painted;
-      const value=complete?100:Math.max(percent,linked&&(painted||confirmed)?94:0);
+      if(linked&&(painted||confirmed))peak=Math.max(peak,94);
+      if(complete)completed=true;
       status.dataset.ready=String(complete);
-      // Keep permission prompts, access errors and manual disconnects visible.
       status.dataset.compact=String(pending);
       overlay.dataset.compact=String(pending&&/^(正在建立.*视频连接|连接中断，正在重试|正在恢复画面|TCP\/TLS 中继|电脑未提供 TCP\/TLS)/.test(overlay.textContent));
       meter.hidden=!pending||complete&&finished;ready.hidden=!complete||!finished;
-      if(meter.getAttribute('aria-valuenow')!==String(value)){
-        meter.setAttribute('aria-valuenow',String(value));fill.style.width=value+'%';number.textContent=value+'%';
-      }
+      // Leave login, manual stop, playback prompts and the first usable frame unobstructed.
+      scene.hidden=!pending||complete||completed||painted&&linked||/轻点画面|点击画面/.test(overlay.textContent);
+      const title=linked?(painted?'正在确认操作':'正在接收画面'):titles[phase];
+      const actual=linked?painted||confirmed?94:86:steps.get(phase)||0;
+      const retained=!complete&&peak>actual;
+      const hint=retained?'本轮最远 '+peak+'%，'+title:title;
+      if(caption.textContent!==title)caption.textContent=title;
+      scene.dataset.retained=String(retained);
+      meter.setAttribute('aria-valuetext',complete?'已连接':retained?hint:title+' '+peak+'%');
+      meter.title=complete?'已连接':hint;
+      if(!scene.hidden&&!document.hidden){
+        updateDetail();
+        if(!ticker&&window.setInterval)ticker=window.setInterval(updateDetail,1000);
+      }else if(ticker){window.clearInterval(ticker);ticker=0;}
+      move(complete?100:completed?100:peak);
       if(complete&&!finished&&!finishTimer){
         finishTimer=setTimeout(()=>{finishTimer=0;finished=true;render();},550);
       }
     }
     function advance(step){
       if(step==='connecting'||step==='connection-error'){
-        clearTimeout(finishTimer);finishTimer=0;finished=linked=painted=false;
-        percent=step==='connecting'?9:5;
+        clearTimeout(finishTimer);finishTimer=0;
+        if(!began||completed){
+          began=true;started=now();retries=0;peak=0;completed=false;
+        }else if(step==='connecting')retries++;
+        linked=painted=finished=false;phase=step;boot.awaitingFrame=true;
       }else if(step==='visible-frame'){
         if(painted)return;
-        painted=true;
+        painted=true;boot.awaitingFrame=false;
       }else if(steps.has(step)){
-        percent=Math.max(percent,steps.get(step));
+        if(!began){began=true;started=now();}
+        if(steps.get(step)<(steps.get(phase)||0))return;
+        peak=Math.max(peak,steps.get(step));phase=step;
         if(step==='connected')linked=true;
       }else return;
       render();
     }
     const observer=new MutationObserver(render);
     for(const el of [status,overlay])observer.observe(el,{subtree:true,childList:true,characterData:true});
-    // Older embedded engines may expose neither frame callbacks nor playback
-    // quality. Require an advancing, visible player with an actual video frame.
+    document.addEventListener?.('visibilitychange',render);
     if(!screen.requestVideoFrameCallback&&!screen.getVideoPlaybackQuality){
       screen.addEventListener('timeupdate',()=>{
         if(linked&&!painted&&!document.hidden&&screen.srcObject&&!screen.paused&&screen.readyState>=2&&

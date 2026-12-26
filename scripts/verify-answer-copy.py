@@ -24,10 +24,13 @@ class Peer:
     connectionState='connecting'
 
 
-def request(host,src,handle,key,request_id,desc):
+def request(host,src,handle,key,request_id,desc,*,packed=False):
     cipher=AESGCM(derive(key,'offer'))
     iv=os.urandom(12)
     plain=json.dumps({'at':time.time()*1000,'value':desc}).encode()
+    if packed:
+        import gzip
+        plain=b'DZ\x01'+gzip.compress(plain)
     box=cipher.encrypt(iv,plain,aad('OFFER',src,host,request_id))
     return {'type':'OFFER','src':src,'payload':{'connectionId':request_id,
            'metadata':{'v':1,'iv':enc(iv),'box':enc(box),'key':handle}}}, enc(hashlib.sha256(box).digest())
@@ -56,12 +59,31 @@ async def verify_lost_offer(s, owner, other, keys, src, other_src):
     s.prime_direct_soon=lambda:None
     discovery='mc_'+'f'*32
     await dispatch(pack({'type':'runtime-query'},discovery)[0])
-    assert value(ws.sent.pop(),discovery)['offerReplayEpoch']==route.epoch
+    response=value(ws.sent.pop(),discovery)
+    assert response['offerReplayEpoch']==route.epoch and response['offerGzip']==1
+    # Only a verified paired media offer may use bounded gzip.
+    import gzip
+    import zlib
+    from host import unpack_offer_json
+    media = dict(offer, sdp='v=0\r\n'+('a=rtpmap:96 VP8/90000\r\n'*450))
+    packet_id='mc_'+'8'*32
+    compressed,_=request(s.host,src,owner,keys[owner],packet_id,media,packed=True)
+    opened=s.unpack(compressed,route)
+    assert opened and opened[2]['sdp']==media['sdp'] and opened[2]['type']=='offer'
+    assert s.unpack(compressed,route) is None
+    def wrap(data):return b'DZ\x01'+gzip.compress(data)
+    original_json=json.dumps({'value':media}).encode()
+    for packet_data,paired in [(wrap(original_json),False),(wrap(b'x'*131073),True),
+            (wrap(original_json)[:-3],True),(wrap(original_json)+b'trailing',True),
+            (wrap(b'{"value":{"type":"power-set"}}'),True)]:
+        try:unpack_offer_json(packet_data,paired)
+        except (ValueError,zlib.error):pass
+        else:raise AssertionError('Malformed or out-of-scope compressed data accepted')
     for n,kind in enumerate(('ice-config','pad-config')):
         ident='mc_'+format(n+782,'032x')
         await dispatch(pack({'type':kind,'directOnly':True},ident)[0])
         config=value(ws.sent.pop(),ident)
-        assert config['type']=='ice-config' and config['build']==MEDIA_BUILD
+        assert config['type']=='ice-config' and config['build']==MEDIA_BUILD and config['offerGzip']==1
         assert config['offerReplayEpoch']==route.epoch and config['answerAcrossRegistration']==1
         assert config['answerCopy']==config['answerInbox']==1 and not config['relayAvailable']
     s.stats['mediaBuild']=48

@@ -7,7 +7,7 @@
   const rotatedHostBuild = 65;
   const previousHostBuild = 94;
   const currentHostBuild = 95;
-  const viewerBuild = 109;
+  const viewerBuild = 110;
   const ice = {iceServers:window.diannowRoute.stun,relayAvailable:true};
   const clockOffsetKey = 'diannow.host-clock-offset';
   let clockOffsetMs = 0;
@@ -97,6 +97,19 @@
     return {host:secret.host||'dn24-'+hex(new Uint8Array(await derive('host')).slice(0,16)),
       offer:await aes('offer','encrypt'),answer:await aes('answer','decrypt')};
   }
+  // Compression is negotiated per registered, paired host. Old or embedded
+  // browsers can always send the existing JSON format without a second offer.
+  async function packMediaOffer(bytes){
+    if(bytes.byteLength<1800||bytes.byteLength>131072||typeof CompressionStream!=='function')return bytes;
+    try{
+      const stream=new Blob([bytes]).stream().pipeThrough(new CompressionStream('gzip'));
+      const data=new Uint8Array(await new Response(stream).arrayBuffer());
+      if(data.byteLength+3>=bytes.byteLength)return bytes;
+      const packed=new Uint8Array(3+data.byteLength);
+      packed.set([68,90,1]);packed.set(data,3);
+      return packed;
+    }catch{return bytes;}
+  }
   async function answerContents(plaintext){
     let body=new Uint8Array(plaintext);
     if(body[0]===68&&body[1]===90&&body[2]===1){
@@ -121,6 +134,7 @@
   let active=null;
   const answerSignals={primaryFrames:0,preparing:0,inboxOpened:0,inboxFrames:0,authenticated:0,redeliveries:0,invalid:0};
   function rememberMediaHost(state,address,reply){
+    if(reply.offerGzip===1)state.gzipHosts.add(address);else state.gzipHosts.delete(address);
     if(reply.answerCopy===1)state.copyHosts.add(address);
     if(reply.answerInbox===1)state.inboxHosts.add(address);
     if(reply.answerCopy===1&&typeof reply.offerReplayEpoch==='string'&&/^[0-9a-f]{32}$/.test(reply.offerReplayEpoch)){
@@ -252,7 +266,7 @@
     }
     function close(){settleClose();try{socket?.close();}catch{}}
     const state={id,get socket(){return socket;},secret,ready:null,keyset,pending,close,closed:false,
-      recovering:()=>recoverUntil!==0||retriedStartup&&!registered,copyHosts:new Set(),inboxHosts:new Set(),offerEpochs:new Map()};
+      recovering:()=>recoverUntil!==0||retriedStartup&&!registered,copyHosts:new Set(),inboxHosts:new Set(),offerEpochs:new Map(),gzipHosts:new Set()};
     function awaitRegistration(){
       state.ready=new Promise((resolve,reject)=>{resolveOpen=resolve;rejectOpen=reject;});
       state.ready.catch(()=>{});
@@ -407,7 +421,9 @@
     if(inbox)value.answerInbox=inbox;
     // A prior host revision cannot accidentally accept a request for this registration.
     if(epoch){value.type='epoch-offer';value.offerReplayEpoch=epoch;}
-    const body=encoder.encode(JSON.stringify({at:hostNow(),value}));
+    const raw=encoder.encode(JSON.stringify({at:hostNow(),value}));
+    const body=epoch&&state.gzipHosts.has(destination)?await packMediaOffer(raw):raw;
+    if(cancel?.aborted)throw cancel.reason;
     const box=await crypto.subtle.encrypt({name:'AES-GCM',iv,additionalData:aad('OFFER',state.id,k.host,id)},k.offer,body);
     const fingerprint=canCopy?encode(new Uint8Array(await crypto.subtle.digest('SHA-256',box))):null;
     if(cancel?.aborted)throw cancel.reason;
@@ -458,10 +474,16 @@
           if(!entry.checkedMissing||entry.preparingAt!==undefined||proof.offerReplayEpoch!==epoch||proof.fingerprint!==fingerprint||
              state.offerEpochs.get(destination)!==epoch||!sameRegistration()||performance.now()-sentAt>6500)return;
           entry.redeliver=null;state.socket.send(frame);answerSignals.redeliveries++;
+          entry.retriedAt=performance.now();
         };
       }
       try{
         state.socket.send(frame);
+        if(expect==='answer'){
+          answerSignals.offerBytes=frame.length;
+          answerSignals.offerCompressed=Number(body!==raw);
+          answerSignals.sendQueueBytes=state.socket.bufferedAmount||0;
+        }
         hooks.onSent?.();
         if(['runtime','ice-config','access','registration'].includes(expect)){
           entry.retryReply=()=>{if(sameRegistration())state.socket.send(frame);};
@@ -469,6 +491,9 @@
         if(canCopy){
           const ask=(viaInbox=false)=>{
             const original=state.pending.get(id);if(!original)return;
+            // Keep the first loss probe, but never burst more copies immediately
+            // behind a verified redelivery. Preserve the regular late recovery.
+            if(original.retriedAt!==undefined&&original.preparingAt===undefined&&performance.now()-original.retriedAt<950)return;
             const query={type:'answer-copy',original:id,fingerprint,viaInbox};
             if(!viaInbox&&original.redeliver&&original.preparingAt===undefined&&performance.now()-sentAt<=6500){
               query.checkMissing=true;query.offerReplayEpoch=epoch;

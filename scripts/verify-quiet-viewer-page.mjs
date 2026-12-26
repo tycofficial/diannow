@@ -117,6 +117,17 @@ try{
   const meter=page.locator('#connectionProgress');
   await meter.waitFor();
   assert.equal(await meter.getAttribute('aria-valuenow'),'60');
+  const loading=page.locator('#glassScreen .link-scene');
+  await loading.waitFor();
+  await page.waitForFunction(()=>document.querySelector('.link-percent').textContent==='60%');
+  await page.evaluate(()=>{
+    const boot=window.desktopBoot;
+    boot.stage('connection-error');boot.stage('connecting');boot.stage('access-ready');boot.stage('route-ready');
+  });
+  assert.equal(await meter.getAttribute('aria-valuenow'),'60');
+  assert.equal(await loading.getAttribute('data-retained'),'true');
+  assert.match(await loading.locator('.link-detail').textContent(),/第 1 次重试/);
+  await page.evaluate(()=>{window.desktopBoot.stage('offer-created');window.desktopBoot.stage('offer-sent')});
   assert(await meter.evaluate(el=>{
     const track=el.querySelector('.link-track').getBoundingClientRect(),power=document.querySelector('#quietSleepNow')?.getBoundingClientRect();
     return track.width>=24 && track.height>=5 && (!power?.width||el.getBoundingClientRect().right<=power.left+2);
@@ -129,6 +140,7 @@ try{
   await page.evaluate(()=>window.desktopBoot.stage('visible-frame'));
   await page.locator('.link-ready').waitFor();
   assert.equal(await meter.getAttribute('aria-valuenow'),'100');
+  assert(await loading.isHidden(),'Do not cover a usable desktop waiting for the progress animation');
   const channels=page.locator('#channelsMode');
   const checkButton=async(focus=false)=>{
     const box=await channels.evaluate((b,focus)=>{
@@ -334,7 +346,7 @@ try{
  assert.equal(await page.evaluate(()=>fixture.windows.length),before);
  if(phone){
    await page.evaluate(()=>localStorage.setItem('diannow.start-mode','pad'));
-   await page.goto(origin+'/?windows=1&_release=109');
+   await page.goto(origin+'/?windows=1&_release=110');
    await page.evaluate(()=>{
      window.testPeer();
      const ch=window.diannowAppChannel(),send=ch.send.bind(ch);

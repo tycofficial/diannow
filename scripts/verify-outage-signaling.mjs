@@ -22,6 +22,7 @@ function holdDiscovery(f){
   f.route.gate=gate;
   return gate;
 }
+import {gunzipSync} from 'node:zlib';
 async function fixture(){
   const host='test-host',rolling=host+'-media41',secret={host,handle:'d-fixture',
     key:await webcrypto.subtle.generateKey({name:'HMAC',hash:'SHA-256'},false,['sign'])};
@@ -48,10 +49,11 @@ async function fixture(){
     async answer(packet,order,raw){
       const {connectionId:id,metadata:m}=packet.payload,dst=packet.dst;
       const bytes=await webcrypto.subtle.decrypt({name:'AES-GCM',iv:from(m.iv),additionalData:aad('OFFER',this.id,host,id)},offerKey,from(m.box));
-      const {value}=JSON.parse(dec.decode(bytes));
+      const data=new Uint8Array(bytes),compressed=data[0]===68&&data[1]===90&&data[2]===1;
+      const {value}=JSON.parse(dec.decode(compressed?gunzipSync(data.subarray(3)):data));
       events.push({type:value.type,dst,time:performance.now(),order});
       if(dst!==route.target&&!route.additional?.includes(dst)){this.deliver({type:'EXPIRE',src:dst,payload:{connectionId:id}});return;}
-      if(route.receive&&await route.receive({value,raw,packet,id,dst,socket:this}))return;
+      if(route.receive&&await route.receive({value,raw,packet,id,dst,socket:this,compressed}))return;
       if(value.type==='offer'&&route.heldOffer){
         const held=route.heldOffer;
         held.entered.resolve({id,dst,socket:this});
@@ -73,7 +75,7 @@ async function fixture(){
   // The scenarios advance lease time and release the ICE grace explicitly.
   // Event-loop load must not fire independent signal retry / idle timers.
   const env=vm.createContext({TextEncoder,TextDecoder,atob,btoa,URL,URLSearchParams,console,WebSocket:WS,crypto:webcrypto,
-    Response,Date,AbortController,performance:{now:()=>clock.now}, setTimeout:()=>({}),
+    Response,Blob,Date,AbortController,performance:{now:()=>clock.now}, setTimeout:()=>({}),
     setInterval:(fn,ms)=>setInterval(fn,ms).unref(),clearTimeout,clearInterval,document:{hidden:false},navigator:{onLine:true},
     window:{diannowRoute:{stun:[],directOnly:true,description:d=>d},diannowRecovery:{},addEventListener:(k,v)=>listeners.set(k,v)}});
   vm.runInContext(read('wifi/signal.js'),env);
@@ -487,8 +489,35 @@ async function offerDelivery(mode){
   if(mode==='enrolled')assert(!f.events.some(e=>e.type==='runtime-query'),'fresh access reused its own authenticated route');
   f.api.resetTransport(f.secret);
 }
+async function compressedOffer(){
+  const media='v=0\r\n'+'a=rtpmap:96 VP8/90000\r\na=rtcp-fb:96 nack pli\r\n'.repeat(290);
+  const sizes=[];
+  for(const variant of ['legacy','gzip','unsupported','failed']){
+    const f=await fixture(),epoch='c'.repeat(32);
+    const opts={type:'offer',sdp:media};
+    let admitted=0,sends=0;
+    f.env.CompressionStream=variant==='unsupported'?undefined:variant==='failed'?class{constructor(){throw Error('No gzip')}}:CompressionStream;
+    f.route.receive=async m=>{
+      if(m.value.type==='runtime-query'){
+        const hello={type:'runtime',build:95,answerCopy:1,offerReplayEpoch:epoch,offerGzip:Number(variant!=='legacy')};
+        await m.socket.deliver(await m.socket.sealAnswer(m.id,m.dst,hello));return true;
+      }
+      assert.equal(m.value.type,'epoch-offer');
+      assert.equal(m.value.sdp,media);
+      assert.equal(m.compressed,variant==='gzip');
+      assert.equal(sends,1,'send hook must run before an answer arrives');
+      sizes.push(m.raw.length);admitted++;
+      await m.socket.deliver(await m.socket.sealAnswer(m.id,m.dst,{type:'answer',sdp:'v=0'}));return true;
+    };
+    await f.api.api('/api/offer',{method:'POST',onSent:()=>sends++,body:JSON.stringify(opts)},f.secret);
+    assert.equal(admitted,1);
+    f.api.resetTransport(f.secret);
+  }
+  assert(sizes[1]<sizes[0]/3&&sizes[2]===sizes[0]&&sizes[3]===sizes[0]);
+  console.log('Synthetic offer bytes without/with gzip:',sizes[0],sizes[1]);
+}
 const returnBaseline=process.argv.includes('--return-baseline');
-const pending=returnBaseline?cachedReturn(true):Promise.all([run('desktop'),run('pad'),...(!baseline?[edges(),cachedReturn(),authenticatedPreparing(),canceledOfferKeepsRegistration(),newestHostKeepsPriority(),rotatedHostDiscovery(),cellularStartup(),approvedBeforeStatus(),resumeExistingOffer(),
+const pending=returnBaseline?cachedReturn(true):Promise.all([run('desktop'),run('pad'),...(!baseline?[compressedOffer(),edges(),cachedReturn(),authenticatedPreparing(),canceledOfferKeepsRegistration(),newestHostKeepsPriority(),rotatedHostDiscovery(),cellularStartup(),approvedBeforeStatus(),resumeExistingOffer(),
   Promise.all(['dropped','enrolled','progress','expired','canceled','legacy','bootstrap','bad-advertisement'].map(offerDelivery)).then(()=>console.log('One byte-identical redelivery after authenticated, per-registration missing proof. Verified fresh enrollment, legacy, cancellation, expiry, tampering, duplicate reports and active preparation.'))]:[])]);
 let timeout;
 const deadlock=new Promise((_,reject)=>{timeout=setTimeout(()=>reject(Error('Signaling fixture stalled before its expected protocol event')),20000);});

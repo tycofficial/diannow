@@ -18,6 +18,7 @@ function run({rtt=300,budget=9000,dropFirst=true,complete=Infinity,stop=Infinity
  const later=(fn,ms)=>timers.push({time:now+ms,fn});
  const finish=(from)=>{if(!pending.delete(key))return;gotAnswer=from;finished=true;};
  const context={
+  waitingForAnswer:true,missedAnswers:0,window:{desktopBoot:{stage:s=>assert.equal(s,'answer-preparing')}},
   current:()=>!finished,connecting:true,attemptConnected:false,fullGather:false,active:{},offerDeadline:budget,attemptUntil:budget,
   Date:{now:()=>now},armDeadline(ms){until=now+ms;context.attemptUntil=until;},
   entry,state:{pending,setupRtt:rtt,registrationMs:100},canCopy:true,inbox:'answer-inbox',offer:{sdp:'v=0'},sentAt:0,
