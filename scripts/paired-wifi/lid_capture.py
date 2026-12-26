@@ -61,12 +61,19 @@ def graphics_target(target):
     return dict(target, captureBackend='wgc'), None, None
 
 
-def desktop_target(state, *, stalled=False):
+def desktop_target(state, *, stalled=False, closed_lid=False):
     active = [item for item in outputs.displays() if item['attached'] and min(item['bounds'][2:]) > 0]
+    preference = outputs.get_preference()
     if any(not item['virtual'] for item in active):
-        target = outputs.select_capture_display(active, outputs.get_preference())
+        target = outputs.select_capture_display(active, preference)
     else:
         target = primary_vdd(state, active)
+    # Removing a VDD may leave only Windows' fallback primary. During a
+    # closed-lid session keep the original desktop on a verified HMONITOR
+    # across workspace resizes, including the loss of every virtual output.
+    original = target.get('headless') or (preference == 'original' and not target['virtual'])
+    if closed_lid and original and target.get('primary') and tuple(target['bounds'][:2]) == (0, 0):
+        return graphics_target(target)
     mirrored = target.get('headless') or target.get('mirrored')
     if stalled and mirrored:
         return graphics_target(target)
@@ -81,7 +88,7 @@ def desktop_target(state, *, stalled=False):
     return target, adapter, output
 
 
-def create_desktop_agent(native, state):
+def create_desktop_agent(native, state, *, closed_lid=False):
     # QueryDisplayConfig and EnumDisplayDevices can settle on different ticks.
     # Retry only this known transitional condition, never permission failures.
     for delay in (0, .12, .24, .48, .8):
@@ -89,7 +96,9 @@ def create_desktop_agent(native, state):
             time.sleep(delay)
         try:
             signature = topology()
-            target = desktop_target(state)
+            target = desktop_target(state, closed_lid=closed_lid)
+            if topology() != signature:
+                raise RuntimeError('The panel is still transitioning')
             break
         except RuntimeError as error:
             if (delay == .8 or str(error) not in ('The panel is still transitioning',
@@ -196,7 +205,8 @@ def probe(agent, state):
         stalled = True
     if not outputs.interactive_desktop():
         raise PermissionError('The Windows user desktop is unavailable')
-    selected = desktop_target(state, stalled=stalled)
+    closed_lid = getattr(agent, 'wifi_closed_lid', lambda: False)() is True
+    selected = desktop_target(state, stalled=stalled, closed_lid=closed_lid)
     if topology() == signature:
         return signature, selected
 
@@ -213,7 +223,9 @@ async def refresh_desktop(agent, state):
     if current != target or agent.capture_output != (adapter, output):
         # Serialize a lid transition with a simultaneous viewer display request.
         task = asyncio.create_task(rebind(agent, target, (adapter, output), signature))
-        switch.pending = {'key': object(), 'task': task}
+        # Internal work has no external owner. Keep the same key shape as
+        # explicit switches so session cleanup may safely run during rebind.
+        switch.pending = {'key': (None, None), 'task': task}
         try:
             # Shutdown must wait for the native camera release and matching
             # geometry update before DesktopAgent.close() releases resources.

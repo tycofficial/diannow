@@ -126,7 +126,8 @@ class LidAccess:
         from lid_capture import create_desktop_agent, watch_desktop
         view = snapshot[1] == 'view'
         work = asyncio.to_thread(_make_view, self.native) if view else asyncio.to_thread(
-            create_desktop_agent, self.native, self.state)
+            create_desktop_agent, self.native, self.state,
+            closed_lid=self.lid_guard is not None and self.lid_guard.lid_open is False)
         building = asyncio.create_task(work)
         try:
             agent = await asyncio.shield(building)

@@ -138,6 +138,9 @@ async def verify():
             transition.cancel()
             await asyncio.sleep(.01)
             assert not transition.done() and agent.display_switch.pending is not None
+            agent.display_switch.latest['retired'] = 1
+            agent.display_switch.forget_owner('retired')
+            assert 'retired' not in agent.display_switch.latest
             release.set()
             result, = await asyncio.gather(transition, return_exceptions=True)
             assert isinstance(result, asyncio.CancelledError)
@@ -211,6 +214,36 @@ async def verify():
         matched.assert_called_once()
         live.side_effect = None
 
+        # When the virtual adapters fail Windows can expose only the
+        # fallback primary. It is never the independent app workspace.
+        with patch.object(lid.outputs, 'live_output', side_effect=AssertionError('unexpected DXGI rebind')):
+            agent.wifi_closed_lid = lambda: True
+            wintarget = lid.desktop_target(state, closed_lid=True)
+            assert wintarget[0]['name']=='vdd' and wintarget[0]['captureBackend']=='wgc'
+            with patch.object(lid, 'topology', return_value=('resized-app',)):
+                await lid.refresh_desktop(agent, state)
+            assert agent.display['captureBackend']=='wgc' and agent.display['name']=='vdd'
+            last = agent.display
+            with patch.object(lid, 'topology', return_value=('restored-app',)), \
+                 patch.object(lid, 'rebind', side_effect=AssertionError('unnecessary output switch')):
+                await lid.refresh_desktop(agent, state)
+            assert agent.display is last and agent.desktop_topology == ('restored-app',)
+            fallback_panel = dict(name='fallback', primary=True, attached=True, virtual=False,
+                                  bounds=[0, 0, 1024, 768], refresh=60)
+            devices[:] = [fallback_panel]
+            unlocked.return_value = False
+            rejected(lambda: lid.desktop_target(state, closed_lid=True), PermissionError)
+            unlocked.return_value = True
+            with patch.object(lid, 'topology', return_value=('fallback',)):
+                await lid.refresh_desktop(agent, state)
+            if agent.capture_job:await agent.capture_job
+            assert agent.display['captureBackend']=='wgc' and agent.display['name']=='fallback'
+            assert peers()==initial_peers and all(s.track.streaming.is_set() for s in agent.sessions)
+            assert tuple(agent.input.bounds)==(0,0,1024,768)
+            devices[:] = [workspace,primary]
+            await lid.refresh_desktop(agent, state)
+            if agent.capture_job:await agent.capture_job
+            del agent.wifi_closed_lid
         devices[:] = [dict(workspace, primary=True, bounds=[0, 0, 3840, 2160])]
         rejected(lambda: lid.desktop_target(state))
         devices[:] = [dict(primary, primary=False)]
