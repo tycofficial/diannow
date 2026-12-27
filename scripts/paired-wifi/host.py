@@ -458,6 +458,7 @@ class Service(LidAccess):
         return delivered
 
     def _on_power_change(self, state):
+        self._cpu_changed()
         stats = getattr(self, 'stats', None)
         if isinstance(stats, dict):
             qp = getattr(self, 'quiet_power', None)
@@ -924,6 +925,7 @@ class Service(LidAccess):
         expiry=None
         def state():
             connection=peer.connectionState
+            self._cpu_changed()
             if expiry and connection in ('connected','failed','closed'):
                 expiry.cancel()
             pair_types=[]
@@ -1182,6 +1184,46 @@ class Service(LidAccess):
         if not task.cancelled() and (error := task.exception()) is not None:
             print(json.dumps({'mediaCleanupError':type(error).__name__}),flush=True)
 
+    def _interactive_connection(self):
+        if self.rolling or self._lid_access() != 'control':
+            return False
+        now = time.monotonic()
+        for session in getattr(getattr(self, 'agent', None), 'sessions', ()):
+            if (session.closed or getattr(session, 'readonly', False)
+                    or getattr(session, 'input_retired', False) or getattr(session, '_wifi_revoked', False)):
+                continue
+            seen = getattr(session, 'visible_video_at', None)
+            if (getattr(session.pc, 'connectionState', None) == 'connected'
+                    and getattr(getattr(session, 'primary_input', None), 'readyState', None) == 'open'
+                    and seen is not None and 0 <= now - seen < 10):
+                return True
+        pad = getattr(self, 'pad', None)
+        return any(pc.connectionState == 'connected' and
+                   getattr(getattr(pad, 'channels', {}).get(key), 'readyState', None) == 'open'
+                   for key, pc in getattr(pad, 'sessions', {}).items())
+
+    def _cpu_changed(self):
+        signal = getattr(self, '_cpu_signal', None)
+        if signal is not None:
+            signal.set()
+
+    async def _watch_session_cpu(self, signal):
+        qp = self.quiet_power
+        while self._cpu_signal is signal:
+            signal.clear()
+            changed = await qp.sync_session_cpu(self._interactive_connection)
+            if changed:
+                self.status(quietPower=qp.compact_snapshot())
+            if self._cpu_signal is not signal:
+                break
+            # No extra wake-ups during standby or while waiting for a peer.
+            peers = (getattr(self.agent, 'sessions', None) or getattr(self.pad, 'sessions', None))
+            delay = 5 if qp._session_cpu_error else (1 if peers and qp.mode == 'fake_off' else None)
+            try:
+                await asyncio.wait_for(signal.wait(), delay)
+            except asyncio.TimeoutError:
+                pass
+
     def _night_busy(self):
         emergency = getattr(self, 'emergency_shutdown', None)
         if emergency is not None and emergency.submitting:
@@ -1415,6 +1457,13 @@ class Service(LidAccess):
         delay = .35
         registration_seconds = 6.0
         prefer_proxy = False
+        # Only the primary host and its local opt-in may manage AC limits.
+        cpu_task = None
+        self._cpu_signal = None
+        qp = getattr(self, 'quiet_power', None)
+        if not self.rolling and isinstance(qp, QuietPowerManager) and qp.enable_session_cpu():
+            await qp.sync_session_cpu(lambda: False)
+            self._cpu_signal = asyncio.Event()
         # Adopt a pre-existing quiet plan before registering or warming media.
         if getattr(self, 'quiet_power', None) is not None:
             await self.quiet_power.startup()
@@ -1426,6 +1475,8 @@ class Service(LidAccess):
         primed=False
         copies=AnswerCopies(None)
         power_checks = None
+        if self._cpu_signal is not None:
+            cpu_task = asyncio.create_task(self._watch_session_cpu(self._cpu_signal))
         if not self.rolling and getattr(self, 'night_power', None) is not None:
             power_checks = asyncio.create_task(self._power_checks())
         try:
@@ -1511,6 +1562,11 @@ class Service(LidAccess):
                     await asyncio.sleep(delay+random.uniform(0,.2))
                     delay = min(3, delay*2)
         finally:
+            if cpu_task is not None:
+                # Let any in-flight powercfg command finish before restoring.
+                self._cpu_changed()
+                self._cpu_signal = None
+                await asyncio.gather(cpu_task, return_exceptions=True)
             if self.lid_guard is not None:
                 await asyncio.to_thread(self.lid_guard.close)
             if self._lid_cleanup is not None:

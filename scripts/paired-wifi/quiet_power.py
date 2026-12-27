@@ -170,6 +170,12 @@ class WindowsPowerBackend:
         self._powercfg('/setacvalueindex', guid, subgroup, setting, text)
         self._powercfg('/setdcvalueindex', guid, subgroup, setting, text)
 
+    @staticmethod
+    def on_ac_power():
+        # SYSTEM_POWER_STATUS is four bytes followed by two DWORDs.
+        status = (c.c_ubyte * 12)()
+        return bool(c.windll.kernel32.GetSystemPowerStatus(c.byref(status)) and status[0] == 1)
+
     def cpu_limits(self, guid):
         result = self._powercfg('/query', guid, SUB_PROCESSOR, PROCTHROTTLEMAX)
         values = re.findall(r'0x[0-9a-fA-F]+', result)
@@ -322,6 +328,10 @@ class QuietPowerManager:
         self._configured_here = False
         self._cpu_lease = self._read_temporary_cpu()
         self._cpu_retry = False
+        self._session_cpu_enabled = False
+        self._session_cpu_blocked = False
+        self._session_cpu_plan = None
+        self._session_cpu_error = False
         self._updated_at = int(time.time())
 
     @property
@@ -387,6 +397,8 @@ class QuietPowerManager:
 
     def compact_snapshot(self):
         return {
+            **({'connectedAcBoost': bool(self._session_cpu_plan and not self._session_cpu_error),
+                'connectedAcRetry': self._session_cpu_error} if self._session_cpu_enabled else {}),
             **({'cpuLimitUntil': self._cpu_lease['until'], 'cpuRestoreRetry': self._cpu_retry} if self._cpu_lease else {}),
             'supported': True,
             'build': self.build,
@@ -404,6 +416,77 @@ class QuietPowerManager:
             'lastWakeReason': self._last_wake_reason,
             'error': self._last_error,
         }
+
+    def enable_session_cpu(self):
+        """Local opt-in only. Called by the primary host before startup."""
+        if not self.state_dir:
+            return False
+        self._session_cpu_enabled = (self.state_dir / 'connected-ac-25.enabled').is_file()
+        marker = self.state_dir / 'connected-ac-restore.txt'
+        try:
+            guid = marker.read_text(encoding='ascii').strip()
+            if _GUID_RE.fullmatch(guid) and guid != BALANCED_SCHEME:
+                self._session_cpu_plan = guid
+        except (OSError, ValueError):
+            pass
+        return self._session_cpu_enabled or self._session_cpu_plan is not None
+
+    def _change_session_cpu(self, guid, boost):
+        """Own only the AC index of this specific quiet plan, never its DC index."""
+        if (not guid or guid == BALANCED_SCHEME or not _GUID_RE.fullmatch(guid)
+                or dict(self.backend.list_plans()).get(guid) != PLAN_NAME):
+            raise QuietPowerError('无法验证远控电源计划。')
+        current = list(self.backend.cpu_limits(guid))
+        marker = self.state_dir / 'connected-ac-restore.txt'
+        if boost:
+            if (current != [5, 5] or self.backend.get_active_plan() != guid
+                    or not self.backend.on_ac_power()):
+                return
+            # Save ownership before the write. A killed process leaves enough
+            # information for the next primary host to recover before registration.
+            tmp = marker.with_suffix('.tmp')
+            tmp.write_text(guid, encoding='ascii')
+            os.replace(tmp, marker)
+            self._session_cpu_plan = guid
+        goal = 25 if boost else 5
+        if boost or current[0] == 25:
+            self.backend._powercfg('/setacvalueindex', guid, SUB_PROCESSOR, PROCTHROTTLEMAX, str(goal))
+            if self.backend.cpu_limits(guid)[0] != goal:
+                raise QuietPowerError('无法确认远控接电上限。')
+        # A retry after a failed activation may already read back 5. Never
+        # switch away from another plan or undo a later manual AC edit.
+        if (boost or current[0] in (5, 25)) and self.backend.get_active_plan() == guid:
+            self.backend.set_active_plan(guid)
+        if not boost:
+            marker.unlink(missing_ok=True)
+            self._session_cpu_plan = None
+
+    async def _release_session_cpu(self):
+        if self._session_cpu_plan:
+            await asyncio.to_thread(self._change_session_cpu, self._session_cpu_plan, False)
+        self._session_cpu_error = False
+
+    async def sync_session_cpu(self, connected):
+        async with self._lock:
+            before = (self._session_cpu_plan, self._session_cpu_error)
+            try:
+                desired = (self._session_cpu_enabled and self._mode == 'fake_off'
+                           and self._plan_active and not self._cpu_lease and connected()
+                           and self.backend.on_ac_power())
+                if self._session_cpu_plan and (not desired or self._session_cpu_error
+                                               or self._session_cpu_plan != self._quiet_plan_guid):
+                    await self._release_session_cpu()
+                if not desired:
+                    self._session_cpu_blocked = False
+                elif not self._session_cpu_plan and not self._session_cpu_blocked and connected():
+                    await asyncio.to_thread(self._change_session_cpu, self._quiet_plan_guid, True)
+                    # A different plan or manual limit must not cause a powercfg
+                    # subprocess loop. Recheck on the next AC or session change.
+                    self._session_cpu_blocked = self._session_cpu_plan is None
+                self._session_cpu_error = False
+            except (QuietPowerError, OSError):
+                self._session_cpu_error = True
+            return before != (self._session_cpu_plan, self._session_cpu_error)
 
     def _read_temporary_cpu(self):
         # Local-only lease. Never accept plan changes from a viewer.
@@ -535,6 +618,7 @@ class QuietPowerManager:
                 await result
 
     async def _standby(self, owner):
+        await self._release_session_cpu()
         self._mode = 'light_sleep'
         self._sleep_initiator_handle = owner
         self._wake_event.clear()
@@ -564,6 +648,7 @@ class QuietPowerManager:
         self._display_off_requested = True
 
     async def _restore(self):
+        await self._release_session_cpu()
         if self._plan_active:
             current, plans = await asyncio.to_thread(self._inspect_plans)
             if current == self._quiet_plan_guid:
@@ -785,4 +870,5 @@ class QuietPowerManager:
     async def restore_on_shutdown(self):
         """State is persisted on each transition. A host restart must stay silent."""
         async with self._lock:
+            await self._release_session_cpu()
             return self.snapshot()
