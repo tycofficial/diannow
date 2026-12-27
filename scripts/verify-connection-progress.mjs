@@ -109,7 +109,7 @@ for(const paintFirst of [false,true]){
 
 // Drive the actual built callbacks with a fake clock. No real session is opened.
 {
-  const html=readFileSync('wifi/index.html','utf8');
+  const html=readFileSync('wifi/index.html','utf8').replace(/\r\n/g,'\n');
   function part(a,b){const i=html.indexOf(a),j=html.indexOf(b,i+1);assert(i>=0&&j>i,a);return html.slice(i,j);}
   const sent=part('  function onSent(){','  const response=await api(\'/api/offer\'');
   const deadline=part('  function armDeadline(ms','  function startHandshake(answer)');

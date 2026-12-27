@@ -1,6 +1,7 @@
 """Offline verification for non-blocking login workspace readiness in paired-wifi/host.py."""
 
 import ast
+import re
 import asyncio
 import contextlib
 import json
@@ -166,7 +167,9 @@ def read_diag_events(state: Path):
 
 
 def test_media_build_and_rolling_slot_choices():
-    assert host.MEDIA_BUILD == 92, f'Expected MEDIA_BUILD=92, got {host.MEDIA_BUILD}'
+    signal = (PAIRED_WIFI.parent.parent / 'wifi' / 'signal.js').read_text(encoding='utf8')
+    advertised = re.search(r'const\s+currentHostBuild\s*=\s*(\d+);', signal)
+    assert advertised and int(advertised.group(1)) == host.MEDIA_BUILD, 'Host and viewer media builds differ'
     tree = ast.parse((PAIRED_WIFI / 'host.py').read_text(encoding='utf8'))
     choices = None
     for node in ast.walk(tree):
@@ -186,7 +189,8 @@ def test_media_build_and_rolling_slot_choices():
                     choices = tuple(resolved)
     assert choices is not None, 'Could not find --rolling-slot choices in host.py'
     assert 90 in choices, f'90 rolling option missing from choices: {choices}'
-    assert 92 in choices, f'92 (MEDIA_BUILD) missing from choices: {choices}'
+    assert 92 in choices, f'Legacy slot 92 missing: {choices}'
+    assert host.MEDIA_BUILD in choices, f'Active media build missing: {choices}'
 
 
 async def test_slow_display_does_not_block_initial_registration():
@@ -225,7 +229,7 @@ async def test_slow_display_does_not_block_initial_registration():
                 assert not release_display.is_set(), 'Registration must complete before slow display finishes'
                 status_disk = json.loads((state / 'status.json').read_text(encoding='utf8'))
                 assert status_disk['registered'] is True
-                assert status_disk['mediaBuild'] == 92
+                assert status_disk['mediaBuild'] == host.MEDIA_BUILD
                 assert status_disk['workspaceStartup']['state'] == 'pending'
 
                 # Singleton check: rescheduling while running must return the same task.
