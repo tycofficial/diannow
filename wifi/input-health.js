@@ -2,6 +2,7 @@
 (() => {
   'use strict';
   const streams = new WeakMap();
+  const readyWindowMs = 5200;
   let sequence = 0;
   // Only matched Windows input acknowledgements count. App replies and
   // heartbeat packets can arrive while Windows input is unavailable.
@@ -76,16 +77,27 @@
   }
   function missedProbe(channel,other,wait) {
     const mine=streams.get(channel), peer=streams.get(other);
-    return mine&&peer&&mine.pending.has(mine.probeId)&&performance.now()-mine.lastSent>=wait&&peer.confirmedSent>=mine.lastSent;
+    if (!mine || !peer || channel.readyState!=='open' || other.readyState!=='open') return false;
+    const now=performance.now();
+    // A fresh probe must not erase an older unanswered one. Only ask for
+    // confirmation when the other stream has made progress past that probe.
+    for (const {at,probe} of mine.pending.values()) {
+      if (!probe || at<=mine.confirmedSent || at>peer.confirmedSent || now-at<wait) continue;
+      // Do not start a second wait on an older probe if normal input-loss
+      // recovery will already run sooner. Long relay paths keep their budget.
+      if (at<mine.lastSent && now+wait>mine.confirmed+readyWindowMs) continue;
+      return true;
+    }
+    return false;
   }
-  function ready(channel) { return recent(channel, 5200); }
+  function ready(channel) { return recent(channel, readyWindowMs); }
   function probe(channel, force=false) {
     if (channel?.readyState !== 'open' || channel.bufferedAmount > (force ? 16384 : 4096)) return;
     observe(channel);
     const record = streams.get(channel), now = performance.now();
     if (!force && now - record.lastSent < (ready(channel) ? 1800 : 700)) return;
     const id = 'input-probe-' + (++sequence);
-    record.lastSent = now;record.probeId=id;
+    record.lastSent = now;
     track(channel,id,true);
     try { channel.send(JSON.stringify({type: 'relative', dx: 0, dy: 0, id})); return id; }
     catch { record.pending.delete(id); }

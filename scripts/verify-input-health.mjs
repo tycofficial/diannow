@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
+import vm from 'node:vm';
 import {setTimeout as wait} from 'node:timers/promises';
 
 globalThis.window = {};
@@ -12,6 +14,41 @@ class Channel extends EventTarget {
   ack(id, error = null) {
     this.dispatchEvent(new MessageEvent('message', {data: JSON.stringify({type: 'inputAck', id, error})}));
   }
+}
+
+// Regression: the 400 ms viewer tick sends another probe before comparing
+// the two streams. Late replies can make the original channel look ready.
+{
+  let now=0;
+  const context={window:{},performance:{now:()=>now},Event};
+  vm.runInNewContext(readFileSync(new URL('../wifi/input-health.js',import.meta.url),'utf8'),context);
+  const h=context.window.diannowInputHealth;
+  const ordered=new Channel(),motion=new Channel();
+  ordered.ack(h.probe(ordered,true));
+  motion.ack(h.probe(motion,true));
+  now=2000;
+  const delayed=h.probe(ordered);
+  motion.ack(h.probe(motion));
+  now=4000;
+  const pending=h.probe(ordered);
+  now=4400;
+  assert.equal(h.missedProbe(ordered,motion,2200),false,'Do not delay normal loss recovery with a second wait.');
+  ordered.ack(delayed);
+  now=6000;
+  const newer=h.probe(ordered);
+  assert.ok(newer&&newer!==pending);
+  assert.equal(h.missedProbe(ordered,motion,2200),false,'Motion must confirm a newer packet first.');
+  now=6400;
+  assert.equal(h.missedProbe(ordered,motion,2200),false,'A shared outage cannot justify replacing input.');
+  motion.ack(h.probe(motion));
+  assert.equal(h.missedProbe(ordered,motion,2200),true,'New probes must not hide a missed 2.2 second acknowledgement.');
+  ordered.ack(newer);
+  assert.equal(h.missedProbe(ordered,motion,2200),false,'A fresh receipt supersedes older probes.');
+  now=8800;
+  h.track(ordered,'long-running-action');
+  motion.ack(h.probe(motion));
+  now=11200;
+  assert.equal(h.missedProbe(ordered,motion,2200),false,'Only dedicated probes can trigger the extra check.');
 }
 
 const channel = new Channel();
