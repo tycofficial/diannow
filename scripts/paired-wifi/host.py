@@ -63,6 +63,32 @@ def interactive_priority():
     return kernel.GetPriorityClass(process)
 
 
+def prioritize_control_loop():
+    """Give the network loop one step over normal CPU workers, never boost encoders."""
+    try:
+        kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+        kernel.GetCurrentThread.restype = wintypes.HANDLE
+        kernel.GetThreadPriority.argtypes = (wintypes.HANDLE,)
+        kernel.SetThreadPriority.argtypes = (wintypes.HANDLE, ctypes.c_int)
+        thread = kernel.GetCurrentThread()
+        if kernel.GetThreadPriority(thread) == 0:  # THREAD_PRIORITY_NORMAL
+            kernel.SetThreadPriority(thread, 1)  # THREAD_PRIORITY_ABOVE_NORMAL
+        return kernel.GetThreadPriority(thread) == 1
+    except (AttributeError, OSError):
+        return False
+
+
+def awake_seconds():
+    """Windows interrupt time excluding sleep and hibernation, in 100 ns ticks."""
+    ticks = ctypes.c_ulonglong()
+    try:
+        if ctypes.windll.kernel32.QueryUnbiasedInterruptTime(ctypes.byref(ticks)):
+            return ticks.value / 10_000_000
+    except (AttributeError, OSError):
+        pass
+    return None
+
+
 def candidate_types(sdp):
     return sorted(set(re.findall(r'^a=candidate:[^\r\n]+\btyp (host|srflx|prflx|relay)\b', sdp, re.M)))
 
@@ -1200,6 +1226,7 @@ class Service(LidAccess):
         last_announcement=time.monotonic()
         while not ws.closed:
             before_sleep=time.monotonic()
+            awake_before=awake_seconds()
             sleeping=self.is_light_sleep()
             interval=self.standby_heartbeat_interval if sleeping else self.heartbeat_interval
             if sleeping:
@@ -1208,14 +1235,24 @@ class Service(LidAccess):
                 await asyncio.sleep(interval)
             if ws.closed:return
             now=time.monotonic()
-            if now-before_sleep>interval+8:
-                # Windows just resumed from sleep or hibernation: the pre-sleep
-                # broker TCP connection is stale on PeerServer, so reset it now.
-                self.workspace_retry_count=0
-                if not self.is_light_sleep():
-                    self.schedule_workspace_check()
-                await ws.close()
-                return
+            elapsed=now-before_sleep
+            if elapsed>interval+8:
+                # A busy machine can miss a timer without suspending. Keep the
+                # registration and probe it with the usual bounded heartbeat.
+                awake_after=awake_seconds()
+                suspended=None
+                if awake_before is not None and awake_after is not None and awake_after>=awake_before:
+                    suspended=max(0.0,elapsed-(awake_after-awake_before))
+                if suspended is None or suspended>8:
+                    # Resume (or an unavailable clock): discard the stale socket.
+                    self.diag('resume_check',elapsedMs=round(elapsed*1000),
+                              suspendedMs=None if suspended is None else round(suspended*1000))
+                    self.workspace_retry_count=0
+                    if not self.is_light_sleep():
+                        self.schedule_workspace_check()
+                    await ws.close()
+                    return
+                self.diag('delayed_heartbeat',lateMs=round((elapsed-interval)*1000))
             if self.rolling_can_retire():
                 self.drained=True;await ws.close();return
             if not self.is_light_sleep():
@@ -1537,6 +1574,8 @@ if __name__ == '__main__':
                 os.environ['DIANNOW_STATE_DIR']=str(opt.state)
             service=Service(opt.state);service.rolling=opt.rolling;service.rolling_slot=opt.rolling_slot
             service.stats['processPriority']=interactive_priority()
+            if service.stats['processPriority']==0x20:
+                service.stats['controlLoopPriorityRaised']=prioritize_control_loop()
             from realtime_clock import run_realtime
             from shared_microphone import primary_capability
             with primary_capability(opt.state,opt.rolling):

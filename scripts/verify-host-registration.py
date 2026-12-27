@@ -222,6 +222,47 @@ async def verify_reconnect_rechecks_workspace():
                 await service.warming
 
 
+async def verify_late_heartbeat():
+    # Reproduce a 35 s scheduling stall on a 5 s keepalive. Only a real
+    # suspend or a dead transport should cost the client its registration.
+    async def run(clocks, write_error=False):
+        service = host.Service.__new__(host.Service)
+        service.rolling = False
+        service.stats = {}
+        service.heartbeat_interval = 5
+        service.rolling_can_retire = lambda: False
+        service.status = lambda **kw: None
+        service.media_cleanup_task = asyncio.get_running_loop().create_future()
+        events = []
+        service.schedule_workspace_check = lambda: events.append('workspace')
+
+        class Broker:
+            closed = False
+            async def send_json(self, value):
+                events.append(value['type'])
+                if write_error:
+                    raise OSError('lost socket')
+                self.closed = True  # end the test after one successful heartbeat
+            async def close(self):
+                events.append('close')
+                self.closed = True
+
+        now = [100.0]
+        async def delayed(_seconds):
+            now[0] += 35
+        clock = SimpleNamespace(monotonic=lambda: now[0])
+        with patch.object(host, 'time', clock), patch.object(host.asyncio, 'sleep', delayed), \
+                patch.object(host, 'awake_seconds', side_effect=clocks):
+            await service.maintain(Broker())
+        return events
+
+    assert await run([10, 45]) == ['HEARTBEAT']
+    assert await run([10, 45], write_error=True) == ['HEARTBEAT', 'close']
+    assert await run([10, 15]) == ['workspace', 'close']
+    assert await run([None, None]) == ['workspace', 'close']
+    assert await run([10, 9]) == ['workspace', 'close']
+
+
 async def verify_wake_and_proxy_recovery():
     # Sleep/wake must close a stale pre-sleep socket immediately and recheck workspace,
     # and a direct broker timeout must alternate to the local proxy fallback.
@@ -309,6 +350,7 @@ async def main():
     await verify_startup_primes_once(rolling=False)
     await verify_startup_primes_once(rolling=True)
     await verify_reconnect_rechecks_workspace()
+    await verify_late_heartbeat()
     await verify_wake_and_proxy_recovery()
     print('Primary starts one direct warm peer after registration without waiting for native import. Rolling host and reconnect skip startup warming. Wake reset and proxy fallback verified.')
 
