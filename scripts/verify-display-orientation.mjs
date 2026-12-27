@@ -42,6 +42,38 @@ function client(orientation) {
     rotate(type) { scope.screen.orientation.type=type; listeners.rotate();tick(); } };
 }
 
+const originalClick=html.split('\n').find(line=>line.startsWith("document.getElementById('originalDesktop').onclick="));
+assert.ok(originalClick,'Original desktop shortcut must be wired.');
+for (const mode of ['active','selecting','desktop','pending-frame','unknown','headless']) {
+  const {scope,requests}=client('portrait-primary');
+  const w=scope.window, el=id=>scope.document.getElementById(id);
+  if(mode==='headless')scope.displayPong({displayProtocol:1,display:{virtual:true,adaptive:true,width:800,height:600}});
+  else if(mode!=='unknown')scope.displayPong({displayProtocol:1,display:{virtual:false,width:1024,height:768}});
+  let ended=0,recovered=0,changing=mode==='pending-frame';
+  w.diannowWindowActive=mode==='active'||mode==='headless';
+  w.diannowWindowSelecting=()=>mode==='selecting'&&!ended;
+  w.diannowViewChanging=()=>changing;
+  w.diannowReturnToDesktop=()=>{ended++;w.diannowWindowActive=false;changing=true;};
+  w.diannowRetryDesktopFrame=()=>recovered++;
+  vm.runInContext(originalClick,scope);
+  el('displayMode').value='extend4k';
+  el('originalDesktop').onclick();
+  assert.equal(ended,['active','selecting','headless'].includes(mode)?1:0,mode);
+  assert.equal(recovered,['desktop','unknown'].includes(mode)?1:0,mode);
+  if(changing)el('originalDesktop').onclick();
+  assert.ok(ended<=1,'A second tap during handoff cannot restart winEnd.');
+  assert.equal(requests().length,0,'Returning from '+mode+' should not reconfigure Windows.');
+}
+{
+  const {scope,requests}=client('portrait-primary');
+  scope.displayPong({displayProtocol:1,display:{virtual:true,mirrored:true,width:1280,height:720}});
+  vm.runInContext(originalClick,scope);
+  const back=scope.document.getElementById('originalDesktop');
+  back.onclick();back.onclick();
+  assert.equal(requests().length,1,'A real display change should be sent exactly once.');
+  assert.equal(requests()[0].mode,'original');
+  assert.equal(scope.displayPending.event.requestId,requests()[0].requestId);
+}
 const left=client('landscape-primary'), right=client('portrait-primary');
 left.choose('adaptive');left.pong(2560,1440);
 assert.equal(left.requests()[0].resolution,'fit1440l');
