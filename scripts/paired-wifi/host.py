@@ -36,6 +36,7 @@ SCRIPTS = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(SCRIPTS))
 BROKER = 'wss://0.peerjs.com/peerjs'
 MEDIA_BUILD = 95
+TURN_ISSUER = 'https://desktop-live-tianw-1105.tyc130923.chatgpt.site'
 PAGE = 'https://tycofficial.github.io/diannow/'
 STUN = {'urls': 'stun:stun.hitv.com:3478'}
 EXTRA_STUNS = {'urls': [
@@ -697,23 +698,33 @@ class Service(LidAccess):
         # A background refresh can involve a proxy retry. It must not delay
         # an authenticated viewer while the previous credentials are valid.
         margin=60 if refresh else 0
+        attempt=getattr(self,'relay_attempt',0)
         if self.ice is not None and time.monotonic()+margin<self.ice_until:
             return self.ice
         async with self.ice_lock:
             if self.ice is not None and time.monotonic()+margin<self.ice_until:
                 return self.ice
+            # The lock serializes cold lookups. Share the last failure as well
+            # as successes with callers that were already queued for that lookup.
+            if getattr(self,'relay_attempt',0)!=attempt and getattr(self,'relay_failures',0):
+                raise RuntimeError('configured TURN unavailable')
             from desktop_host import load_configuration
             cfg=load_configuration()
             origin=cfg['url'].rstrip('/')
             # The installed host owns these headers; send them only to its original TLS origin.
-            if origin!='https://desktop-live-tianw-1105.tyc130923.chatgpt.site':
+            if origin!=TURN_ISSUER:
                 raise ValueError('unrecognized credential issuer')
             headers={'X-Agent-Key':cfg['agentKey']}
             if cfg.get('token'):headers['OAI-Sites-Authorization']='Bearer '+cfg['token']
             async with aiohttp.ClientSession(headers=headers,trust_env=False,cookie_jar=aiohttp.DummyCookieJar(),
                                              timeout=aiohttp.ClientTimeout(total=5)) as client:
                 proxy='http://127.0.0.1:7890'
-                routes=((proxy,4),(None,5)) if self.stats.get('lastRelayConfigRoute')=='desktop-proxy' else ((None,1.5),(proxy,4),(None,5))
+                if getattr(self,'relay_failures',0):
+                    # On a retry give the existing proxy more of the same total
+                    # budget, keeping the direct route available as a fallback.
+                    routes=((proxy,6),(None,4))
+                else:
+                    routes=((proxy,4),(None,5)) if self.stats.get('lastRelayConfigRoute')=='desktop-proxy' else ((None,1.5),(proxy,4),(None,5))
                 for route,timeout in routes:
                     try:
                         async with client.get(origin+'/api/ice',proxy=route,allow_redirects=False,
@@ -733,11 +744,31 @@ class Service(LidAccess):
                         self.ice={'iceServers':servers,'relayAvailable':True}
                         self.selected_ice=asyncio.create_task(self.prepare_route(self.ice))
                         self.ice_until=time.monotonic()+300
+                        self.relay_attempt=attempt+1
+                        self.relay_failures=0
+                        self.relay_refresh_at=0
                         self.status(lastRelayConfigRoute='desktop-proxy' if route else 'direct')
                         return self.ice
                     except (aiohttp.ClientError,asyncio.TimeoutError,ValueError):
                         continue
+            self.relay_attempt=attempt+1
+            self.relay_failures=min(5,getattr(self,'relay_failures',0)+1)
+            self.relay_refresh_at=time.monotonic()+5*2**(self.relay_failures-1)
             raise RuntimeError('configured TURN unavailable')
+
+    def _refresh_relay_if_due(self, now):
+        if self.rolling or self.is_light_sleep() or now<getattr(self,'relay_refresh_at',0):
+            return
+        if getattr(self,'ice',None) is None:
+            # Startup has its own warmup. Only retry a confirmed failure.
+            # Stop probing while idle after three background retries.
+            failures=getattr(self,'relay_failures',0)
+            if not failures or (failures>=4 and now-self.last_used>60):
+                return
+        elif now+60<self.ice_until:
+            return
+        self.relay_refresh_at=now+25
+        self.warm_relay_soon(refresh=True)
 
     async def prepare_route(self, config):
         try:
@@ -1298,10 +1329,7 @@ class Service(LidAccess):
             if self.rolling_can_retire():
                 self.drained=True;await ws.close();return
             if not self.is_light_sleep():
-                if (not self.rolling and getattr(self,'ice',None) is not None
-                        and now+60>=self.ice_until and now>=getattr(self,'relay_refresh_at',0)):
-                    self.relay_refresh_at=now+25
-                    self.warm_relay_soon(refresh=True)
+                self._refresh_relay_if_due(now)
                 workspace_state = (self.stats.get('workspaceStartup', {}).get('state')
                                    if isinstance(self.stats.get('workspaceStartup'), dict) else None)
                 workspace_task = getattr(self, 'workspace_task', None)
