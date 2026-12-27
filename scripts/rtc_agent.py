@@ -902,8 +902,10 @@ class DesktopTrack(VideoStreamTrack):
             self.last_delivery=time.perf_counter()
             self.sent+=1;self.frame_samples.append((self.last_delivery,self.sent))
             return frame
-        if getattr(self,'prefetch',None) is None:self.prefetch=loop.run_in_executor(self.capture_pool,self.read_frame)
-        pending = self.prefetch
+        pending=getattr(self,'prefetch',None)
+        prefetched=pending is not None
+        if not prefetched:
+            pending=self.prefetch=loop.run_in_executor(self.capture_pool,self.read_frame)
         interval=1/self.delivery.fps;deadline=self.last_delivery+interval;now=time.perf_counter()
         # Pace frame starts. Conversion and encoding consume this frame's
         # budget instead of being added after a full frame interval.
@@ -915,7 +917,11 @@ class DesktopTrack(VideoStreamTrack):
         frame=await self._prepared_frame(pending)
         if epoch != getattr(self, 'stream_epoch', 0):return None
         prepared=getattr(frame,'opaque',None)
-        if isinstance(prepared,dict) and (frame.width!=self.width or frame.height!=self.height or time.perf_counter()-prepared.get('capturedAt',prepared.get('preparedAt',time.perf_counter()))>max(.020,1.25/self.delivery.fps)):
+        # Discard a frame that sat in the prefetch queue before this request.
+        # Conversion time and the wait for a new capture aren't queueing delay.
+        queued_at=prepared.get('preparedAt',prepared.get('capturedAt',now)) if isinstance(prepared,dict) else now
+        stale=prefetched and now-queued_at>max(.020,1.25/self.delivery.fps)
+        if frame is not None and (frame.width!=self.width or frame.height!=self.height or stale):
             self.prefetch=loop.run_in_executor(self.capture_pool,self.read_frame)
             frame=await self._prepared_frame(self.prefetch)
         if epoch != getattr(self, 'stream_epoch', 0):return None

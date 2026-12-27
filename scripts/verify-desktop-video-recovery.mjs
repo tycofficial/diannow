@@ -88,8 +88,9 @@ const tick=(time,decoded=false)=>{
   scope.recoverVideo();
 };
 tick(4100,true);assert.equal(sent.length,0,'Active decoder with stalled presentation only needs a player retry');
+tick(7200,false);assert.equal(sent.pop()?.type,'video-recover','An earlier player retry must not delay the first keyframe');
 tick(8750,false);assert.equal(video.srcObject,originalStream,'Do not erase the last picture while packets stall');
-assert.equal(held,0);assert.equal(sent.pop().type,'video-recover');
+assert.equal(held,0);assert.equal(sent.length,0,'A successful keyframe request is rate limited');
 scope.lastVideoRecovery=0;scope.decoderRecoveryAttempts=0;plays=1;
 const originalCallback=callback;
 tick(9000,true);assert.equal(held,1);assert.notEqual(video.srcObject,originalStream);
@@ -102,14 +103,25 @@ assert.equal(cleared,afterRebind,'A callback without a picture must not clear th
 frame();assert.equal(cleared,afterRebind+1);assert.equal(scope.lastPresentedFrame,9000);
 assert.equal(plays,2);
 
-for(const time of [13100,18100,23100,28100,33100])tick(time);
+tick(13100);assert.equal(sent.length,1,'A successful rebind must not consume a keyframe slot');
+for(const time of [18100,23100,23999])tick(time);
+assert.equal(scope.overlay.textContent,'');
+tick(24000);assert.match(scope.overlay.textContent,/重新连接/,'A long stall is reported even during backoff');
+for(const time of [28100,33100])tick(time);
 assert.deepEqual(sent.map(event=>event.type),Array(3).fill('video-recover'),'An unresponsive decoder receives bounded keyframe requests');
 assert.match(scope.overlay.textContent,/重新连接/);
-tick(40099);assert.equal(sent.length,3,'Retries stay paced after the initial burst');
-tick(40100);assert.equal(sent.length,4,'A long stall must not require a click');
+tick(35099);assert.equal(sent.length,3,'Retries stay paced after the initial burst');
+tick(35100);assert.equal(sent.length,4,'A long stall must not require a click');
 scope.videoPlaybackBlocked=true;
 const attempts=plays;tick(50000);assert.equal(plays,attempts,'Playback denial waits for the user gesture');
 scope.videoPlaybackBlocked=false;scope.wantsDesktopVideo=()=>false;tick(60000);assert.equal(plays,attempts);
+scope.wantsDesktopVideo=()=>true;
+scope.beginVideoWatch();
+const realSend=scope.send;
+scope.send=()=>false;tick(62000);
+assert.equal(scope.lastVideoRecovery,0,'A blocked write does not use up a keyframe slot');
+scope.send=realSend;tick(63000);
+assert.equal(sent.pop()?.type,'video-recover','Retry on the next poll when writing becomes possible');
 
 scope.wantsDesktopVideo=()=>true;
 video.requestVideoFrameCallback=undefined;
