@@ -226,6 +226,7 @@
     const dimensions=Array.isArray(pixels)&&pixels.length===2&&pixels.every(n=>Number.isSafeInteger(n)&&n>0)?pixels.join(' × '):'';
     const limit=Number.isFinite(fps)&&fps>0&&Math.round(fps)<Number(rate.value)?'源端上限 '+Math.round(fps)+' fps':'';
     const changed=workspace!==label;workspace=label;
+    window.diannowQuietQuality?.windowSource?.(reply);
     quietSource=[label,dimensions,reply?.modeNote].filter(Boolean).join(' · ');
     workspaceHint.hidden=!workspace;
     workspaceDetails=workspace?[label,dimensions,limit].filter(Boolean).join(' · '):'';
@@ -300,6 +301,7 @@
     const limit=isQuiet()?Math.min(1,2560/Math.max(pixels.width,pixels.height),1440/Math.min(pixels.width,pixels.height)):1;
     const fit=n=>Math.max(2,2*Math.floor(n*limit/2));
     return {width:fit(pixels.width),height:fit(pixels.height),phone:client==='phone',matchAspect:true,browserFit:true,
+      ...(isQuiet()&&fontScale.value!=='auto'?{windowZoom:Number(fontScale.value)}:{}),
       quality:!isQuiet()&&quality.value==='4k'?'4k':'2k',fps:window.diannowWindowTargetFps()===120?120:60};
   }
   function defaultTextZoom(){
@@ -310,7 +312,10 @@
     const width=window.screen?.width||window.innerWidth||1440;
     return width<=1680?1.35:width<=1920?1.25:1.1;
   }
-  function fitSignature({width,height,quality,fps}){return quality+' '+fps+' '+width+'×'+height+' '+(window.diannowQuietQuality?.cap?.()||'normal');}
+  function fitSignature({width,height,quality,fps,windowZoom}){
+    return quality+' '+fps+' '+width+'×'+height+' '+(window.diannowQuietQuality?.cap?.()||'normal')+
+      ' '+(windowZoom||0)+' '+(window.diannowQuietQuality?.revision?.()||0);
+  }
   function canFit(){
     return native&&!selecting&&token&&!document.hidden&&!main.closest('.with-panel:not(.with-window-picker)');
   }

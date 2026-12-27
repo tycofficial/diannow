@@ -1534,9 +1534,16 @@ class DesktopSession:
         if (getattr(self, '_quiet_2k_channel', None) is not None or getattr(self, '_quiet_rate_channel', None) is not None) and not self.quiet_transport_ready():
             self.reset_quiet_video()
 
+    @property
+    def quiet_window_pixels(self):
+        # Manual resolution fitting is leased to the current primary input
+        # stream, never inherited from an offer, Auto, or a saved layout.
+        return (getattr(self, '_quiet_window_pixels', False) is True
+                and self.quiet_quality in ('576', '1080', '1440'))
+
     def sync_quiet_revision(self):
         # The tile stream and input ACKs travel on independent channels.
-        limit = (self.quiet_quality,self.quiet_fps) if self.quiet_quality is not None else None
+        limit = (self.quiet_quality,self.quiet_fps,self.quiet_window_pixels) if self.quiet_quality is not None else None
         if limit != getattr(self, '_last_quiet_limit', None):
             self.quiet_revision = getattr(self, 'quiet_revision', 0) + 1
             self._last_quiet_limit = limit
@@ -1551,9 +1558,11 @@ class DesktopSession:
             return state
         rates = {'quietRate': True, 'quietFps': self.quiet_fps} if getattr(self,'rate_capable',False) and not self.readonly else {}
         return {**state, **rates, 'quietQuality': True, 'quietQuality1K': True, 'quietQualityActive': self.quiet_quality,
+                'quietWindowPixels': True,
                 'quietRevision': self.sync_quiet_revision()}
 
     def reset_quiet_video(self):
+        self._quiet_window_pixels = False
         self._quiet_2k_channel = self._quiet_rate_channel = None
         if not self.closed and self.track is not None and getattr(self, 'normal_video', None):
             self.apply_state({'type': 'settings', **self.normal_video})
@@ -1583,6 +1592,7 @@ class DesktopSession:
             self._quiet_request_id = request_id
             # Bind the exact tier to this authenticated, ordered input stream.
             self._quiet_tier = quality
+            self._quiet_window_pixels = quality != '480' and event.get('windowPixels') is True
             self._quiet_rate_channel = channel if getattr(self,'rate_capable',False) else None
             self._quiet_fps = fps
             self._quiet_2k_channel = channel if quality != '480' else None
@@ -1607,7 +1617,9 @@ class DesktopSession:
         self.sync_quiet_revision()
         frames = getattr(self.track, 'window_frames', None)
         if frames is not None and (getattr(frames, 'quiet_quality', None) != self.quiet_quality
-                                   or getattr(frames,'quiet_fps',15) != self.quiet_fps):
+                                   or getattr(frames,'quiet_fps',15) != self.quiet_fps
+                                   or getattr(frames,'quiet_window_pixels',False) != self.quiet_window_pixels):
+            frames.quiet_window_pixels = self.quiet_window_pixels
             frames.quiet_quality = self.quiet_quality
             frames.quiet_fps = self.quiet_fps
             scene=getattr(self,'window_scene',None)

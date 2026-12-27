@@ -366,7 +366,7 @@ try{
  assert.equal(await page.evaluate(()=>fixture.windows.length),before);
  if(phone){
    await page.evaluate(()=>localStorage.setItem('diannow.start-mode','pad'));
-   await page.goto(origin+'/?windows=1&_release=113');
+   await page.goto(origin+'/?windows=1&_release=114');
    await page.evaluate(()=>{
      window.testPeer();
      const ch=window.diannowAppChannel(),send=ch.send.bind(ch);

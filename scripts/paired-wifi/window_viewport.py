@@ -28,6 +28,7 @@ WINDOW_QUALITY = {'2k': (2560, 1440), '4k': (3840, 2160)}
 DEFAULT_WINDOW_QUALITY = '2k'
 DEFAULT_WINDOW_FPS = 120
 QUIET_WINDOW_FPS = 15
+QUIET_WINDOW_SIZE = {'1440': (2560, 1440), '1080': (1920, 1080), '576': (1024, 576)}
 SAMPLE_TOLERANCE = .0015
 _WORKSPACE_RESTORE_LOCK = threading.Lock()
 _LAST_WORKSPACE_RESTORE = -math.inf
@@ -127,7 +128,7 @@ def rendition_size(width, height, quality=DEFAULT_WINDOW_QUALITY, *, quiet_quali
     # The power limit belongs to the connection, never to a shared window
     # placement or a viewer-supplied winSelect/winFit preference.
     if quiet_quality is not None:
-        long_side, short_side = {'1440':(2560,1440),'1080':(1920,1080),'576':(1024,576)}.get(quiet_quality,(854,480))
+        long_side, short_side = QUIET_WINDOW_SIZE.get(quiet_quality, (854,480))
     else:
         long_side, short_side = WINDOW_QUALITY[window_quality(quality)]
     scale = min(1, long_side / max(width, height), short_side / min(width, height))
@@ -143,6 +144,19 @@ def window_geometry(hwnd):
     if not user.GetWindowRect(hwnd, c.byref(rect)):
         return None
     return rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top
+
+
+def capture_padding(hwnd, rect):
+    # WGC omits the invisible resize border from GetWindowRect. Measure
+    # it in physical pixels rather than assuming a fixed DPI or frame style.
+    if not rect or not getattr(user, 'GetWindowLongW', None):
+        return 0, 0
+    visible = w.RECT()
+    if c.windll.dwmapi.DwmGetWindowAttribute(w.HWND(hwnd), 9, c.byref(visible), c.sizeof(visible)) != 0:
+        return 0, 0
+    dx = rect[2] - (visible.right - visible.left)
+    dy = rect[3] - (visible.bottom - visible.top)
+    return (dx, dy) if 0 <= dx <= 64 and 0 <= dy <= 64 else (0, 0)
 
 
 def near_geometry(first, second):
@@ -351,6 +365,8 @@ class WindowPlacement:
         self.allow_2k = self.allow_1080 = self.allow_1k = None
         self.allow_reading = self.allow_layout = None
         self.browser_fit = False
+        self.window_pixels = False
+        self.pixel_zoom = 100
         self.quiet_fit = False
         self.quiet_fps = None
         self.mode_note = ''
@@ -404,7 +420,10 @@ class WindowPlacement:
     def fitted_window_size(self):
         lease = self.lease
         actual = lease.get('actual') if lease is not None else None
-        return actual[2:] if actual else None
+        if not actual:
+            return None
+        dx, dy = lease.get('capture_padding', (0, 0))
+        return actual[2] - dx, actual[3] - dy
 
     @property
     def fit_owner(self):
@@ -445,6 +464,8 @@ class WindowPlacement:
                   else '480' if self.browser_fit and self.allow_layout is not None and access_permitted(self.allow_layout)
                   else None)
             high=tier is not None
+            if self.window_pixels and not high:
+                self.mode_note='需要合盖、已解锁且仅一个远控会话才能放大窗口'
             reading=(not high and height>width and self.allow_reading is not None
                      and access_permitted(self.allow_reading))
             if not (high or reading):self._restore_mode(self.lease)
@@ -492,7 +513,12 @@ class WindowPlacement:
                                       and eligible(d) and d['name'] not in _reserved_extended_names()),None)
                         if not virtual:raise ValueError('独立屏已不可用，请重新选择窗口')
                 else:
-                    self.mode_note='独立屏正忙或不可用，保留当前分辨率'
+                    if independent:
+                        self.mode_note='独立屏正忙，已保留可用画面'
+                    elif tier in QUIET_WINDOW_SIZE and not self.window_pixels:
+                        self.mode_note='当前使用浏览器布局，手动选档可放大窗口'
+                    elif tier in QUIET_WINDOW_SIZE:
+                        self.mode_note='需要合盖、已解锁且仅一个远控会话才能放大窗口'
             screen = virtual or next((display for display in outputs if display['primary']), None)
             if not screen:
                 raise ValueError('当前没有可用显示器')
@@ -512,7 +538,24 @@ class WindowPlacement:
             # A 4K -> 2K switch should stop paying for 4K capture and resizing.
             # Keep the user's primary desktop at its existing fit policy.
             fit_usable_w, fit_usable_h = usable_width, usable_height
-            if virtual is not None:
+            # Window capture reads the HWND, not a crop of the primary screen.
+            # With no secondary output, allow only the selected private app to
+            # render a larger surface. Never request a primary display change.
+            pixel_fit = (self.window_pixels and self.quiet_fit and self.browser_fit and match_aspect
+                         and tier in QUIET_WINDOW_SIZE and not independent and len(outputs)==1
+                         and screen['primary'] and screen.get('name') not in reserved
+                         and self._exclusive_source(quality=tier))
+            if (pixel_fit and getattr(user, 'GetWindowLongW', None)
+                    and not (user.GetWindowLongW(self.hwnd, -16) & 0x00040000)):
+                pixel_fit = False
+                self.mode_note = '此应用不支持自由调整窗口大小'
+            if pixel_fit:
+                long_side, short_side = QUIET_WINDOW_SIZE[tier]
+                cap_w, cap_h = (short_side, long_side) if portrait else (long_side, short_side)
+                fit_usable_w = cap_w * 100 // self.pixel_zoom
+                fit_usable_h = cap_h * 100 // self.pixel_zoom
+                self.mode_note = '仅放大所选窗口，退出后还原'
+            elif virtual is not None:
                 long_side, short_side = WINDOW_QUALITY[self.quality]
                 cap_w, cap_h = (short_side, long_side) if portrait else (long_side, short_side)
                 fit_usable_w = min(usable_width, max(cap_w, minimum))
@@ -522,21 +565,29 @@ class WindowPlacement:
                     # canvas height for browser bars or a long portrait view.
                     fit_usable_w = min(fit_usable_w,520)
             width, height = fitted_size(width, height, fit_usable_w, fit_usable_h,
-                                        minimum_width=minimum, maximize=virtual is not None and not self.browser_fit)
+                                        minimum_width=minimum, maximize=pixel_fit or (virtual is not None and not self.browser_fit))
+            if pixel_fit:
+                dx, dy = capture_padding(self.hwnd, before)
+                width += dx
+                height += dy
             self.source_fps = max(1, screen.get('sourceHz') or screen.get('refresh') or 60)
             self.target_fps = min(self.quiet_fps or fps, self.source_fps)
             self.output = 'virtual' if virtual else 'desktop'
             self.monitor_size = tuple(screen['bounds'][2:])
-            x += (usable_width - width) // 2
-            y += (usable_height - height) // 2
+            # Keep the title bar reachable while the capture extends to the
+            # right or below the desktop. Other windows retain their geometry.
+            x += max(0, (usable_width - width) // 2)
+            y += max(0, (usable_height - height) // 2)
             geometry = (x, y, width, height)
-            layout = (screen.get('name'), tuple(screen['bounds']), portrait, self.quality)
+            layout = (screen.get('name'), tuple(screen['bounds']), portrait, self.quality, pixel_fit)
             previous_layout, previous_geometry = self.lease.get('geometry', (None, None))
             before = window_geometry(self.hwnd)
             zoomed = user.IsZoomed(self.hwnd)
             if (layout == previous_layout and not zoomed and
                     near_geometry(previous_geometry, geometry) and
                     near_geometry(before, self.lease.get('actual'))):
+                if pixel_fit and not near_geometry(before, geometry):
+                    self.mode_note = '应用限制了窗口尺寸，已保留可用画面'
                 return
             if zoomed:
                 self._check_access()
@@ -546,11 +597,18 @@ class WindowPlacement:
                     time.sleep(.01)
             flags = 0x0004 | 0x0010 | 0x4000  # no z-order, no focus, asynchronous
             self._check_access()
+            if pixel_fit:
+                if not self._exclusive_source(quality=tier):
+                    raise ValueError('窗口权限已变化，取消放大')
+                if width > usable_width or height > usable_height:
+                    # SWP_NOSENDCHANGING keeps the default window procedure
+                    # from clipping the capture to the desktop tracking size.
+                    flags |= 0x0400
             if not user.SetWindowPos(self.hwnd, None, *geometry, flags):
                 raise ValueError('此应用不允许调整窗口大小')
             crossing_output = before is not None and not centered_on(before, screen['bounds'])
             actual = wait_for_geometry(self.hwnd, geometry, .06 if crossing_output else 0)
-            if crossing_output and centered_on(actual, screen['bounds']) and not near_geometry(actual, geometry):
+            if not pixel_fit and crossing_output and centered_on(actual, screen['bounds']) and not near_geometry(actual, geometry):
                 # A per-monitor DPI change can replace the first asynchronous
                 # resize. Reapply once after the window is on the chosen output.
                 self._check_access()
@@ -573,6 +631,11 @@ class WindowPlacement:
                     self._check_access()
                     if identity(self.hwnd)==self.ident and user.SetWindowPos(self.hwnd,None,*adjusted,flags):
                         actual=wait_for_geometry(self.hwnd,adjusted)
+            if pixel_fit and not near_geometry(actual, geometry):
+                self.mode_note = '应用限制了窗口尺寸，已保留可用画面'
+            self.lease['oversized'] = bool(pixel_fit and actual and
+                                           (actual[2] > usable_width or actual[3] > usable_height))
+            self.lease['capture_padding'] = capture_padding(self.hwnd, actual) if pixel_fit else (0, 0)
             self.lease['geometry'] = layout, geometry
             self.lease['actual'] = actual
 

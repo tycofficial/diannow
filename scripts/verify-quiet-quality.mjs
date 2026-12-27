@@ -270,6 +270,26 @@ click(highRate);ack(writes.at(-1),{fps:120});env.api.reset();env.control=channel
 assert.equal(quality.targetFps(),60);observe('480',{...adjustable,quietFps:999});
 assert.equal(quality.targetFps(),60);observe('480',modern);
 assert(rateBox.hidden&&appRateBox.hidden);assert.equal(quality.targetFps(),15);
+// An automatic cap and a manual fit may have the same numeric tier.
+env.api.reset();observe('480',{...modern,quietWindowPixels:true},{width:1024,height:768});
+autoAt(1280,720);
+assert.equal(writes.at(-1).quality,'1080');assert.equal(writes.at(-1).windowPixels,undefined);ack();
+assert.match(detail.textContent,/受源屏限制/);
+win.diannowWindowActive=win.diannowWindowVideoActive=true;
+const beforeManual=writes.length;
+click(fullHD);assert.equal(writes.length,beforeManual+1);
+assert.equal(writes.at(-1).windowPixels,true);ack();
+quality.windowSource({windowSize:[1080,1920],modeNote:'仅放大所选窗口，退出后还原'});
+quality.videoFrame(480,720);
+assert.match(appSizes.textContent,/源窗口 1080 × 1920 · 窗口实收 480 × 720/);
+assert.match(detail.textContent,/还原/);
+env.innerWidth=1280;env.innerHeight=720;click(auto);
+assert.equal(writes.at(-1).quality,'1080');assert.equal(writes.at(-1).windowPixels,undefined);ack();
+click(appUp);assert.equal(writes.at(-1).windowPixels,true);ack();
+click(appDown);assert.equal(writes.at(-1).windowPixels,undefined);ack();
+quality.windowSource(null);
+assert.doesNotMatch(appSizes.textContent,/源窗口/);
+win.diannowWindowActive=win.diannowWindowVideoActive=false;
 assert(writes.every(({requestId},i)=>Number.isSafeInteger(requestId)&&requestId>(writes[i-1]?.requestId??0)));
 console.log('Verified offline quiet quality controls, connection lifetime, explicit requests, ACKs and timeout fallback.');
 

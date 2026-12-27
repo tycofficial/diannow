@@ -286,7 +286,10 @@ class WindowSource:
                 check()
                 focus_window(self.hwnd,self.ident)
                 check()
-                if drag_visible is not None:
+                # A drag may cross the desktop edge on a larger WGC surface.
+                # Keep the entire gesture in the selected window's coordinate space.
+                lease=getattr(getattr(self,'placement',None),'lease',None)
+                if drag_visible is not None and not (lease and lease.get('oversized')):
                     sx,sy=screen_xy(event)
                     if drag_visible('down',sx,sy):
                         self.drag=('native',event['gesture'],event['x'],event['y'],drag_visible)
@@ -540,13 +543,16 @@ class WindowSession:
         self.pool.submit(apply)
 
     def fit_owned(self,placement,event):
-        placement.last_fit={k:event.get(k) for k in ('width','height','quality','fps','phone','matchAspect','browserFit') if k in event}
+        placement.last_fit={k:event.get(k) for k in ('width','height','quality','fps','phone','matchAspect','browserFit','windowZoom') if k in event}
         placement.quiet_fit=self.quiet_quality is not None
         placement.quiet_fps=getattr(self.desktop,'quiet_fps',15) if placement.quiet_fit else None
         placement.allow_2k=self.allow_window_2k
         placement.allow_1k=lambda:self.window_tier()=='576'
         placement.allow_1080=lambda:self.window_tier()=='1080'
         placement.browser_fit=event.get('browserFit') is True
+        placement.window_pixels=getattr(self.desktop,'quiet_window_pixels',False) is True
+        zoom=event.get('windowZoom')
+        placement.pixel_zoom=zoom if type(zoom) is int and 100<=zoom<=200 else 100
         self.fit_window(placement,event)
 
     @staticmethod

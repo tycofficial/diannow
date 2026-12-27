@@ -215,6 +215,20 @@ async def check():
     ext.dispatch({'type': 'extEnd', 'id': 'resume'}, ch)
     assert 'error' not in await fx['wait_reply'](ch, 'resume', timeout=7)
     assert size(modern) == (852, 480, 120)
+    # High bitrate alone never grants a larger application window.
+    direct = make('window-fit', rate_capable=True)
+    direct.track.window_frames = NativeWindowFrames(session_id='window-fit')
+    assert request(direct, 1, '1080')['ok'] and not direct.quiet_window_pixels
+    old_revision = direct.quiet_revision
+    assert request(direct, 2, '1080', windowPixels=True)['ok']
+    assert direct.quiet_window_pixels and direct.track.window_frames.quiet_window_pixels
+    assert direct.quiet_revision > old_revision
+    assert request(direct, 3, '1080')['ok'] and not direct.quiet_window_pixels
+    assert request(direct, 4, '1440', windowPixels=True)['ok'] and direct.quiet_window_pixels
+    direct.pc.iceConnectionState='disconnected'
+    direct.quiet_transport_changed()
+    assert not direct.quiet_window_pixels and not direct.track.window_frames.quiet_window_pixels
+    direct.track.window_frames = None
     for session in list(owner.sessions):
         await session.close('test-close')
     owner.frame_source.close()

@@ -122,6 +122,7 @@ class Windows:
         return True
 
     def SetWindowPos(self,handle,after,x,y,width,height,flags):
+        self.last_flags=flags
         self.placed.append((x,y,width,height))
         self.actual=self.resize_override or self.placed[-1]
         self.resize_override=None
@@ -578,6 +579,63 @@ def verify_temporary_workspace():
 
 
 verify_temporary_workspace()
+
+
+def verify_private_app_fit():
+    from window_scene import WindowSession
+    from contextlib import ExitStack
+    main=dict(name='main',primary=True,attached=True,virtual=False,bounds=(0,0,1024,768),refresh=60)
+    original=(110,60,620,540)
+    ui=Windows(work_area=(0,0,1024,720),actual=original)
+    owner=SimpleNamespace(wifi_readonly=False,wifi_closed_lid=lambda:True,sessions=[])
+    desk=SimpleNamespace(owner=owner,quiet_quality='1080',_quiet_2k_channel=object(),quiet_window_pixels=False)
+    session=WindowSession.__new__(WindowSession)
+    session.__dict__.update(desktop=desk,stream=None,disposed=False)
+    event=dict(width=480,height=720,browserFit=True,matchAspect=True,windowPixels=True)
+    with ExitStack() as stack:
+        for key,value in (('physical_pixels',nullcontext),('user',ui),('identity',lambda _:42),
+                          ('displays',lambda:[main]),('_reserved_extended_names',set)):
+            stack.enter_context(patch.object(viewport,key,value))
+        place=viewport.WindowPlacement(21,42)
+        try:
+            session.fit_owned(place,event)
+            assert place.fitted_window_size==(480,720),'winFit cannot grant a larger surface'
+            desk.quiet_window_pixels=True
+            for tier,w,h in (('576',576,864),('1080',1080,1620),('1440',1440,2160)):
+                desk.quiet_quality=tier
+                session.fit_owned(place,event)
+                assert place.fitted_window_size==(w,h), (tier,place.fitted_window_size)
+                assert place.monitor_size==(1024,768) and place.output=='desktop'
+                assert ui.actual[0]>=0 and ui.actual[1]>=0
+                assert viewport.rendition_size(w,h,quiet_quality=tier)==(w,h)
+            session.fit_owned(place,dict(event,width=960,height=540))
+            assert place.fitted_window_size==(2560,1440) and ui.last_flags&0x0400
+            with patch.object(viewport,'capture_padding',lambda *_:(14,7)):
+                session.fit_owned(place,dict(event,width=960,height=540))
+                assert ui.actual==(0,0,2574,1447) and place.fitted_window_size==(2560,1440)
+            session.fit_owned(place,dict(event,windowZoom=150))
+            assert place.fitted_window_size==(960,1440)
+            owner.sessions=[SimpleNamespace(closed=False)]
+            session.fit_owned(place,event)
+            assert place.fitted_window_size==(480,720),'second viewer revokes enlargement'
+            owner.sessions=[]
+            owner.wifi_closed_lid=lambda:False
+            session.fit_owned(place,event)
+            assert place.fitted_window_size==(480,720)
+            owner.wifi_closed_lid=lambda:True
+            desk.quiet_quality='480'
+            session.fit_owned(place,event)
+            assert place.fitted_window_size==(480,720) and not ui.last_flags&0x0400
+            desk.quiet_quality='1440'
+            session.fit_owned(place,event)
+            assert place.fitted_window_size==(1440,2160)
+        finally:
+            place.close()
+        assert ui.actual==original and main['bounds']==(0,0,1024,768)
+    print('PASS: manual app fit, auto and 480p reset, exclusive closed-lid checks, restore without display changes')
+
+
+verify_private_app_fit()
 
 
 async def verify_still():
