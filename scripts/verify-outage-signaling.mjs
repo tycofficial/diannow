@@ -48,6 +48,8 @@ async function fixture(){
     }
     async answer(packet,order,raw){
       const {connectionId:id,metadata:m}=packet.payload,dst=packet.dst;
+      assert.equal(packet.payload.sdp.type,'offer');
+      assert.equal(packet.payload.sdp.sdp,"v=0\r\no=- 1 1 IN IP4 0.0.0.0\r\ns=DIANNOW\r\nt=0 0\r\nm=application 0 UDP/DTLS/SCTP webrtc-datachannel\r\nc=IN IP4 0.0.0.0\r\na=mid:0\r\na=inactive\r\na=sctp-port:5000\r\n",'only the inactive session is public');
       const bytes=await webcrypto.subtle.decrypt({name:'AES-GCM',iv:from(m.iv),additionalData:aad('OFFER',this.id,host,id)},offerKey,from(m.box));
       const data=new Uint8Array(bytes),compressed=data[0]===68&&data[1]===90&&data[2]===1;
       const {value}=JSON.parse(dec.decode(compressed?gunzipSync(data.subarray(3)):data));

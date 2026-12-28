@@ -7,7 +7,10 @@
   const rotatedHostBuild = 65;
   const previousHostBuild = 94;
   const currentHostBuild = 95;
-  const viewerBuild = 116;
+  const viewerBuild = 117;
+  // PeerServer expects a complete session description. The outer session
+  // has no active transport. Real ICE and media stay in the paired envelope.
+  const signalingSDP = "v=0\r\no=- 1 1 IN IP4 0.0.0.0\r\ns=DIANNOW\r\nt=0 0\r\nm=application 0 UDP/DTLS/SCTP webrtc-datachannel\r\nc=IN IP4 0.0.0.0\r\na=mid:0\r\na=inactive\r\na=sctp-port:5000\r\n";
   const ice = {iceServers:window.diannowRoute.stun,relayAvailable:true};
   const clockOffsetKey = 'diannow.host-clock-offset';
   let clockOffsetMs = 0;
@@ -41,7 +44,7 @@
     }
     function message(mode=access){
       if(mode==='locked')return '电脑已锁定，请在本机解锁';
-      if(mode==='waiting')return '独立虚拟屏暂不可用，稍后自动重试';
+      if(mode==='waiting')return '开盖时独立虚拟屏暂不可用，请合盖，网页会自动重试';
       if(mode==='readonly')return window.diannowMode?.isPad?'开盖只读 · 暂不支持触控板':'开盖只读 · 独立虚拟屏';
       return '';
     }
@@ -429,7 +432,7 @@
     if(cancel?.aborted)throw cancel.reason;
     if(state.closed||state.socket.readyState!==WebSocket.OPEN)throw Error('配对信令已断开，请重新连接');
     const frame=JSON.stringify({type:'OFFER',dst:destination||k.host,payload:{type:'media',browser:'DIANNOW',connectionId:id,
-      sdp:{type:'offer',sdp:'v=0\r\n'},metadata:{v:1,key:sender.handle,pub:sender.pub,iv:encode(iv),box:encode(new Uint8Array(box))}}});
+      sdp:{type:'offer',sdp:signalingSDP},metadata:{v:1,key:sender.handle,pub:sender.pub,iv:encode(iv),box:encode(new Uint8Array(box))}}});
     if(expect==='answer-copy'){
       // Replies use the original request's ciphertext, id and listener.
       const original=state.pending.get(offer.original);

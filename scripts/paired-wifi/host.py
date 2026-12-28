@@ -35,6 +35,8 @@ from emergency_shutdown import ACTIONS as SHUTDOWN_ACTIONS, EmergencyShutdown
 SCRIPTS = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(SCRIPTS))
 BROKER = 'wss://0.peerjs.com/peerjs'
+# Inactive outer session, matching wifi/signal.js. No private RTC data here.
+SIGNALING_SDP = "v=0\r\no=- 1 1 IN IP4 0.0.0.0\r\ns=DIANNOW\r\nt=0 0\r\nm=application 0 UDP/DTLS/SCTP webrtc-datachannel\r\nc=IN IP4 0.0.0.0\r\na=mid:0\r\na=inactive\r\na=sctp-port:5000\r\n"
 MEDIA_BUILD = 95
 TURN_ISSUER = 'https://desktop-live-tianw-1105.tyc130923.chatgpt.site'
 PAGE = 'https://tycofficial.github.io/diannow/'
@@ -995,7 +997,7 @@ class Service(LidAccess):
             if len(compressed)<len(body):body=compressed
         box=answer_key.encrypt(iv,body,aad('ANSWER',self.host,src,req))
         return {'type':'ANSWER','dst':src,'payload':{'type':'media','connectionId':req,
-                'sdp':{'type':'answer','sdp':'v=0\r\n'},'metadata':{'v':1,'iv':enc(iv),'box':enc(box)}}}
+                'sdp':{'type':'answer','sdp':SIGNALING_SDP},'metadata':{'v':1,'iv':enc(iv),'box':enc(box)}}}
 
     async def respond(self, ws, src, req, desc, handle, answer_key, public=None, enrollment_only=False,copies=None):
         access_epoch=desc.pop('_accessEpoch',None)

@@ -51,6 +51,7 @@ async def verify_lost_offer(s, owner, other, keys, src, other_src):
     cipher=AESGCM(derive(keys[owner],'answer'))
     def value(frame,ident):
         assert frame['dst']==src and frame['payload']['connectionId']==ident
+        assert frame['payload']['sdp'] == {'type':'answer', 'sdp':"v=0\r\no=- 1 1 IN IP4 0.0.0.0\r\ns=DIANNOW\r\nt=0 0\r\nm=application 0 UDP/DTLS/SCTP webrtc-datachannel\r\nc=IN IP4 0.0.0.0\r\na=mid:0\r\na=inactive\r\na=sctp-port:5000\r\n"}
         box=frame['payload']['metadata']
         return json.loads(cipher.decrypt(dec(box['iv']),dec(box['box']),aad('ANSWER',s.host,src,ident)))['value']
     async def dispatch(wire,cache=route,socket=ws):
