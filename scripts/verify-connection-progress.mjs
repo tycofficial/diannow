@@ -118,13 +118,17 @@ for(const paintFirst of [false,true]){
   const stages=[],resets=[];let timer,clock=5000;
   const env={current:()=>true,connecting:true,attemptConnected:false,connected:false,active:{},attemptUntil:0,
     pairingKey:{},intentional:false,manualCheck:false,missedAnswers:0,lastManualRetry:-Infinity,window:{desktopBoot:{stage:s=>stages.push(s)}},
-    waitingForAnswer:false,connectionDeadline:0,Date:{now:()=>clock},performance:{now:()=>clock},clearTimeout(){},
+    waitingForAnswer:false,offerDeadline:0,offerSent:false,budget:6800,connectionDeadline:0,Date:{now:()=>clock},performance:{now:()=>clock},clearTimeout(){},
     setTimeout:fn=>{timer=fn;return 1;},restartPending:reset=>resets.push(reset)};
   vm.createContext(env);vm.runInContext(deadline+sent+preparing+'\nfunction press(){'+retry+'}',env);
-  env.armDeadline(6800);env.onSent();assert.deepEqual(stages,['offer-sent']);timer();
-  env.armDeadline(6800);env.onSent();timer();
+  function begin(){env.offerSent=false;env.armDeadline(6800);env.offerDeadline=env.attemptUntil;}
+  begin();clock+=5500;env.onSent();assert.deepEqual(stages,['offer-sent']);
+  assert.equal(env.attemptUntil-clock,6800);
+  clock+=1000;env.onSent();assert.equal(env.attemptUntil-clock,5800);
+  timer();
+  begin();env.onSent();timer();
   assert.deepEqual(resets,[false,true],'two unacknowledged send deadlines must refresh signaling');
-  env.armDeadline(6800);env.onSent();env.offerDeadline=env.attemptUntil;env.onAnswerPreparing();
+  begin();env.onSent();env.onAnswerPreparing();
   assert.equal(stages.at(-1),'answer-preparing');assert.equal(env.waitingForAnswer,false);
   assert.equal(env.missedAnswers,0);env.press();env.press();
   assert.deepEqual(resets,[false,true,true],'a deliberate click interrupts waiting only once');

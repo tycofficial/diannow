@@ -50,7 +50,7 @@ once('  const offer=active.localDescription;', r'''  const allowReverse=forceRel
 once("let reply;\n try{reply=await api('/api/ice',{cache:'no-store'})}catch{return}","const reply=await api('/api/ice',{cache:'no-store'});")
 once("viewerRelayTransport:tcpFallback?'tcp':undefined", 'wifiRelay:fullGather')
 once('12.02 · 23</small>','v108 · 远程桌面</small>')
-once('const VIEWER_BUILD=24;','const VIEWER_BUILD=117;')
+once('const VIEWER_BUILD=24;','const VIEWER_BUILD=118;')
 once("const mode=document.getElementById('deviceMode').value;pad.hidden=mode!=='trackpad';",
      """const mode=document.getElementById('deviceMode').value;
  if(mode==='trackpad'){window.diannowRecovery.discard();window.diannowMode.select('pad');return;}
@@ -1180,7 +1180,7 @@ once("}catch(error){if(!current())return;window.desktopBoot.stage('connection-er
   }
   if(routeSelected)advanceConnectionRoute();window.desktopBoot.stage('connection-error',error.message);""")
 once("  const response=await api('/api/offer',{method:'POST',", """  armDeadline(budget);
-  const offerDeadline=attemptUntil;
+  let offerDeadline=attemptUntil,offerSent=false;
   function onAnswerPreparing(){
    if(!current()||!connecting||attemptConnected||active.remoteDescription||attemptUntil!==offerDeadline)return;
    waitingForAnswer=false;missedAnswers=0;
@@ -1193,7 +1193,14 @@ once("  const response=await api('/api/offer',{method:'POST',", """  armDeadline
   window.diannowMediaOfferAbort=offerAbort;
   connectStages.offerAtMs=Math.max(0,performance.now()-frameTimingStart);
   function onSent(){
-   if(!current()||!connecting||attemptConnected||active.remoteDescription)return;
+   if(offerSent||!current()||!connecting||attemptConnected||active.remoteDescription)return;
+   offerSent=true;
+   // Broker registration and route discovery can use most of the first
+   // deadline. Give the host its answer budget exactly once, at actual send.
+   if(offerDeadline-Date.now()<budget-500){
+    armDeadline(budget);
+    offerDeadline=attemptUntil;
+   }
    waitingForAnswer=true;
    window.desktopBoot.stage('offer-sent');
   }
@@ -1581,12 +1588,12 @@ once("   if(connectStages.offerAtMs!=null&&connectStages.answerMs==null)",
 once(" window.diannowQuietQuality?.videoFrame?.(width,height);",
      """ if(window.desktopBoot?.awaitingFrame||!(wantsWindowVideo()?lastWindowPresentedFrame:lastPresentedFrame))window.desktopBoot?.stage?.('visible-frame');
  window.diannowQuietQuality?.videoFrame?.(width,height);""")
-once('</head>','<meta name="apple-mobile-web-app-capable" content="yes"><meta name="mobile-web-app-capable" content="yes"><link rel="stylesheet" href="./glass.css?v=117"><script defer src="./glass.js?v=117"></script><script defer src="./window-scene.js?v=117"></script><script src="./accessory-lock.js" defer></script><script src="./files.js" defer></script><script src="./camera.js" defer></script><script src="./speaker.js" defer></script></head>')
-page=re.sub(r'(<script src="\./[a-z-]+\.js)"',r'\1?v=117"',page)
+once('</head>','<meta name="apple-mobile-web-app-capable" content="yes"><meta name="mobile-web-app-capable" content="yes"><link rel="stylesheet" href="./glass.css?v=118"><script defer src="./glass.js?v=118"></script><script defer src="./window-scene.js?v=118"></script><script src="./accessory-lock.js" defer></script><script src="./files.js" defer></script><script src="./camera.js" defer></script><script src="./speaker.js" defer></script></head>')
+page=re.sub(r'(<script src="\./[a-z-]+\.js)"',r'\1?v=118"',page)
 for folder in (root/'wifi',root/'docs'/'wifi'):
     folder.mkdir(parents=True,exist_ok=True)
     (folder/'index.html').write_text(page,encoding='utf8',newline='\n')
-    (folder/'version.json').write_text('{"build":117}\n',encoding='utf8',newline='\n')
+    (folder/'version.json').write_text('{"build":118}\n',encoding='utf8',newline='\n')
     if folder != root/'wifi':
         for asset in ('signal.js','access.js','input-health.js','recovery.js','mode.js','quiet-power.js','pad.js','pad-gestures.js','host-directory.json','glass.js','glass.css','window-scene.js'):
             (folder/asset).write_bytes((root/'wifi'/asset).read_bytes())

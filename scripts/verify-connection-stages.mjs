@@ -5,7 +5,7 @@ import vm from 'node:vm';
 const html=fs.readFileSync(process.argv[2]||'wifi/index.html','utf8');
 const section=(a,b)=>html.slice(html.indexOf(a),html.indexOf(b,html.indexOf(a)));
 const main=section('async function connect(){','function point(event)'),restart=section('function advanceConnectionRoute(',"window.addEventListener('pagehide'"),queue=section('function queueReconnect(stillNeeded){','let attemptUntil=');
-async function scenario({answer=0,ice=0,dtls=0,strict=false,relay=false,gather=0,retry=false,silent=false,empty=false,pair='in-progress',loss,measured=false,secondFails=false,noCandidates=false,handoff,progress=[],relayOnly=false,tcpAvailable=true,rememberRelay=false,confirmOnAttempt=0,mobile=false,loadGap=0,keepSending=false,repeatDrops=0},duration=26000){
+async function scenario({answer=0,sendDelay=0,extraSendAt=0,ice=0,dtls=0,strict=false,relay=false,gather=0,retry=false,silent=false,empty=false,pair='in-progress',loss,measured=false,secondFails=false,noCandidates=false,handoff,progress=[],relayOnly=false,tcpAvailable=true,rememberRelay=false,confirmOnAttempt=0,mobile=false,loadGap=0,keepSending=false,repeatDrops=0},duration=26000){
  let now=0,seq=0,peers=0;const timers=new Map(),trace=[];
  const defer=(callback,delay)=>{const id=++seq;timers.set(id,{at:now+delay,callback});return id;};
  const delay=ms=>new Promise(resolve=>defer(resolve,ms));
@@ -62,6 +62,11 @@ async function scenario({answer=0,ice=0,dtls=0,strict=false,relay=false,gather=0
  },gather:()=>delay(gather)});
  env.api=async(_path,options)=>{
    trace.push(['offer',now,JSON.parse(options.body).preferences.wifiRelay]);
+   if(sendDelay){
+    await delay(sendDelay);
+    options.onSent?.();
+    if(extraSendAt)defer(()=>options.onSent?.(),extraSendAt);
+   }
    if(peers===1)for(const ms of progress)defer(()=>options.onAnswerPreparing?.(),ms);
    await delay(answer);
    return {ok:true,status:200,json:async()=>({type:'answer',sdp:(empty?'':'a=candidate:1\r\n')+'a=end-of-candidates\r\n'})};
@@ -119,6 +124,8 @@ for(const [cfg,policies,configCalls] of [
  assert.deepEqual(trace.filter(e=>e[0]==='ice-config').map(e=>e[1]),configCalls);
 }
 const cases=[
+ ['slow mobile broker then live host',{mobile:true,sendDelay:5500,answer:4680,ice:100},10280],
+ ['duplicate sent notification cannot reset a silent offer',{mobile:true,sendDelay:1200,extraSendAt:4400,answer:Infinity},null,8000],
  ['direct checking 4.5s',{strict:true,answer:450,ice:4500,dtls:150},5100],
  ['late authenticated answer on retry',{retry:true,gather:1250,answer:6200,ice:700,dtls:150},8300],
  ['host still preparing just before timeout',{retry:true,answer:7600,ice:180,dtls:100,progress:[6800]},7880],
