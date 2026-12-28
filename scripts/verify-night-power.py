@@ -160,7 +160,33 @@ async def check_week():
         assert reloaded.error and not fake.held
 
 
+async def check_no_sleep():
+    with TemporaryDirectory() as folder:
+        root = Path(folder)
+        _, old, *_ = await with_host(root)
+        assert (await old.apply_action('light_sleep', actor_handle='d-old'))['ok']
+        (root / 'no-sleep.enabled').touch()
+        # Simulate restarting with a saved standby session AND an enabled plan.
+        service, mgr, night, fake, now = await with_host(root)
+        assert mgr.snapshot()['sleepDisabled'] and mgr.compact_snapshot()['sleepDisabled']
+        assert mgr.compact_snapshot()['mode'] == 'fake_off' and mgr.snapshot()['muted']
+        assert not mgr.snapshot()['nightEnabled'] and not mgr.is_light_sleep
+        saved = json.loads((root / 'quiet-power-recovery.json').read_text(encoding='utf8'))
+        assert saved['mode'] == 'fake_off' and saved['sleepOwner'] is None
+        denied = await mgr.apply_action('light_sleep', actor_handle='d-old')
+        assert not denied['ok'] and denied['state']['sleepDisabled']
+        commit = Mock()
+        assert not await mgr.enter_night(PLAN, commit)
+        commit.assert_not_called()
+        await service._power_tick()
+        assert not fake.calls and not fake.checks and not mgr.is_light_sleep
+        assert (await mgr.apply_action('normal'))['ok']
+        assert not (await mgr.apply_action('light_sleep'))['ok'] and not mgr.is_quiet
+        assert (await mgr.apply_action('fake_off'))['ok'] and not mgr.is_light_sleep
+
+
 async def check():
+    await check_no_sleep()
     await check_week()
     assert STANDBY_CHECK_SECONDS == 60
     assert night_window(stamp('22 22:59:59')) is None

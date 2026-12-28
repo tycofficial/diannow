@@ -1560,6 +1560,8 @@ class DesktopSession:
                 and getattr(self.owner, 'quiet_power', None) is not None)
 
     def viewer_power(self, state):
+        if getattr(getattr(self.owner, 'quiet_power', None), 'sleep_disabled', False):
+            state = {**state, 'sleepDisabled': True}
         if not self.quiet_video_available():
             return state
         rates = {'quietRate': True, 'quietFps': self.quiet_fps} if getattr(self,'rate_capable',False) and not self.readonly else {}

@@ -64,7 +64,7 @@ class NightPower:
             self.error = 'invalid-night-config'
 
     def _read_plan(self):
-        if not self.path.is_file():
+        if (self.root / 'no-sleep.enabled').is_file() or not self.path.is_file():
             return None, None, None
         cfg = json.loads(self.path.read_text(encoding='utf8'))
         if cfg.get('enabled') is not True:

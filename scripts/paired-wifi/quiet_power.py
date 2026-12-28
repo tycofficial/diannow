@@ -303,6 +303,8 @@ class QuietPowerManager:
     ):
         self.backend = backend or WindowsPowerBackend()
         self.state_dir = Path(state_dir) if state_dir is not None else None
+        # Local opt-out takes precedence over stale recovery and paired clients.
+        self.sleep_disabled = bool(self.state_dir and (self.state_dir / 'no-sleep.enabled').is_file())
         self.build = int(build)
         self.standby_check_seconds = float(standby_check_seconds)
         self._before_enter_quiet = before_enter_quiet
@@ -389,6 +391,7 @@ class QuietPowerManager:
             'blocksSpeakerPlayback': self.blocks_speaker_playback(),
             'standby': self.is_light_sleep,
             'standbyCheckSeconds': self.standby_check_seconds,
+            **({'sleepDisabled': True} if self.sleep_disabled else {}),
             **(self.night.info(details=True) if self.night is not None else {}),
             'updatedAt': self._updated_at,
             'lastWakeReason': self._last_wake_reason,
@@ -412,6 +415,7 @@ class QuietPowerManager:
             'blocksSpeakerPlayback': self.blocks_speaker_playback(),
             'standby': self.is_light_sleep,
             'standbyCheckSeconds': self.standby_check_seconds,
+            **({'sleepDisabled': True} if self.sleep_disabled else {}),
             **(self.night.info() if self.night is not None else {}),
             'lastWakeReason': self._last_wake_reason,
             'error': self._last_error,
@@ -734,7 +738,7 @@ class QuietPowerManager:
             await asyncio.to_thread(self.backend.request_display_off)
             self._display_off_requested = True
             self._last_wake_reason = None
-            if saved.get('mode') == 'light_sleep':
+            if not self.sleep_disabled and saved.get('mode') == 'light_sleep':
                 owner = saved.get('sleepOwner')
                 await self._standby(owner if isinstance(owner, str) else None)
             else:
@@ -819,6 +823,8 @@ class QuietPowerManager:
 
     async def _apply_action(self, action, actor_handle):
         reply = {'supported': True, 'action': action}
+        if action == 'light_sleep' and self.sleep_disabled:
+            return {**reply, 'ok': False, 'error': '这台电脑已停用休眠，远控保持在线。', 'state': self.snapshot()}
         if action not in ACTIONS:
             return {**reply, 'ok': False, 'error': '不支持的电源控制操作。', 'state': self.snapshot()}
         if action == 'normal' and not self._started and not self._plan_active:
@@ -856,7 +862,7 @@ class QuietPowerManager:
     async def enter_night(self, plan_guid, commit, busy=None):
         """Local policy only. Hold the same lock as wake, normal and new offers."""
         async with self._lock:
-            if not self.is_quiet or not self._plan_active or self._quiet_plan_guid != plan_guid:
+            if self.sleep_disabled or not self.is_quiet or not self._plan_active or self._quiet_plan_guid != plan_guid:
                 return False
             await self._refresh_quiet_outputs()
             if busy is not None and busy():

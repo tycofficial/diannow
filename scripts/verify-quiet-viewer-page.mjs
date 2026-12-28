@@ -77,6 +77,10 @@ try{
    return route.fulfill({contentType:{css:'text/css',js:'application/javascript',webp:'image/webp'}[ext],body:read(url.pathname.slice(1))});
  });
  await page.routeWebSocket('**/*',socket=>socket.close());
+ await page.addInitScript(()=>{
+   sessionStorage.setItem('diannow.quiet.standby','1');
+   sessionStorage.setItem('diannow.quiet.resuming',String(Date.now()+30000));
+ });
  if(phone)await page.addInitScript(()=>{
    if(!localStorage.getItem('diannow.start-mode'))localStorage.setItem('diannow.start-mode','desktop');
    localStorage.setItem('diannow.phone-media-fit','cover');
@@ -84,6 +88,14 @@ try{
  await page.goto(origin+'/');
  const booted=await page.evaluate(()=>[typeof window.testPeer,typeof window.diannowQuiet?.receive,document.querySelectorAll('.quiet-quality').length,document.querySelector('#overlay')?.textContent?.slice(0,160)]);
  assert.deepEqual(booted.slice(0,3),['function','function',2],JSON.stringify([booted,failures]));
+ assert.deepEqual(await page.evaluate(()=>{
+   const q=window.diannowQuiet;
+   const start=[q.standby(),sessionStorage.getItem('diannow.quiet.standby'),sessionStorage.getItem('diannow.quiet.resuming')];
+   q.receive({mode:'fake_off',supported:true,sleepDisabled:true,nightEnabled:false});
+   return [...start,!!document.querySelector('#quietSleepNow'),
+     document.querySelector('#quietPowerPanel [data-mode="light_sleep"]').hidden,
+     q.receive({mode:'light_sleep'}),q.standby()];
+ }),[false,null,null,false,true,false,false]);
  await page.evaluate(()=>window.testPeer());
   // The real main page sees a real pong handler, but never opens a device.
   if(desktop){
@@ -366,7 +378,7 @@ try{
  assert.equal(await page.evaluate(()=>fixture.windows.length),before);
  if(phone){
    await page.evaluate(()=>localStorage.setItem('diannow.start-mode','pad'));
-   await page.goto(origin+'/?windows=1&_release=115');
+   await page.goto(origin+'/?windows=1&_release=116');
    await page.evaluate(()=>{
      window.testPeer();
      const ch=window.diannowAppChannel(),send=ch.send.bind(ch);

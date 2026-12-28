@@ -50,7 +50,11 @@ async def check():
 
     a, b, legacy = make('one'), make('two'), make('legacy', False)
     modern = make('modern', rate_capable=True)
+    power.sleep_disabled = True
     status = json.loads(modern.pong({'time': 1}))['power']
+    assert status['sleepDisabled'] is True
+    power.sleep_disabled = False
+    assert 'sleepDisabled' not in json.loads(modern.pong({'time': 1}))['power']
     assert status['quietRate'] is True and status['quietFps'] == 60
     assert {'quietRate', 'quietFps'}.isdisjoint(json.loads(b.pong({'time': 1}))['power'])
     assert not request(b, 1, '480', fps=120)['ok'] and b.quiet_fps == 15

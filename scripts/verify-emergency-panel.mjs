@@ -9,11 +9,18 @@ const tick=()=>new Promise(resolve=>setImmediate(resolve));
 async function page(mode,options={}){
   let focus,now=1000,idx=0;
   const timers=new Map(),elements=[],storage=new Map(),calls=[];
+  if(options.stale){
+    storage.set('diannow.quiet.standby','1');
+    storage.set('diannow.quiet.resuming',String(now+30000));
+  }
   const token=randomBytes(24).toString('base64url');
   const state={mode,emergencyShutdown:options.authorized!==false,nightEnabled:true,nightWeekly:true,nightSchedule:'测试周计划',nightHistory:options.history};
+  if(options.noSleep)Object.assign(state,{sleepDisabled:true,nightEnabled:false,nightWeekly:false});
   class Element{
-    constructor(){this.dataset={};this.children=[];this.style={setProperty(){}};this.events={};elements.push(this);}
-    append(...items){this.children.push(...items);}
+    constructor(){this.dataset={};this.children=[];this.style={setProperty(k,v){this[k]=v;},removeProperty(k){delete this[k];}};this.events={};elements.push(this);}
+    append(...items){this.children.push(...items);for(const e of items)if(typeof e==='object')e.parent=this;}
+    get isConnected(){return !!this.parent;}
+    remove(){if(this.parent)this.parent.children=this.parent.children.filter(e=>e!==this);this.parent=null;}
     prepend(...items){this.children.unshift(...items);}
     get lastElementChild(){return this.children.at(-1);}
     replaceWith(){} after(){} before(){}
@@ -51,7 +58,12 @@ async function page(mode,options={}){
       return reply;
     }}});
   code.runInContext(createContext(env));
-  const el=name=>elements.find(e=>e.className===name||e.id===name);
+  const el=name=>elements.find(e=>e.className===name||e.id===name||e.dataset.mode===name);
+  if(options.stale){
+    assert.equal(storage.size,0);
+    assert.equal(env.diannowQuiet.standby(),false);
+    assert.equal(el('quietSleepNow').isConnected,false);
+  }
   const advance=ms=>{now+=ms;for(const [id,t] of timers)if(t.at<=now){timers.delete(id);t.fn();}};
   function privateOnly(){
     assert(!JSON.stringify(Array.from(storage)).includes(token));
@@ -63,6 +75,25 @@ async function page(mode,options={}){
   assert.deepEqual(calls,['status']);
   assert.equal(el('qp-emergency').hidden,options.authorized===false);
   return {el,advance,privateOnly,doc,env,calls,focused:()=>focus};
+}
+{
+  for(const pad of [false,true]){
+    const {env,el,calls}=await page('fake_off',{noSleep:true,stale:true,pad});
+    assert.equal(el('quietSleepNow').isConnected,false);
+    assert.equal(el('light_sleep').hidden,true);
+    assert.equal(el('light_sleep').style.display,'none');
+    assert.equal(el('normal').disabled,false);
+    assert.match(el('qp-message').textContent,/已停用/);
+    el('light_sleep').emit('click');
+    assert.equal(env.diannowQuiet.receive({mode:'light_sleep'}),false);
+    assert.equal(env.diannowQuiet.standby(),false);
+    env.diannowQuiet.receive({mode:'normal',supported:true});
+    assert.equal(el('quietSleepNow').isConnected,false);
+    assert.deepEqual(calls,['status']);
+  }
+  const legacy=await page('normal');
+  assert.equal(legacy.el('quietSleepNow').isConnected,true);
+  assert.equal(legacy.el('light_sleep').hidden,false);
 }
 {
   const history={slept:'2026-01-02 23:00:00',planned:'2026-01-03 08:00:00',resumed:'2026-01-03 08:42:19'};

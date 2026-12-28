@@ -10,10 +10,13 @@
   const pageId = Array.from(crypto.getRandomValues(new Uint8Array(16)), v => v.toString(16).padStart(2,'0')).join('');
   let parked = false, pending = '', state = null, problem = '', unsupported = false, entry, entryState;
   try {
-    parked = sessionStorage.getItem(key) === '1';
-    resuming = !parked && Number(sessionStorage.getItem(wakeKey)) > Date.now();
+    // A previous tab cannot tell us whether this host is still asleep.
+    // Only a fresh authenticated reply may pause the connection.
+    sessionStorage.removeItem(key);
+    resuming = Number(sessionStorage.getItem(wakeKey)) > Date.now();
     sessionStorage.removeItem(wakeKey);
   } catch {}
+  const sleepAvailable = () => !!state && state.sleepDisabled !== true;
   const make = (tag, cls, text) => {
     const el = document.createElement(tag);
     if (cls) el.className = cls;
@@ -233,10 +236,12 @@
     quick.textContent=resuming?resumingLabel:pending==='light_sleep'?'正在进入深度伪关机…':pending?'请稍候…':sleepLabel;
     if (resuming) quick.title=resumingLabel;
     if(restricted)quick.title=lid.message();
-    quick.disabled=restricted||!!pending||resuming||!!phase;
-    quick.style.setProperty('display',parked?'none':'inline-flex','important');
+    const allowSleep=sleepAvailable();
+    quick.disabled=!allowSleep||restricted||!!pending||resuming||!!phase;
+    if(!allowSleep||parked)quick.remove();
+    else if(!quick.isConnected)document.body.append(quick);
     panel.dataset.parked=String(parked);
-    title.textContent=parked?'远程唤醒':'电源与休眠';
+    title.textContent=parked?'远程唤醒':'电源';
     badge.hidden=foot.hidden=false;
     badge.textContent=pending?'请稍候':unsupported?'需更新':problem?'待确认':names[mode]||'待确认';
     badge.dataset.active=String(!problem&&!pending&&!!mode&&mode!=='normal');
@@ -246,9 +251,14 @@
     choices.hidden=parked; wake.hidden=!parked;
     panel.setAttribute('aria-busy',String(!!pending));
     for(const row of options){
+      if(row.dataset.mode==='light_sleep'){
+        row.hidden=!allowSleep;
+        if(allowSleep)row.style.removeProperty('display');
+        else row.style.setProperty('display','none','important');
+      }
       const selected=row.dataset.mode===mode;
       row.setAttribute('aria-pressed',String(selected));
-      row.disabled=restricted||!!pending||selected||unsupported||!mode||!!problem||(resuming&&row.dataset.mode==='light_sleep');
+      row.disabled=row.hidden||restricted||!!pending||selected||unsupported||!mode||!!problem||(resuming&&row.dataset.mode==='light_sleep');
       const mark=selected?'selected':'next';
       if(row.dataset.mark!==mark){ row.lastElementChild.replaceWith(icon(mark)); row.dataset.mark=mark; }
     }
@@ -262,6 +272,7 @@
       status:'正在读取电脑状态…',wake:'正在唤醒电脑，请等待连接恢复，勿再次点休眠。',normal:'正在恢复原设置…',
       fake_off:'正在应用节能设置…',light_sleep:'正在暂停画面和音频…'
     }[pending])||warning||(resuming?resumingLabel:'')||(parked?(mode==='light_sleep'?standby+'。恢复远控后仍保持伪关机和静音。':'正在确认电脑是否仍在深度伪关机…'):
+      state?.sleepDisabled===true?'这台电脑已停用远控休眠和定时休眠。':
       night&&mode==='fake_off'?'现在可继续远控。伪关机和深度伪关机均按计划尝试休眠。':
       night&&mode==='normal'?'正常模式不执行定时休眠。选择伪关机或深度伪关机即可启用。':
       mode==='fake_off'?'远控仍可用。需要暂停画面时，请选择深度伪关机。':'选择这台电脑的运行方式。');
@@ -278,10 +289,12 @@
   function accept(value, fromReply) {
     const current=value?.state||value;
     if(!current||current.supported===false||!Object.hasOwn(names,current.mode)) return false;
+    if(current.mode==='light_sleep'&&(current.sleepDisabled===true||state?.sleepDisabled===true))return false;
+    if(current.sleepDisabled===true)resuming=false;
     // Late pongs from the retiring transport must not undo confirmed standby.
-    if (parked && current.mode!=='light_sleep' && !fromReply)return false;
+    if (parked && current.mode!=='light_sleep' && !fromReply && current.sleepDisabled!==true)return false;
     // A compact heartbeat for the same mode carries no replacement diagnostics.
-    const scheduleKeys=['standbyCheckSeconds','nightEnabled','nightWeekly','nightSchedule','nightError','nightHistory','quietVideoCapable'];
+    const scheduleKeys=['sleepDisabled','standbyCheckSeconds','nightEnabled','nightWeekly','nightSchedule','nightError','nightHistory','quietVideoCapable'];
     if (!fromReply && state?.mode===current.mode && !current.updatedAt && current.emergencyShutdown!==false &&
         !scheduleKeys.some(k=>Object.hasOwn(current,k)&&current[k]!==state[k]))return true;
     if(state?.updatedAt && current.updatedAt && current.updatedAt<state.updatedAt)return false;
@@ -299,7 +312,6 @@
       resuming=false;
       const entered=!parked;
       parked=true;
-      try {sessionStorage.setItem(key,'1');} catch {}
       draw(); show();
       if(entered){
         window.dispatchEvent(new Event('diannow-quiet-sleep'));
@@ -312,7 +324,7 @@
   }
   function receive(value) {return accept(value,false);}
   async function request(action){
-    if(pending||phase||(action==='wake'&&!parked))return;
+    if(pending||phase||(action==='wake'&&!parked)||(action==='light_sleep'&&!sleepAvailable()))return;
     const epoch=++statusEpoch;
     pairedPower=false;
     pending=action;problem='';draw();
@@ -350,7 +362,6 @@
   quick.setAttribute('aria-haspopup','dialog');
   quick.style.cssText='position:fixed!important;top:max(7px,env(safe-area-inset-top))!important;right:max(9px,env(safe-area-inset-right))!important;z-index:79!important;display:inline-flex!important;align-items:center;height:36px!important;min-height:36px!important;padding:0 13px!important;border-radius:20px!important;border:1px solid #a3ddff!important;background:#143e64!important;color:white!important;font:600 13px system-ui!important;box-shadow:0 2px 9px #08192955;pointer-events:auto!important;touch-action:manipulation';
   function mount(){
-    document.body.append(quick);
     if(resuming){
       draw();
       // Older pages and touchpads may not report a desktop control pong.
@@ -362,7 +373,7 @@
     entry=button('qp-entry','',()=>{show();request('status');});
     entry.id='quietPower';entry.setAttribute('aria-haspopup','dialog');entry.setAttribute('aria-controls',panel.id);
     entryState=make('span','qp-current');
-    entry.append(icon('power'),make('span','',isPad?'电源':'电源与休眠'),entryState,icon('next'));
+    entry.append(icon('power'),make('span','','电源'),entryState,icon('next'));
     if(isPad){
       const line=make('div','qp-pad-line');
       anchor.before(line);line.append(anchor,entry);
@@ -371,10 +382,6 @@
   }
   if(document.readyState==='loading'||document.readyState==='interactive')document.addEventListener('DOMContentLoaded',mount,{once:true});
   else mount();
-  if (parked) {
-    draw();show();
-    document.addEventListener('DOMContentLoaded',()=>{window.dispatchEvent(new Event('diannow-quiet-sleep'));request('status');},{once:true});
-  }
   window.addEventListener('diannow-lid-change',()=>{if(window.diannowLid?.restricted?.()&&['preparing','review'].includes(phase))discard();draw();});
   window.addEventListener('pageshow',e=>{if(e.persisted&&parked)request('status');});
   window.addEventListener('pagehide',()=>{discard();draw();});
