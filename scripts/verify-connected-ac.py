@@ -184,5 +184,63 @@ async def verify(folder):
     print('PASS: desktop, pad, multiple peers, online, standby, restart recovery, failure retry and shutdown; AC writes only.')
 
 
+async def verify_hours(folder):
+    from datetime import datetime
+    def at(value):
+        return datetime.fromisoformat('2026-12-' + value).timestamp()
+
+    class HoursBackend(Backend):
+        def __init__(self):
+            super().__init__()
+            self.plans = {GUID: [5, 5], power.BALANCED_SCHEME: [100, 100]}
+
+        def list_plans(self):
+            return [(GUID, power.PLAN_NAME), (power.BALANCED_SCHEME, 'Balanced'),
+                    ('00000000-0000-0000-0000-000000000102', 'Unrelated')]
+
+        def cpu_limits(self, guid):
+            self.reads += 1
+            return self.plans[guid].copy()
+
+        def set_plan_value(self, guid, group, setting, value):
+            assert (group, setting) == (power.SUB_PROCESSOR, power.PROCTHROTTLEMAX)
+            self.writes.append(value)
+            self.plans[guid] = [value, value]
+
+    b = HoursBackend()
+    (folder / 'connected-ac-25.enabled').touch()
+    (folder / 'cpu-hours.enabled').touch()
+    q = power.QuietPowerManager(backend=b, state_dir=folder)
+    assert not q.enable_session_cpu()
+    for stamp, cap in [('21 06:59', 25), ('21 22:29:59', 25), ('21 22:30', 5),
+                       ('22 00:00', 5), ('22 07:59:59', 5), ('22 08:00', 25),
+                       ('25 22:30', 5), ('26 07:59', 5), ('26 08:00', 25),
+                       ('26 23:00', 25), ('27 07:59', 25), ('27 23:00', 25)]:
+        b.online = not b.online
+        now = at(stamp)
+        await q.check_cpu_limit(now)
+        assert all(pair == [cap, cap] for pair in b.plans.values()), stamp
+        assert q.compact_snapshot()['cpuMaxPercent'] == q.snapshot()['cpuMaxPercent'] == cap
+        if stamp.endswith(':59:59') or stamp.endswith('29:59'):
+            assert q.cpu_check_delay(now, 60) == 1
+        reads = b.reads
+        assert not await q.check_cpu_limit(now)
+        assert b.reads == reads
+    b.fail_activation = True
+    await q.check_cpu_limit(at('28 22:30'))
+    assert q.compact_snapshot()['cpuScheduleRetry']
+    assert await q.check_cpu_limit(at('28 22:31'))
+    assert q.snapshot()['cpuMaxPercent'] == 5 and not q.compact_snapshot()['cpuScheduleRetry']
+    await q.restore_on_shutdown()
+    assert all(pair == [5, 5] for pair in b.plans.values())
+    fresh = power.QuietPowerManager(backend=b, state_dir=folder)
+    assert not fresh.enable_session_cpu()
+    await fresh.check_cpu_limit(at('29 08:00'))
+    assert all(pair == [25, 25] for pair in b.plans.values())
+    print('PASS: weekday AC/DC limits, overnight rollover, weekend, restart, retries, no per-tick commands.')
+
+
 with TemporaryDirectory() as tmp:
     asyncio.run(verify(Path(tmp)))
+with TemporaryDirectory() as tmp:
+    asyncio.run(verify_hours(Path(tmp)))

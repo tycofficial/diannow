@@ -8,6 +8,7 @@ power-off, and never touches fan curves, device drivers or keyboard input device
 import asyncio
 from contextlib import suppress
 import ctypes as c
+from datetime import datetime
 from ctypes import wintypes as w
 import hashlib
 import json
@@ -16,6 +17,15 @@ from pathlib import Path
 import re
 import subprocess
 import time
+
+
+def scheduled_cpu_limit(now):
+    """Local weekday evenings, including the following Saturday morning."""
+    local = datetime.fromtimestamp(now)
+    minute = local.hour * 60 + local.minute
+    weekday = local.weekday()
+    return 5 if ((weekday < 5 and minute >= 22 * 60 + 30)
+                 or (1 <= weekday <= 5 and minute < 8 * 60)) else 25
 
 
 PLAN_NAME = 'DIANNOW 伪关机'
@@ -328,7 +338,9 @@ class QuietPowerManager:
         self.night = None
         self._started = False
         self._configured_here = False
-        self._cpu_lease = self._read_temporary_cpu()
+        self._cpu_hours = bool(self.state_dir and (self.state_dir / 'cpu-hours.enabled').is_file())
+        self._scheduled_limit = None
+        self._cpu_lease = None if self._cpu_hours else self._read_temporary_cpu()
         self._cpu_retry = False
         self._session_cpu_enabled = False
         self._session_cpu_blocked = False
@@ -379,7 +391,8 @@ class QuietPowerManager:
             'previousPlanSaved': bool(self._previous_plan_guid),
             'lowBatteryProtected': True,
             # A manually created plan may have different limits.
-            'cpuMaxPercent': 5 if self._configured_here and self._plan_active else None,
+            'cpuMaxPercent': self._scheduled_limit if self._cpu_hours else (
+                5 if self._configured_here and self._plan_active else None),
             'boostDisabled': True if self._configured_here and self._plan_active else None,
             'passiveCooling': True if self._configured_here and self._plan_active else None,
             'lidStayOnline': True if self._configured_here and self._plan_active else None,
@@ -400,6 +413,8 @@ class QuietPowerManager:
 
     def compact_snapshot(self):
         return {
+            **({'cpuMaxPercent': self._scheduled_limit, 'cpuScheduleRetry': self._cpu_retry}
+               if self._cpu_hours else {}),
             **({'connectedAcBoost': bool(self._session_cpu_plan and not self._session_cpu_error),
                 'connectedAcRetry': self._session_cpu_error} if self._session_cpu_enabled else {}),
             **({'cpuLimitUntil': self._cpu_lease['until'], 'cpuRestoreRetry': self._cpu_retry} if self._cpu_lease else {}),
@@ -423,7 +438,7 @@ class QuietPowerManager:
 
     def enable_session_cpu(self):
         """Local opt-in only. Called by the primary host before startup."""
-        if not self.state_dir:
+        if self._cpu_hours or not self.state_dir:
             return False
         self._session_cpu_enabled = (self.state_dir / 'connected-ac-25.enabled').is_file()
         marker = self.state_dir / 'connected-ac-restore.txt'
@@ -528,7 +543,35 @@ class QuietPowerManager:
             self.backend.set_active_plan(guid)
         return True
 
+    def _apply_scheduled_cpu(self, limit):
+        # Only the local normal and quiet plans, never other custom plans.
+        targets = [guid for guid, name in self.backend.list_plans()
+                   if (guid == BALANCED_SCHEME or name == PLAN_NAME) and _GUID_RE.fullmatch(guid)]
+        if not targets:
+            raise QuietPowerError('找不到指定电源计划。')
+        for guid in targets:
+            expected = [limit, limit]
+            if list(self.backend.cpu_limits(guid)) != expected:
+                self.backend.set_plan_value(guid, SUB_PROCESSOR, PROCTHROTTLEMAX, limit)
+                if list(self.backend.cpu_limits(guid)) != expected:
+                    raise QuietPowerError('无法确认分时处理器上限。')
+                if self.backend.get_active_plan() == guid:
+                    self.backend.set_active_plan(guid)
+            elif self._cpu_retry and self.backend.get_active_plan() == guid:
+                self.backend.set_active_plan(guid)
+
     async def check_cpu_limit(self, now):
+        if self._cpu_hours:
+            limit = scheduled_cpu_limit(now)
+            if self._scheduled_limit == limit and not self._cpu_retry:
+                return False
+            async with self._lock:
+                try:
+                    await asyncio.to_thread(self._apply_scheduled_cpu, limit)
+                    self._scheduled_limit, self._cpu_retry = limit, False
+                except (OSError, QuietPowerError):
+                    self._scheduled_limit, self._cpu_retry = None, True
+                return True
         lease = self._cpu_lease
         if not lease or now < lease['until']:
             return False
@@ -551,6 +594,13 @@ class QuietPowerManager:
             return True
 
     def cpu_check_delay(self, now, delay):
+        if self._cpu_hours:
+            # Reuse the existing local power tick. A boundary never waits a full interval.
+            if self._cpu_retry:
+                return min(delay, 10)
+            if scheduled_cpu_limit(now) != self._scheduled_limit:
+                return .1
+            return min(delay, max(.1, 60 - now % 60))
         if self._cpu_lease and not self._cpu_retry:
             return min(delay, max(.1, self._cpu_lease['until'] - now))
         return delay
@@ -713,6 +763,7 @@ class QuietPowerManager:
                 if quiet is None:
                     quiet = await asyncio.to_thread(self._create_plan, active, plans)
                     self._configured_here = True
+                    self._scheduled_limit = None
                 self._previous_plan_guid = previous
                 self._quiet_plan_guid = quiet
                 self._write_recovery()
