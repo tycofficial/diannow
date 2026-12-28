@@ -135,15 +135,12 @@ async def registered_socket(client, endpoint, params, registration_seconds=6.0):
     # A half-open TLS/WebSocket connection must not hold the host registration
     # slot indefinitely after an interface change. Existing media run separately.
     ws=None
-    proxy=getattr(client,'_diannow_broker_proxy',None)
-    if endpoint.startswith(('http://127.0.0.1','ws://127.0.0.1','http://localhost','ws://localhost')):
-        proxy=None
     try:
         async with asyncio.timeout(registration_seconds):
             # PeerServer's JSON heartbeat is separate from WebSocket ping/pong.
             # Fifteen seconds keeps a 7.5s pong window while clearing dead
             # post-reboot or post-resume sockets twice as fast.
-            ws=await client.ws_connect(endpoint,params=params,proxy=proxy,heartbeat=15,
+            ws=await client.ws_connect(endpoint,params=params,proxy=None,heartbeat=15,
                 timeout=aiohttp.ClientWSTimeout(ws_close=1),max_msg_size=180000)
             first=await ws.receive_json()
             if first.get('type')!='OPEN':
@@ -152,17 +149,6 @@ async def registered_socket(client, endpoint, params, registration_seconds=6.0):
     finally:
         if ws is not None:
             await ws.close()
-
-
-async def _local_broker_proxy():
-    try:
-        reader,writer=await asyncio.wait_for(asyncio.open_connection('127.0.0.1',7890),0.2)
-    except (OSError,asyncio.TimeoutError):
-        return None
-    writer.close()
-    with contextlib.suppress(OSError):
-        await writer.wait_closed()
-    return 'http://127.0.0.1:7890'
 
 
 class Blob(ctypes.Structure):
@@ -697,7 +683,7 @@ class Service(LidAccess):
         return src, req, desc, handle, answer_key,packet.get('pub')
 
     async def relay_configuration(self, *, refresh=False):
-        # A background refresh can involve a proxy retry. It must not delay
+        # A background refresh can involve a network retry. It must not delay
         # an authenticated viewer while the previous credentials are valid.
         margin=60 if refresh else 0
         attempt=getattr(self,'relay_attempt',0)
@@ -711,7 +697,7 @@ class Service(LidAccess):
             if getattr(self,'relay_attempt',0)!=attempt and getattr(self,'relay_failures',0):
                 raise RuntimeError('configured TURN unavailable')
             from desktop_host import load_configuration
-            cfg=load_configuration()
+            cfg=await asyncio.to_thread(load_configuration)
             origin=cfg['url'].rstrip('/')
             # The installed host owns these headers; send them only to its original TLS origin.
             if origin!=TURN_ISSUER:
@@ -720,16 +706,11 @@ class Service(LidAccess):
             if cfg.get('token'):headers['OAI-Sites-Authorization']='Bearer '+cfg['token']
             async with aiohttp.ClientSession(headers=headers,trust_env=False,cookie_jar=aiohttp.DummyCookieJar(),
                                              timeout=aiohttp.ClientTimeout(total=5)) as client:
-                proxy='http://127.0.0.1:7890'
-                if getattr(self,'relay_failures',0):
-                    # On a retry give the existing proxy more of the same total
-                    # budget, keeping the direct route available as a fallback.
-                    routes=((proxy,6),(None,4))
-                else:
-                    routes=((proxy,4),(None,5)) if self.stats.get('lastRelayConfigRoute')=='desktop-proxy' else ((None,1.5),(proxy,4),(None,5))
-                for route,timeout in routes:
+                # The paired host always uses the OS route. A failed direct
+                # lookup must never silently move any traffic to a local proxy.
+                for timeout in (1.8,3.2):
                     try:
-                        async with client.get(origin+'/api/ice',proxy=route,allow_redirects=False,
+                        async with client.get(origin+'/api/ice',proxy=None,allow_redirects=False,
                                               timeout=aiohttp.ClientTimeout(total=timeout)) as reply:
                             reply.raise_for_status()
                             conf=await reply.json()
@@ -749,7 +730,7 @@ class Service(LidAccess):
                         self.relay_attempt=attempt+1
                         self.relay_failures=0
                         self.relay_refresh_at=0
-                        self.status(lastRelayConfigRoute='desktop-proxy' if route else 'direct')
+                        self.status(lastRelayConfigRoute='direct')
                         return self.ice
                     except (aiohttp.ClientError,asyncio.TimeoutError,ValueError):
                         continue
@@ -774,8 +755,9 @@ class Service(LidAccess):
 
     async def prepare_route(self, config):
         try:
-            native=await self._media_module()
-            native.install_turn_proxy(native.signaling_proxy())
+            # No TURN socket monkey-patching. ICE chooses a direct or relay
+            # candidate without an extra proxy hop.
+            await self._media_module()
             # WarmTransport measures the actual sockets for each peer. A
             # previous UDP probe is not proof a later allocation will work.
             return {**config,'selectedTurnTransport':'auto'}
@@ -1486,7 +1468,6 @@ class Service(LidAccess):
     async def run(self):
         delay = .35
         registration_seconds = 6.0
-        prefer_proxy = False
         # Only the primary host and its local opt-in may manage AC limits.
         cpu_task = None
         self._cpu_signal = None
@@ -1512,16 +1493,15 @@ class Service(LidAccess):
         try:
             async with aiohttp.ClientSession(trust_env=False) as client:
                 while True:
-                    client._diannow_broker_proxy = await _local_broker_proxy() if prefer_proxy else None
                     try:
                         params = {'key':'peerjs','id':self.host+(f'-media{self.rolling_slot}' if self.rolling else ''),'token':self.token,'version':'1.5.5'}
                         async with registered_socket(client,BROKER,params,registration_seconds) as ws:
                             delay = .35
                             registration_seconds = 6.0
                             self.status(registered=True, lastRegistration=int(time.time()),
-                                        lastBrokerRoute='desktop-proxy' if client._diannow_broker_proxy else 'direct',
+                                        lastBrokerRoute='direct',
                                         lastTransportError=None)
-                            self.diag('broker_open', route='desktop-proxy' if client._diannow_broker_proxy else 'direct')
+                            self.diag('broker_open', route='direct')
                             if not self.rolling and not self.is_light_sleep():
                                 if not primed:
                                     self.prime_direct_soon()
@@ -1582,9 +1562,7 @@ class Service(LidAccess):
                     except (aiohttp.ClientError, OSError, ValueError, asyncio.TimeoutError, TypeError) as error:
                         if isinstance(error,asyncio.TimeoutError):
                             registration_seconds = min(12,registration_seconds * 1.5)
-                        if not isinstance(error,ValueError):
-                            prefer_proxy = not prefer_proxy
-                        self.diag('broker_error', error=type(error).__name__, nextProxy=prefer_proxy)
+                        self.diag('broker_error', error=type(error).__name__, route='direct')
                         self.status(lastTransportError=type(error).__name__)
                     self.status(registered=False)
                     if self.drained:

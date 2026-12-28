@@ -5,7 +5,7 @@ import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import patch
 
 import aiohttp
 from aiohttp import web
@@ -263,9 +263,9 @@ async def verify_late_heartbeat():
     assert await run([10, 9]) == ['workspace', 'close']
 
 
-async def verify_wake_and_proxy_recovery():
+async def verify_wake_and_direct_retry():
     # Sleep/wake must close a stale pre-sleep socket immediately and recheck workspace,
-    # and a direct broker timeout must alternate to the local proxy fallback.
+    # and a direct broker timeout must keep using the system network on retry.
     service = host.Service.__new__(host.Service)
     service.rolling = False
     service.drained = False
@@ -293,7 +293,7 @@ async def verify_wake_and_proxy_recovery():
         await service.maintain(ws)
     assert ws.closed and checks == ['workspace'] and ws.sent == [], 'Wake jump must close stale socket without waiting for heartbeat timeout'
 
-    # Test proxy fallback alternation on direct TimeoutError.
+    # A failed first connection must not enable an environment or desktop proxy.
     service2 = host.Service.__new__(host.Service)
     service2.host = 'test-host'
     service2.token = 'test-token'
@@ -311,6 +311,7 @@ async def verify_wake_and_proxy_recovery():
 
     @asynccontextmanager
     async def fake_socket(client, _endpoint, _params, _timeout):
+        assert not client.trust_env
         proxy = getattr(client, '_diannow_broker_proxy', None)
         proxies_seen.append(proxy)
         if len(proxies_seen) == 1:
@@ -329,13 +330,12 @@ async def verify_wake_and_proxy_recovery():
 
     service2.maintain = fake_maintain
     with patch.object(host, 'registered_socket', fake_socket), \
-         patch.object(host, '_local_broker_proxy', new=AsyncMock(return_value='http://127.0.0.1:7890')), \
          patch.object(host.asyncio, 'to_thread', fake_native_load):
         task = asyncio.create_task(service2.run())
         try:
             await asyncio.wait_for(connected.wait(), 3)
-            assert proxies_seen == [None, 'http://127.0.0.1:7890']
-            assert service2.stats.get('lastBrokerRoute') == 'desktop-proxy'
+            assert proxies_seen == [None, None]
+            assert service2.stats.get('lastBrokerRoute') == 'direct'
             assert service2.stats.get('lastTransportError') is None
         finally:
             native_ready.set()
@@ -351,8 +351,8 @@ async def main():
     await verify_startup_primes_once(rolling=True)
     await verify_reconnect_rechecks_workspace()
     await verify_late_heartbeat()
-    await verify_wake_and_proxy_recovery()
-    print('Primary starts one direct warm peer after registration without waiting for native import. Rolling host and reconnect skip startup warming. Wake reset and proxy fallback verified.')
+    await verify_wake_and_direct_retry()
+    print('Primary starts one direct warm peer after registration without waiting for native import. Rolling host and reconnect skip startup warming. Wake reset and direct-only broker retries verified.')
 
 
 if __name__=='__main__':

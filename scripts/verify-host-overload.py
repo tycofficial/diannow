@@ -129,6 +129,83 @@ async def bounded_pause():
     finally:active.track.stop()
 
 
+async def fresh_after_stall():
+    # The first read completed before the loop got a chance to see it.
+    for hardware in (True,False):
+        for change,stale_again in ((False,False),(True,False),(False,True)):
+            track=DesktopTrack(object() if hardware else None,64,48,60,
+                               frame_source=SimpleNamespace(refresh=1),fixed_profile=True)
+            reads=[]
+            loop=asyncio.get_running_loop()
+            def read():
+                i=len(reads)+1
+                reads.append(i)
+                if change and i==2:loop.call_soon_threadsafe(track.invalidate_source)
+                now=time.perf_counter()
+                return SimpleNamespace(width=64,height=48,index=i,opaque={
+                    'capturedAt':now-3,'preparedAt':now-(2 if i==1 or stale_again else 0)})
+            try:
+                track.read_frame=read
+                track.encode_pressure_until=time.perf_counter()+5
+                frame=await track._read_streaming(0)
+                assert reads==[1,2] and track.raw_refreshes==1
+                assert (frame is None and track.sent==0) if change else (frame.index==2 and track.sent==1)
+                assert getattr(track,'prefetch',None) is None
+                fresh=SimpleNamespace(width=64,height=48,opaque={'preparedAt':time.perf_counter(),'capturedAt':0})
+                assert not track._refresh_raw_frame(fresh,1/60),'Conversion time cannot cause a retry'
+            finally:
+                track.stop()
+
+
+async def pressure_recovers():
+    from encoded_pipeline import EncodedPipeline
+    for shared in (True,False):
+        track=DesktopTrack(None,64,48,60,frame_source=SimpleNamespace(),fixed_profile=True)
+        track.wifi_relay_video=True
+        session=DesktopSession.__new__(DesktopSession)
+        session.track=track
+        session.loop_delays=deque(maxlen=60)
+        session.owner=SimpleNamespace(quiet_power=SimpleNamespace(is_quiet=True))
+        enc=SimpleNamespace(encode_count=2,encode_total=.02)
+        sender=session.video_sender=SimpleNamespace(track=track,_next_encoded_frame=None,
+            _RTCRtpSender__encoder=SimpleNamespace(shared_stream=SimpleNamespace(encoder=enc)) if shared else enc)
+        t=time.perf_counter()
+        pipeline=EncodedPipeline(sender,clock=lambda:t)
+        def batch(delta):
+            nonlocal t
+            t+=.25
+            if delta:
+                enc.encode_count+=1
+                enc.encode_total+=delta
+            session.record_loop_delay(t,0)
+        try:
+            batch(0)
+            batch(.25)
+            batch(0)
+            assert not track.encode_pressure_until and pipeline._should_prearm(),'One slow IDR is not a sustained load'
+            batch(.005)
+            batch(.07)
+            assert not track.encode_pressure_until
+            batch(.08)
+            assert not pipeline._should_prearm() and track.delivery.fps==60
+            track.frame_samples.append((t,2))
+            assert .065<track.control_capture_delay(t)<.068
+            assert track.control_capture_delay(t+.1)==0
+            for _ in range(6):batch(.006)
+            track.frame_samples.append((t,3))
+            assert pipeline._should_prearm() and track.control_capture_delay(t)==0
+            assert track.encode_pressure_until<t
+            session.record_loop_delay(t,.4)
+            assert not pipeline._should_prearm() and .099<track.control_capture_delay(t)<.101
+            t+=2
+            session.owner.quiet_power.is_quiet=False
+            batch(.15)
+            batch(.15)
+            assert pipeline._should_prearm() and track.delivery.fps==60
+        finally:
+            track.stop()
+
+
 def new_frame(index,pool):
     frame=av.VideoFrame(128,72,'yuv420p')
     for plane in frame.planes:plane.update(bytes([80+index])*plane.buffer_size)
@@ -170,10 +247,12 @@ async def main():
     await capture_does_not_block_ice()
     await retry_start()
     await bounded_pause()
+    await fresh_after_stall()
+    await pressure_recovers()
     memory_recovery(None)
     memory_recovery(SharedVideoProfiles())
     first_shared_frame()
-    print('Passed nonblocking ICE during stalled capture, same-peer retry, bounded scheduling grace, private and shared H.264 decoder restart.')
+    print('Passed bounded raw refresh, adaptive prefetch, nonblocking ICE during stalled capture, same-peer retry, bounded scheduling grace, private and shared H.264 decoder restart.')
 
 
 if __name__=='__main__':

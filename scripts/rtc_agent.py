@@ -2,7 +2,7 @@ import os
 os.environ['OPENBLAS_NUM_THREADS']='1'
 os.environ['OMP_NUM_THREADS']='1'
 import asyncio, concurrent.futures, fractions, json, time, sys, ctypes, getpass, hashlib, uuid, math
-import threading,socket
+import threading
 from collections import deque,OrderedDict
 from pathlib import Path
 import av, aiohttp
@@ -26,7 +26,6 @@ from rtp_send_time import install_rtp_send_time
 from ice_consent import install_consent_window
 from ice_mdns import enable_deferred_mdns
 from turn_flow_control import install_turn_flow_control
-from turn_proxy import install_turn_proxy
 from turn_route import select_udp_turn_route
 from turn_fast_path import install_turn_fast_path
 from capture_recovery import RecoveringCamera
@@ -71,13 +70,6 @@ def _effective_refresh(display):
     refresh=int(display.get('refresh') or 0)
     source=round(display.get('sourceHz') or 0)
     return max(30,min(240,max(refresh,source) or 60))
-
-def signaling_proxy():
-    # Scheduled tasks do not inherit the current terminal's proxy variables.
-    # Use the user's already-running local Clash endpoint when it is present.
-    try:
-        with socket.create_connection(('127.0.0.1',7890),timeout=.2):return 'http://127.0.0.1:7890'
-    except OSError:return None
 
 def desktop_ice_servers(config,turn_transport=None):
     servers=[]
@@ -791,16 +783,19 @@ class DesktopTrack(VideoStreamTrack):
     # Only the next video capture yields. Never hold an encoded frame, the
     # input worker, the audio sender or a shared transport lock here.
     control_priority_until=0.0
+    encode_pressure_until=0.0
     def control_capture_delay(self,now):
-        if now>=self.control_priority_until or not self.frame_samples:return 0.0
-        return min(.1,max(0.0,min(self.control_priority_until,self.frame_samples[-1][0]+.1)-now))
+        if not self.frame_samples:return 0.0
+        last=self.frame_samples[-1][0]
+        return max(0.0,min(self.control_priority_until,last+.1)-now,
+                   min(self.encode_pressure_until,last+1/15)-now)
     async def recv(self):
         while True:
             await self.streaming.wait()
             if self.readyState!='live':raise MediaStreamError
             allowed = getattr(self, 'wifi_access_allowed', None)
             if allowed and not allowed():raise MediaStreamError
-            if getattr(self,'control_priority_until',0):
+            if self.control_priority_until or self.encode_pressure_until:
                 delay=self.control_capture_delay(time.perf_counter())
                 if delay>0:
                     await asyncio.sleep(delay)
@@ -885,6 +880,20 @@ class DesktopTrack(VideoStreamTrack):
             if not pending.done() and pending is not getattr(self,'prefetch',None):
                 pending.cancel()
 
+    def _refresh_raw_frame(self,frame,interval,requested_at=None):
+        if frame is None:return False
+        if getattr(frame,'width',self.width)!=self.width or getattr(frame,'height',self.height)!=self.height:return True
+        metadata=getattr(frame,'opaque',None)
+        ready=metadata.get('preparedAt') if isinstance(metadata,dict) else None
+        if ready is None:return False
+        # A completed worker can sit unobserved while the event loop is busy.
+        # Exclude capture/conversion and allow for a normal pacing sleep.
+        already_old=requested_at is not None and requested_at-ready>max(.020,1.25*interval)
+        if already_old or time.perf_counter()-ready>max(.060,2*interval):
+            self.raw_refreshes=getattr(self,'raw_refreshes',0)+1
+            return True
+        return False
+
     async def _read_streaming(self, epoch):
         if self.readyState!='live':raise MediaStreamError
         # A video ICE transport may finish before control/audio do. Until the
@@ -899,6 +908,9 @@ class DesktopTrack(VideoStreamTrack):
         if hardware_paced:
             frame=await self._prepared_frame(loop.run_in_executor(self.capture_pool,self.read_frame))
             if epoch != getattr(self, 'stream_epoch', 0):return None
+            if self._refresh_raw_frame(frame,1/self.delivery.fps):
+                frame=await self._prepared_frame(loop.run_in_executor(self.capture_pool,self.read_frame))
+                if epoch != getattr(self, 'stream_epoch', 0):return None
             self.last_delivery=time.perf_counter()
             self.sent+=1;self.frame_samples.append((self.last_delivery,self.sent))
             return frame
@@ -916,12 +928,9 @@ class DesktopTrack(VideoStreamTrack):
         if epoch != getattr(self, 'stream_epoch', 0):return None
         frame=await self._prepared_frame(pending)
         if epoch != getattr(self, 'stream_epoch', 0):return None
-        prepared=getattr(frame,'opaque',None)
-        # Discard a frame that sat in the prefetch queue before this request.
-        # Conversion time and the wait for a new capture aren't queueing delay.
-        queued_at=prepared.get('preparedAt',prepared.get('capturedAt',now)) if isinstance(prepared,dict) else now
-        stale=prefetched and now-queued_at>max(.020,1.25/self.delivery.fps)
-        if frame is not None and (frame.width!=self.width or frame.height!=self.height or stale):
+        # Replace at most once, and only before encoding. Never drop an
+        # encoded reference picture or spin trying to catch up after a stall.
+        if self._refresh_raw_frame(frame,interval,now if prefetched else None):
             self.prefetch=loop.run_in_executor(self.capture_pool,self.read_frame)
             frame=await self._prepared_frame(self.prefetch)
         if epoch != getattr(self, 'stream_epoch', 0):return None
@@ -929,7 +938,8 @@ class DesktopTrack(VideoStreamTrack):
         # A single prepared frame overlaps conversion with the previous
         # frame's AMF encoder. Never accumulate a queue under CPU load.
         if epoch == getattr(self, 'stream_epoch', 0):
-            self.prefetch=None if (self._producer_paced() or getattr(self,'control_priority_until',0)>time.perf_counter()) else loop.run_in_executor(self.capture_pool,self.read_frame)
+            defer=max(self.control_priority_until,self.encode_pressure_until)>time.perf_counter()
+            self.prefetch=None if self._producer_paced() or defer else loop.run_in_executor(self.capture_pool,self.read_frame)
         return frame
     def stop(self):
         super().stop()
@@ -1440,7 +1450,10 @@ class DesktopSession:
                 'audioCaptureDropped':getattr(getattr(self,'audio_track',None),'capture_dropped',0)}
         route=getattr(getattr(self,'owner',None),'ice_config',{})
         result.update({key:route[key] for key in ('turnRouteCandidates','turnRouteSucceeded','turnRouteAllocationMs','turnRouteCached') if key in route})
-        frame_source=getattr(getattr(self,'track',None),'frame_source',None) or getattr(getattr(self,'owner',None),'frame_source',None)
+        track=getattr(self,'track',None)
+        result['rawRefreshes']=getattr(track,'raw_refreshes',0)
+        result['encodePressure']=getattr(track,'encode_pressure_until',0)>time.perf_counter()
+        frame_source=getattr(track,'frame_source',None) or getattr(getattr(self,'owner',None),'frame_source',None)
         capture=getattr(frame_source,'camera_diagnostics',None)
         if isinstance(capture,dict):result['capture']=capture
         producer=getattr(getattr(encoder,'shared_stream',None),'encoder',encoder)
@@ -1734,13 +1747,39 @@ class DesktopSession:
             except Exception as error:
                 manager.restart_failed(self.session_id,event.get('requestId'),error)
                 acknowledge({**reply,'error':str(error)[:240]})
+    def observe_encode_cost(self,now):
+        # Compare non-overlapping batches, not repeated samples of the same
+        # slow IDR. Do not change the user's profile, clock, bitrate or FPS.
+        sender=getattr(self,'video_sender',None)
+        encoder=getattr(sender,'_RTCRtpSender__encoder',None)
+        producer=getattr(getattr(encoder,'shared_stream',None),'encoder',encoder)
+        count=getattr(producer,'encode_count',0)
+        total=getattr(producer,'encode_total',0)
+        before=getattr(self,'encode_sample',None)
+        if not count or not before or id(producer)!=before[0] or count<before[1] or now-before[3]>2:
+            self.encode_sample=(id(producer),count,total,now)
+            self.encode_slow_batches=0
+            return
+        if count==before[1]:return
+        self.encode_sample=(id(producer),count,total,now)
+        mean=(total-before[2])/(count-before[1])
+        fps=getattr(getattr(self.track,'delivery',None),'fps',0)
+        if fps<=15 or mean<max(.045,1.5/fps):
+            self.encode_slow_batches=0
+            return
+        self.encode_slow_batches+=1
+        if self.encode_slow_batches>=2:
+            self.track.encode_pressure_until=now+1.25
+
     def record_loop_delay(self,now,delay):
         self.loop_delays.append((now,max(0,delay)))
         # A starved event loop cannot service a heartbeat in time. Give it a
         # short capture breather even if the peer's feedback has not arrived.
-        if (delay>=.30 and getattr(self,'track',None) and
+        if (getattr(self,'track',None) and
                 getattr(getattr(getattr(self,'owner',None),'quiet_power',None),'is_quiet',False)):
-            self.track.control_priority_until=max(getattr(self.track,'control_priority_until',0),now+1.5)
+            self.observe_encode_cost(now)
+            if delay>=.30:
+                self.track.control_priority_until=max(getattr(self.track,'control_priority_until',0),now+1.5)
         progress=getattr(self,'media_progress',None)
         if (delay>=.25 and progress is not None and self.track is not None
                 and getattr(self,'delayed_progress',None) is not progress):
@@ -2737,8 +2776,8 @@ async def run_agent():
             auth_headers={}
             if token:auth_headers['OAI-Sites-Authorization']='Bearer '+token
             if agent_key:auth_headers['X-Agent-Key']=agent_key
-            async with aiohttp.ClientSession(headers=auth_headers,timeout=timeout,trust_env=True,cookie_jar=aiohttp.DummyCookieJar()) as session:
-                heartbeat_at=0;ice_refresh=0;proxy=signaling_proxy();install_turn_proxy(proxy)
+            async with aiohttp.ClientSession(headers=auth_headers,timeout=timeout,trust_env=False,cookie_jar=aiohttp.DummyCookieJar()) as session:
+                heartbeat_at=0;ice_refresh=0
                 while not agent.closed:
                     if (DISPLAY_STATE/'engine-stop.request').exists():break
                     if time.monotonic()-heartbeat_at>=5:
@@ -2746,9 +2785,8 @@ async def run_agent():
                     phase='poll';started=time.monotonic()
                     try:
                         if time.monotonic()-ice_refresh>60:
-                            proxy=signaling_proxy() or proxy;install_turn_proxy(proxy)
                             ice_refresh=time.monotonic();phase='ice-config'
-                            async with session.get(url+'/api/ice',proxy=proxy) as response:
+                            async with session.get(url+'/api/ice',proxy=None) as response:
                                 if response.status==200:
                                     ice=await select_udp_turn_route(await response.json());servers=desktop_ice_servers(ice)
                                     if servers:
@@ -2758,7 +2796,7 @@ async def run_agent():
                                         if selected!=getattr(agent,'selected_turn_transport',None):print(json.dumps({'selectedTurnTransport':selected}),flush=True)
                                         agent.selected_turn_transport=selected
                         phase='poll'
-                        async with session.get(url+'/api/agent/poll',proxy=proxy) as response:
+                        async with session.get(url+'/api/agent/poll',proxy=None) as response:
                             if response.status!=200:raise RuntimeError('Private Site authorization: HTTP '+str(response.status))
                             pending=await response.json()
                         if not getattr(agent,'service_authenticated',False):
@@ -2767,15 +2805,13 @@ async def run_agent():
                             phase='answer-create';print(json.dumps({'answerStarted':pending['id']}),flush=True)
                             answer=await asyncio.wait_for(agent.answer(pending['offer'],session_id=pending['id']),20)
                             phase='answer-publish'
-                            async with session.post(url+'/api/answer/'+pending['id'],json=answer,proxy=proxy) as response:
+                            async with session.post(url+'/api/answer/'+pending['id'],json=answer,proxy=None) as response:
                                 if response.status!=200:raise RuntimeError('Could not publish WebRTC answer.')
                             print(json.dumps({'sessionReady':pending['id']}),flush=True)
                             seen=pending['id']
                         await asyncio.sleep(.4)
                     except Exception as error:
                         print(json.dumps({'signalingError':type(error).__name__,'phase':phase,'seconds':round(time.monotonic()-started,2),'message':str(error)}),flush=True)
-                        if phase in ['poll','ice-config','answer-publish']:
-                            proxy=signaling_proxy();install_turn_proxy(proxy)
                         await asyncio.sleep(2)
     finally:await agent.close()
 

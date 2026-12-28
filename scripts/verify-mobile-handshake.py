@@ -59,14 +59,14 @@ async def check_cold_retry():
     warm=[]
     s.warm_relay_soon=lambda **kwargs:warm.append(kwargs)
     class Client:
-        def __init__(self, **kwargs):pass
+        def __init__(self, **kwargs):assert kwargs['trust_env'] is False
         async def __aenter__(self):return self
         async def __aexit__(self,*args):pass
         @asynccontextmanager
         async def get(self,*args,**kwargs):
             assert kwargs['allow_redirects'] is False
             requests.append((bool(kwargs.get('proxy')),kwargs['timeout'].total))
-            if len(requests)<=3:
+            if len(requests)<=2:
                 first.set()
                 await release.wait()
                 raise asyncio.TimeoutError()
@@ -82,7 +82,7 @@ async def check_cold_retry():
         release.set()
         results=await asyncio.gather(one,two,return_exceptions=True)
         assert all(isinstance(value, RuntimeError) for value in results)
-        assert len(requests)==3 and s.relay_failures==1 and s.ice is None
+        assert requests==[(False,1.8),(False,3.2)] and s.relay_failures==1 and s.ice is None
         due=s.relay_refresh_at
         s._refresh_relay_if_due(due-.1)
         s.rolling=True
@@ -97,7 +97,7 @@ async def check_cold_retry():
         assert warm==[{'refresh':True}]
         restored=await s.relay_configuration(refresh=True)
         assert restored['relayAvailable'] and s.relay_failures==0
-        assert requests[-1]==(True,6) and s.stats.get('lastRelayConfigRoute')=='desktop-proxy'
+        assert requests[-1]==(False,1.8) and s.stats.get('lastRelayConfigRoute')=='direct'
         await s.selected_ice
         s._refresh_relay_if_due(due+30)
         assert len(warm)==1

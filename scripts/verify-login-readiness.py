@@ -114,15 +114,9 @@ def patched_env(*, restore_fn, refresh_fn, ws_factory=None):
     prev_workspace = sys.modules.get('display_workspace')
     prev_rtc = sys.modules.get('rtc_agent')
     prev_registered_socket = host.registered_socket
-    prev_local_proxy = host._local_broker_proxy
 
     sys.modules['display_workspace'] = fake_workspace
     sys.modules['rtc_agent'] = fake_rtc
-
-    async def no_proxy():
-        return None
-
-    host._local_broker_proxy = no_proxy
 
     if ws_factory is not None:
         @contextlib.asynccontextmanager
@@ -147,7 +141,6 @@ def patched_env(*, restore_fn, refresh_fn, ws_factory=None):
         else:
             sys.modules['rtc_agent'] = prev_rtc
         host.registered_socket = prev_registered_socket
-        host._local_broker_proxy = prev_local_proxy
 
 
 async def wait_until(predicate, timeout=2.0, step=0.01):

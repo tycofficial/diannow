@@ -44,6 +44,10 @@ class EncodedPipeline:
 
     def _should_prearm(self):
         track=self.sender.track
+        # Stop speculative work during a measured overload. Existing encoded
+        # pictures and the normal on-demand sender continue in order.
+        if max(getattr(track,'control_priority_until',0),getattr(track,'encode_pressure_until',0))>self.clock():
+            return False
         if getattr(track,'wifi_relay_video',False):return True
         if self.direct_zero_queue:return False
         window_frames=getattr(track,'window_frames',None)
