@@ -161,9 +161,25 @@ try{
         r.y>=0&&r.bottom<=innerHeight&&r.left>innerWidth/2&&r.right<=innerWidth+.5&&r.height>=40,
         b.contains(document.elementFromPoint(r.x+r.width/2,r.y+r.height/2)),b.scrollWidth<=b.clientWidth+1];
     },focus);
+    if(!box.every(Boolean))console.error(await channels.evaluate(b=>{
+      const r=b.getBoundingClientRect(), p=b.parentElement;
+      return {w:innerWidth,h:innerHeight,b:r.toJSON(),parent:p.getBoundingClientRect().toJSON(),
+        offset:[p.scrollLeft,p.scrollTop,p.scrollWidth],position:getComputedStyle(b).position,hit:document.elementFromPoint(r.x+r.width/2,r.y+r.height/2)?.id};
+    }));
     assert.deepEqual(box,[true,true,true,true]);
   };
   await checkButton();
+  await page.evaluate(()=>window.diannowQuiet.receive({mode:'normal',supported:true,sleepDisabled:false}));
+  assert.equal(await page.locator('#quietSleepNow').evaluate(b=>!!b.closest('#settingsPanel')),true);
+  await checkButton();
+  await page.evaluate(()=>{
+    const q=window.diannowQuiet;
+    q.receive({mode:'normal',supported:true,sleepDisabled:true});
+    q.receive({mode:'fake_off',supported:true});
+  });
+  assert.equal(await page.locator('#quietSleepNow').count(),0);
+  // The synthetic mode transition invalidates the previous quality ACK.
+  await page.evaluate(()=>fixture.power('fake_off'));
   await channels.click();
   assert.deepEqual(await page.evaluate(()=>fixture.movieState()),[true,true,7,250,200]);
   await channels.click();
@@ -237,7 +253,8 @@ try{
    };
  });
  const open=page.locator('#windowWorkspace'), rows=picker.locator('.window-option');
- assert.match(await page.locator('.window-build').textContent(),/^v[0-9]+$/);
+ assert.equal(await page.locator('.glass-brand h1').textContent(),'Diannow next');
+   assert.match(await page.locator('.glass-brand h1').getAttribute('data-build'),/^[0-9]+$/);
  const sizes=desktop?[[1366,768],[1920,1080]]:phone?[[375,599],[320,480],[812,300]]:[[320,568],[390,844],[844,390],[768,1024],[1024,768]];
  for(const [width,height] of sizes){
    await page.setViewportSize({width,height});
@@ -378,7 +395,7 @@ try{
  assert.equal(await page.evaluate(()=>fixture.windows.length),before);
  if(phone){
    await page.evaluate(()=>localStorage.setItem('diannow.start-mode','pad'));
-   await page.goto(origin+'/?windows=1&_release=118');
+   await page.goto(origin+'/?windows=1&_release=119');
    await page.evaluate(()=>{
      window.testPeer();
      const ch=window.diannowAppChannel(),send=ch.send.bind(ch);

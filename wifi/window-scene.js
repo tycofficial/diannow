@@ -3,7 +3,7 @@
   const ui=window.diannowWindowTools;if(!ui)return;
   const $=id=>document.getElementById(id);
   const make=(tag,cls,text)=>{const el=document.createElement(tag);if(cls)el.className=cls;if(text)el.textContent=text;return el;};
-  const main=$('glassScreen'),video=$('screen'),button=make('button');button.id='windowWorkspace';button.type='button';ui.decorate(button,'screen','选择程序',true);
+  const main=$('glassScreen'),video=$('screen'),button=make('button');button.id='windowWorkspace';button.type='button';ui.decorate(button,'appWindow','选择程序',true);
   button.setAttribute('aria-controls','windowPicker');button.setAttribute('aria-haspopup','dialog');
   $('quickApps').after(button);
   const dialog=ui.modal('应用窗口');dialog.id='windowPicker';
@@ -19,10 +19,8 @@
   if(document.readyState==='loading'||document.readyState==='interactive')document.addEventListener('DOMContentLoaded',mountShortcut,{once:true});
   else mountShortcut();
   const build=document.currentScript?.src?.match(/[?&]v=([0-9]+)/)?.[1];
-  if(build){
-    const badge=make('small','window-build','v'+build);
-    document.querySelector?.('.glass-brand h1')?.append(badge);
-  }
+  const brand=document.querySelector?.('.glass-brand h1');
+  if(build&&brand)brand.dataset.build=build;
   let requestedPicker=window.diannowMode?.pickWindows===true;
   if(requestedPicker){
     try{
@@ -92,7 +90,7 @@
   fontLabel.append(fontScale);
   const railPicker=make('button'),scaleGroup=make('div','window-scale-group');
   railPicker.type='button';railPicker.id='quickWindowPicker';
-  ui.decorate(railPicker,'screen','窗口',true);
+  ui.decorate(railPicker,'appWindow','窗口',true);
   railPicker.title='选择应用窗口';railPicker.setAttribute('aria-label',railPicker.title);
   railPicker.setAttribute('aria-controls','windowPicker');railPicker.setAttribute('aria-haspopup','dialog');
   railPicker.onclick=()=>button.click();

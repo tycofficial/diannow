@@ -4,7 +4,10 @@
   const $=id=>document.getElementById(id);
   const make=(tag,cls,text)=>{const e=document.createElement(tag);if(cls)e.className=cls;if(text)e.textContent=text;return e;};
   const lines={
-    logo:'M5 7.5 12 4l7 3.5v6.7L12 18l-7-3.8z M5 7.5 12 11l7-3.5 M12 11v7 M7.5 18.4l4.5 2.2 4.5-2.2',
+    logo:'M4 4h7a8 8 0 1 1 0 16H4v-6h5m-5-4h9',
+    appWindow:'M3 4.5h18v15H3z M3 9h18 M6 6.8h.1 M9 6.8h.1',
+    text:'M4 8V5h16v3 M12 5v14 M8 19h8',
+    direct:'M10 11V5a2 2 0 1 1 4 0v6l3 1q4 1 2 6l-1 3h-8L5 14q-1-3 2-2l3 3V9 M5 7a7 7 0 0 1 14 0',
     channels:'M5 4.5h14a2 2 0 0 1 2 2v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-11a2 2 0 0 1 2-2z M10 8.5l5.5 3.5-5.5 3.5z',
     apps:'M4 4h6v6H4z M14 4h6v6h-6z M4 14h6v6H4z M14 14h6v6h-6z',
     screen:'M4 4.5h16a1 1 0 0 1 1 1v11a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1v-11a1 1 0 0 1 1-1z M12 18v3 M8.5 21h7',
@@ -25,10 +28,20 @@
     svg.setAttribute('viewBox','0 0 24 24');svg.setAttribute('class','glass-icon');svg.setAttribute('aria-hidden','true');
     const path=document.createElementNS(svg.namespaceURI,'path');path.setAttribute('d',lines[key]);svg.append(path);return svg;
   }
+  const compactCaptions={quickApps:'应用',windowWorkspace:'窗口',displayTools:'屏幕',settings:'设置',
+    compact:'无干扰',audio:'声音',fullscreen:'全屏',connect:'重连',keyboard:'文字',webKeyboard:'键盘',
+    screenTrackpad:'触控',quickWindowPicker:'窗口',pointerMode:'指向',right:'右键',microphone:'麦克风',more:'更多',channelsMode:'视频'};
   function decorate(button,key,label,show=false){
     if(!button)return;
     const caption=make('span',show?'glass-label':'glass-visually-hidden',label);
-    const paint=()=>{button.setAttribute('aria-label',caption.textContent);button.title=caption.textContent;button.replaceChildren(icon(key),caption);};
+    const compact=compactCaptions[button.id]||({files:'文件',camera:'相机',speakerTool:'音频'})[button.id||key];
+    if(compact)button.dataset.compact=compact;
+    const paint=()=>{
+      if(button.id==='channelsMode')caption.dataset.short='视频号';
+      if(button.id==='microphone')caption.dataset.short='麦克风';
+      if(button.id==='pointerMode'&&caption.textContent.includes('触控'))button.dataset.compact='相对';
+      else if(button.id==='pointerMode')button.dataset.compact='指向';
+      button.setAttribute('aria-label',caption.textContent);button.title=caption.textContent;button.replaceChildren(icon(key),caption);};
     button.classList.add('glass-button');paint();
     const observer=new MutationObserver(()=>{
       if(button.firstChild?.namespaceURI==='http://www.w3.org/2000/svg')return;
@@ -88,6 +101,15 @@
   pane.addEventListener('keyup',e=>e.stopPropagation());
   function logo(){const block=make('span','glass-logo');block.setAttribute('aria-hidden','true');block.append(icon('logo'));return block;}
   const pending=new Map(),observed=new WeakSet();let seq=0;
+  // Only synthesized hold repeats may be skipped, never a physical press
+  // or release. App-window actions have their own ordered channel and ACKs.
+  window.diannowWindowRepeatReady=()=>{
+    const ch=window.diannowAppChannel?.();
+    if(ch?.readyState!=='open'||ch.bufferedAmount>=512)return false;
+    let count=0;
+    for(const p of pending.values())if(p.channel===ch&&p.key&&++count>=3)return false;
+    return true;
+  };
   function request(type,data={}){
     const lid=window.diannowLid;
     if(lid?.restricted?.()&&type!=='winEnd')return Promise.reject(Error(lid.message()));
@@ -108,7 +130,7 @@
     return new Promise((resolve,reject)=>{
       const timer=setTimeout(()=>done(Error('电脑应答超时，请重试')),14000);
       function done(error,value){clearTimeout(timer);pending.delete(id);error?reject(error):resolve(value);}
-      pending.set(id,{channel:ch,done});
+      pending.set(id,{channel:ch,done,key:type==='winAct'&&(data.kind==='key'||data.kind==='keyState')});
       try{
         if(type==='winSelect'||type==='winAct')window.diannowInputHealth.track(ch,id);
         ch.send(JSON.stringify({type,id,...data}));
@@ -244,7 +266,7 @@
     const main=$('screen').closest('main'),header=$('leftRail').querySelector('header'),nav=header.querySelector('nav');
     const workspace=make('div');workspace.id='glassWorkspace';main.id='glassScreen';
     const top=make('header','glass-top'),brand=make('div','glass-brand'),summary=make('div','glass-summary');
-    const title=header.querySelector('h1');title.textContent='DIANNOW';brand.append(logo(),title);
+    const title=header.querySelector('h1');title.textContent='Diannow next';brand.append(logo(),title);
     const status=$('status'),overlay=$('overlay'),receipt=make('span');
     receipt.id='actionReceipt';summary.append(status,receipt,overlay,$('notice'));
     mountConnectionMeter(summary,status,overlay,$('screen'));
@@ -755,7 +777,7 @@
     speed.addEventListener('input',()=>{updateSpeed();try{localStorage.setItem('diannow.trackpad-speed',speed.value);}catch{}});
     updateSpeed();
     left.replaceChildren(nav);foot.replaceChildren(right);side.remove();
-    const display=make('button');display.type='button';decorate(display,'screen','显示器',true);
+    const display=make('button');display.type='button';display.id='displayTools';decorate(display,'screen','显示器',true);
     display.onclick=()=>{
       window.diannowStopHostCamera?.();
       if(settings.hidden)$('settings').click();
@@ -765,7 +787,7 @@
     nav.prepend(appsButton,display);
     for(const [id,label] of [['audio','声音关闭'],['fullscreen','网页全屏'],['connect','重新连接'],['settings','设置'],['compact','无干扰']])decorate($(id),id,label,true);
     $('audio').dataset.state='off';$('audio').setAttribute('aria-pressed','false');
-    for(const [id,key,label] of [['pointerMode','pad',$('pointerMode').textContent],['right','pointer','鼠标右键'],['keyboard','keyboard','输入文字'],['webKeyboard','keyboard','屏幕键盘'],['microphone','microphone',$('microphone').textContent],['more','more','更多操作']])decorate($(id),key,label,true);
+    for(const [id,key,label] of [['pointerMode','direct',$('pointerMode').textContent],['right','pointer','鼠标右键'],['keyboard','text','输入文字'],['webKeyboard','keyboard','屏幕键盘'],['microphone','microphone',$('microphone').textContent],['more','more','更多操作']])decorate($(id),key,label,true);
     const padButton=make('button');padButton.id='screenTrackpad';padButton.type='button';padButton.setAttribute('aria-controls','trackpad');
     decorate(padButton,'pad','触控板',true);right.append(padButton);
     const channels=make('button');channels.type='button';channels.id='channelsMode';
@@ -784,18 +806,23 @@
     // Keep focus controls independent from the video element and its remote
     // pointer handlers. Store relative positions so rotation keeps them in reach.
     function floatingTools(workspace,buttons){
-      const items=buttons.map((button,i)=>({button,u:i,v:i,x:0,y:0}));
+      const items=buttons.map((button,i)=>({button,u:i===0?0:1,v:i===1?1:0,x:0,y:0}));
       let enabled=false,drag=null,bounds;
       const clamp=(n,min,max)=>Math.max(min,Math.min(max,n));
-      function place(item,x,y,other){
+      function place(item,x,y,others){
         const {left,top,right,bottom,step}=bounds;
         x=clamp(x,left,right);y=clamp(y,top,bottom);
-        if(other&&Math.abs(x-other.x)<step&&Math.abs(y-other.y)<step){
-          // Pick the nearest available edge of the other button's hit area.
-          const choices=[[other.x-step,y],[other.x+step,y],[x,other.y-step],[x,other.y+step]]
-            .filter(([a,b])=>a>=left&&a<=right&&b>=top&&b<=bottom);
-          const cost=([a,b])=>Math.abs(a-x)+Math.abs(b-y);
-          if(choices.length)[x,y]=choices.sort((a,b)=>cost(a)-cost(b))[0];
+        const free=(a,b)=>others.every(o=>Math.abs(a-o.x)>=step-.1||Math.abs(b-o.y)>=step-.1);
+        if(!free(x,y)){
+          let best=Infinity,px=x,py=y;
+          const xs=[x,left,right,...others.flatMap(o=>[o.x-step,o.x+step])];
+          const ys=[y,top,bottom,...others.flatMap(o=>[o.y-step,o.y+step])];
+          for(const a of xs)for(const b of ys){
+            if(a<left||a>right||b<top||b>bottom||!free(a,b))continue;
+            const cost=(a-x)**2+(b-y)**2;
+            if(cost<best){best=cost;px=a;py=b;}
+          }
+          x=px;y=py;
         }
         item.x=x;item.y=y;
         item.button.style.inset=y+'px auto auto '+x+'px';
@@ -807,11 +834,12 @@
         const size=Math.max(...items.map(({button})=>Math.max(button.offsetWidth,button.offsetHeight)));
         const left=Math.max(0,(vv?.offsetLeft||0)-box.left)+inset('left');
         const top=Math.max(0,(vv?.offsetTop||0)-box.top)+inset('top');
-        const width=vv?Math.min(box.width,vv.offsetLeft+vv.width-box.left):box.width;
-        const height=vv?Math.min(box.height,vv.offsetTop+vv.height-box.top):box.height;
+        const screen=main.getBoundingClientRect();
+        const width=Math.min(screen.right-box.left,vv?vv.offsetLeft+vv.width-box.left:box.width);
+        const height=Math.min(screen.bottom-box.top,vv?vv.offsetTop+vv.height-box.top:box.height);
         const right=Math.max(left,width-size-inset('right')),bottom=Math.max(top,height-size-inset('bottom'));
         bounds={left,top,right,bottom,step:size+4};
-        items.forEach((item,i)=>place(item,left+item.u*(right-left),top+item.v*(bottom-top),i?items[0]:null));
+        items.forEach((item,i)=>place(item,left+item.u*(right-left),top+item.v*(bottom-top),items.slice(0,i)));
       }
       items.forEach((item,index)=>{
         const {button}=item;
@@ -822,7 +850,7 @@
           const dx=e.clientX-drag.x,dy=e.clientY-drag.y;
           if(!suppress&&Math.hypot(dx,dy)<6)return;
           suppress=true;
-          place(item,drag.left+dx,drag.top+dy,items[1-index]);
+          place(item,drag.left+dx,drag.top+dy,items.filter(x=>x!==item));
           const {left,top,right,bottom}=bounds;
           item.u=(item.x-left)/Math.max(1,right-left);
           item.v=(item.y-top)/Math.max(1,bottom-top);
@@ -856,7 +884,7 @@
         },true);
         button.addEventListener('contextmenu',e=>{if(enabled)e.preventDefault();});
       });
-      new ResizeObserver(layout).observe(workspace);
+      const resize=new ResizeObserver(layout);resize.observe(workspace);resize.observe(main);
       for(const type of ['scroll','resize'])window.visualViewport?.addEventListener(type,layout,{passive:true});
       return focus=>{
         if(focus===enabled)return;
@@ -865,7 +893,11 @@
         else for(const {button} of items)button.style.removeProperty('inset');
       };
     }
-    const toggleFloating=floatingTools(workspace,[restore,channels]);
+    const focusKeys=make('button');focusKeys.type='button';focusKeys.id='focusKeyboard';
+    decorate(focusKeys,'keyboard','网页键盘');
+    focusKeys.setAttribute('aria-controls','oskPanel');focusKeys.setAttribute('aria-pressed','false');
+    workspace.append(focusKeys);
+    const toggleFloating=floatingTools(workspace,[restore,channels,focusKeys]);
     // One physical control in both layouts. Fullscreen hides the entire rail.
     function placeChannels(){
       const focus=body.classList.contains('focusMode');
@@ -894,13 +926,25 @@
       accessories.hidden=osk.hidden&&trackpad.hidden;
       accessories.classList.toggle('with-both',!osk.hidden&&!trackpad.hidden);
       webKeys.setAttribute('aria-pressed',String(!osk.hidden));
+      focusKeys.setAttribute('aria-pressed',String(!osk.hidden));
+      focusKeys.setAttribute('aria-label',osk.hidden?'展开网页键盘':'收起网页键盘');
+      focusKeys.title=focusKeys.getAttribute('aria-label');
+      workspace.classList.toggle('keys-open',!osk.hidden&&!accessories.hidden);
       padButton.setAttribute('aria-pressed',String(!trackpad.hidden));
       if(accessories.hidden)collapse(accessories);
     }
     webKeys.onclick=event=>{
-      if(osk.hidden){selectPanel(accessories);trackpad.hidden=false;}
+      if(osk.hidden){
+        selectPanel(accessories);
+        trackpad.hidden=body.classList.contains('focusMode');
+      }
       runWebKeys.call(webKeys,event);
       refreshAccessories();
+    };
+    focusKeys.onclick=()=>{
+      webKeys.click();
+      if(window.diannowWindowActive)window.diannowFocusWindowInput?.();
+      else $('desktopInput')?.focus({preventScroll:true});
     };
     padButton.onclick=()=>{
       if(trackpad.hidden)selectPanel(accessories);
@@ -913,8 +957,20 @@
     panelButton($('keyboard'),typing,()=>typing.classList.contains('open'));
     const compact=$('compact'),full=$('fullscreen');
     compact.setAttribute('aria-pressed','false');
-    compact.onclick=()=>{closePanel();body.classList.add('focusMode');compact.setAttribute('aria-pressed','true');restore.focus({preventScroll:true});};
-    restore.onclick=()=>{body.classList.remove('focusMode');compact.setAttribute('aria-pressed','false');compact.focus({preventScroll:true});};
+    compact.onclick=()=>{
+      if(activePanel===accessories&&!osk.hidden){
+        window.diannowReleaseScreenPad?.();trackpad.hidden=true;refreshAccessories();
+      }else closePanel();
+      body.classList.add('focusMode');compact.setAttribute('aria-pressed','true');
+      placeChannels();
+      if(window.diannowWindowActive)window.diannowFocusWindowInput?.();
+      else $('desktopInput')?.focus({preventScroll:true});
+    };
+    restore.onclick=()=>{
+      if(activePanel===accessories)closePanel();
+      body.classList.remove('focusMode');compact.setAttribute('aria-pressed','false');placeChannels();
+      compact.focus({preventScroll:true});
+    };
     const fullElement=()=>document.fullscreenElement||document.webkitFullscreenElement;
     function showFull(){
       const active=Boolean(fullElement());full.setAttribute('aria-pressed',String(active));
@@ -938,15 +994,12 @@
     path.setAttribute('d','M2 2 L20.6 15.8 L12.5 16.5 L16.1 24 Q16.7 25.4 15.2 26 L13.3 26.8 Q12 27.2 11.4 25.8 L8 18.6 L2 23 Z');
     path.setAttribute('stroke-width','1.45');path.setAttribute('stroke-linejoin','round');
     window.diannowWindowTools={request,modal,openDialog,closePanel,decorate};
-    attachLiquidLens(nav);attachLiquidLens(right);
-    installGlassOptics([brand,nav,right],[summary,pane]);
+
   }else{
-    const h=body.querySelector('header h1'),brand=make('div','glass-brand');h.before(brand);h.textContent='触控板';brand.append(logo(),h);
+    const h=body.querySelector('header h1'),brand=make('div','glass-brand');h.before(brand);h.textContent='Diannow next';brand.append(logo(),h);
     const bar=body.querySelector('header');bar.append(side,$('desktop'));$('surface').after(pane);
     decorate($('desktop'),'screen','桌面',true);
-    const padNav=body.querySelector('nav[aria-label="鼠标按钮"]');
-    attachLiquidLens(padNav);
-    installGlassOptics([brand,padNav,$('surface')],[pane]);
+
   }
   // Keep the access notice in the existing status row, including on a phone
   // where the power panel moves #status into its own row at DOMContentLoaded.
@@ -1055,111 +1108,4 @@
   search.oninput=render;
   appsButton.onclick=()=>{if(!openDialog(dialog))return;pickerGeneration++;search.value='';if(!matchMedia('(pointer:coarse)').matches)search.focus({preventScroll:true});
     if(apps.length)render();if(Date.now()-loadedAt>90000||!apps.length)load();};
-  function attachLiquidLens(rail){
-    if(!rail)return;
-    const lens=make('span','glass-lens');
-    lens.setAttribute('aria-hidden','true');
-    rail.prepend(lens);
-    let lastButton=null,hideTimer=0,releaseFrame=0;
-    function hide(){
-      clearTimeout(hideTimer);
-      if(releaseFrame)cancelAnimationFrame(releaseFrame);
-      releaseFrame=0;
-      lens.dataset.active='false';
-      lens.dataset.pressed='false';
-      lastButton=null;
-    }
-    function move(event,pressed=false){
-      const button=event.target.closest?.('button');
-      if(!button||!rail.contains(button)||button.disabled)return;
-      clearTimeout(hideTimer);
-      if(releaseFrame)cancelAnimationFrame(releaseFrame);
-      releaseFrame=0;
-      const moving=lastButton&&lastButton!==button;
-      lens.dataset.moving=String(Boolean(moving));
-      lens.style.setProperty('--lens-x',button.offsetLeft+'px');
-      lens.style.setProperty('--lens-y',button.offsetTop+'px');
-      lens.style.setProperty('--lens-w',button.offsetWidth+'px');
-      lens.style.setProperty('--lens-h',button.offsetHeight+'px');
-      if(pressed){
-        const rect=button.getBoundingClientRect();
-        lens.style.setProperty('--light-x',100*Math.max(0,Math.min(1,(event.clientX-rect.left)/Math.max(1,rect.width)))+'%');
-        lens.style.setProperty('--light-y',100*Math.max(0,Math.min(1,(event.clientY-rect.top)/Math.max(1,rect.height)))+'%');
-      }else{
-        lens.style.removeProperty('--light-x');
-        lens.style.removeProperty('--light-y');
-      }
-      lens.dataset.active='true';
-      lens.dataset.pressed=String(pressed);
-      lastButton=button;
-    }
-    function release(event){
-      if(!lastButton)return;
-      const isTouch=event.pointerType==='touch';
-      // Let short taps show the compressed lens before the restore transition.
-      releaseFrame=requestAnimationFrame(()=>{
-        releaseFrame=0;
-        lens.dataset.pressed='false';
-        if(isTouch)hideTimer=setTimeout(hide,220);
-      });
-    }
-    rail.addEventListener('pointerover',event=>{
-      if(event.pointerType!=='touch'&&lastButton!==event.target.closest?.('button'))move(event);
-    },{passive:true});
-    rail.addEventListener('pointerdown',event=>move(event,true),{passive:true});
-    rail.addEventListener('pointerup',release,{passive:true});
-    rail.addEventListener('pointercancel',hide,{passive:true});
-    rail.addEventListener('pointerleave',event=>{
-      if(event.pointerType!=='touch')hide();
-    },{passive:true});
-    rail.addEventListener('focusin',event=>{
-      if(lens.dataset.pressed!=='true'&&event.target.matches(':focus-visible'))move(event);
-    });
-    rail.addEventListener('focusout',event=>{
-      if(!rail.contains(event.relatedTarget))hide();
-    });
-  }
-
-  function installGlassOptics(clear,regular){
-    // Each bevel resamples the same cached wallpaper from its screen position.
-    // Layout changes update alignment. Input and video never start a raster loop.
-    function attach(element,material){
-      if(!element)return null;
-      element.dataset.glassMaterial=material;
-      const edge=make('span','glass-refraction');
-      edge.setAttribute('aria-hidden','true');
-      edge.append(make('span','glass-refraction-image'));
-      element.prepend(edge);
-      return element;
-    }
-    const surfaces=[...clear.map(el=>attach(el,'clear')),...regular.map(el=>attach(el,'regular'))].filter(Boolean);
-    const workspace=$('glassWorkspace');
-    const holders=[$('leftRail'),$('glassFooter')].filter(Boolean);
-    let frame=0,viewportSize='';
-    function align(){
-      frame=0;
-      const viewport=body.getBoundingClientRect();
-      const size=viewport.width+'x'+viewport.height;
-      const positions=surfaces.map(element=>[element,element.getBoundingClientRect()]);
-      if(size!==viewportSize){
-        viewportSize=size;
-        body.style.setProperty('--optics-width',viewport.width+'px');
-        body.style.setProperty('--optics-height',viewport.height+'px');
-      }
-      for(const [element,rect] of positions){
-        element.style.setProperty('--optics-x',rect.left-viewport.left+'px');
-        element.style.setProperty('--optics-y',rect.top-viewport.top+'px');
-        element.style.setProperty('--optics-center-x',(rect.left-viewport.left+rect.width/2)+'px');
-        element.style.setProperty('--optics-center-y',(rect.top-viewport.top+rect.height/2)+'px');
-      }
-    }
-    function schedule(){
-      if(!frame)frame=requestAnimationFrame(align);
-    }
-    const observer=new ResizeObserver(schedule);
-    for(const element of [body,workspace,...surfaces])if(element)observer.observe(element);
-    for(const holder of holders)holder.addEventListener('scroll',schedule,{passive:true});
-    window.addEventListener('resize',schedule,{passive:true});
-    schedule();
-  }
 })();

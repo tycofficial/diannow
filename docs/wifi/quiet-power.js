@@ -238,8 +238,8 @@
     if(restricted)quick.title=lid.message();
     const allowSleep=sleepAvailable();
     quick.disabled=!allowSleep||restricted||!!pending||resuming||!!phase;
-    if(!allowSleep||parked)quick.remove();
-    else if(!quick.isConnected)document.body.append(quick);
+    if(!allowSleep||parked||!entry)quick.remove();
+    else if(!quick.isConnected)entry.after(quick);
     panel.dataset.parked=String(parked);
     title.textContent=parked?'远程唤醒':'电源';
     badge.hidden=foot.hidden=false;
@@ -305,6 +305,8 @@
     }
     const changed=state?.mode!==current.mode;
     if((changed||current.emergencyShutdown===false)&&pairedPower)discard();
+    // Some compact pongs omit capabilities when the view or mode changes.
+    if(state?.sleepDisabled===true&&!Object.hasOwn(current,'sleepDisabled'))kept.sleepDisabled=true;
     state={...kept,...current};
     if(changed)window.dispatchEvent(new Event('diannow-quiet-mode'));
     unsupported=false; problem='';
@@ -360,7 +362,7 @@
   quick.id='quietSleepNow';
   quick.title='立即暂停所有画面和声音';
   quick.setAttribute('aria-haspopup','dialog');
-  quick.style.cssText='position:fixed!important;top:max(7px,env(safe-area-inset-top))!important;right:max(9px,env(safe-area-inset-right))!important;z-index:79!important;display:inline-flex!important;align-items:center;height:36px!important;min-height:36px!important;padding:0 13px!important;border-radius:20px!important;border:1px solid #a3ddff!important;background:#143e64!important;color:white!important;font:600 13px system-ui!important;box-shadow:0 2px 9px #08192955;pointer-events:auto!important;touch-action:manipulation';
+  quick.style.cssText='display:inline-flex;align-items:center;justify-content:center;min-height:38px;padding:6px 12px;border-radius:7px;background:#303135;color:#f3f3f5;touch-action:manipulation';
   function mount(){
     if(resuming){
       draw();

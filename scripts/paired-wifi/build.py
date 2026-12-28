@@ -49,8 +49,8 @@ once('  const offer=active.localDescription;', r'''  const allowReverse=forceRel
   }''')
 once("let reply;\n try{reply=await api('/api/ice',{cache:'no-store'})}catch{return}","const reply=await api('/api/ice',{cache:'no-store'});")
 once("viewerRelayTransport:tcpFallback?'tcp':undefined", 'wifiRelay:fullGather')
-once('12.02 · 23</small>','v108 · 远程桌面</small>')
-once('const VIEWER_BUILD=24;','const VIEWER_BUILD=118;')
+once('12.02 · 23</small>','Diannow next</small>')
+once('const VIEWER_BUILD=24;','const VIEWER_BUILD=119;')
 once("const mode=document.getElementById('deviceMode').value;pad.hidden=mode!=='trackpad';",
      """const mode=document.getElementById('deviceMode').value;
  if(mode==='trackpad'){window.diannowRecovery.discard();window.diannowMode.select('pad');return;}
@@ -1004,13 +1004,19 @@ function recoverVideo(sample){
  const now=Date.now(),age=desktopFrameAge(now);
  if(videoPlaybackBlocked)return;
  const paused=video.paused===true;
- const decoderWorking=lastDecodedFrame>0&&now-lastDecodedFrame<3000;
+ // With evidence of both a stopped decoder and a stopped compositor we
+ // can ask for a new picture on the second stats poll. Don't infer this from
+ // a quiet desktop's FPS, a hidden tab or an unavailable stats report.
+ const stopped=lastPresentedFrame>0&&!document.hidden&&sample?.decodedDelta===0&&
+  (sample.presentedDelta===0||sample.presentedDelta==null&&frameObserverActive);
+ const stallLimit=stopped?1700:3000;
+ const decoderWorking=lastDecodedFrame>0&&now-lastDecodedFrame<stallLimit;
  const startup=!lastPresentedFrame&&!decoderRecoveryAttempts;
  const cooldown=videoRebound||decoderRecoveryAttempts>=3?12000:4500;
- if(!paused&&(age<(startup?1250:3000)||!presentationKnown&&!frameObserverActive&&decoderWorking))return;
+ if(!paused&&(age<(startup?1250:stallLimit)||!presentationKnown&&!frameObserverActive&&decoderWorking))return;
  // Retrying play() doesn't ask the sender for a new picture. If decoding
  // stops next, don't spend a keyframe cooldown waiting for that local retry.
- const needFrame=!decoderWorking&&(!paused||age>=3000);
+ const needFrame=!decoderWorking&&(!paused||age>=stallLimit);
  const canRetryPlayer=!lastPlaybackRetry||now-lastPlaybackRetry>=cooldown;
  if(age>=15000)overlay.textContent='画面仍未更新，可点「重新连接」';
  if(needFrame?(lastVideoRecovery&&now-lastVideoRecovery<cooldown):!canRetryPlayer)return;
@@ -1304,7 +1310,7 @@ page=page[:pos]+'<template id="padView"><style>'+style+'</style>'+body+'</templa
 if(window.diannowMode.isPad&&!window.diannowMode.alias){
  document.getElementById('desktopStyle').disabled=true;
  const content=document.getElementById('padView').content.cloneNode(true);
- document.body.replaceChildren(content);document.title='DIANNOW 手机触控板';
+ document.body.replaceChildren(content);document.title='Diannow next · 触控板';
 }
 </script>\n"""+page[pos:]
 gestures=(root/'web/gestures.mjs').read_text(encoding='utf8')
@@ -1531,7 +1537,7 @@ async function checkForUpdate(){
  if(updateRequested||intentional||document.hidden)return;
  if(window.diannowRelease){
   updateRequested=await window.diannowRelease.check(safeToReload,build=>{
-   if(connected&&!intentional)notice('新版 v'+build+' 已就绪，刷新原网页即可使用');
+   if(connected&&!intentional)notice('Diannow next 已更新，刷新本页即可使用');
   });
   return;
  }
@@ -1588,12 +1594,19 @@ once("   if(connectStages.offerAtMs!=null&&connectStages.answerMs==null)",
 once(" window.diannowQuietQuality?.videoFrame?.(width,height);",
      """ if(window.desktopBoot?.awaitingFrame||!(wantsWindowVideo()?lastWindowPresentedFrame:lastPresentedFrame))window.desktopBoot?.stage?.('visible-frame');
  window.diannowQuietQuality?.videoFrame?.(width,height);""")
-once('</head>','<meta name="apple-mobile-web-app-capable" content="yes"><meta name="mobile-web-app-capable" content="yes"><link rel="stylesheet" href="./glass.css?v=118"><script defer src="./glass.js?v=118"></script><script defer src="./window-scene.js?v=118"></script><script src="./accessory-lock.js" defer></script><script src="./files.js" defer></script><script src="./camera.js" defer></script><script src="./speaker.js" defer></script></head>')
-page=re.sub(r'(<script src="\./[a-z-]+\.js)"',r'\1?v=118"',page)
+# Keep the user-facing release name independent of cache generations.
+once('<title>远程电脑</title>', '<title>Diannow next</title><meta name="theme-color" content="#17181a">')
+page = re.sub(r'<h1>远程电脑 <small[^>]*>Diannow next</small></h1>', '<h1>Diannow next</h1>', page)
+begin=page.index('const oskPanel=')
+end=page.index("document.getElementById('keyboard').onclick=",begin)
+page=page[:begin]+(root/'scripts/paired-wifi/viewer-keyboard.js').read_text(encoding='utf8')+'\n'+page[end:]
+once("inputDrainTimer=null;flushInputQueue()},25)", "inputDrainTimer=null;flushInputQueue()},12)")
+once('</head>','<meta name="apple-mobile-web-app-capable" content="yes"><meta name="mobile-web-app-capable" content="yes"><link rel="stylesheet" href="./glass.css?v=119"><script defer src="./glass.js?v=119"></script><script defer src="./window-scene.js?v=119"></script><script src="./accessory-lock.js" defer></script><script src="./files.js" defer></script><script src="./camera.js" defer></script><script src="./speaker.js" defer></script></head>')
+page=re.sub(r'(<script src="\./[a-z-]+\.js)"',r'\1?v=119"',page)
 for folder in (root/'wifi',root/'docs'/'wifi'):
     folder.mkdir(parents=True,exist_ok=True)
     (folder/'index.html').write_text(page,encoding='utf8',newline='\n')
-    (folder/'version.json').write_text('{"build":118}\n',encoding='utf8',newline='\n')
+    (folder/'version.json').write_text('{"build":119}\n',encoding='utf8',newline='\n')
     if folder != root/'wifi':
         for asset in ('signal.js','access.js','input-health.js','recovery.js','mode.js','quiet-power.js','pad.js','pad-gestures.js','host-directory.json','glass.js','glass.css','window-scene.js'):
             (folder/asset).write_bytes((root/'wifi'/asset).read_bytes())

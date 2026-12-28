@@ -23,7 +23,13 @@ async function page(mode,options={}){
     remove(){if(this.parent)this.parent.children=this.parent.children.filter(e=>e!==this);this.parent=null;}
     prepend(...items){this.children.unshift(...items);}
     get lastElementChild(){return this.children.at(-1);}
-    replaceWith(){} after(){} before(){}
+    replaceWith(){} before(){}
+    after(...items){
+      if(!this.parent)return;
+      const siblings=this.parent.children;
+      siblings.splice(siblings.indexOf(this)+1,0,...items);
+      for(const e of items)if(typeof e==='object')e.parent=this.parent;
+    }
     setAttribute(k,v){this[k]=v;}
     addEventListener(name,fn){(this.events[name]??=[]).push(fn);}
     emit(name,e={}){for(const fn of this.events[name]||[])fn(e);}
@@ -32,7 +38,8 @@ async function page(mode,options={}){
     close(){this.open=false;this.emit('close');}
     focus(){focus=this;}
   }
-  const doc=new Element(),body=new Element(),anchor=new Element();
+  const doc=new Element(),body=new Element(),anchor=new Element(),settings=new Element();
+  body.append(settings);settings.append(anchor);
   Object.assign(doc,{body,hidden:false,readyState:'complete',createElement:()=>new Element(),
     createElementNS:()=>new Element(),getElementById:()=>anchor,querySelector:()=>anchor});
   const env=new Element();
@@ -93,6 +100,7 @@ async function page(mode,options={}){
   }
   const legacy=await page('normal');
   assert.equal(legacy.el('quietSleepNow').isConnected,true);
+  assert.equal(legacy.el('quietSleepNow').parent,legacy.el('quietPower').parent);
   assert.equal(legacy.el('light_sleep').hidden,false);
 }
 {

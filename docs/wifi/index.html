@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="zh-CN"><head><meta name="referrer" content="no-referrer"><script src="./mode.js?v=118"></script><script src="./signal.js?v=118"></script><script src="./access.js?v=118"></script><script src="./input-health.js?v=118"></script><script src="./recovery.js?v=118"></script><script src="./pad-gestures.js?v=118" defer></script><script src="./quiet-power.js?v=118" defer></script><script src="./pad.js?v=118" defer></script><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><meta name="color-scheme" content="dark"><title>远程电脑</title><style id="desktopStyle">
+<html lang="zh-CN"><head><meta name="referrer" content="no-referrer"><script src="./mode.js?v=119"></script><script src="./signal.js?v=119"></script><script src="./access.js?v=119"></script><script src="./input-health.js?v=119"></script><script src="./recovery.js?v=119"></script><script src="./pad-gestures.js?v=119" defer></script><script src="./quiet-power.js?v=119" defer></script><script src="./pad.js?v=119" defer></script><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><meta name="color-scheme" content="dark"><title>Diannow next</title><meta name="theme-color" content="#17181a"><style id="desktopStyle">
 *{box-sizing:border-box}html,body{margin:0;height:100%;font-family:system-ui,-apple-system,"Segoe UI",sans-serif;background:#080b11;color:#edf2ff}body{height:100dvh;display:flex;flex-direction:column;overflow:hidden}header{display:flex;justify-content:space-between;align-items:center;gap:12px;padding:11px 14px;background:#151b28;flex:none}h1{font-size:15px;margin:0;font-weight:600}.status{font-size:11px;color:#aab8ce;margin-top:4px}button{font:inherit;font-size:12px;line-height:1.3;color:#e5edfc;background:#252e42;border:1px solid #3d4b68;border-radius:7px;padding:9px 11px;white-space:nowrap;cursor:pointer}button:disabled{opacity:.5;cursor:default}button[aria-pressed=true]{background:#3269be;border-color:#82afff}button:focus-visible,textarea:focus-visible{outline:2px solid #88b7ff;outline-offset:2px}#stop{color:#ffbec5;background:#39212c;border-color:#6e3d4e}nav{display:flex;gap:6px}main{flex:1;min-height:0;position:relative;display:flex;align-items:center;justify-content:center;overflow:hidden}video{width:100%;height:100%;object-fit:contain;display:block;touch-action:none;user-select:none}#overlay{position:absolute;inset:0;display:flex;justify-content:center;align-items:center;text-align:center;background:rgba(8,11,17,.85);padding:24px;font-size:14px;line-height:1.8;pointer-events:none}#overlay:empty{display:none}#stats{padding:6px 12px;font-size:11px;color:#acbbd2;background:#101521;flex:none;font-variant-numeric:tabular-nums;min-height:25px}footer{background:#151b28;padding:8px 10px max(8px,env(safe-area-inset-bottom));flex:none}#tools{display:flex;gap:6px;overflow:auto}#tools button{min-width:43px}#keyboard{background:#3065b7;border-color:#6498ea}#keyboardbox{padding-top:8px;display:none}#keyboardbox.open{display:block}textarea{width:100%;min-height:52px;max-height:100px;border:1px solid #596b8e;border-radius:7px;background:#0c121e;color:#edf2ff;padding:9px;font-family:inherit;font-size:16px;resize:none}#keys{display:none;gap:6px;flex-wrap:wrap;padding-top:8px}#keys.open{display:flex}#inputHint{color:#aab8ce;font-size:11px;margin:6px 0 0}@media(max-width:400px){header{padding:8px 10px;gap:6px}button{padding:8px}h1{font-size:14px}}body:fullscreen header{display:none}body:fullscreen #stats{opacity:.8}
 main,video{min-width:0;min-height:0}
 button,textarea{border-radius:0!important;box-shadow:none!important}
@@ -29,9 +29,9 @@ body{height:var(--app-height,100dvh);display:grid;grid-template-columns:minmax(0
 #oskPanel{position:fixed;bottom:env(safe-area-inset-bottom);left:0;right:0;z-index:8;max-height:56%;overflow:auto;padding:6px;background:#1b1d20;border-top:1px solid #737880;touch-action:manipulation}#oskPanel[hidden]{display:none}.oskRow{display:flex;gap:3px;margin-top:4px}.oskRow button{flex:1;min-width:0;padding:8px 2px;font-size:14px;min-height:37px}.oskRow button.wide{flex:1.6}.oskRow button.space{flex:5}.oskRow button.down{background:#63748c}#oskPanel .panelTitle{font-size:11px;min-height:28px}#oskPanel .panelTitle button{padding:4px 12px;min-height:28px}@media(orientation:landscape) and (max-height:500px){#oskPanel{max-height:67%}.oskRow button{min-height:29px;padding:4px 2px;font-size:12px}}
 .oskRow:last-child{flex-wrap:wrap}.oskRow:last-child button{flex:1 0 7%;min-width:26px}
 #pairBox{position:fixed;inset:0;z-index:20;display:grid;place-content:center;background:rgba(8,11,17,.95);padding:1rem}#pairBox[hidden]{display:none}#pairBox label{display:grid;gap:.5rem}#pairBox input{font:inherit;padding:.6rem}#pairBox button{margin-top:.75rem}
-</style><meta name="apple-mobile-web-app-capable" content="yes"><meta name="mobile-web-app-capable" content="yes"><link rel="stylesheet" href="./glass.css?v=118"><script defer src="./glass.js?v=118"></script><script defer src="./window-scene.js?v=118"></script><script src="./accessory-lock.js?v=118" defer></script><script src="./files.js?v=118" defer></script><script src="./camera.js?v=118" defer></script><script src="./speaker.js?v=118" defer></script></head><body>
+</style><meta name="apple-mobile-web-app-capable" content="yes"><meta name="mobile-web-app-capable" content="yes"><link rel="stylesheet" href="./glass.css?v=119"><script defer src="./glass.js?v=119"></script><script defer src="./window-scene.js?v=119"></script><script src="./accessory-lock.js?v=119" defer></script><script src="./files.js?v=119" defer></script><script src="./camera.js?v=119" defer></script><script src="./speaker.js?v=119" defer></script></head><body>
 
-<aside id="leftRail"><header><div><h1>远程电脑 <small style="font-size:9px;color:#999">v108 · 远程桌面</small></h1><div id="status" class="status" role="status">正在连接</div></div><nav><button id="audio">开启声音</button><button id="fullscreen">全屏</button><button id="connect">重连</button><button id="settings">设置</button><button id="compact">收起工具</button></nav></header><div id="qualitybar"><label>桌面清晰度 <select id="quality"><option value="1440" selected>2K · 2560 × 1440</option><option value="2160">4K · 3840 × 2160</option></select></label> <label>桌面目标帧率 <select id="framerate"><option value="60" selected>60 fps</option><option value="120">120 fps</option></select></label><label>网络线路 <select id="routePolicy"><option value="auto">优先直连 · 自动回退</option><option value="direct">仅直连</option><option value="tcp">兼容中继 · TCP/TLS</option></select></label><label>麦克风收音 <select id="micMode"><option value="speech">语音增强</option><option value="original">原声收音</option></select></label><p id="micInfo" role="status" aria-live="polite">麦克风 · 已关闭</p><label>声音播放 <select id="audioMode"><option value="stable">稳定原声</option><option value="low">低延迟</option><option value="compatible">兼容</option></select></label><label>本设备 <select id="deviceMode"><option value="desktop">桌面与操作</option><option value="trackpad">触控板</option><option value="keyboard">实体键盘</option></select></label><label>触控 <select id="touchMode"><option value="native" selected>Windows 原生触控</option><option value="drag">鼠标拖动窗口与选字</option><option value="scroll">单指滚动 · 轻点点击</option></select></label><span id="qualityhint">桌面目标 2K · 60 fps</span></div><div id="stats">接收 — fps · 网络往返 — ms · 画面缓冲 — ms</div></aside>
+<aside id="leftRail"><header><div><h1>Diannow next</h1><div id="status" class="status" role="status">正在连接</div></div><nav><button id="audio">开启声音</button><button id="fullscreen">全屏</button><button id="connect">重连</button><button id="settings">设置</button><button id="compact">收起工具</button></nav></header><div id="qualitybar"><label>桌面清晰度 <select id="quality"><option value="1440" selected>2K · 2560 × 1440</option><option value="2160">4K · 3840 × 2160</option></select></label> <label>桌面目标帧率 <select id="framerate"><option value="60" selected>60 fps</option><option value="120">120 fps</option></select></label><label>网络线路 <select id="routePolicy"><option value="auto">优先直连 · 自动回退</option><option value="direct">仅直连</option><option value="tcp">兼容中继 · TCP/TLS</option></select></label><label>麦克风收音 <select id="micMode"><option value="speech">语音增强</option><option value="original">原声收音</option></select></label><p id="micInfo" role="status" aria-live="polite">麦克风 · 已关闭</p><label>声音播放 <select id="audioMode"><option value="stable">稳定原声</option><option value="low">低延迟</option><option value="compatible">兼容</option></select></label><label>本设备 <select id="deviceMode"><option value="desktop">桌面与操作</option><option value="trackpad">触控板</option><option value="keyboard">实体键盘</option></select></label><label>触控 <select id="touchMode"><option value="native" selected>Windows 原生触控</option><option value="drag">鼠标拖动窗口与选字</option><option value="scroll">单指滚动 · 轻点点击</option></select></label><span id="qualityhint">桌面目标 2K · 60 fps</span></div><div id="stats">接收 — fps · 网络往返 — ms · 画面缓冲 — ms</div></aside>
 <main><video id="screen" autoplay playsinline muted aria-label="远程电脑完整桌面，支持点击和拖动"></video><audio id="desktopAudio" autoplay muted hidden></audio><div id="desktopInput" tabindex="0" role="application"></div><div id="remoteCursor" hidden style="position:absolute;pointer-events:none;z-index:3;width:9px;height:13px;filter:drop-shadow(1px 1px 1px #000);transform:translate(-2px,-1px)"><svg viewBox="0 0 16 23" width="100%" height="100%"><path d="M1 1v18l4-4 3 7 3-1-3-7h6z" fill="white" stroke="#111" stroke-width="1.5"/></svg></div><div id="overlay">正在建立视频连接…</div><div id="trackpad" hidden><div>触控板</div><small>轻点点击 · 长按后拖动 · 双指滚动</small></div><div id="notice" role="status"></div></main>
 
 <footer><div id="tools"><button type="button" id="pointerMode">直接指向</button><button id="keyboard">系统键盘</button><button id="webKeyboard">网页键盘</button><button id="microphone">麦克风</button><button id="escape">Esc</button><button id="taskManager">任务管理器</button><button id="originalDesktop">原电脑桌面</button><button id="moveWindow">窗口换屏</button><button data-mod="Control" aria-pressed="false">Ctrl</button><button data-mod="Alt" aria-pressed="false">Alt</button><button data-mod="Shift" aria-pressed="false">Shift</button><button data-mod="Meta" aria-pressed="false">Win</button><button id="right">右键</button><button id="dragLock">拖动</button><button id="more">更多</button><button id="stop">断开</button></div>
@@ -55,7 +55,7 @@ nav{flex-wrap:wrap}nav button{flex:1}button[aria-pressed=true]{background:#28649
 if(window.diannowMode.isPad&&!window.diannowMode.alias){
  document.getElementById('desktopStyle').disabled=true;
  const content=document.getElementById('padView').content.cloneNode(true);
- document.body.replaceChildren(content);document.title='DIANNOW 手机触控板';
+ document.body.replaceChildren(content);document.title='Diannow next · 触控板';
 }
 </script>
 <script>if(!window.diannowMode.isPad&&!window.diannowMode.alias){
@@ -318,7 +318,7 @@ class SessionStateSync {
     this.pending.clear();this.desired.clear();this.supported=false;this.revision=0;
   }
 }
-const VIEWER_BUILD=118;
+const VIEWER_BUILD=119;
 const video=document.getElementById('screen'),desktopAudio=document.getElementById('desktopAudio'),statusEl=document.getElementById('status'),overlay=document.getElementById('overlay'),statsEl=document.getElementById('stats'),typing=document.getElementById('typing');
 let pc,control,motion,stateChannel,sessionId,connected=false,intentional=false,connecting=false,connectionGeneration=0,previousStats=null,pingRtt=null,sourceFps=null,newFrameFps=null,held=new Set(),pointers=new Map(),mouseDown=false,lastY=0,composing=false,lastPoint={x:.5,y:.5},pendingMove=null,autoRetry,recoveryTimer,answerRecoveryTimer,lastPong=0,lastVideoRecovery=0;
 let mouseControlActive=false;
@@ -502,13 +502,19 @@ function recoverVideo(sample){
  const now=Date.now(),age=desktopFrameAge(now);
  if(videoPlaybackBlocked)return;
  const paused=video.paused===true;
- const decoderWorking=lastDecodedFrame>0&&now-lastDecodedFrame<3000;
+ // With evidence of both a stopped decoder and a stopped compositor we
+ // can ask for a new picture on the second stats poll. Don't infer this from
+ // a quiet desktop's FPS, a hidden tab or an unavailable stats report.
+ const stopped=lastPresentedFrame>0&&!document.hidden&&sample?.decodedDelta===0&&
+  (sample.presentedDelta===0||sample.presentedDelta==null&&frameObserverActive);
+ const stallLimit=stopped?1700:3000;
+ const decoderWorking=lastDecodedFrame>0&&now-lastDecodedFrame<stallLimit;
  const startup=!lastPresentedFrame&&!decoderRecoveryAttempts;
  const cooldown=videoRebound||decoderRecoveryAttempts>=3?12000:4500;
- if(!paused&&(age<(startup?1250:3000)||!presentationKnown&&!frameObserverActive&&decoderWorking))return;
+ if(!paused&&(age<(startup?1250:stallLimit)||!presentationKnown&&!frameObserverActive&&decoderWorking))return;
  // Retrying play() doesn't ask the sender for a new picture. If decoding
  // stops next, don't spend a keyframe cooldown waiting for that local retry.
- const needFrame=!decoderWorking&&(!paused||age>=3000);
+ const needFrame=!decoderWorking&&(!paused||age>=stallLimit);
  const canRetryPlayer=!lastPlaybackRetry||now-lastPlaybackRetry>=cooldown;
  if(age>=15000)overlay.textContent='画面仍未更新，可点「重新连接」';
  if(needFrame?(lastVideoRecovery&&now-lastVideoRecovery<cooldown):!canRetryPlayer)return;
@@ -1252,7 +1258,7 @@ function writeInput(channel,event){
  if(!channel||channel.readyState!=='open')return false;
  try{if(channel!==motion&&event.motionSample)delete event.motionSample;channel.send(JSON.stringify(event));if(event.id){touchTiming.sent(event,channel);inputHealth.track(channel,event.id);gestureReceipts.sent(channel,event);actionFeedback.sent(channel,event);}return true}catch{return false}
 }
-function scheduleInputDrain(){if(inputDrainTimer===null)inputDrainTimer=setTimeout(()=>{inputDrainTimer=null;flushInputQueue()},25)}
+function scheduleInputDrain(){if(inputDrainTimer===null)inputDrainTimer=setTimeout(()=>{inputDrainTimer=null;flushInputQueue()},12)}
 function flushInputQueue(){
  if(!control||control.readyState!=='open'){resetInputQueue();return}
  if(reliableInputs.length&&performance.now()-reliableInputs[0].queuedAt>2000){reliableInputs.length=0;reliableInputs.push({event:{type:'release'},queuedAt:performance.now()});notice('操作网络拥堵，已释放按键，请重新操作')}
@@ -2139,23 +2145,161 @@ for(const type of ['gesturestart','gesturechange','gestureend']){
 let lastRelativeCheckpoint=0;
 function moveLoop(){flushInputQueue();const now=performance.now();if(connected)touchGestures.keepAlive(now);if(now-lastRelativeCheckpoint>=150){lastRelativeCheckpoint=now;motionQueue.checkpointRelative()}if(motionQueue.pendingTouch||motionQueue.pendingRelative||motionQueue.pendingMove||pendingMove||pendingWheel)scheduleMotion();requestAnimationFrame(moveLoop)}moveLoop();
 window.addEventListener('blur',release);document.addEventListener('visibilitychange',applyVideoVisibility);window.addEventListener('pointerdown',()=>{if(videoPlaybackBlocked&&!document.hidden)resumeVideoPlayback()});
-const oskPanel=document.getElementById('oskPanel'),oskHeld=new Set(),oskStops=new Set();let oskShift=false;
-const oskRows=[
- [['Esc','Escape'],...Array.from({length:12},(_,i)=>['F'+(i+1),'F'+(i+1)]),['Del','Delete']],
- [['` ~','Backquote'],...Array.from('1234567890',(n,i)=>[n+' '+Array.from('!@#$%^&*()')[i],'Digit'+n]),['- _','Minus'],['= +','Equal'],['退格','Backspace','wide']],
- [['Tab','Tab','wide'],...Array.from('QWERTYUIOP',n=>[n,'Key'+n]),['[ {','BracketLeft'],['] }','BracketRight'],['\\ |','Backslash']],
- [['Caps','CapsLock','wide'],...Array.from('ASDFGHJKL',n=>[n,'Key'+n]),['; :','Semicolon'],["' \"",'Quote'],['Enter','Enter','wide']],
- [['Shift','ShiftLeft','wide'],...Array.from('ZXCVBNM',n=>[n,'Key'+n]),[', <','Comma'],['. >','Period'],['/ ?','Slash'],['↑','ArrowUp']],
- [['Ctrl','ControlLeft'],['Win','MetaLeft'],['Alt','AltLeft'],['空格','Space','space'],['Alt','AltRight'],['←','ArrowLeft'],['↓','ArrowDown'],['→','ArrowRight']],
- [['Home','Home'],['End','End'],['PgUp','PageUp'],['PgDn','PageDown'],['Ins','Insert'],['Num','NumLock'],...Array.from('7894561230',n=>[n,'Numpad'+n]),['.','NumpadDecimal'],['/','NumpadDivide'],['*','NumpadMultiply'],['-','NumpadSubtract'],['+','NumpadAdd']]
+const oskPanel=document.getElementById('oskPanel'),oskHeld=new Set();
+const oskGrid=document.getElementById('oskRows');
+const oskHeldKeys=new Map();
+const oskMods=new Set(['ShiftLeft','ControlLeft','AltLeft','AltRight','MetaLeft']);
+const oskNames={
+ Escape:['esc','退出'],Backspace:['⌫','退格'],Delete:['del','删除'],Tab:['⇥','制表'],
+ CapsLock:['⇪','大写锁定'],Enter:['↵','回车'],ShiftLeft:['⇧','Shift'],ControlLeft:['ctrl','Ctrl'],
+ MetaLeft:['win','Windows'],AltLeft:['alt','Alt'],AltRight:['alt','右 Alt'],Space:['空格','空格'],
+ ArrowLeft:['←','向左'],ArrowRight:['→','向右'],ArrowUp:['↑','向上'],ArrowDown:['↓','向下'],
+ PageUp:['PgUp','上翻页'],PageDown:['PgDn','下翻页'],Insert:['ins','插入'],NumLock:['num','数字锁定'],
+ Minus:['-','_'],Equal:['=','+'],Backquote:['`','~'],BracketLeft:['[','{'],BracketRight:[']','}'],
+ Backslash:['\\','|'],Semicolon:[';',':'],Quote:["'",'"'],Comma:[',','<'],Period:['.','>'],Slash:['/','?'],
+ NumpadAdd:['+','数字加'],NumpadSubtract:['−','数字减'],NumpadDivide:['/','数字除'],NumpadMultiply:['×','数字乘'],NumpadDecimal:['.','数字点']
+};
+const oskNumbers=Array.from('1234567890',(n,i)=>{
+ oskNames['Digit'+n]=[n,'!@#$%^&*()'[i]];oskNames['Numpad'+n]=[n,'小键盘 '+n];return 'Digit'+n;
+});
+const oskLetters=s=>Array.from(s,n=>'Key'+n);
+const oskFn=Array.from({length:12},(_,i)=>'F'+(i+1));
+const oskArrows=['ArrowLeft','ArrowUp','ArrowDown','ArrowRight'];
+const oskPages=[
+ ['Escape',...oskFn,'Delete'],
+ ['Backquote',...oskNumbers,'Minus','Equal','Backspace'],
+ ['Tab',...oskLetters('QWERTYUIOP'),'BracketLeft','BracketRight','Backslash'],
+ ['CapsLock',...oskLetters('ASDFGHJKL'),'Semicolon','Quote','Enter'],
+ ['ShiftLeft',...oskLetters('ZXCVBNM'),'Comma','Period','Slash','ArrowUp'],
+ ['ControlLeft','MetaLeft','AltLeft','Space','AltRight','ArrowLeft','ArrowDown','ArrowRight']
 ];
-function releaseOsk(){for(const stop of oskStops)stop();for(const code of oskHeld)send({type:'keyState',code,down:false});oskHeld.clear();document.querySelectorAll('#oskRows button.down').forEach(b=>b.classList.remove('down'))}
-for(const row of oskRows){const line=document.createElement('div');line.className='oskRow';for(const [label,code,size] of row){const button=document.createElement('button');button.textContent=label;if(size)button.className=size;const sticky=['ShiftLeft','ControlLeft','AltLeft','AltRight','MetaLeft'].includes(code);let repeatTimer,repeatInterval;
- const stopRepeat=()=>{clearTimeout(repeatTimer);clearInterval(repeatInterval)};oskStops.add(stopRepeat);
- const finish=()=>{stopRepeat();if(!sticky&&oskHeld.delete(code)){send({type:'keyState',code,down:false});button.classList.remove('down')}};
- button.onpointerdown=e=>{e.preventDefault();if(!requireInput())return;capturePointer(button,e);stopRepeat();if(sticky&&oskHeld.has(code)){oskHeld.delete(code);send({type:'keyState',code,down:false});button.classList.remove('down');return}oskHeld.add(code);send({type:'keyState',code,down:true});button.classList.add('down');if(!sticky)repeatTimer=setTimeout(()=>{repeatInterval=setInterval(()=>{if(oskHeld.has(code)&&connected)send({type:'keyState',code,down:true,repeat:true})},50)},400)};
- button.onpointerup=finish;button.onpointercancel=finish;button.onlostpointercapture=finish;line.appendChild(button)}document.getElementById('oskRows').appendChild(line)}
-document.getElementById('webKeyboard').onclick=()=>{oskPanel.hidden=!oskPanel.hidden;if(oskPanel.hidden)releaseOsk();else typing.blur()};document.getElementById('closeOsk').onclick=()=>{releaseOsk();oskPanel.hidden=true};window.addEventListener('blur',releaseOsk);
+const oskAux=[
+ ['Escape','F1','F2','F3','F4','F5','F6','Delete'],
+ ['Tab','F7','F8','F9','F10','F11','F12','Backspace'],
+ ['Home','End','PageUp','PageDown','Insert','CapsLock','NumLock'],
+ ['Backquote','Minus','Equal','BracketLeft','BracketRight','Backslash','Semicolon','Quote'],
+ ['ShiftLeft','Comma','Period','Slash','ControlLeft','AltLeft','MetaLeft','Enter'],
+ oskArrows
+];
+const oskPad=[
+ ['Home','End','PageUp','PageDown','Insert','Delete'],
+ ['NumLock','NumpadDivide','NumpadMultiply','NumpadSubtract','Backspace'],
+ ['Numpad7','Numpad8','Numpad9','NumpadAdd','ArrowUp'],
+ ['Numpad4','Numpad5','Numpad6','ArrowLeft','ArrowRight'],
+ ['Numpad1','Numpad2','Numpad3','Enter','ArrowDown'],
+ ['Numpad0','NumpadDecimal','Space','ControlLeft','AltLeft']
+];
+const oskBar=oskPanel.querySelector('.panelTitle');
+const oskTabs=document.createElement('div');
+oskTabs.className='key-tabs';oskTabs.setAttribute('role','group');oskTabs.setAttribute('aria-label','键盘布局');
+oskBar.querySelector('span').textContent='网页键盘';
+const oskClose=document.getElementById('closeOsk');
+oskClose.type='button';oskClose.textContent='收起';oskClose.setAttribute('aria-label','收起网页键盘');
+oskClose.before(oskTabs);
+let oskPage=0,oskLayout='';
+function oskTarget(){return window.diannowWindowActive?window.diannowWindowTypingTarget?.():null}
+function finishOsk(code){
+ const h=oskHeldKeys.get(code);
+ if(!h)return;
+ clearTimeout(h.timer);oskHeldKeys.delete(code);oskHeld.delete(code);
+ h.button.classList.remove('down');
+ if(h.sticky)h.button.setAttribute('aria-pressed','false');
+ if(h.target===oskTarget()&&h.bus===control){
+  if(!send({type:'keyState',code,down:false})&&connected&&!window.diannowLid?.restricted?.())notice('请检查键盘连接');
+ }
+ if(code==='ShiftLeft')oskGrid.classList.remove('shifted');
+}
+function releaseOsk(){for(const code of [...oskHeld])finishOsk(code)}
+function oskPress(code,button,pointer){
+ const held=oskHeldKeys.get(code);
+ if(held){if(held.sticky)finishOsk(code);return;}
+ if(!requireInput())return;
+ const target=oskTarget();
+ if(window.diannowWindowActive&&!target)return;
+ const sticky=oskMods.has(code);
+ if(!send({type:'keyState',code,down:true})){notice('按键未发送，请稍后重试');return;}
+ const heldKey={code,button,pointer,sticky,target,bus:control};
+ oskHeld.add(code);oskHeldKeys.set(code,heldKey);
+ button.classList.add('down');
+ if(sticky)button.setAttribute('aria-pressed','true');
+ if(code==='ShiftLeft')oskGrid.classList.add('shifted');
+ if(sticky||['CapsLock','NumLock','Insert','Escape'].includes(code))return;
+ function repeat(){
+  if(oskHeldKeys.get(code)!==heldKey)return;
+  if(!connected||document.hidden||oskPanel.hidden||target!==oskTarget()||control!==heldKey.bus){finishOsk(code);return;}
+  // Do not accumulate repeat traffic behind the real press and release.
+  const ready=control?.readyState==='open'&&control.bufferedAmount<512&&!reliableInputs.length;
+  const rtt=inputHealth.rtt?.(control)||0;
+  if(ready&&inputHealth.recent(control,1800)&&(!window.diannowWindowActive||window.diannowWindowRepeatReady?.()))
+   send({type:'keyState',code,down:true,repeat:true});
+  heldKey.timer=setTimeout(repeat,Math.max(50,Math.min(200,rtt*.65)));
+ }
+ heldKey.timer=setTimeout(repeat,420);
+}
+function renderOsk(){
+ const width=oskPanel.clientWidth,height=oskPanel.clientHeight;
+ if(!width||!height)return;
+ const small=width<670,short=height<201;
+ const layout=[oskPage,small,short].join('/');
+ if(layout===oskLayout)return;
+ releaseOsk();oskLayout=layout;
+ const mobile=[
+  oskNumbers,oskLetters('QWERTYUIOP'),[...oskLetters('ASDFGHJKL'),'Enter'],
+  ['ShiftLeft',...oskLetters('ZXCVBNM'),'Backspace'],
+  ['ControlLeft','MetaLeft','AltLeft','Space','Comma','Period',...oskArrows]
+ ];
+ let rows=oskPage===2?oskPad:oskPage===1?oskAux:small?mobile:oskPages;
+ if(short&&oskPage===0)rows=rows.slice(1);
+ oskGrid.style.setProperty('--rows',rows.length);
+ oskPanel.classList.toggle('keys-small',small);
+ oskPanel.classList.toggle('keys-short',short);
+ for(const [idx,t] of [...oskTabs.children].entries())t.setAttribute('aria-pressed',String(idx===oskPage));
+ const frag=document.createDocumentFragment();
+ for(const row of rows){
+  const line=document.createElement('div');line.className='oskRow';
+  for(const code of row){
+   const button=document.createElement('button');button.type='button';button.dataset.code=code;
+   const [base,alt]=oskNames[code]||[code.replace(/^Key/,'')];
+   const pair=alt&&alt.length===1&&!code.startsWith('Numpad');
+   button.setAttribute('aria-label',pair?base+' '+alt:alt||base);
+   const legend=document.createElement('span');legend.textContent=base;button.append(legend);
+   if(pair){const shift=document.createElement('span');shift.className='key-shift';shift.textContent=alt;button.append(shift);}
+   if(oskMods.has(code))button.setAttribute('aria-pressed','false');
+   if(code==='Space')button.className='space';
+   else if(['Enter','ShiftLeft','Backspace','CapsLock','Tab'].includes(code))button.className='wide';
+   const finish=e=>{const held=oskHeldKeys.get(code);if(held&&!held.sticky&&held.pointer===e.pointerId)finishOsk(code)};
+   button.onpointerdown=e=>{
+    if(e.button!==0)return;
+    e.preventDefault();e.stopPropagation();capturePointer(button,e);oskPress(code,button,e.pointerId);
+   };
+   button.onpointerup=button.onpointercancel=button.onlostpointercapture=finish;
+   button.oncontextmenu=e=>e.preventDefault();
+   button.onclick=e=>{
+    if(e.detail||e.pointerType||!e.isTrusted)return;
+    oskPress(code,button,-1);if(!oskMods.has(code))finishOsk(code);
+   };
+   line.append(button);
+  }
+  frag.append(line);
+ }
+ oskGrid.replaceChildren(frag);
+}
+for(const [idx,label] of ['ABC','fn / 符号','数字区'].entries()){
+ const b=document.createElement('button');b.type='button';b.textContent=label;
+ b.onclick=()=>{oskPage=idx;renderOsk();b.blur()};oskTabs.append(b);
+}
+new ResizeObserver(renderOsk).observe(oskPanel);
+function changeOsk(open){
+ if(!open)releaseOsk();
+ oskPanel.hidden=!open;
+ if(open){typing.blur();requestAnimationFrame(renderOsk);}
+}
+document.getElementById('webKeyboard').onclick=()=>changeOsk(oskPanel.hidden);
+oskClose.onclick=()=>changeOsk(false);
+window.addEventListener('blur',releaseOsk);
+window.addEventListener('pagehide',releaseOsk);
+document.addEventListener('visibilitychange',()=>{if(document.hidden)releaseOsk()});
+
 document.getElementById('keyboard').onclick=()=>{const open=document.getElementById('keyboardbox').classList.toggle('open');document.getElementById('keyboard').textContent=open?'收起键盘':'打开键盘';if(open)typing.focus();else typing.blur()};
 const typingMode=document.getElementById('typingMode'),sendTyping=document.getElementById('sendTyping');let manualDraft='',pendingTyping=null;
 function updateTypingMode(){const draft=typingMode.value==='draft';sendTyping.hidden=!draft;typing.placeholder=draft?'在这里编辑或语音输入，完成后点击发送':'在这里打字，内容会实时发送';document.getElementById('inputHint').textContent=draft?'草稿保留在输入框 · 支持换行 · 点击发送或 Ctrl+Enter · 最多4096字':'输入会立即发送 · 轻点点击 · 单指直接操作 · 双指轻点右键 · 双指滑动滚动'}
@@ -2682,7 +2826,7 @@ async function checkForUpdate(){
  if(updateRequested||intentional||document.hidden)return;
  if(window.diannowRelease){
   updateRequested=await window.diannowRelease.check(safeToReload,build=>{
-   if(connected&&!intentional)notice('新版 v'+build+' 已就绪，刷新原网页即可使用');
+   if(connected&&!intentional)notice('Diannow next 已更新，刷新本页即可使用');
   });
   return;
  }

@@ -30,7 +30,7 @@ body.glass-desktop,body.glass-pad{
 :is(.glass-desktop,.glass-pad) *{box-sizing:border-box}
 :is(.glass-desktop,.glass-pad) [hidden],.glass-dialog:not([open]){display:none!important}
 
-.glass-desktop{display:block!important;height:var(--app-height,100dvh)!important;overflow:hidden!important;padding:0!important}
+.glass-desktop{display:block!important;height:var(--app-height,100dvh)!important;max-height:100dvh!important;overflow:hidden!important;padding:0!important}
 #glassWorkspace{position:relative;z-index:1;isolation:isolate;height:100%;min-height:0;display:grid;--rail-width:clamp(72px,6.7vw,98px);--panel-h:0px;grid-template:"top top top" auto "left screen right" minmax(0,1fr) "left panel right" var(--panel-h) / var(--rail-width) minmax(0,1fr) var(--rail-width);column-gap:8px;row-gap:4px;padding:max(7px,env(safe-area-inset-top)) max(8px,env(safe-area-inset-right)) max(5px,env(safe-area-inset-bottom)) max(8px,env(safe-area-inset-left))}
 #glassWorkspace.with-panel{--panel-h:clamp(140px,40%,360px)}
 #glassWorkspace .glass-top{grid-area:top;position:static;min-width:0;min-height:36px;display:flex!important;flex-direction:row!important;align-items:center;justify-content:space-between;gap:10px;background:transparent;border:0;padding:0 2px 3px}
@@ -131,88 +131,6 @@ body.glass-desktop,body.glass-pad{
 #glassWorkspace #leftRail,#glassWorkspace #glassFooter{z-index:1;position:static!important;inset:auto!important;align-self:center;display:block!important;min-width:0;max-height:100%;height:auto!important;width:100%!important;overflow:auto;overscroll-behavior:contain;scrollbar-width:none;padding:0!important;margin:0;border:0!important;background:transparent!important}
 #glassWorkspace #leftRail{grid-area:left}#glassWorkspace #glassFooter{grid-area:right}
 #glassWorkspace .glass-rail,#glassWorkspace #tools{display:flex!important;flex-direction:column!important;align-items:stretch;justify-content:flex-start;gap:1px;width:100%;padding:4px!important;overflow:hidden;border-radius:26px}
-[data-glass-material]{
-  position:relative;
-  isolation:isolate;
-  --glass-bevel:clamp(4px,.65vw,8px);
-  --glass-refraction-strength:1.032;
-  --glass-edge-opacity:.87;
-  border:1px solid #fffa;
-  border-color:#fffb #eee3ff42 #f6edff72 #ffffff60;
-  background:var(--glass-clear)!important;
-  box-shadow:var(--glass-rim)!important;
-}
-:is([data-glass-material=regular],#devicePassword,#accessoryPasswordDialog){
-  background:var(--glass-regular)!important;
-  -webkit-backdrop-filter:blur(12px) saturate(125%);
-  backdrop-filter:blur(12px) saturate(125%);
-  --glass-edge-opacity:.48;
-  --glass-refraction-strength:1.018;
-}
-.glass-refraction{
-  position:absolute;
-  inset:0;
-  z-index:-1;
-  overflow:hidden;
-  border-radius:inherit;
-  padding:var(--glass-bevel);
-  pointer-events:none;
-  opacity:var(--glass-edge-opacity);
-  -webkit-mask:linear-gradient(#000 0 0) content-box,linear-gradient(#000 0 0);
-  -webkit-mask-composite:xor;
-  mask:linear-gradient(#000 0 0) content-box,linear-gradient(#000 0 0);
-  mask-composite:exclude;
-}
-.glass-refraction-image{
-  position:absolute;
-  top:calc(-1 * var(--optics-y,0px));
-  left:calc(-1 * var(--optics-x,0px));
-  width:var(--optics-width,0px);
-  height:var(--optics-height,0px);
-  background-image:var(--wallpaper);
-  background-position:center;
-  background-size:cover;
-  background-repeat:no-repeat;
-  transform-origin:var(--optics-center-x,50%) var(--optics-center-y,50%);
-  transform:scale(var(--glass-refraction-strength));
-}
-[data-glass-material]::after{
-  content:"";
-  position:absolute;
-  z-index:0;
-  inset:0;
-  padding:1px;
-  border-radius:inherit;
-  pointer-events:none;
-  background:linear-gradient(137deg,#fff9 0%,#fff2 27%,#fff0 50%,#deccf46b 80%,#fff7);
-  -webkit-mask:linear-gradient(#000 0 0) content-box,linear-gradient(#000 0 0);
-  -webkit-mask-composite:xor;
-  mask:linear-gradient(#000 0 0) content-box,linear-gradient(#000 0 0);
-  mask-composite:exclude;
-}
-
-
-
-.glass-lens{
-  position:absolute;
-  z-index:0;
-  top:0;
-  left:0;
-  width:var(--lens-w,0);
-  height:var(--lens-h,0);
-  border-radius:20px;
-  border:1px solid #fff8;
-  box-shadow:inset 0 1px .5px #fff9,inset 0 -2px 4px #f5e1ff52,0 3px 8px #0706144d;
-  background:radial-gradient(ellipse at var(--light-x,28%) var(--light-y,14%),#fff6,#f5eeff17 42%,#a499c115 70%,#fff3);
-  pointer-events:none;
-  opacity:0;
-  --lens-scale:scale(1);
-  transform:translate3d(var(--lens-x,0px),var(--lens-y,0px),0) var(--lens-scale);
-  transition:opacity .18s ease-out,transform .18s cubic-bezier(.2,.78,.25,1.08);
-}
-.glass-lens[data-active=true]{opacity:1}
-.glass-lens[data-moving=true]{transition-duration:.18s,.28s}
-.glass-lens[data-pressed=true]{--lens-scale:scale(1.055,.92);border-color:#fffe;opacity:1;transition-duration:.07s,.11s}
 .glass-rail .glass-label,.glass-summary,.glass-pad header{text-shadow:0 1px 2px rgba(2,6,16,.94),0 0 8px rgba(4,10,24,.68)}
 :is(.glass-desktop,.glass-pad) button{font:inherit;color:var(--ink);touch-action:manipulation;cursor:pointer;-webkit-tap-highlight-color:transparent;transition:transform .22s cubic-bezier(.34,1.56,.64,1),background .18s ease,box-shadow .18s ease,border-color .18s ease}
 :is(.glass-desktop,.glass-pad) button:focus-visible,.glass-search input:focus-visible,#desktopInput:focus-visible{outline:2px solid #acdbff;outline-offset:-3px}
@@ -664,3 +582,351 @@ body.glass-desktop.focusMode #glassWorkspace{padding:0}
 .focusMode #glassWorkspace>#channelsMode .glass-label{display:none!important}
 .focusMode #glassWorkspace>#channelsMode .glass-icon{width:23px;height:23px}
 #glassScreen #channelsPicture{position:absolute;inset:0;width:100%;height:100%;pointer-events:none!important;z-index:1;border-radius:inherit}
+
+/* Diannow next. One compact desktop surface with matte controls. */
+:root{
+ --ink:#f1f1f3;--muted:#a4a6ad;--chrome:#1b1c1f;--key:#252629;--edge:#38393e;
+ --quiet:#111214;--secondary:#b9bbc2;--signal:#70dcad;--wallpaper:none;
+ --glass-clear:#1d1e21;--glass-regular:#202124;--glass-rim:none;
+}
+body:is(.glass-desktop,.glass-pad){
+ --wallpaper:none;--wallpaper-image:none;background:#131416!important;color:var(--ink);
+ font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text","Segoe UI Variable Text","Segoe UI","PingFang SC","Microsoft YaHei UI",sans-serif;
+ -webkit-font-smoothing:antialiased;font-size:14px;line-height:1.4;letter-spacing:normal;
+}
+body:is(.glass-desktop,.glass-pad) :is(button,input,textarea,select){font:inherit;-webkit-tap-highlight-color:transparent}
+body:is(.glass-desktop,.glass-pad) button{cursor:pointer;touch-action:manipulation}
+body:is(.glass-desktop,.glass-pad) button:disabled{cursor:default}
+body:is(.glass-desktop,.glass-pad) :is(button,input,textarea,select):focus-visible{outline:2px solid #9ac6ff!important;outline-offset:-2px}
+body:is(.glass-desktop,.glass-pad) :is(button,select,input,textarea,dialog,.glass-brand,.glass-summary,.glass-pane,.panelTitle,.glass-logo,#surface,#devicePassword,#qualitybar,.quiet-quality,.ext-card,.glass-search){
+ -webkit-backdrop-filter:none!important;backdrop-filter:none!important;text-shadow:none!important;
+}
+body:is(.glass-desktop,.glass-pad) :is(.glass-rail,.glass-button,.glass-brand,.glass-summary,.glass-logo,.glass-icon,.glass-pane){
+ filter:none!important;box-shadow:none!important;background-image:none!important;
+}
+body.glass-desktop:not(.focusMode) #glassWorkspace{
+ --bar-height:54px;--tools-width:68px;--rail-width:var(--tools-width);
+ display:grid;gap:0;grid-template:"top left right" var(--bar-height) "screen screen right" minmax(0,1fr) "panel panel right" var(--panel-h)
+ / clamp(275px,26vw,364px) minmax(0,1fr) var(--tools-width);
+ padding:env(safe-area-inset-top,0) env(safe-area-inset-right,0) env(safe-area-inset-bottom,0) env(safe-area-inset-left,0);
+ background:var(--chrome);
+}
+body.glass-desktop #glassWorkspace .glass-top{
+ padding:0 0 0 17px;gap:15px;border-bottom:1px solid var(--edge);background:var(--chrome);
+ align-self:stretch;justify-content:flex-start;min-height:0;overflow:hidden;
+}
+body.glass-desktop #glassWorkspace .glass-brand,body.glass-pad .glass-brand{
+ display:flex;align-items:center;gap:9px;padding:0;background:none!important;border:none!important;border-radius:0;
+}
+body.glass-desktop #glassWorkspace .glass-brand h1,body.glass-pad .glass-brand h1{
+ font:620 17px/1.14 -apple-system,BlinkMacSystemFont,"Segoe UI Variable","Segoe UI",sans-serif!important;
+ text-transform:none!important;color:#f6f6f7!important;letter-spacing:-.58px!important;white-space:nowrap;
+}
+body:is(.glass-desktop,.glass-pad) .glass-brand .glass-logo{
+ width:26px;height:26px;color:#151619;background:#ededef!important;border:0;border-radius:7px;
+}
+body:is(.glass-desktop,.glass-pad) .glass-logo .glass-icon{width:21px;height:21px;stroke-width:2.15}
+body.glass-desktop #glassWorkspace .glass-summary{
+ flex:1 1 auto;align-items:center;align-content:center;justify-content:flex-start;border:0!important;padding:0;
+ gap:3px 8px;min-height:0;max-height:100%;background:none!important;border-radius:0;overflow:hidden;
+}
+#glassWorkspace .glass-summary :is(#status,#overlay,#actionReceipt,.link-ready,.lid-status,.link-meter){
+ color:var(--secondary);font-size:11px!important;line-height:1.25;letter-spacing:0!important;max-width:100%;
+ font-weight:500;text-shadow:none;-webkit-line-clamp:2;overflow:hidden;text-overflow:ellipsis;
+}
+#glassWorkspace .glass-summary .link-ready{color:#c6cec9}
+#glassWorkspace .glass-summary .link-ready:before{width:6px;height:6px;background:var(--signal);box-shadow:none}
+#glassWorkspace .glass-summary #actionReceipt:not([data-state=error]){display:none!important}
+#glassWorkspace .glass-summary #notice:not(:empty),#glassWorkspace .glass-summary #actionReceipt[data-state=error]{
+ position:fixed!important;inset:auto auto max(60px,env(safe-area-inset-bottom)) 50%!important;transform:translateX(-50%)!important;
+ width:max-content;max-width:88vw;z-index:70;padding:9px 14px!important;border-radius:8px;border:1px solid #45464b;
+ background:#28292d!important;color:#f2f3f4!important;font-size:13px!important;text-align:center;white-space:normal;pointer-events:none;
+}
+#glassWorkspace .glass-summary>.link-meter .link-track{background:#414346;box-shadow:none;border:0;height:5px;border-radius:2px}
+#glassWorkspace .glass-summary>.link-meter .link-fill{background:#69d8a7;box-shadow:none}
+#glassWorkspace .glass-summary .lid-status{color:#e2c18b}
+body.glass-desktop #glassWorkspace #glassScreen{background:#0b0c0e;outline:0;box-shadow:none;border:0;border-radius:0}
+#glassScreen .link-scene,#glassScreen .window-transition{background:#101113!important;backdrop-filter:none!important;-webkit-backdrop-filter:none!important}
+#glassScreen .link-scene .link-orbit{box-shadow:none;background:transparent;border:none}
+#glassScreen .link-halo{display:none}
+#glassScreen .link-ribbon{filter:none;opacity:.83}
+#glassScreen .link-caption{font-size:15px;font-weight:500;color:#ebebed;letter-spacing:.02em}
+#glassScreen .link-percent{font-variant-numeric:tabular-nums;color:#f7f7f9;text-shadow:none;font-weight:540}
+#glassScreen .link-detail{color:var(--muted)}
+#glassScreen .link-retry{border:1px solid #45474c!important;background:#26272b!important;border-radius:7px!important;color:#f6f6f7!important;box-shadow:none!important}
+body.glass-desktop:not(.focusMode) #glassWorkspace :is(#leftRail,#glassFooter){
+ align-self:stretch;display:block!important;max-height:none;min-height:0;height:100%!important;overflow:hidden;
+ border:0!important;border-radius:0!important;background:var(--chrome)!important;
+}
+body.glass-desktop:not(.focusMode) #glassWorkspace #leftRail{border-bottom:1px solid var(--edge)!important}
+body.glass-desktop:not(.focusMode) #glassWorkspace #glassFooter{border-left:1px solid var(--edge)!important}
+body.glass-desktop #glassWorkspace :is(#workspaceTools,#tools){
+ display:flex!important;position:static!important;align-items:center;justify-content:flex-start!important;
+ flex-wrap:nowrap!important;box-sizing:border-box;gap:3px;height:100%!important;max-height:none!important;
+ background:none!important;border:none!important;border-radius:0!important;overscroll-behavior:contain;
+ scrollbar-width:none;-webkit-overflow-scrolling:touch;
+}
+#glassWorkspace :is(#workspaceTools,#tools)::-webkit-scrollbar{display:none}
+body.glass-desktop #glassWorkspace #workspaceTools{
+ flex-direction:row!important;padding:5px 10px 5px 5px!important;
+ overflow-x:auto!important;overflow-y:hidden!important;touch-action:pan-x;
+}
+body.glass-desktop #glassWorkspace #tools{
+ flex-direction:column!important;padding:7px 5px!important;
+ overflow-y:auto!important;overflow-x:hidden!important;touch-action:pan-y;
+}
+body.glass-desktop #glassWorkspace :is(#workspaceTools,#tools) button{
+ flex:none;display:flex;justify-content:center;align-items:center;position:relative;
+ margin:0!important;gap:4px;min-width:0;max-width:none;min-height:0;
+ padding:5px!important;border-radius:7px!important;border:1px solid transparent!important;
+ color:#c4c6cc!important;background:transparent!important;box-shadow:none!important;
+ font-size:12px!important;font-weight:500;line-height:1.22;letter-spacing:0!important;
+ transition:background-color .1s,color .1s;text-shadow:none!important;transform:none!important;
+}
+body.glass-desktop #glassWorkspace #workspaceTools>button{
+ width:auto!important;flex-direction:row;gap:6px;height:36px;
+ padding:0 10px!important;white-space:nowrap;touch-action:pan-x;
+}
+body.glass-desktop #glassWorkspace #workspaceTools>button:not([hidden]){display:inline-flex!important}
+body.glass-desktop #glassWorkspace #workspaceTools>#audio{margin-left:auto!important}
+body.glass-desktop #glassWorkspace #tools>button{width:100%!important;height:54px;flex-direction:column;touch-action:pan-y;padding-inline:2px!important}
+body.glass-desktop #glassWorkspace #tools :is(#channelsMode,#microphone) .glass-label{font-size:0!important}
+body.glass-desktop #glassWorkspace #tools :is(#channelsMode,#microphone) .glass-label:before{content:attr(data-short);font-size:11px}
+body.glass-desktop #glassWorkspace #tools #microphone[data-state=on] .glass-icon{color:var(--signal)!important}
+body.glass-desktop #glassWorkspace #tools #microphone:is([data-state=unavailable],[data-state=denied],[data-state=failed]) .glass-icon{color:#efb082!important}
+body.glass-desktop #glassWorkspace :is(#workspaceTools,#tools)>button[hidden]{display:none!important}
+body.glass-desktop #glassWorkspace .glass-rail .glass-label{
+ display:block;width:auto;min-width:0;white-space:nowrap!important;font-weight:500;
+ font-size:11px!important;line-height:1.2;letter-spacing:0!important;
+ overflow:hidden;text-overflow:ellipsis;max-width:100%!important;color:inherit;text-shadow:none!important;
+}
+body.glass-desktop #glassWorkspace #workspaceTools .glass-label{font-size:12px!important}
+body.glass-desktop #glassWorkspace .glass-rail .glass-icon{color:inherit!important;opacity:1;flex:none;stroke-width:1.7;width:20px!important;height:20px!important}
+body.glass-desktop #glassWorkspace #workspaceTools .glass-icon{width:18px!important;height:18px!important}
+body.glass-desktop #glassWorkspace #workspaceTools>button:not(:is(#quickApps,#windowWorkspace,#displayTools,#compact)) .glass-label{display:none}
+body.glass-desktop #glassWorkspace #tools .window-scale-group{
+ width:100%;gap:0;flex:none;border-block:1px solid var(--edge);padding:3px 0;
+ background:none;border-radius:0;box-shadow:none;
+}
+body.glass-desktop #glassWorkspace #tools .window-scale-group button{height:33px;min-height:0;width:100%;padding:0!important;line-height:1;border-radius:5px!important}
+body.glass-desktop #glassWorkspace #tools .window-scale-group #windowTextAuto{height:27px;font-size:11px!important}
+body.glass-desktop #glassWorkspace #tools #channelsMode::after{display:none!important}
+body.glass-desktop #glassWorkspace :is(#workspaceTools,#tools) :is(button[aria-pressed=true],#audio[data-state=on],#microphone[data-state=sending],#windowTextAuto[aria-pressed=true]){
+ color:#fff!important;background:#35373d!important;border-color:#494b51!important;
+}
+body.glass-desktop #glassWorkspace #tools #microphone[data-state=sending] .glass-icon,
+body.glass-desktop #glassWorkspace #workspaceTools #audio[data-state=on] .glass-icon{color:var(--signal)!important}
+body.glass-desktop #glassWorkspace #tools #microphone[data-state=denied] .glass-icon{color:#f0b68d!important}
+@media(hover:hover){
+ body.glass-desktop #glassWorkspace :is(#workspaceTools,#tools) button:enabled:hover{background:#303135!important;color:white!important}
+}
+body.glass-desktop #glassWorkspace :is(#workspaceTools,#tools) button:enabled:active{background:#42444a!important;color:white!important}
+@media(max-width:1130px){
+ body.glass-desktop #glassWorkspace #workspaceTools>button{padding:0 8px!important}
+ body.glass-desktop #glassWorkspace #workspaceTools>#compact .glass-label{display:none}
+}
+@media(min-width:701px) and (max-width:970px){
+ body.glass-desktop:not(.focusMode) #glassWorkspace{grid-template-columns:224px minmax(0,1fr) var(--tools-width);--tools-width:58px}
+ body.glass-desktop #glassWorkspace #workspaceTools>button{padding:0 6px!important;height:38px;min-width:36px}
+ body.glass-desktop #glassWorkspace #workspaceTools :is(#quickApps,#windowWorkspace,#displayTools) .glass-label{display:none}
+ body.glass-desktop #glassWorkspace .glass-top{gap:10px;padding-left:11px}
+}
+@media(max-width:700px) and (orientation:portrait),(max-width:530px){
+ body.glass-desktop:not(.focusMode) #glassWorkspace{--bar-height:42px;grid-template:"top" var(--bar-height) "left" 43px "screen" minmax(0,1fr) "panel" var(--panel-h) "right" 53px / minmax(0,1fr)}
+ body.glass-desktop:not(.focusMode) #glassWorkspace .glass-top{justify-content:space-between;border:0;padding:0 13px;gap:8px}
+ body.glass-desktop #glassWorkspace .glass-brand h1{font-size:16px!important}
+ body.glass-desktop #glassWorkspace .glass-brand .glass-logo{display:flex;width:23px;height:23px;border-radius:6px}
+ body.glass-desktop #glassWorkspace .glass-summary{justify-content:flex-end}
+ body.glass-desktop:not(.focusMode) #glassWorkspace #glassFooter{border:0!important;border-top:1px solid var(--edge)!important}
+ body.glass-desktop #glassWorkspace :is(#tools,#workspaceTools){
+   flex-direction:row!important;padding:1px 4px!important;gap:1px;overflow-x:auto!important;overflow-y:hidden!important;touch-action:pan-x;
+ }
+ body.glass-desktop #glassWorkspace #tools>button{width:auto!important;height:49px;flex:0 0 calc((100% - 8px)/9);padding:0!important;touch-action:pan-x}
+ body.glass-desktop #glassWorkspace #tools>button .glass-icon{width:19px!important;height:19px!important}
+ body.glass-desktop #glassWorkspace #tools #channelsMode{order:3}
+ body.glass-desktop #glassWorkspace #tools .glass-button[data-compact]:before,
+ body.glass-desktop #glassWorkspace #workspaceTools .glass-button[data-compact]:before{
+   content:attr(data-compact)!important;display:block!important;position:static!important;inset:auto!important;order:2;
+   color:inherit;font:500 10px/1.1 system-ui,sans-serif;letter-spacing:0;white-space:nowrap;opacity:1!important;background:none!important;
+   height:auto!important;width:auto!important;transform:none!important;box-shadow:none!important;
+ }
+ body.glass-desktop #glassWorkspace #workspaceTools>button{flex-direction:column;gap:2px}
+ body.glass-desktop #glassWorkspace #tools .window-scale-group{display:flex;width:134px;align-self:center;order:4;border-block:0;border-left:1px solid var(--edge);padding:0}
+ body.glass-desktop #glassWorkspace #tools .window-scale-group button{min-width:38px;height:42px}
+ body.glass-desktop #glassWorkspace #workspaceTools>button{height:38px;flex:1 0 36px;min-width:36px;padding:0 5px!important;margin:0!important}
+ body.glass-desktop #glassWorkspace :is(#workspaceTools,#tools) .glass-button .glass-label{display:none!important}
+ body.glass-desktop #glassWorkspace #workspaceTools :is(#compact,#settings){order:-1}
+ body.glass-desktop #glassWorkspace #workspaceTools :is(#quickApps,#windowWorkspace,#displayTools){order:-2}
+ body.glass-desktop #glassWorkspace #tools :is(#webKeyboard,#keyboard,#screenTrackpad){order:-2}
+ body.glass-desktop #glassWorkspace #tools #channelsMode{position:sticky!important;right:0;z-index:3;background:var(--chrome)!important}
+ body.glass-desktop #glassWorkspace #tools #channelsMode[aria-pressed=true]{background:#41444b!important}
+ body.glass-desktop:not(.focusMode) #glassWorkspace.with-accessories{--panel-h:min(46%,350px)}
+}
+@media(max-height:550px) and (min-width:531px),(min-width:531px) and (max-width:700px) and (orientation:landscape){
+ body.glass-desktop:not(.focusMode) #glassWorkspace{
+  --tools-width:47px;--bar-height:40px;grid-template-columns:minmax(170px,27vw) minmax(0,1fr) var(--tools-width);
+ }
+ body.glass-desktop #glassWorkspace .glass-top{padding-left:8px;gap:8px}
+ body.glass-desktop #glassWorkspace .glass-brand{gap:5px}
+ body.glass-desktop #glassWorkspace .glass-brand h1{font-size:14px!important}
+ body.glass-desktop #glassWorkspace .glass-brand .glass-logo{width:21px;height:21px}
+ body.glass-desktop #glassWorkspace :is(#workspaceTools,#tools) .glass-label{display:none!important}
+ body.glass-desktop #glassWorkspace #workspaceTools>button{height:36px;min-width:35px;padding:0 5px!important}
+ body.glass-desktop #glassWorkspace #tools>button{height:41px;padding:0!important}
+ body.glass-desktop #glassWorkspace #tools{padding:2px!important;gap:1px}
+ body.glass-desktop #glassWorkspace #workspaceTools{padding:1px 3px!important;gap:1px}
+ body.glass-desktop:not(.focusMode) #glassWorkspace.with-accessories{--panel-h:45%}
+}
+
+/* Focus layout. All media and pointer coordinates still use the same box. */
+body.glass-desktop:not(.focusMode) #glassWorkspace #focusKeyboard{display:none!important}
+body.glass-desktop.focusMode #glassWorkspace{background:#090a0b;gap:0;display:grid;grid-template:"screen" minmax(0,1fr) / minmax(0,1fr);padding:0}
+body.glass-desktop.focusMode #glassWorkspace.with-accessories.keys-open{
+ grid-template:"screen" minmax(0,1fr) "panel" minmax(0,1fr)/minmax(0,1fr)
+}
+body.glass-desktop.focusMode #glassWorkspace.with-accessories.keys-open #glassPane:not([hidden]){
+ position:relative!important;inset:auto!important;display:block!important;height:auto!important;
+ padding:0 max(0px,env(safe-area-inset-right)) env(safe-area-inset-bottom) max(0px,env(safe-area-inset-left));
+ grid-area:panel;border:0!important;border-top:1px solid #48494c!important;border-radius:0!important;min-height:0;
+}
+body.glass-desktop.focusMode #glassWorkspace #glassScreen{height:auto!important;grid-area:screen;align-self:stretch;width:100%!important}
+body.glass-desktop.focusMode #glassWorkspace>:is(#restoreTools,#channelsMode,#focusKeyboard){
+ position:absolute!important;grid-area:auto;z-index:10;display:grid!important;place-items:center;
+ width:44px!important;height:44px!important;min-height:44px!important;min-width:44px!important;max-height:none;
+ border-radius:9px!important;color:#f3f4f5!important;background:rgba(31,32,35,.95)!important;
+ border:1px solid #55565b!important;box-shadow:0 2px 5px #0003!important;
+ touch-action:none!important;cursor:grab;user-select:none;-webkit-user-select:none;-webkit-touch-callout:none;
+ padding:0!important;margin:0!important;transform:none!important;
+}
+body.glass-desktop.focusMode #glassWorkspace>:is(#restoreTools,#channelsMode,#focusKeyboard):before,
+body.glass-desktop.focusMode #glassWorkspace>:is(#restoreTools,#channelsMode,#focusKeyboard):after{display:none!important}
+body.glass-desktop.focusMode #glassWorkspace>:is(#channelsMode,#focusKeyboard)[aria-pressed=true]{
+ color:#161718!important;background:#e0e2e6!important;border-color:#f3f4f5!important;
+}
+body.glass-desktop.focusMode #glassWorkspace>:is(#restoreTools,#channelsMode,#focusKeyboard) .glass-icon{width:21px;height:21px;color:inherit!important;stroke-width:1.8}
+body.glass-desktop #glassWorkspace #glassPane{background:#1b1c1e!important;border-radius:0;box-shadow:none!important;border-top:1px solid var(--edge)}
+body.glass-desktop #glassWorkspace #accessoryPanel{
+ padding:0!important;gap:0;background:#242528!important;height:100%;overflow:hidden;
+}
+body.glass-desktop #glassWorkspace #accessoryPanel.with-both{grid-template-columns:minmax(0,1fr) minmax(94px,25%)}
+body.glass-desktop #glassWorkspace #accessoryPanel .glass-trackpad-dock{padding:7px;gap:4px}
+body.glass-desktop #accessoryPanel #trackpad{
+ background:#333438!important;border:1px solid #505155!important;border-radius:8px!important;box-shadow:none!important;
+}
+body.glass-desktop #accessoryPanel #trackpad::before,body.glass-desktop #accessoryPanel #trackpad::after{content:none!important}
+body.glass-desktop #glassWorkspace #accessoryPanel #oskPanel:not([hidden]){
+ --gap:clamp(3px,.47vw,7px);display:grid!important;grid-template-rows:34px minmax(0,1fr);
+ position:static!important;inset:auto!important;width:100%;min-width:0;max-width:1310px;height:100%!important;max-height:100%!important;
+ padding:3px clamp(6px,1.5vw,18px) clamp(5px,1.2vh,14px)!important;margin:auto;gap:var(--gap);
+ background:transparent!important;border:0!important;overflow:hidden!important;box-shadow:none!important;
+}
+body.glass-desktop #glassWorkspace #oskPanel .panelTitle{
+ display:flex;align-items:center;justify-content:space-between;gap:6px;margin:0;padding:0;font-size:11px;
+ line-height:1;min-height:0;height:100%;color:#c1c2c7;font-weight:550;background:none;
+}
+body.glass-desktop #glassWorkspace #oskPanel .key-tabs{display:flex;align-items:center;gap:2px;background:#18191b;border-radius:6px;padding:2px;height:100%;max-height:28px}
+body.glass-desktop #glassWorkspace #oskPanel .panelTitle button{
+ display:flex!important;align-items:center;justify-content:center;height:100%;min-height:0!important;max-height:28px;
+ font-size:11px!important;color:#d6d7da!important;line-height:1!important;padding:0 10px!important;white-space:nowrap;
+ min-width:0;border:0!important;background:transparent!important;box-shadow:none!important;border-radius:4px!important;
+}
+body.glass-desktop #glassWorkspace #oskPanel .panelTitle button[aria-pressed=true]{background:#44454a!important;color:#fff!important}
+body.glass-desktop #glassWorkspace #oskPanel #closeOsk{background:#393a3e!important;color:#fafafa!important;border-radius:5px!important}
+body.glass-desktop #glassWorkspace #oskRows{
+ display:grid;width:100%;height:100%;gap:var(--gap);min-height:0;min-width:0;
+ grid-template-rows:repeat(var(--rows,6),minmax(0,1fr));touch-action:none;-webkit-user-select:none;user-select:none;
+}
+body.glass-desktop #glassWorkspace #oskRows .oskRow{display:flex;gap:var(--gap);margin:0;min-width:0;min-height:0;align-items:stretch}
+body.glass-desktop #glassWorkspace #oskRows button{
+ display:flex!important;position:relative;justify-content:center;align-items:center;flex:1 1 0%;min-width:0!important;min-height:0!important;
+ height:100%;margin:0;padding:0!important;line-height:1!important;letter-spacing:0!important;overflow:hidden;
+ border:1px solid #101113!important;border-radius:clamp(4px,.52vw,7px)!important;background:#151618!important;
+ color:#f3f4f6!important;font:500 clamp(12px,1.45vw,19px)/1 -apple-system,"Segoe UI",sans-serif!important;
+ font-variant-numeric:tabular-nums;box-shadow:inset 0 1px #ffffff1a,0 1px 1px #0008!important;text-shadow:none!important;
+ transform:none!important;transition:none!important;touch-action:none!important;-webkit-touch-callout:none;
+}
+body.glass-desktop #glassWorkspace #oskRows button.wide{flex-grow:1.55}
+body.glass-desktop #glassWorkspace #oskRows button.space{flex-grow:5.6;font-size:12px!important;color:#a5a7ad!important}
+body.glass-desktop #glassWorkspace #oskRows button span{pointer-events:none}
+body.glass-desktop #glassWorkspace #oskRows button .key-shift{position:absolute;right:12%;top:11%;font-size:.6em;color:#aeb0b5}
+body.glass-desktop #glassWorkspace #oskRows.shifted button .key-shift{position:static;color:#fff;font-size:1em}
+body.glass-desktop #glassWorkspace #oskRows.shifted button:has(.key-shift)>span:first-child{display:none}
+body.glass-desktop #glassWorkspace #oskRows button:is([aria-pressed],[data-code^=F],[data-code=Delete],[data-code=Escape],[data-code^=Page]){
+ font-size:clamp(10px,1.1vw,14px)!important;font-weight:500!important;
+}
+body.glass-desktop #glassWorkspace #oskRows button[data-code^=Arrow]{font-size:clamp(13px,1.7vw,22px)!important}
+body.glass-desktop #glassWorkspace #oskRows button:is([data-code=Backspace],[data-code=Enter],[data-code=Tab],[data-code=ShiftLeft]){
+ font-size:clamp(15px,1.8vw,23px)!important;
+}
+body.glass-desktop #glassWorkspace #oskRows button[data-code=Enter]{background:#393b40!important;color:#fff!important;border-color:#35373a!important}
+body.glass-desktop #glassWorkspace #oskRows button:is(.down,:active,[aria-pressed=true]){
+ background:#e3e5e9!important;color:#111214!important;box-shadow:inset 0 1px 1px #0002!important;border-color:#dedfe1!important;
+}
+body.glass-desktop #glassWorkspace #oskRows button.down .key-shift{color:#222!important}
+body.glass-desktop #glassWorkspace #accessoryPanel #oskPanel.keys-small{
+ --gap:clamp(2px,.85vw,5px);padding-inline:5px!important;
+}
+body.glass-desktop #glassWorkspace #oskPanel.keys-small #oskRows button.wide{flex-grow:1.28}
+body.glass-desktop #glassWorkspace #oskPanel.keys-small #oskRows button.space{flex-grow:2.25;font-size:10px!important}
+body.glass-desktop #glassWorkspace #oskPanel.keys-small #oskRows button{font-size:clamp(11px,3.5vw,16px)!important}
+body.glass-desktop #glassWorkspace #oskPanel.keys-small #oskRows button[aria-pressed]{font-size:clamp(9px,2.6vw,12px)!important}
+body.glass-desktop #glassWorkspace #oskPanel.keys-small #oskRows:not(.shifted) .key-shift{display:none}
+body.glass-desktop #glassWorkspace #oskPanel.keys-small .panelTitle button{font-size:10px!important;padding:0 6px!important}
+body.glass-desktop #glassWorkspace #accessoryPanel #oskPanel.keys-short{
+ --gap:3px;grid-template-rows:22px minmax(0,1fr);padding:2px 6px 4px!important
+}
+body.glass-desktop #glassWorkspace #oskPanel.keys-short #oskRows button{font-size:11px!important}
+body.glass-desktop #glassWorkspace #oskPanel.keys-short #oskRows:not(.shifted) .key-shift{display:none}
+@media(max-width:460px){#glassWorkspace .with-both #oskPanel .panelTitle>span{display:none}}
+
+/* Matching access, window selection, settings and touch surfaces */
+body:is(.glass-desktop,.glass-pad) :is(#devicePassword,#accessoryPasswordDialog,#quietPowerPanel,.glass-pane .glass-dialog,.glass-pane #settingsPanel,#windowPicker,.glass-pane .glass-panel){
+ color:#ededef!important;background:#1b1c1f!important;box-shadow:none!important;text-shadow:none!important;
+ border-color:#424349!important;backdrop-filter:none!important;-webkit-backdrop-filter:none!important;
+}
+body:is(.glass-desktop,.glass-pad) :is(#devicePassword,#accessoryPasswordDialog,#quietPowerPanel){
+ padding:24px;border-radius:14px!important;border:1px solid #414249;box-shadow:0 20px 54px #0006!important
+}
+body:is(.glass-desktop,.glass-pad) :is(#devicePassword,#accessoryPasswordDialog,#quietPowerPanel)::before,
+body:is(.glass-desktop,.glass-pad) :is(#devicePassword,#accessoryPasswordDialog,#quietPowerPanel)::after{content:none!important}
+body:is(.glass-desktop,.glass-pad) :is(#devicePassword,#quietPowerPanel) h2{font-size:19px;font-weight:610;letter-spacing:-.4px;color:#f6f7f8}
+body:is(.glass-desktop,.glass-pad) :is(#devicePassword,#quietPowerPanel,#accessoryPasswordDialog,#settingsPanel,.glass-pane) :is(input:not([type=checkbox],[type=range]),select,textarea,.glass-search){
+ background:#111214!important;color:#f1f1f3!important;border:1px solid #414348!important;border-radius:7px!important;box-shadow:none!important
+}
+body:is(.glass-desktop,.glass-pad) .glass-pane .glass-search input{background:none!important;border:0!important}
+body:is(.glass-desktop,.glass-pad) :is(.glass-pane,#quietPowerPanel,#accessoryPasswordDialog,#devicePassword) button:not(.window-capture){
+ color:#e5e6eb!important;background:#2c2d31!important;border:1px solid #3a3b40!important;
+ border-radius:7px!important;font-weight:500;box-shadow:none!important;text-shadow:none!important;transition:none!important;
+}
+body:is(.glass-desktop,.glass-pad) :is(.glass-pane,#quietPowerPanel,#accessoryPasswordDialog,#devicePassword) :is(button[aria-pressed=true],button[type=submit],.window-read,.window-return,.qp-wake){
+ background:#e7e9ec!important;color:#161719!important;border-color:#f7f7f8!important;
+}
+body:is(.glass-desktop,.glass-pad) :is(#windowPicker,#quietPowerPanel,.glass-pane) button:disabled{opacity:.48}
+body:is(.glass-desktop,.glass-pad) :is(#windowPicker,#quietPowerPanel,.glass-pane) button[aria-pressed=true]:disabled{opacity:1}
+body:is(.glass-desktop,.glass-pad) :is(#windowPicker,#settingsPanel,.glass-pane,#quietPowerPanel) :is(.quiet-quality,.window-library,.window-settings,.ext-card,.qp-review,.qp-history,.window-picker-settings){
+ background:#222326!important;border:1px solid #393a3f!important;border-radius:9px!important;box-shadow:none!important;color:#e9eaef!important
+}
+body.glass-desktop #glassWorkspace #glassPane #pickWindowNow{
+ background:#313236!important;border:1px solid #494a4f!important;border-radius:7px!important;color:white!important;
+}
+body.glass-desktop #glassWorkspace #glassPane #pickWindowNow span{color:#c8c9cd}
+body.glass-desktop #glassWorkspace #glassPane #windowPicker .window-option+button:not([aria-pressed=true]){
+ background:#38393e!important;border:1px solid #494a50!important;color:#f6f6f7!important;
+}
+body.glass-desktop #glassWorkspace.with-window-picker #glassPane{border:1px solid #434449!important;border-radius:12px!important;box-shadow:0 9px 40px #0008!important}
+body.glass-desktop #glassWorkspace #glassPane .glass-heading{background:#1b1c1f!important;color:#f7f7f9;border-bottom:1px solid #36373b}
+body.glass-desktop #glassWorkspace #glassPane :is(.glass-heading h2,.panelTitle,.window-title){font-size:15px;font-weight:600;letter-spacing:0}
+body.glass-desktop #glassWorkspace #glassPane :is(.window-hint,.window-read-tip,.glass-hint,.quiet-dimensions,.window-note,.window-meta,#qualityhint){color:#b6b8bf!important}
+body.glass-desktop #glassWorkspace #glassPane .glass-app-icon{border-radius:7px;background:#202125!important;box-shadow:none}
+body:is(.glass-desktop,.glass-pad) #quietPowerPanel .qp-emergency{color:#ffaaa2!important}
+body:is(.glass-desktop,.glass-pad) #quietPowerPanel button[aria-pressed=true] *{color:inherit!important}
+body.glass-pad #surface{border-radius:14px!important;background:#28292c!important;border:1px solid #46474c;box-shadow:none!important}
+body.glass-pad :is(header,footer,nav,button){background-image:none!important;box-shadow:none!important;border-radius:7px!important}
+body.glass-pad :is(nav,footer,header) button{background:#2a2b2f!important;color:#f3f3f5!important;border:1px solid #404247!important}
+body.glass-pad :is(header,footer,nav){background-color:transparent!important}
+body.glass-pad #padView{background:#17181a!important}
+body.glass-desktop #glassWorkspace #accessoryPanel #oskPanel .panelTitle{font-size:11px;letter-spacing:0}
+@media(hover:hover){
+ body.glass-desktop #glassWorkspace #glassPane button:not(:disabled,[aria-pressed=true],.down):hover{border-color:#55565c!important;background-color:#37383d!important}
+}
+body.glass-desktop #glassWorkspace :is(.glass-pane,#tools,#workspaceTools) [hidden]{display:none!important}
