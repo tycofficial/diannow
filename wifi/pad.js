@@ -289,7 +289,7 @@
         }
       };
       await pc.setLocalDescription(await pc.createOffer());await window.diannowRecovery.gatherPad(pc,needsRelay);if(!current())return;
-      const allowReverse=needsRelay&&(attempt==='tcp'||!window.diannowRoute.compatibleRelays?.(servers)?.length);
+      const allowReverse=strict||needsRelay&&(attempt==='tcp'||!window.diannowRoute.compatibleRelays?.(servers)?.length);
       const offer=window.diannowRecovery.localOffer(pc,allowReverse);
       const offerHasRelay=/^a=candidate:[^\r\n]+ typ relay\b/im.test(offer.sdp);
       if(!offer.reverse&&(!/^a=candidate:/m.test(offer.sdp)||manualRelay&&!offerHasRelay)){

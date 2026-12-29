@@ -282,7 +282,9 @@
     checkWindowFit();
   }
   function targetPixels(){
-    const r=main.getBoundingClientRect(),client=window.diannowMode?.clientKind;
+    const mainBox=main.getBoundingClientRect(),client=window.diannowMode?.clientKind;
+    const box=native&&!selecting&&!viewport.hidden?viewport.getBoundingClientRect():null;
+    const r=box?.width>0&&box.height>0?box:mainBox;
     const mobile=client==='phone'||client==='iPad'||window.diannowMode?.touchTablet;
     // Size the Windows layout in CSS pixels. A new stream cap must not shrink
     // text or move controls. A narrow phone needs room for desktop app chrome.
@@ -292,10 +294,12 @@
     const scale=base/textZoom;
     const even=n=>Math.max(2,2*Math.round(n*scale/2));
     const dimensions={width:even(r.width),height:even(r.height)};
-    if(r.width>0&&r.height>0&&!main.closest('.with-panel'))lastFullViewportPixels=dimensions;
+    const orientation=window.screen?.orientation?.type?.split('-')[0];
+    if(r.width>0&&r.height>0&&!main.closest('.with-panel'))lastFullViewportPixels={...dimensions,orientation};
     // Measure immediately after focus mode expands the canvas. A docked
     // keyboard changes the visible box only, never the remote window layout.
-    const pixels=main.closest('.with-panel:not(.with-window-picker)')?(lastFullViewportPixels??dimensions):dimensions;
+    const sameOrientation=!orientation||!lastFullViewportPixels?.orientation||orientation===lastFullViewportPixels.orientation;
+    const pixels=sameOrientation&&main.closest('.with-panel:not(.with-window-picker)')?(lastFullViewportPixels??dimensions):dimensions;
     const limit=isQuiet()?Math.min(1,2560/Math.max(pixels.width,pixels.height),1440/Math.min(pixels.width,pixels.height)):1;
     const fit=n=>Math.max(2,2*Math.floor(n*limit/2));
     return {width:fit(pixels.width),height:fit(pixels.height),phone:client==='phone',matchAspect:true,browserFit:true,
@@ -322,7 +326,10 @@
     const error=Math.abs(size[0]*pixels.height/(size[1]*pixels.width)-1);
     if(correctedFit&&Math.abs(pixels.width-correctedFit.width)<=12&&Math.abs(pixels.height-correctedFit.height)<=12){
       if(error<=.04)correctedFit.aligned=true;
-      if(!correctedFit.aligned)return false;
+      // If Windows replaces a landscape fit with an unrelated portrait
+      // surface after focus, repair that new shape too. Ignore codec jitter.
+      const changed=Math.abs(size[0]/size[1]/correctedFit.aspect-1)>.18;
+      if(!correctedFit.aligned&&(!changed||correctedFit.attempts>=2))return false;
     }
     return error>.08;
   }
@@ -345,7 +352,9 @@
       const pixels=targetPixels(),signature=fitSignature(pixels);
       const repairing=signature===correction&&needsCorrection(pixels);
       if(signature===layoutSignature&&!repairing)return;
-      if(repairing)correctedFit={...pixels,at:performance.now(),aligned:false};
+      if(repairing)correctedFit={...pixels,at:performance.now(),aligned:false,aspect:size[0]/size[1],
+        attempts:correctedFit?.signature===signature&&!correctedFit.aligned?correctedFit.attempts+1:1,signature};
+      else correctedFit=null;
       const flight={};fitFlight=flight;layoutSignature=signature;
       try{
         const reply=await ui.request('winFit',{window:active,...pixels});
@@ -384,7 +393,9 @@
       updateViewportLayout();
     });
   }
-  new ResizeObserver(updateViewportLayout).observe(main);
+  const windowLayoutObserver=new ResizeObserver(viewportChanged);
+  windowLayoutObserver.observe(main);
+  windowLayoutObserver.observe(viewport);
   window.addEventListener('resize',viewportChanged,{passive:true});
   window.visualViewport?.addEventListener('resize',viewportChanged,{passive:true});
   screen.orientation?.addEventListener?.('change',viewportChanged);

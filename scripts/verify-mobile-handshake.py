@@ -58,6 +58,10 @@ async def check_cold_retry():
     requests=[]
     warm=[]
     s.warm_relay_soon=lambda **kwargs:warm.append(kwargs)
+    assert s.direct_only
+    s._refresh_relay_if_due(time.monotonic())
+    assert not warm
+    s.direct_only=False  # Exercise the opt-in path with a simulated server.
     class Client:
         def __init__(self, **kwargs):assert kwargs['trust_env'] is False
         async def __aenter__(self):return self

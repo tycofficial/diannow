@@ -31,6 +31,13 @@ wide, tall = viewport.fitted_size(960, 2800, 5000, 5000, minimum_width=3900)
 assert wide == 3840 and tall % 2 == 0 and wide * tall <= 3840 * 2160
 
 
+# A landscape viewer with a portrait ChatGPT surface on the primary screen.
+assert viewport.aspect_correction((1280,720),(0,0,722,900),(1920,1032))==(1600,900)
+assert viewport.aspect_correction((2560,1440),(0,0,722,900),(2560,1440))==(1600,900)
+assert viewport.aspect_correction((2574,1447),(0,0,1294,1447),(2574,1447),(14,7))==(1294,727)
+assert viewport.aspect_correction((1920,1080),(0,0,1920,1080),(1920,1080)) is None
+
+
 def verify_phone_aspect():
     win = Windows(work_area=(0, 0, 3840, 2160))
     attached = [{'primary': True, 'attached': True, 'bounds': (0, 0, 3840, 2160), 'refresh': 60}]
@@ -632,7 +639,28 @@ def verify_private_app_fit():
         finally:
             place.close()
         assert ui.actual==original and main['bounds']==(0,0,1024,768)
-    print('PASS: manual app fit, auto and 480p reset, exclusive closed-lid checks, restore without display changes')
+    main['bounds']=(0,0,1920,1080)
+    ui=Windows(work_area=(0,0,1920,1032),actual=original)
+    with ExitStack() as stack:
+        for key,value in (('physical_pixels',nullcontext),('user',ui),('identity',lambda _:42),
+                          ('displays',lambda:[main]),('_reserved_extended_names',set)):
+            stack.enter_context(patch.object(viewport,key,value))
+        stack.enter_context(patch.object(viewport,'WINDOW_RESIZE_TIMEOUT',.02))
+        place=viewport.WindowPlacement(21,42)
+        try:
+            for enlarged in (False,True):
+                desk.quiet_window_pixels=enlarged
+                ui.resize_override=(100,20,722,900)
+                session.fit_owned(place,dict(event,width=1280,height=720))
+                assert place.fitted_window_size==(1600,900), place.fitted_window_size
+                assert ui.actual==(160,66,1600,900)
+                before=len(ui.placed)
+                session.fit_owned(place,dict(event,width=1280,height=720))
+                assert len(ui.placed)==before,'Repeated fit should leave the corrected window alone'
+        finally:
+            place.close()
+        assert ui.actual==original
+    print('PASS: landscape correction, app fit, 480p reset, closed-lid checks and original window restore')
 
 
 verify_private_app_fit()

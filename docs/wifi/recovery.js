@@ -4,6 +4,7 @@
   let spare=null,epoch=0,preparing=null,directPreparation=null;
   let emptyUntil=0;
   function nextRoute(attempt){
+    if(window.diannowRoute?.directOnly)return 'direct';
     // Mixed still gathers direct candidates. Avoid a redundant STUN-only
     // attempt when that same network just produced an empty description.
     return attempt==='mixed'?'tcp':attempt==='tcp'&&performance.now()>=emptyUntil?'direct':'mixed';
@@ -133,10 +134,9 @@
       emptyUntil=performance.now()+30000;
       rememberDirectPath(false);
     }
-    // Only after the automatic relay attempt: a browser can still send ICE
-    // checks to the host's answer. Let the host learn a peer-reflexive pair
-    // instead of immediately ending a check list containing no usable address.
-    if(allowReverse&&!route.relayOnly&&!route.directOnly&&!direct&&!relay&&
+    // A browser without public candidates can still send checks to the
+    // host's public endpoint. Keep the peer-reflexive path open on retry.
+    if(allowReverse&&!route.relayOnly&&!direct&&!relay&&
        /^m=/m.test(sdp)&&/^a=ice-ufrag:\S+/m.test(sdp)&&/^a=ice-pwd:\S+/m.test(sdp)){
       sdp=sdp.replace(/^a=end-of-candidates[ \t]*(?:\r?\n|$)/gm,'');
       iceStage='reverse';
@@ -198,7 +198,7 @@
       let peer;
       // A returning viewer can isolate SCTP from video on its first direct
       // offer. Keep the ordinary bundled recovery path for failed links.
-      const separate=previous===null&&hasRecentDirectPath();
+      const separate=previous===null&&hasRecentDirectPath()&&!window.diannowRoute?.directOnly;
       try{peer=newPeer(servers,separate);entry.slot=create(servers,separate,peer);entry.slot.local.catch(cancel);}
       catch{peer?.close();finish();}
     },0);});
@@ -292,7 +292,7 @@
           settlingForDirect=true;clearTimeout(settle);
           // Give the other IP family a short chance to arrive without
           // delaying every connection until all STUN servers answer.
-          settle=setTimeout(finish,paths.every(path=>path.mapped)?80:160);
+          settle=setTimeout(finish,retry&&!relay?260:paths.every(path=>path.mapped)?80:160);
         }else if(directReady&&relay&&!tcp&&!directGrace&&!forcedRelay){
           // A routable direct path and a slow TURN allocation can coexist on
           // mobile and non-mobile links alike, including unknown link types.

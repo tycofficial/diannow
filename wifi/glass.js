@@ -156,10 +156,10 @@
     content.append(orbit,caption,detail,retry);scene.append(content);scene.hidden=true;
     screen.closest?.('main')?.append(scene);
     const steps=new Map([['access-ready',22],['route-ready',36],['offer-created',48],['offer-sent',60],
-                         ['answer-preparing',68],['answer-received',74],['connected',86]]);
+                         ['answer-preparing',68],['answer-received',74],['connected',86],['video-requested',90]]);
     const titles={'connecting':'正在验证设备','access-ready':'正在选择线路','route-ready':'正在准备连接',
-      'offer-created':'正在发送请求','offer-sent':'等待电脑应答','answer-preparing':'电脑正在准备画面',
-      'answer-received':'正在建立连接','connected':'正在接收画面','connection-error':'正在恢复连接'};
+      'offer-created':'正在发送请求','offer-sent':'等待电脑应答','answer-preparing':'电脑正在应答',
+      'answer-received':'正在建立直连','connected':'正在确认操作通道','video-requested':'正在等待首帧','connection-error':'直连中断，正在重试'};
     let peak=0,phase='connecting',linked=false,painted=false,finishTimer=0,finished=false,completed=false;
     let retries=0,began=false,started=0,ticker=0,frame=0,shown=0,target=-1;
     const reduce=window.matchMedia?.('(prefers-reduced-motion: reduce)');
@@ -192,7 +192,7 @@
       const seconds=began?Math.max(0,Math.floor((now()-started)/1000)):0;
       const time=seconds<60?seconds+' 秒':Math.floor(seconds/60)+' 分 '+seconds%60+' 秒';
       detail.textContent=(retries?'第 '+retries+' 次重试 · ':'')+'已用 '+time;
-      retry.hidden=seconds<8||phase==='connecting'||linked;
+      retry.hidden=seconds<8||phase==='connecting'||painted;
     }
     function render(){
       const message=status.textContent;
@@ -208,8 +208,8 @@
       meter.hidden=!pending||complete&&finished;ready.hidden=!complete||!finished;
       // Leave login, manual stop, playback prompts and the first usable frame unobstructed.
       scene.hidden=!pending||complete||completed||painted&&linked||/轻点画面|点击画面/.test(overlay.textContent);
-      const title=linked?(painted?'正在确认操作':'正在接收画面'):titles[phase];
-      const actual=linked?painted||confirmed?94:86:steps.get(phase)||0;
+      const title=linked&&painted?'正在确认操作':titles[phase];
+      const actual=linked&&(painted||confirmed)?94:steps.get(phase)||0;
       const retained=!complete&&peak>actual;
       const hint=retained?'本轮最远 '+peak+'%，'+title:title;
       if(caption.textContent!==title)caption.textContent=title;
@@ -236,6 +236,9 @@
         if(painted)return;
         painted=true;boot.awaitingFrame=false;
       }else if(steps.has(step)){
+        // An old control channel can send a final state while its successor
+        // is negotiating. Only the current connection can request a frame.
+        if(step==='video-requested'&&!linked)return;
         if(!began){began=true;started=now();}
         if(steps.get(step)<(steps.get(phase)||0))return;
         peak=Math.max(peak,steps.get(step));phase=step;

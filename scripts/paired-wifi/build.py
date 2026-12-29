@@ -31,7 +31,7 @@ begin = page.index('  const attemptServers=tcpFallback?')
 end = page.index('pc=new RTCPeerConnection', begin)
 page = page[:begin] + '  const attemptServers=iceServers;' + page[end:]
 once('await gatherForOffer(active,relayAvailable,!fullGather);','await gatherForOffer(active,relayAvailable&&fullGather,true);')
-once('  const offer=active.localDescription;', r'''  const allowReverse=forceRelay||(attemptRoute==='mixed'&&(!fullGather||!window.diannowRoute.compatibleRelays(iceServers).length));
+once('  const offer=active.localDescription;', r'''  const allowReverse=(window.diannowRoute.directOnly&&separateOnRetry)||forceRelay||(attemptRoute==='mixed'&&(!fullGather||!window.diannowRoute.compatibleRelays(iceServers).length));
   const offer=window.diannowRecovery.localOffer(active,allowReverse);
   // A mobile browser with no local candidates cannot use an empty first
   // offer on a UDP-blocked network. Reuse a late authenticated TURN reply
@@ -50,7 +50,7 @@ once('  const offer=active.localDescription;', r'''  const allowReverse=forceRel
 once("let reply;\n try{reply=await api('/api/ice',{cache:'no-store'})}catch{return}","const reply=await api('/api/ice',{cache:'no-store'});")
 once("viewerRelayTransport:tcpFallback?'tcp':undefined", 'wifiRelay:fullGather')
 once('12.02 · 23</small>','Diannow next</small>')
-once('const VIEWER_BUILD=24;','const VIEWER_BUILD=119;')
+once('const VIEWER_BUILD=24;','const VIEWER_BUILD=120;')
 once("const mode=document.getElementById('deviceMode').value;pad.hidden=mode!=='trackpad';",
      """const mode=document.getElementById('deviceMode').value;
  if(mode==='trackpad'){window.diannowRecovery.discard();window.diannowMode.select('pad');return;}
@@ -100,7 +100,7 @@ page=page[:begin]+"""const forceRelay=attemptRoute==='tcp';
   const fallbackServers=forceRelay&&fullGather?window.diannowRoute.compatibleRelays(iceServers):[];
   if(forceRelay&&!fallbackServers.length)throw Error('电脑未提供 TCP/TLS 中继，正在重新尝试');
   const slot=window.diannowRecovery.take(forceRelay?fallbackServers:attemptServers,routeLost,
-    forceRelay||(returningDirect&&attemptRoute==='direct')||(!mobile&&(fullGather||separateOnRetry)),retryDirect?previousPeer:null,
+    !window.diannowRoute.directOnly&&(forceRelay||(returningDirect&&attemptRoute==='direct')||(!mobile&&(fullGather||separateOnRetry))),retryDirect?previousPeer:null,
     forceRelay?(window.diannowRoute.relayOnly?'only':'preferred'):null);
   pc=slot.peer;"""+page[end:]
 begin=page.index("  control=pc.createDataChannel('input'")
@@ -477,7 +477,7 @@ window.diannowRetryDesktopFrame=()=>{
 function syncVideoState(force=false){const enabled=wantsDesktopVideo(),now=Date.now();""")
 once("value.videoEnabled!==!document.hidden)syncVideoState(true)", "value.videoEnabled!==wantsDesktopVideo()&&Date.now()-lastVideoStateSentAt>=1000)syncVideoState(true,true)")
 once("function syncVideoState(force=false){const enabled=wantsDesktopVideo()", "function syncVideoState(force=false,reassert=false){const enabled=wantsDesktopVideo()")
-once("if(!send({type:'videoState',enabled}))return false;", "if(!send({type:'videoState',enabled,reassert}))return false;")
+once("if(!send({type:'videoState',enabled}))return false;", "if(!send({type:'videoState',enabled,reassert}))return false;if(enabled&&connected&&firstFrameMs===null)window.desktopBoot?.stage?.('video-requested');")
 once("videoRequestedEnabled:document.hidden?0:1", "videoRequestedEnabled:wantsDesktopVideo()?1:0")
 once("function send(event,fast=false,legacyState=false){","""function send(event,fast=false,legacyState=false){
  if(window.diannowLid?.restricted?.()&&['move','relative','touch','button','wheel','key','keyState','text'].includes(event.type))return false;
@@ -1114,7 +1114,7 @@ once("clearTimeout(autoRetry);lastFrame=Date.now();statusEl.textContent=", "clea
 once("inputAckMs=Math.max(0,inputAckAt-sentAt);pendingInputTimes.delete(value.id)", "inputAckMs=Math.max(0,inputAckAt-sentAt);lastHostApply=Number.isFinite(value.hostQueueApplyMs)?value.hostQueueApplyMs:null;lastHostDispatch=Number.isFinite(value.hostReplyWaitMs)?value.hostReplyWaitMs:null;pendingInputTimes.delete(value.id)")
 once("const pendingInputTimes=new Map();", "let lastHostApply=null,lastHostDispatch=null;const pendingInputTimes=new Map();")
 once("+' · 接收完整帧 '+", "+(inputAckAt!==null&&lastHostApply!==null?' · 主机接收到执行 '+formatMs(lastHostApply)+' ms · 执行到发回 '+formatMs(lastHostDispatch)+' ms':'')+' · 接收完整帧 '+")
-route_option='<label>网络线路 <select id="routePolicy"><option value="auto">优先直连 · 自动回退</option><option value="direct">仅直连</option><option value="tcp">兼容中继 · TCP/TLS</option></select></label>'
+route_option='<label>网络线路 <select id="routePolicy" disabled><option value="direct">仅直连</option></select></label>'
 once('<label>声音播放 ',route_option+'<label>声音播放 ')
 once('function primeRecovery(){','function primeRecovery(){if(window.diannowRoute.directOnly||window.diannowRoute.relayOnly||observedRoute!==true||!transportLost())return;')
 once("function usedRelayRecently(){","""window.addEventListener('diannow-network-change',event=>{
@@ -1131,7 +1131,7 @@ once("if(usedRelayRecently())fullGatherNext=true;observedRoute=null;", """const 
   if(!current())return;
   connectStages={pageReadyMs:Math.max(0,accessStart-frameTimingStart),accessMs:Math.max(0,performance.now()-accessStart)};
   const returningDirect=!attemptedMedia&&!retryDirect&&window.diannowRecovery.hasRecentDirectPath();
-  const separateOnRetry=attemptedMedia&&!retryDirect;
+  const separateOnRetry=attemptedMedia&&(!retryDirect||window.diannowRoute.directOnly);
   const mobile=window.diannowRoute.mobileLink();
   const budget=mobile?6800:attemptedMedia?7500:9000;attemptedMedia=true;
   let waitingForAnswer=false;
@@ -1601,12 +1601,12 @@ begin=page.index('const oskPanel=')
 end=page.index("document.getElementById('keyboard').onclick=",begin)
 page=page[:begin]+(root/'scripts/paired-wifi/viewer-keyboard.js').read_text(encoding='utf8')+'\n'+page[end:]
 once("inputDrainTimer=null;flushInputQueue()},25)", "inputDrainTimer=null;flushInputQueue()},12)")
-once('</head>','<meta name="apple-mobile-web-app-capable" content="yes"><meta name="mobile-web-app-capable" content="yes"><link rel="stylesheet" href="./glass.css?v=119"><script defer src="./glass.js?v=119"></script><script defer src="./window-scene.js?v=119"></script><script src="./accessory-lock.js" defer></script><script src="./files.js" defer></script><script src="./camera.js" defer></script><script src="./speaker.js" defer></script></head>')
-page=re.sub(r'(<script src="\./[a-z-]+\.js)"',r'\1?v=119"',page)
+once('</head>','<meta name="apple-mobile-web-app-capable" content="yes"><meta name="mobile-web-app-capable" content="yes"><link rel="stylesheet" href="./glass.css?v=120"><script defer src="./glass.js?v=120"></script><script defer src="./window-scene.js?v=120"></script><script src="./accessory-lock.js" defer></script><script src="./files.js" defer></script><script src="./camera.js" defer></script><script src="./speaker.js" defer></script></head>')
+page=re.sub(r'(<script src="\./[a-z-]+\.js)"',r'\1?v=120"',page)
 for folder in (root/'wifi',root/'docs'/'wifi'):
     folder.mkdir(parents=True,exist_ok=True)
     (folder/'index.html').write_text(page,encoding='utf8',newline='\n')
-    (folder/'version.json').write_text('{"build":119}\n',encoding='utf8',newline='\n')
+    (folder/'version.json').write_text('{"build":120}\n',encoding='utf8',newline='\n')
     if folder != root/'wifi':
         for asset in ('signal.js','access.js','input-health.js','recovery.js','mode.js','quiet-power.js','pad.js','pad-gestures.js','host-directory.json','glass.js','glass.css','window-scene.js'):
             (folder/asset).write_bytes((root/'wifi'/asset).read_bytes())

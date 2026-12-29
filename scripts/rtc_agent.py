@@ -2713,7 +2713,9 @@ class DesktopAgent:
         if session_id:
             for session in self.sessions:
                 if (session.session_id==session_id and session.answer_result is not None
-                        and not getattr(session,'_wifi_revoked',False)):return session.answer_result
+                        and not session.closed and getattr(session,'close_task',None) is None
+                        and not getattr(session,'_wifi_revoked',False) and not session.expired()):
+                    return session.answer_result
         if sum(not session.closed for session in self.sessions)>=4:raise RuntimeError('Too many active desktop viewers. Close an unused viewer and retry.')
         session=DesktopSession(self,session_id,accessory_device);session.viewer_id=viewer;self.sessions.append(session)
         try:

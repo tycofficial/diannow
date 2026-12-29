@@ -30,7 +30,7 @@ class StunFixture(asyncio.DatagramProtocol):
         if self.respond:
             response = stun.Message(
                 stun.Method.BINDING, stun.Class.RESPONSE, message.transaction_id,
-                {'XOR-MAPPED-ADDRESS': ('198.51.100.8', source[1])})
+                {'XOR-MAPPED-ADDRESS': ('198.51.100.8', source[1] if self.respond is True else self.respond)})
             self.transport.sendto(bytes(response), source)
 
 
@@ -67,6 +67,28 @@ async def main():
             await warm.gather
             assert len(working_fixture.sources) == 3
             assert blocked_fixture.sources, 'The first STUN server was not exercised'
+
+            warm.created -= 15
+            assert warm.expired()
+            old=warm.peer
+            fresh=await warm.take(servers,claim_gather=True)
+            assert fresh is not old and old.connectionState=='closed' and warm.peer is None
+            await fresh.close()
+
+            # Both STUN services see the original socket, with distinct ports.
+            blocked_fixture.respond=12345
+            multi=new_peer(servers,RTCBundlePolicy.MAX_BUNDLE)
+            try:
+                multi.createDataChannel('pad')
+                await multi.setLocalDescription(await multi.createOffer())
+                conn=multi.sctp.transport.transport.iceGatherer._connection
+                direct=conn.local_candidates[0]
+                mapped=[c for c in conn.local_candidates if c.type=='srflx']
+                assert {c.port for c in mapped}=={12345,direct.port}
+                assert all(c.related_port==direct.port for c in mapped)
+            finally:
+                await multi.close()
+                blocked_fixture.respond=False
 
             working_fixture.respond = False
             no_stun = new_peer(servers)

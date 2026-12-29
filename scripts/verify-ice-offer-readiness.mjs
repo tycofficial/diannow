@@ -287,7 +287,7 @@ const emit=(pc,line,mid='input',ufrag='current')=>pc.dispatchEvent(Object.assign
   assert.equal(api.iceDiagnostic().iceCount,0);
   for(const policy of ['relayOnly','directOnly']){
     window.diannowRoute[policy]=true;
-    assert.equal(api.localOffer(peer,true).reverse,false);
+    assert.equal(api.localOffer(peer,true).reverse,policy==='directOnly');
     window.diannowRoute[policy]=false;
   }
   peer.localDescription={type:'offer',sdp:'v=0\r\n'};

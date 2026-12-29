@@ -8,7 +8,7 @@ from unittest.mock import AsyncMock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent/'paired-wifi'))
 from aiortc import RTCConfiguration, RTCPeerConnection, RTCIceServer
-from host import DIRECT_ICE, EXTRA_STUNS, Service, STUN
+from host import DIRECT_ICE, EXTRA_STUNS, Service, STUN, SupersededOffer
 from realtime_clock import run_realtime
 from warm_transport import WarmTransport
 
@@ -78,8 +78,13 @@ async def check_credential_contention():
     async def credentials():
         waiting.set();await resume.wait()
     s.relay_configuration=credentials
-    async def ask(name,**preferences):
-        return await s.create_answer(name,{'preferences':preferences,'sdp':'v=0'})
+    async def ask(name,viewer=None,**preferences):
+        return await s.create_answer(name,{'viewerId':viewer,'preferences':preferences,'sdp':'v=0'})
+    assert s.direct_only
+    await asyncio.wait_for(ask('legacy',wifiRelay=True),.25)
+    direct_urls = [STUN['urls'], *EXTRA_STUNS['urls']]
+    assert not waiting.is_set() and paths.pop()==('legacy',direct_urls)
+    s.direct_only=False  # Exercise the optional relay path only in this fixture.
     relay=asyncio.create_task(ask('relay',wifiRelay=True))
     await asyncio.wait_for(waiting.wait(),.25)
     assert not s.gate.locked()
@@ -89,6 +94,17 @@ async def check_credential_contention():
     direct_urls = [STUN['urls'], *EXTRA_STUNS['urls']]
     assert paths == [('normal',direct_urls),('strict',direct_urls),
                      ('relay',[STUN['urls'],'turn:127.0.0.1:3478'])]
+    waiting.clear();resume.clear()
+    old=asyncio.create_task(ask('delayed','same',wifiRelay=True))
+    await asyncio.wait_for(waiting.wait(),.25)
+    await ask('fresh','same',directOnly=True)
+    resume.set()
+    try:
+        await old
+        raise AssertionError('late offer retired the newer session')
+    except SupersededOffer:
+        pass
+    assert paths[-1]==('fresh',direct_urls) and not s._pending_offers
     p=WarmTransport();p.start([])
     miss=await p.take(servers({'iceServers':[STUN]}))
     assert miss is not p.peer

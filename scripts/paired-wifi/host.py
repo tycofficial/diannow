@@ -306,7 +306,13 @@ class AnswerCopies:
         for binding in list(self.records):self.forget(binding)
 
 
+class SupersededOffer(Exception):
+    """A newer authenticated attempt by the same viewer already took over."""
+
+
 class Service(LidAccess):
+    # This installation is direct-only, including requests from cached clients.
+    direct_only = True
     heartbeat_interval = 5
     standby_check_interval = STANDBY_CHECK_SECONDS
     standby_heartbeat_interval = 10.0  # Transport keepalive, independent of the minute check.
@@ -740,6 +746,7 @@ class Service(LidAccess):
             raise RuntimeError('configured TURN unavailable')
 
     def _refresh_relay_if_due(self, now):
+        if self.direct_only:return
         if self.rolling or self.is_light_sleep() or now<getattr(self,'relay_refresh_at',0):
             return
         if getattr(self,'ice',None) is None:
@@ -776,6 +783,7 @@ class Service(LidAccess):
         return config if isinstance(config,dict) else getattr(self,'ice',{'iceServers':[STUN]})
 
     def warm_relay_soon(self, *, refresh=False):
+        if self.direct_only:return
         if self.rolling or self.is_light_sleep() or not getattr(self,'state',None) or getattr(self,'ice_lock',None) is None:return
         task=getattr(self,'relay_warm_task',None)
         if task is not None and not task.done():return
@@ -798,6 +806,7 @@ class Service(LidAccess):
         self.warm.start(native.desktop_ice_servers(config))
 
     def prime_soon(self):
+        if self.direct_only:return
         if self.is_light_sleep():return
         if self.warm_job is None or self.warm_job.done():
             self.warm_job=asyncio.create_task(self.prime())
@@ -811,7 +820,7 @@ class Service(LidAccess):
             native=await self._media_module()
             from warm_transport import WarmTransport
             if self.direct_warm is None:self.direct_warm=WarmTransport()
-            if self.direct_warm.peer is not None and time.monotonic()-self.direct_warm.created>100:
+            if self.direct_warm.peer is not None and self.direct_warm.expired():
                 await self.direct_warm.close()
             self.direct_warm.start(native.desktop_ice_servers({'iceServers':DIRECT_ICE}))
         self.direct_job=asyncio.create_task(prepare())
@@ -867,13 +876,25 @@ class Service(LidAccess):
             await self.close_desktop()
 
     async def create_answer(self, req, desc, accessory_device=None):
+        if self.direct_only:
+            # Stale clients may still offer TURN from a previously cached config.
+            desc={**desc, 'preferences':{**(desc.get('preferences') or {}), 'directOnly':True, 'wifiRelay':False},
+                  'sdp':re.sub(r'^a=candidate:[^\r\n]*\btyp relay\b[^\r\n]*(?:\r?\n|$)', '', desc['sdp'], flags=re.I|re.M)}
+        viewer=desc.get('viewerId')
+        key=None
+        if desc.get('mode')!='pad' and isinstance(viewer,str) and 0<len(viewer)<=80:
+            key=(accessory_device,viewer)
+            if not hasattr(self,'_pending_offers'):self._pending_offers={}
+            self._pending_offers[key]=req
         self._session_starting = getattr(self, '_session_starting', 0) + 1
         try:
-            return await self._create_answer(req, desc, accessory_device=accessory_device)
+            return await self._create_answer(req, desc, accessory_device=accessory_device, pending_key=key)
         finally:
             self._session_starting -= 1
+            if key is not None and self._pending_offers.get(key)==req:
+                self._pending_offers.pop(key,None)
 
-    async def _create_answer(self, req, desc, accessory_device=None):
+    async def _create_answer(self, req, desc, accessory_device=None, pending_key=None):
         if self.is_light_sleep():raise RuntimeError('host-in-light-sleep')
         snapshot=self._require_lid(desc)
         if desc.get('mode')=='pad':
@@ -902,6 +923,8 @@ class Service(LidAccess):
         async with asyncio.timeout(self.desktop_gate_timeout):
             await self.gate.acquire()
         try:
+            if pending_key is not None and self._pending_offers.get(pending_key)!=req:
+                raise SupersededOffer()
             self.last_used=time.monotonic()
             if self.native is None:self.native=await self._media_module()
             self._require_lid(desc,snapshot)
@@ -913,6 +936,8 @@ class Service(LidAccess):
             self._require_lid(desc,snapshot)
             allowed=getattr(self.agent,'wifi_access_allowed',None)
             if allowed is not None and not allowed():raise LidDenied('host-view-unavailable')
+            if pending_key is not None and self._pending_offers.get(pending_key)!=req:
+                raise SupersededOffer()
             self.agent.selected_turn_transport=config.get('selectedTurnTransport','unchanged')
             self.agent.ice_config=config
             self.agent.ice_servers=self.native.desktop_ice_servers(config)
@@ -948,8 +973,12 @@ class Service(LidAccess):
             conn=getattr(getattr(transport,'transport',None),'_connection',None)
             for pair in getattr(conn,'_nominated',{}).values():
                 pair_types.append([pair.local_candidate.type,pair.remote_candidate.type])
+            checks=getattr(conn,'_check_list',())
             self.diag('media_state', **summary, req=req[:12], state=connection,
-                      elapsedMs=round(1000*(time.monotonic()-began)), pairs=pair_types)
+                      elapsedMs=round(1000*(time.monotonic()-began)), pairs=pair_types,
+                      ice=getattr(peer,'iceConnectionState',None), checks=len(checks),
+                      succeeded=sum(getattr(getattr(p,'state',None),'name','')=='SUCCEEDED' for p in checks),
+                      incoming=len(getattr(conn,'_early_checks',())))
         def expire_unrouted():
             # Do not hold a negotiation slot for the full desktop idle timeout
             # if a browser offered no addresses and never sent an ICE check.
@@ -1090,13 +1119,13 @@ class Service(LidAccess):
                 outcome['value']=self.grants.enroll(handle,desc.get('device'))
             elif desc['type'] in ('ice-config','pad-config'):
                 self.last_used=time.monotonic()
-                if desc.get('directOnly') is True:
+                if self.direct_only or desc.get('directOnly') is True:
                     config={'iceServers':DIRECT_ICE,'relayAvailable':False}
                 else:
                     # Send the usable server list promptly. Picking the fastest
                     # local allocation can continue while the browser gathers.
                     config=await self.resolved_relay_configuration(wait_selected=0)
-                if desc['type']=='ice-config' and not desc.get('directOnly') and not self.is_light_sleep():
+                if desc['type']=='ice-config' and not self.direct_only and not desc.get('directOnly') and not self.is_light_sleep():
                     self.relay_last_used=self.last_used
                     self.prime_soon()
                 outcome['value']={'type':'ice-config',**config,'padProtocol':2}
@@ -1110,7 +1139,7 @@ class Service(LidAccess):
                     if getattr(self,'quiet_power',None) is not None:
                         outcome['value']['quietPower']=1
                         outcome['value']['power']=self.quiet_power.compact_snapshot()
-                if desc['type']=='pad-config' and not desc.get('directOnly') and not self.is_light_sleep():self.prepare_pad()
+                if desc['type']=='pad-config' and not self.direct_only and not desc.get('directOnly') and not self.is_light_sleep():self.prepare_pad()
             else:
                 device=handle if isinstance(handle,str) and handle.startswith('d-') else None
                 snapshot=self._require_lid(desc)
@@ -1140,6 +1169,9 @@ class Service(LidAccess):
                 outcome['value']['lidAccess']=self._lid_access()
                 if outcome['value'].get('offerReplayEpoch'):
                     outcome['value']['offerGzip']=1
+        except SupersededOffer:
+            self.diag('offer_superseded',req=req[:12])
+            return
         except LidDenied as error:
             outcome={'error':str(error)}
         except Exception as error:
@@ -1176,7 +1208,7 @@ class Service(LidAccess):
     async def clean_idle_media(self):
         if self.direct_warm is not None and self.direct_warm.peer is not None and (self.is_light_sleep() or time.monotonic()-self.direct_last_used>90):
             await self.direct_warm.close()
-        if not self.is_light_sleep() and time.monotonic()-self.relay_last_used < 90:
+        if not self.direct_only and not self.is_light_sleep() and time.monotonic()-self.relay_last_used < 90:
             self.prime_soon()
         elif self.warm is not None and self.warm.peer is not None and not self.gate.locked():
             await self.warm.close()

@@ -90,10 +90,9 @@
       };
     }
   }
-  const directKey='diannow.direct-only';
-  let policy='auto';
-  try{const saved=localStorage.getItem(directKey);policy=saved==='1'?'direct':saved==='tcp'?'tcp':'auto';}catch{}
-  const directOnly=policy==='direct';
+  // This paired viewer uses direct ICE on every attempt, including old
+  // installs with a saved "auto" or "tcp" preference.
+  const directOnly=true;
   const succeededPair=pair=>pair?.type==='candidate-pair'&&pair.state==='succeeded';
   function canonicalIceAddress(value){
     if(!value)return '';
@@ -190,7 +189,7 @@
     channelRoutes,
     controlIceRtt,
     directOnly,
-    relayOnly:policy==='tcp',
+    relayOnly:false,
     mobileLink:()=>phone||navigator.connection?.type==='cellular',
     compatibleRelays(servers){
       return servers.flatMap(server=>{
@@ -211,8 +210,7 @@
     },
     bind(){
       const selector=document.getElementById('routePolicy');if(!selector)return;
-      selector.value=[...selector.options].some(option=>option.value===policy)?policy:directOnly?'direct':'auto';
-      selector.onchange=()=>{try{localStorage.setItem(directKey,selector.value==='direct'?'1':selector.value==='tcp'?'tcp':'0');}catch{selector.value=policy;return;}location.reload();};
+      selector.value='direct';selector.disabled=true;
     }
   };
   function forgetPreviousNetwork(event){

@@ -6,7 +6,7 @@ const source=fs.readFileSync(new URL('../wifi/window-scene.js',import.meta.url),
 const styles=fs.readFileSync(new URL('../wifi/glass.css',import.meta.url),'utf8');
 const section=(start,end)=>source.slice(source.indexOf(start),source.indexOf(end,source.indexOf(start)));
 const code=section('function windowStatus(', 'function clearRefresh(')+
-  section('function placeWindowPicture(', '  new ResizeObserver(')+section('function point(', 'function hideCandidate(')+
+  section('function placeWindowPicture(', '  const windowLayoutObserver=')+section('function point(', 'function hideCandidate(')+
   section('function setNativeSize(', 'function showNative(');
 const near=(actual,expected)=>assert.ok(Math.abs(actual-expected)<1e-8,actual+' ≠ '+expected);
 const bounds={x:83,y:167,left:83,top:167,width:795,height:1090};
@@ -89,6 +89,14 @@ for(const profile of ['480','576','1080','1440']){
   assert.deepEqual([layout.width,layout.height,layout.matchAspect,layout.browserFit],[980,1004,true,true],
     'Switching the transmission ceiling must not resize text or move app controls');
 }
+env.window.diannowMode={clientKind:'desktop',touchTablet:true};
+env.window.screen={orientation:{type:'portrait-primary'}};
+env.targetPixels();
+env.window.screen.orientation.type='landscape-primary';
+panel=true;Object.assign(bounds,{width:1280,height:720});
+const rotated=env.targetPixels();
+assert.deepEqual([rotated.width,rotated.height],[1536,864]);
+panel=false;
 env.window.diannowMode={clientKind:'desktop',touchTablet:false};
 env.window.screen={width:1440};
 Object.assign(bounds,{width:1440,height:824});

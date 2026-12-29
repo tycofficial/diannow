@@ -44,12 +44,15 @@ for(const paintFirst of [false,true]){
   const {status,meter,overlay,step,change,context,ready,progress}=page;
   assert.equal(progress(),22);assert.equal(meter.hidden,false);
   assert.equal(status.dataset.compact,'true');assert.equal(overlay.dataset.compact,'true');
+  step('video-requested');assert.equal(progress(),22,'ignore a previous session during reconnect');
   for(const [phase,value] of [['route-ready',36],['offer-created',48],['offer-sent',60],['answer-received',74],['connected',86]]){
     step(phase);assert.equal(progress(),value);
     assert.equal(meter.children[0].children[0].style.width,value+'%');
     assert.equal(meter.children[1].textContent,value+'%');
   }
   step('answer-received');assert.equal(progress(),86,'late stages cannot regress the meter');
+  assert.match(meter.title,/确认操作通道/);
+  step('video-requested');assert.equal(progress(),90);assert.match(meter.title,/等待首帧/);
   if(paintFirst)step('visible-frame');else change(ok);
   assert.equal(progress(),94);assert.equal(ready.hidden,true);assert.equal(status.dataset.ready,'false');
   step('video-recover');assert.equal(progress(),94);

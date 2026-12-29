@@ -78,6 +78,7 @@ try{
  });
  await page.routeWebSocket('**/*',socket=>socket.close());
  await page.addInitScript(()=>{
+   localStorage.setItem('diannow.direct-only','tcp'); // A stale old setting must not enable TURN.
    sessionStorage.setItem('diannow.quiet.standby','1');
    sessionStorage.setItem('diannow.quiet.resuming',String(Date.now()+30000));
  });
@@ -86,6 +87,8 @@ try{
    localStorage.setItem('diannow.phone-media-fit','cover');
  });
  await page.goto(origin+'/');
+ assert.deepEqual(await page.evaluate(()=>[diannowRoute.directOnly,diannowRoute.relayOnly,
+   diannowRoute.stun.every(s=>s.urls.startsWith('stun:')),document.querySelector('#routePolicy').value]),[true,false,true,'direct']);
  const booted=await page.evaluate(()=>[typeof window.testPeer,typeof window.diannowQuiet?.receive,document.querySelectorAll('.quiet-quality').length,document.querySelector('#overlay')?.textContent?.slice(0,160)]);
  assert.deepEqual(booted.slice(0,3),['function','function',2],JSON.stringify([booted,failures]));
  assert.deepEqual(await page.evaluate(()=>{
@@ -255,7 +258,7 @@ try{
  const open=page.locator('#windowWorkspace'), rows=picker.locator('.window-option');
  assert.equal(await page.locator('.glass-brand h1').textContent(),'Diannow next');
    assert.match(await page.locator('.glass-brand h1').getAttribute('data-build'),/^[0-9]+$/);
- const sizes=desktop?[[1366,768],[1920,1080]]:phone?[[375,599],[320,480],[812,300]]:[[320,568],[390,844],[844,390],[768,1024],[1024,768]];
+ const sizes=desktop?[[1366,768],[1920,1080]]:phone?[[375,599],[320,480],[812,300]]:[[320,568],[390,844],[844,390],[768,1024],[1024,768],[1280,720]];
  for(const [width,height] of sizes){
    await page.setViewportSize({width,height});
    await page.evaluate(()=>{fixture.shared=false;});
@@ -328,6 +331,19 @@ try{
    });
    assert(bounds.mode==='contain'&&Math.min(bounds.left,bounds.right,bounds.top,bounds.bottom)>=-1,JSON.stringify(bounds));
    if(width===375)assert(Math.abs(bounds.width-375)<1,JSON.stringify(bounds));
+   if(width===1280){
+     await page.evaluate(()=>fixture.frame(722,900));
+     await page.waitForFunction(()=>fixture.windows.at(-1).type==='winFit');
+     const corrected=await page.evaluate(()=>fixture.windows.at(-1));
+     assert(Math.abs(corrected.width/corrected.height-16/9)<.01);
+     await page.evaluate(()=>fixture.frame(1600,900));
+     const margins=await page.evaluate(()=>{
+       const view=document.querySelector('#windowSurface').getBoundingClientRect();
+       const paper=document.querySelector('.window-paper').getBoundingClientRect();
+       return [paper.left-view.left,view.right-paper.right,paper.top-view.top,view.bottom-paper.bottom];
+     });
+     assert(margins.every(x=>Math.abs(x)<1),JSON.stringify(margins));
+   }
    await checkButton(true);
    if([375,768,1366].includes(width)){
      for(const [el,x,y] of [[page.locator('#restoreTools'),width*.31,height*.3],[channels,width*.67,height*.72]]){
@@ -395,7 +411,7 @@ try{
  assert.equal(await page.evaluate(()=>fixture.windows.length),before);
  if(phone){
    await page.evaluate(()=>localStorage.setItem('diannow.start-mode','pad'));
-   await page.goto(origin+'/?windows=1&_release=119');
+   await page.goto(origin+'/?windows=1&_release=120');
    await page.evaluate(()=>{
      window.testPeer();
      const ch=window.diannowAppChannel(),send=ch.send.bind(ch);

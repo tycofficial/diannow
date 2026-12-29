@@ -103,6 +103,38 @@ def fitted_size(width, height, usable_width=3840, usable_height=3840, *, minimum
     return fit_width, fit_height
 
 
+def aspect_correction(request, actual, limits, padding=(0, 0)):
+    """Try one achievable app rectangle, accounting for a native size clamp."""
+    if not actual:
+        return None
+    dx, dy = padding
+    width, height = request[0]-dx, request[1]-dy
+    aw, ah = actual[2]-dx, actual[3]-dy
+    mw, mh = limits[0]-dx, limits[1]-dy
+    if min(width, height, aw, ah, mw, mh) <= 0:
+        return None
+    error = abs(aw*height/(ah*width)-1)
+    if error <= .025:
+        return None
+    # An app can impose a minimum height on a landscape layout or a
+    # minimum width in portrait. A single capped axis instead fixes the
+    # maximum scale. If both were replaced, keep the larger usable axis.
+    sx, sy = aw/width, ah/height
+    tol = WINDOW_RESIZE_TOLERANCE
+    if max(aw-width, ah-height)>tol or (aw<width-tol and ah<height-tol):
+        scale = max(sx, sy)
+    else:
+        scale = min(sx, sy)
+    scale = min(scale, mw/width, mh/height)
+    w2 = min(mw, math.ceil(width*scale/2)*2)
+    h2 = min(mh, math.ceil(height*scale/2)*2)
+    if (min(w2,h2)<2 or max(w2+dx,h2+dy)>MAX_CAPTURE_DIMENSION
+            or (w2+dx)*(h2+dy)>MAX_CAPTURE_PIXELS
+            or abs(w2*height/(h2*width)-1)+.01>=error):
+        return None
+    return w2+dx,h2+dy
+
+
 def monitor_work_area(bounds):
     x, y, width, height = bounds
     monitor = user.MonitorFromPoint(w.POINT(x+width//2,y+height//2),0)
@@ -524,6 +556,7 @@ class WindowPlacement:
                 raise ValueError('当前没有可用显示器')
             portrait = height > width
             x, y, usable_width, usable_height = monitor_work_area(screen['bounds'])
+            origin_x,origin_y=x,y
             preserve_portrait_layout = portrait and not match_aspect
             dpi = (get_window_dpi(self.hwnd) or 96) if preserve_portrait_layout and get_window_dpi else 96
             minimum = math.ceil(PORTRAIT_LAYOUT_WIDTH * dpi / 96) if preserve_portrait_layout else 320
@@ -614,22 +647,23 @@ class WindowPlacement:
                 self._check_access()
                 if user.SetWindowPos(self.hwnd, None, *geometry, flags):
                     actual = wait_for_geometry(self.hwnd, geometry)
-            # Some desktop apps enforce a larger minimum width or height.
-            # Honor it and expand the other axis once, instead of issuing the
-            # same impossible resize on every fit or cropping the app UI.
-            if (self.browser_fit and match_aspect and virtual and virtual.get('virtual')
-                    and centered_on(actual, screen['bounds']) and width and height
-                    and not near_geometry(actual,geometry)
-                    and (actual[2] > width+WINDOW_RESIZE_TOLERANCE or actual[3] > height+WINDOW_RESIZE_TOLERANCE)
-                    and 0 < actual[2] <= usable_width and 0 < actual[3] <= usable_height):
-                factor=max(actual[2]/width,actual[3]/height)
-                w2=min(usable_width,math.ceil(width*factor/2)*2)
-                h2=min(usable_height,math.ceil(height*factor/2)*2)
-                if (max(w2,h2)<=MAX_CAPTURE_DIMENSION and w2*h2<=MAX_CAPTURE_PIXELS
-                        and abs(w2*height/h2/width-1)+.01<abs(actual[2]*height/actual[3]/width-1)):
-                    adjusted=(x-(w2-width)//2,y-(h2-height)//2,w2,h2)
+            # Correct the selected app on either an independent display or
+            # the original desktop. Never change a monitor mode to fix bars.
+            if (self.browser_fit and match_aspect and actual
+                    and (pixel_fit or centered_on(actual,screen['bounds']))
+                    and not near_geometry(actual,geometry)):
+                padding=capture_padding(self.hwnd,actual)
+                limits=(fit_usable_w+padding[0],fit_usable_h+padding[1]) if pixel_fit else (usable_width,usable_height)
+                corrected=aspect_correction((width,height),actual,limits,padding)
+                if corrected:
+                    w2,h2=corrected
+                    adjusted=(origin_x+max(0,(usable_width-w2)//2),
+                              origin_y+max(0,(usable_height-h2)//2),w2,h2)
                     self._check_access()
-                    if identity(self.hwnd)==self.ident and user.SetWindowPos(self.hwnd,None,*adjusted,flags):
+                    if pixel_fit and not self._exclusive_source(quality=tier):
+                        raise ValueError('窗口权限已变化，取消放大')
+                    if (self.fit_owner and identity(self.hwnd)==self.ident and
+                            user.SetWindowPos(self.hwnd,None,*adjusted,flags)):
                         actual=wait_for_geometry(self.hwnd,adjusted)
             if pixel_fit and not near_geometry(actual, geometry):
                 self.mode_note = '应用限制了窗口尺寸，已保留可用画面'

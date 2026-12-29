@@ -31,6 +31,11 @@ async def main():
     again=await agent.answer(offer,session_id='retry-session')
     assert again is answer and SessionDouble.answer_calls==1
     assert len(agent.sessions)==1,'Failed publication created a second session.'
+    stale=agent.sessions[0]
+    stale.closed=True  # Slow teardown leaves the old answer in the list.
+    fresh=await agent.answer(offer,session_id='retry-session')
+    assert fresh is not answer and SessionDouble.answer_calls==2
+    agent.sessions.remove(stale)
     now=time.monotonic();session=agent.sessions[0]
     session.created_at=now-600;session.last_activity=now
     assert not session.expired(now),'An active viewer must survive regardless of age.'

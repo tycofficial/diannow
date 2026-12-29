@@ -84,24 +84,29 @@ def direct_stun_endpoints(servers):
     return tuple(dict.fromkeys((entry['host'], entry['port']) for entry in parsed))[:4]
 
 
-async def first_reflexive_candidate(protocol, endpoints):
+async def reflexive_candidates(protocol, endpoints):
+    """Keep distinct public mappings on this socket without waiting on dead servers."""
     probes = [asyncio.create_task(server_reflexive_candidate(protocol, endpoint))
               for endpoint in endpoints]
+    found = {}
+    loop = asyncio.get_running_loop()
     try:
-        async with asyncio.timeout(DIRECT_STUN_BUDGET):
+        async with asyncio.timeout(DIRECT_STUN_BUDGET) as budget:
             for completed in asyncio.as_completed(probes):
                 try:
                     candidate, _ = await completed
-                    return candidate
                 except (OSError, stun.TransactionError, KeyError, ValueError):
                     continue
+                if not found:
+                    budget.reschedule(min(budget.when(), loop.time() + .12))
+                found.setdefault((candidate.host, candidate.port), candidate)
     except TimeoutError:
         pass
     finally:
         for probe in probes:
             probe.cancel()
         await asyncio.gather(*probes, return_exceptions=True)
-    return None
+    return list(found.values())
 
 
 def install_direct_stun(connection, endpoints, routes=()):
@@ -120,10 +125,13 @@ def install_direct_stun(connection, endpoints, routes=()):
         sockets = [protocol for protocol in connection._protocols
                    if protocol.local_candidate.component == component
                    and ':' not in protocol.local_candidate.host]
-        lookups=[first_reflexive_candidate(protocol,endpoints) for protocol in sockets if endpoints]
+        lookups=[reflexive_candidates(protocol,endpoints) for protocol in sockets if endpoints]
         if routes:lookups.append(first_live_relay(connection,component,routes))
         mapped=await asyncio.gather(*lookups)
-        return candidates + [candidate for candidate in mapped if candidate is not None]
+        if routes:
+            relay=mapped.pop()
+            if relay is not None:candidates.append(relay)
+        return candidates + [candidate for group in mapped for candidate in group]
 
     connection.get_component_candidates = gather_component
 
@@ -186,8 +194,17 @@ class WarmTransport:
                                    peer.sctp.transport.transport.iceGatherer.gather())
         self.gather.add_done_callback(lambda task: None if task.cancelled() else task.exception())
 
+    def expired(self):
+        # A warm peer does not send keepalives until ICE starts. Don't hand a
+        # browser an old public UDP mapping after an idle period.
+        lifetime = 12 if direct_stun_endpoints(self.servers) else 100
+        return time.monotonic()-self.created > lifetime
+
     async def take(self, servers, *, claim_gather=False):
-        if self.peer is None or self.servers!=tuple(servers) or time.monotonic()-self.created>100:
+        if self.peer is None or self.servers!=tuple(servers):
+            return new_peer(servers)
+        if self.expired():
+            await self.close()
             return new_peer(servers)
         peer,task=self.peer,self.gather
         if claim_gather:

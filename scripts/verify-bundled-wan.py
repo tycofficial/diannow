@@ -12,7 +12,7 @@ from realtime_clock import run_realtime
 from control_transport import isolate_control
 
 
-async def offer_with_camera(separate, prewarmed, missing_input=False):
+async def offer_with_camera(separate, prewarmed, missing_input=False, reverse=False):
     browser=RTCPeerConnection(RTCConfiguration(iceServers=[],bundlePolicy=(
         RTCBundlePolicy.BALANCED if separate else RTCBundlePolicy.MAX_BUNDLE)))
     for kind in ('video','audio','video'):browser.addTransceiver(kind)
@@ -21,6 +21,11 @@ async def offer_with_camera(separate, prewarmed, missing_input=False):
     offer=sdp.SessionDescription.parse(browser.localDescription.sdp)
     first=offer.media[0]
     assert first.kind=='video' and first.ice_candidates
+    if reverse:
+        # The browser can reach the answer, but has no public address in
+        # its offer. The host must accept its authenticated inbound check.
+        first.ice_candidates.clear()
+        first.ice_candidates_complete=False
     expected={(c.ip,c.port) for c in first.ice_candidates}
     for media in offer.media[1:]:
         if missing_input and media.kind=='application':
@@ -99,6 +104,7 @@ async def main():
     for split in (False,True):
         for ready in (False,True):
             await offer_with_camera(split,ready)
+            if not split:await offer_with_camera(split,ready,reverse=True)
             if split:await offer_with_camera(split,ready,missing_input=True)
     print('PASS blocked UDP, TURN credentials, cancellation, camera BUNDLE and split control on cold and warm peers')
 
