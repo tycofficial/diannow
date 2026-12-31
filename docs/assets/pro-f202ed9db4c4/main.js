@@ -344,7 +344,7 @@ class Studio {
       case 'full': return this.fullscreen()
       case 'pad':
         this.pointer.setPad(!this.pointer.pad)
-        this.toast(this.pointer.pad ? '触控板 · 单指移动，双指滚动' : '已切回直接点击')
+        this.toast(this.pointer.pad ? '触控板 · 单指移动，双指滚动' : '直接触控 · 单指滚动，长按拖动，双指轻点右键')
         break
       case 'right': this.rightClick(!this.right); break
       case 'keys': return this.keyboard(!this.keys.visible)

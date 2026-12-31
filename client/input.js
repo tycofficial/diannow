@@ -11,6 +11,9 @@ export function picture(video) {
   return { x: box.x + (box.width - width) / 2, y: box.y + (box.height - height) / 2, width, height }
 }
 
+// Movement and wheel distance in CSS pixels, independent of stream resolution.
+const SLOP = 8, STEP = 46
+
 export class Pointer {
   constructor(stage, video, marker, send, onRight) {
     this.stage = stage
@@ -72,6 +75,7 @@ export class Pointer {
     const ids = [...this.contacts.keys()]
     this.contacts.clear()
     this.drag = this.multi = false
+    this.resetScroll()
     for (const id of ids) {
       if (this.stage.hasPointerCapture(id)) this.stage.releasePointerCapture(id)
     }
@@ -79,34 +83,76 @@ export class Pointer {
     this.pending = 0
   }
 
+  resetScroll() {
+    cancelAnimationFrame(this.wheelFrame)
+    this.axis = null
+    this.wheelFrame = this.ticks = this.scrollX = this.scrollY = this.residue = 0
+  }
+
+  flushScroll() {
+    cancelAnimationFrame(this.wheelFrame)
+    this.wheelFrame = 0
+    if (!this.ticks) return
+    // A full Windows wheel detent also works in controls that discard partial deltas.
+    this.send('wheel', { ...this.anchor, delta: 120 * bound(this.ticks, -20, 20), horizontal: this.axis === 'x' })
+    this.ticks = 0
+  }
+
+  scroll(dx, dy) {
+    // Keep the target under the initial finger, even when moving across panes.
+    // Count the centroid only once when both fingers move in the same direction.
+    if (!this.axis) {
+      this.scrollX += dx
+      this.scrollY += dy
+      if (distance(this.scrollX, this.scrollY) < SLOP) return
+      clearTimeout(this.holdTimer)
+      this.tapBlocked = true
+      this.axis = Math.abs(this.scrollX) > Math.abs(this.scrollY) ? 'x' : 'y'
+      const initial = this.axis === 'x' ? -this.scrollX : this.scrollY
+      this.ticks = Math.sign(initial)
+      this.residue = this.ticks * Math.max(0, Math.abs(initial) - SLOP)
+    } else {
+      this.residue += this.axis === 'x' ? -dx : dy
+    }
+    const more = Math.trunc(this.residue / STEP)
+    this.residue -= more * STEP
+    this.ticks += more
+    if (this.ticks && !this.wheelFrame) this.wheelFrame = requestAnimationFrame(() => this.flushScroll())
+  }
+
   begin(e) {
-    if (e.button > 2) return
-    const point = this.pad ? this.point : this.locate(e, true)
+    if (e.button > 2 || this.contacts.has(e.pointerId)) return
+    const first = !this.contacts.size
+    const point = this.pad || !first ? this.point : this.locate(e, true)
     if (!point) return
     e.preventDefault()
     this.stage.setPointerCapture(e.pointerId)
-    const first = !this.contacts.size
-    this.contacts.set(e.pointerId, { x: e.clientX, y: e.clientY, originX:e.clientX,originY:e.clientY })
+    cancelAnimationFrame(this.pending)
+    this.pending = 0
+    this.contacts.set(e.pointerId, { x: e.clientX, y: e.clientY, originX:e.clientX, originY:e.clientY })
     if (!first) {
       clearTimeout(this.holdTimer)
+      this.tapBlocked ||= this.multi || this.drag || this.travel >= SLOP
       if (this.drag) this.send('release', { ...this.point, button: this.button })
       this.drag = false
-      this.axis = null
-      this.scrollX = this.scrollY = 0
+      this.flushScroll()
+      this.resetScroll()
       this.multi = true
       return
     }
-    this.start = { x: e.clientX, y: e.clientY, at: performance.now() }
+    this.resetScroll()
+    this.started = performance.now()
     this.button = this.right || e.button === 2 ? 'right' : e.button === 1 ? 'middle' : 'left'
-    this.point = point
+    this.point = this.anchor = point
     this.travel = 0
-    this.multi = false
+    this.tapBlocked = this.multi = false
+    this.directTouch = !this.pad && e.pointerType === 'touch'
     if (e.pointerType === 'mouse' && !this.pad) {
       this.send('press', { ...point, button: this.button })
       this.drag = true
     } else {
       this.holdTimer = setTimeout(() => {
-        if (this.travel > 6 || this.multi) return
+        if (this.travel >= SLOP || this.multi || this.axis || !this.contacts.size) return
         this.send('press', { ...this.point, button: this.button })
         this.drag = true
       }, 340)
@@ -122,22 +168,12 @@ export class Pointer {
       prev.y = e.clientY
       this.travel = Math.max(this.travel, distance(e.clientX - prev.originX, e.clientY - prev.originY))
     }
-    if (this.multi) {
-      if (this.contacts.size > 1) {
-        this.scrollX += dx
-        this.scrollY += dy
-        if (!this.axis && Math.max(Math.abs(this.scrollX),Math.abs(this.scrollY)) > 7) {
-          this.axis = Math.abs(this.scrollX)>Math.abs(this.scrollY) ? 'x' : 'y'
-        }
-        if (this.axis) {
-          const horizontal = this.axis === 'x'
-          const delta = Math.round(horizontal ? -this.scrollX*2 : this.scrollY*2)
-          if (delta) {
-            this.send('wheel', { ...this.point,delta,horizontal })
-            this.scrollX = this.scrollY = 0
-          }
-        }
-      }
+    if (this.multi && prev) {
+      if (this.contacts.size === 2) this.scroll(dx / 2, dy / 2)
+      return
+    }
+    if (prev && this.directTouch && !this.drag) {
+      this.scroll(dx, dy)
       return
     }
     if (this.pad) {
@@ -161,15 +197,22 @@ export class Pointer {
   }
 
   end(e) {
-    if (!this.contacts.has(e.pointerId)) return
+    const prev = this.contacts.get(e.pointerId)
+    if (!prev) return
     clearTimeout(this.holdTimer)
-    cancelAnimationFrame(this.pending)
-    this.pending = 0
+    // Fast swipes can end between two browser animation frames.
+    if (prev.x !== e.clientX || prev.y !== e.clientY) this.move(e)
+    this.flushScroll()
+    if (this.pending) {
+      cancelAnimationFrame(this.pending)
+      this.pending = 0
+      this.send('move', this.point)
+    }
     this.contacts.delete(e.pointerId)
     if (this.contacts.size) return
     if (this.drag) {
       this.send('release', { ...this.point, button: this.button })
-    } else if (this.travel < 8 && !(this.multi && this.axis) && performance.now() - this.start.at < 550) {
+    } else if (!this.tapBlocked && this.travel < SLOP && performance.now() - this.started < 550) {
       this.send('tap', { ...this.point, button: this.multi ? 'right' : this.button })
     }
     this.multi = this.drag = false

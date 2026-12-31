@@ -160,6 +160,12 @@ class LabSession(Session):
         original = self.input.handle
 
         def restricted(target,msg):
+            if self.host.generated and os.environ.get("PRO_GESTURE_TEST")=="1" and msg.get("op")=="pointer":
+                # Observe only the disposable browser's decoded channel commands.
+                # Generated sessions never dispatch mouse messages to Windows.
+                self.host.audit.append([time.time_ns()//1000000,"gesture",
+                    {k:msg[k] for k in ("do","u","v","button","delta","horizontal") if k in msg}])
+                return
             if msg.get("op")=="pointer" and msg.get("do") in ("press","release"):
                 self.host.audit.append([time.time_ns()//1000000,"testmouse",msg.get("do")])
             if msg.get("do")=="clear":

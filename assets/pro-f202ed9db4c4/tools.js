@@ -209,6 +209,9 @@ export class Tools {
       app.pointer.speed = speed
       app.remember()
     })
+    panel.explain(app.pointer.pad
+      ? '触控板模式下，单指移动鼠标，双指滑动滚动页面。双指轻点是右键。'
+      : '单指滑动滚动页面，长按再移动可拖动。双指轻点是右键。')
     panel.add(panel.row('连接状态','signal','查看实际分辨率、帧率和延迟',() => this.diagnostics()))
     panel.add(panel.row('电源与静音','power','伪关机、待命与紧急关机',() => this.power()))
     panel.add(panel.row('重新连接','refresh','重新与这台电脑建立直连',() => app.reconnect()))
