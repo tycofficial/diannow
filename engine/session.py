@@ -47,11 +47,12 @@ class Session:
         self.control_pending = 0
         self.want_video = False
         self.hidden = False
+        self.needs_selection = False
         self.changing = False
         self.sizing = None
         self.video = Stream(self.can_send,self.broken)
         self.video.confirm_surface = self.confirm_surface
-        self.audio = Audio(host.router,self.owner,lambda: self.control() and not self.hidden,
+        self.audio = Audio(host.router,self.owner,lambda: self.control() and not self.hidden and not self.needs_selection,
                            speaker_allowed=lambda: not self.host.power.active)
         self.pc = peer(self.video,self.audio)
         self.pc.on("connectionstatechange",self.ice_update)
@@ -186,7 +187,7 @@ class Session:
         target = self.target
         active = target.mode if target and self.want_video else "off"
         status = dict(build=RELEASE,access=self.host.guard.mode,power=self.host.power.info(),view=active,
-                      devices=devices(self),
+                      devices=devices(self),chooseSource=self.needs_selection,
                       highPriority=self.host.high_priority(),
                       revision=self.host.guard.epoch,pending=self.epoch!=self.host.guard.epoch,
                       switching=self.changing,hidden=self.hidden,tier=self.tier.tier,hz=self.tier.hz,
@@ -486,6 +487,8 @@ class Session:
         mode = req["mode"]
         resume = mode=="resume"
         if resume:
+            if self.needs_selection and self.host.guard.mode=="control":
+                raise RuntimeError("原窗口不可用，请选择其他窗口或返回桌面。")
             mode = old.mode if old else "desktop"
         if self.host.guard.mode=="view":
             mode = "isolated"
@@ -527,6 +530,8 @@ class Session:
             if not self.can_send():
                 raise PermissionError()
             self.target = chosen
+            if not resume:
+                self.needs_selection = False
             self.pending_repair = False
             self.issues = 0
             self.last_progress = time.monotonic()
@@ -660,14 +665,17 @@ class Session:
             if self.pending_park==generation and not self.ended:
                 await self.finish_park()
 
-    async def suspend(self, restore=True):
+    async def suspend(self, restore=True, *, window_lost=False):
+        ticket = self.video.accepted if window_lost else 0
         self.recovery_receipt = None
         self.want_video = False
         self.video.invalidate()
         self.input.release()
         self.files.abort()
         self.pending_repair = False
-        await asyncio.gather(self.video.pause(),self.audio.pause(),return_exceptions=True)
+        release = (self.video.release_window(ticket,lambda:self.control() and not self.hidden)
+                   if ticket else self.video.pause())
+        await asyncio.gather(release,self.audio.pause(),return_exceptions=True)
         if restore:
             await asyncio.to_thread(self.layout.release,self.owner)
             self.target = self.selected = None
@@ -775,7 +783,11 @@ class Session:
         self.run(self.repair(why,self.target,self.video.generation))
 
     async def lost_source(self, message):
-        await self.suspend()
+        window_lost = bool(self.target and self.target.mode=="window" and self.want_video
+                           and not self.hidden and self.control())
+        if window_lost:
+            self.needs_selection = True
+        await self.suspend(window_lost=window_lost)
         if self.current() and not self.host.power.parked:
             self.send(dict(event="sourceLost",text=message,revision=self.epoch))
 

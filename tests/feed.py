@@ -13,7 +13,7 @@ from engine import worker
 from engine.frames import Latest
 
 
-def chart(width, height):
+def chart(width, height, marker=None):
     chart = np.empty((height + 512, width, 4), dtype=np.uint8)
     chart[:] = (238, 241, 243, 255)
     rng = np.random.default_rng(63)
@@ -26,6 +26,9 @@ def chart(width, height):
                         cv2.FONT_HERSHEY_DUPLEX, .56, (67, 55, 37, 255), 1, cv2.LINE_AA)
             dx = int(rng.integers(20, 79))
             chart[y+8:y+22, x+163:x+163+dx] = (120, 85+(line*5)%126, 26, 255)
+    if marker is not None:
+        colors = [(224,25,10,255),(10,25,224,255),(10,211,224,255)]
+        chart[:,width//2-20:width//2+20] = colors[marker]
     chart.setflags(write=False)
     return chart
 
@@ -33,10 +36,10 @@ def chart(width, height):
 class Scroll:
     backend = "Generated"
 
-    def __init__(self, fps, wanted, size=None):
+    def __init__(self, fps, wanted, size=None, marker=None):
         self.pending = None
         width, self.height = size or map(int, os.environ['PRO_GENERATED_SIZE'].split('x'))
-        pixels = chart(width, self.height)
+        pixels = chart(width, self.height,marker)
         alternating = os.environ.get("PRO_ALTERNATING")=="1"
         markers = alternating or bool(os.environ.get("PRO_SYNC"))
         if markers:
@@ -79,7 +82,7 @@ class Scroll:
                 if self.pending:
                     (w,h), self.pending = self.pending, None
                     self.height = h
-                    item = pixels = chart(w,h)
+                    item = pixels = chart(w,h,marker)
                 if green.is_set():
                     item = np.full_like(item,(0,135,0,255))
                 self.box.publish(item[start:start+self.height], sample+1, owned=True)
@@ -97,7 +100,7 @@ green = threading.Event()
 
 
 async def open_chart(target, fps, wanted, **kwargs):
-    return Scroll(fps, wanted, getattr(target,'size',None))
+    return Scroll(fps,wanted,getattr(target,'size',None),getattr(target,'chart_marker',None))
 
 
 if __name__ == "__main__":
@@ -109,9 +112,13 @@ if __name__ == "__main__":
         def unpack_chart(request):
             item = worker.Target(request['mode'])
             index = request.get('hwnd')
+            if os.environ.get('PRO_RELEASE_CHART')=='1':
+                item.chart_marker = 1 if index==1 else 2 if index else 0
             if index:
                 item.app = True
                 item.size = {1:(800,600),2:(1280,720),3:(900,900)}[index]
+            if index and os.environ.get('PRO_RELEASE_CHART')=='1':
+                item.size = (800,600)
             if index==3 and not os.environ.get('PRO_STUCK_BROWSER'):
                 green.set()
             else:

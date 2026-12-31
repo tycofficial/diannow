@@ -69,6 +69,8 @@ class Stream(MediaStreamTrack):
         self.bounds_changed = asyncio.Event()
         self.renewal = None
         self.renew_id = 0
+        self.release_wait = self.idle_job = None
+        self.packet_ticket = 0
         self.closed_reason = ""
         self.closed_ticket = 0
         self.last_worker = 0.
@@ -109,6 +111,7 @@ class Stream(MediaStreamTrack):
 
     def bind(self, sender):
         self.marks.sender = sender
+        self.packet_ticket = self.accepted
         sender._send_keyframe = self.request_key
         resend = getattr(sender,"_retransmit",None)
         if not resend:
@@ -116,13 +119,23 @@ class Stream(MediaStreamTrack):
 
         async def on_nack(seq):
             now = time.monotonic()
-            if self.accepted and self.active and self.burst.record(seq,now):
+            if not self.accepted or self.accepted!=self.packet_ticket or not self.allowed():
+                return
+            if self.active and self.burst.record(seq,now):
                 # Respond at the sender, before a periodic browser report.
                 # Keep normal WebRTC retransmission for missing packet IDs.
                 self.bursts += 1
                 self.push(dict(op="burst"))
             await resend(seq)
         sender._retransmit = on_nack
+
+    def clear_history(self):
+        # Preserve normal loss recovery within a selection. No packet from a
+        # previous window should answer a later viewer feedback request.
+        history = getattr(self.marks.sender,"_RTCRtpSender__rtp_history",None)
+        if isinstance(history,dict):
+            history.clear()
+        self.packet_ticket = 0
 
     @property
     def active(self):
@@ -156,7 +169,8 @@ class Stream(MediaStreamTrack):
                     startupMs=dict(self.timings),startupStalls=self.startup_stalls,
                     stalledStage=self.last_stall,selectMs=dict(self.select_times),
                     deliveryFps=self.sent.hz(),queueDrops=self.dropped,
-                    workerRestarts=self.restarts,videoActive=self.active,idr=self.idr,keyRequests=self.key_requests,
+                    workerRestarts=self.restarts,videoActive=self.active and self.idle_job is None,
+                    workerIdle=self.active and self.idle_job is not None,idr=self.idr,keyRequests=self.key_requests,
                     keyframes=self.keyframes,keyGapMs=round(self.current_key_gap,1))
 
     def stalled(self, now):
@@ -247,6 +261,11 @@ class Stream(MediaStreamTrack):
                             self.timings[self.phase] = round((time.perf_counter()-self.launched)*1000)
                         if ticket and ticket in self.pending:
                             self.select_times[self.phase] = round((self.phase_at-self.selection_started)*1000)
+                    continue
+                if kind==b"I":
+                    pending = self.release_wait
+                    if pending and pending[:2]==(ticket,seq) and not pending[2].done():
+                        pending[2].set_result(True)
                     continue
                 opening = self.pending.get(ticket)
                 if ticket!=self.accepted and not opening:
@@ -360,6 +379,9 @@ class Stream(MediaStreamTrack):
                 # EOF may precede returncode by an entire event-loop turn.
                 # Do not try a same-pipe repair or wait for another size.
                 self.pipe_closed = True
+                wait = self.release_wait
+                if wait and not wait[2].done():
+                    wait[2].set_result(False)
                 self.closed_ticket = self.accepted
                 self.closed_reason = "pipe-closed"
                 self.bounds = None
@@ -388,8 +410,53 @@ class Stream(MediaStreamTrack):
             proc = self.process
         await asyncio.sleep(lifetime)
         async with self.roll:
-            if self.process is proc and not self.accepted and not self.pending:
+            if (self.process is proc and self.permission_generation==generation
+                    and not self.accepted and not self.pending):
                 await self._terminate()
+
+    def end_idle(self):
+        job,self.idle_job = self.idle_job,None
+        if job and job is not asyncio.current_task():
+            job.cancel()
+
+    async def expire_idle(self, proc, serial, lifetime):
+        await asyncio.sleep(lifetime)
+        async with self.roll:
+            if (self.idle_job is asyncio.current_task() and proc is self.process
+                    and serial==self.permission_generation and not self.accepted and not self.pending):
+                await self._terminate()
+
+    async def release_window(self, ticket, permitted, *, lifetime=8., timeout=.56):
+        """The caller invalidated the old ticket before releasing local input.
+        Keep only an acknowledged, capture-free process, bounded by a deadline.
+        """
+        serial = self.permission_generation
+        async with self.roll:
+            proc = self.process
+            keep = False
+            try:
+                if (not ticket or self.accepted or self.pending or not self.active
+                        or self.readyState!="live" or not permitted()):
+                    return
+                ack = asyncio.get_running_loop().create_future()
+                self.release_wait = (ticket,serial,ack)
+                self.push(dict(op="releaseWindow",ticket=ticket,serial=serial))
+                if not await asyncio.wait_for(ack,timeout):
+                    return
+                if (self.process is not proc or not self.active or self.readyState!="live"
+                        or serial!=self.permission_generation or not permitted()):
+                    return
+                self.clear_history()
+                self.data = {}
+                self.phase,self.phase_at = "ready",time.monotonic()
+                self.idle_job = asyncio.create_task(self.expire_idle(proc,serial,lifetime))
+                keep = True
+            except (TimeoutError,OSError,RuntimeError):
+                pass
+            finally:
+                self.release_wait = None
+                if not keep and self.process is proc:
+                    await self._terminate(stuck=True)
 
     async def _first(self, wait, last, check_progress, *, window=False):
         if not check_progress:
@@ -487,6 +554,7 @@ class Stream(MediaStreamTrack):
             def permitted():
                 return generation==self.permission_generation and self.readyState=="live" and self.allowed()
 
+            self.end_idle()
             start = time.monotonic()
             cold = not self.accepted or not self.active
             # Fit RPCs have a shorter deadline than the initial connection.
@@ -559,6 +627,9 @@ class Stream(MediaStreamTrack):
             if not self.decodable(clock,body):
                 continue
             self.recovery_clock = None
+            if ticket!=self.packet_ticket:
+                self.clear_history()
+                self.packet_ticket = ticket
             sent_clock = round(time.perf_counter()*90000)
             self.pipe_ms = max(0,min(2000,(sent_clock-clock)/90))
             if self.base is None:
@@ -577,6 +648,7 @@ class Stream(MediaStreamTrack):
         self._discard()
 
     def _discard(self):
+        self.clear_history()
         self.marks.reset()
         self._cancel_renew()
         self.closed_ticket = 0
@@ -590,6 +662,7 @@ class Stream(MediaStreamTrack):
                 p.set_exception(PermissionError("画面已经停止"))
 
     async def _terminate(self, *, stuck=False):
+        self.end_idle()
         self._discard()
         proc,task = self.process,self.consumer
         self.process = self.consumer = None

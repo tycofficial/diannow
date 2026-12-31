@@ -275,6 +275,31 @@ class Pump:
                     self.describe()
                     last = now
 
+    async def release_window(self, ticket, serial):
+        # This is only for a lost window. A stale command must never release
+        # a newer selection or turn a camera into an idle capture.
+        if (not ticket or self.current!=ticket or self.wanted!=ticket or
+                not self.selection or self.selection.get("mode")!="window"):
+            return
+        self.current = self.wanted = 0
+        self.media_timer.update(False)
+        for job in (self.renew_task,self.check_task):
+            if job and not job.done():
+                job.cancel()
+        async with self.changing:
+            source,self.input = self.input,None
+            self.target = self.selection = self.size_seen = None
+            self.queue_ms = self.renewed = 0
+            self.broken = False
+            if source is None:
+                return
+            await asyncio.gather(source.end(),self.video.release_source())
+            # Wait for outstanding closes too. A stalled driver causes the
+            # owner to retire this worker instead of accepting a partial stop.
+            if self.jobs:
+                await asyncio.gather(*tuple(self.jobs),return_exceptions=True)
+            emit(b"I",ticket,b"",serial)
+
     async def commands(self):
         async for line in command_lines(sys.stdin.fileno()):
             if not self.active or not line:
@@ -289,6 +314,8 @@ class Pump:
                     if task:
                         task.cancel()
                 self.next_job = self.background(self.prepare(cmd))
+            elif action=="releaseWindow":
+                await self.release_window(cmd["ticket"],cmd["serial"])
             elif action=="confirm" and cmd["ticket"]==self.current:
                 if self.check_task:
                     self.check_task.cancel()

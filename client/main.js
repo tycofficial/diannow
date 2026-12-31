@@ -697,6 +697,10 @@ class Studio {
       const revision = state.revision
       if (state.access === 'locked') return this.locked()
       if (state.power.mode === 'deep') return this.onPower(state.power)
+      if (state.chooseSource && state.access==='control') {
+        this.noSource({text:'原窗口不可用，请选择其他窗口或返回桌面。',revision})
+        return
+      }
       await this.apply(false)
       if (!alive() || this.accessRevision !== revision || this.parked) return
       const viewport = this.viewport()

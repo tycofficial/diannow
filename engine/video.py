@@ -222,7 +222,20 @@ class Video:
         else:
             self.alive.clear()
             if not self._disposed:
-                self.codec_pool.submit(self.codec.reset)
+                jobs = [self.codec_pool.submit(self.codec.reset)]
+                if self.rescue_pool:
+                    jobs.append(self.rescue_pool.submit(self.rescue.reset))
+                return jobs
+
+    async def release_source(self):
+        """Wait until neither codec thread owns an old reference frame."""
+        jobs = self.switch(None,"off")
+        if jobs:
+            await asyncio.gather(*(asyncio.wrap_future(f) for f in jobs))
+        self.submitted.clear()
+        self.primary_born = self.rescue_born = None
+        self.rescue_epoch = self.rescue_number = -1
+        self.sent = Rate()
 
     def profile(self, config):
         # The bottleneck belongs to the connection, even if the viewer

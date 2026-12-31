@@ -495,6 +495,7 @@ async def serve(folder,seconds,width,height,freeze,static,public_broker,generate
                               registered=host.broker.live,registrations=getattr(host,"registrations",0),
                               losses=getattr(host,"lose_replies",0),
                               usage=resources(),cpu=round(time.process_time(),3),
+                              launch=[s.video.launched for s in host.sessions.values()] if generated else [],
                               traffic=[s.traffic.describe() for s in host.sessions.values() if hasattr(s,'traffic')],
                               paths=[inspect_path(s.pc) for s in host.sessions.values()],audit=host.audit,
                               stats=[(s.video.generation,s.video.active,s.video.accepted,round(s.video.delivered,3)) for s in host.sessions.values()],
