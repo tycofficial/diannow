@@ -62,6 +62,68 @@ class Sound(unittest.IsolatedAsyncioTestCase):
         await self.sound.close()
         self.assertFalse(self.route.active)
 
+    async def test_other_desktop_survives_device_busy(self):
+        await self.sound.set("desktop",True)
+        ports=[]
+        def factory(role,allowed):
+            device=Port(role,allowed)
+            if not ports:
+                def busy():
+                    raise OSError("temporary")
+                device.open=busy
+            ports.append(device)
+            return device
+        second=Audio(self.route,"second",lambda:self.permission,factory)
+        try:
+            await second.set("desktop",True)
+            self.assertEqual(len(ports),2)
+            self.assertIs(second.output,ports[1])
+            self.assertTrue(self.sound.output.running and second.output.running)
+            self.assertEqual(self.route.active,{("unit",0),("second",0)})
+        finally:
+            await second.close()
+        self.assertTrue(self.sound.output.running)
+        self.assertEqual(self.route.active,{("unit",0)})
+
+    async def test_retry_permission_and_failure_cleanup(self):
+        for role,error,attempts in (("desktop",PermissionError,1),("mic",OSError,1),
+                                    ("speaker",OSError,1),("desktop",OSError,2)):
+            ports=[]
+            def factory(role,allowed):
+                device=Port(role,allowed)
+                def fail():
+                    raise error()
+                device.open=fail
+                ports.append(device)
+                return device
+            self.normal=True
+            self.sound.factory=factory
+            with self.assertRaises(error):
+                await self.sound.set(role,True)
+            self.assertFalse(self.route.active)
+            self.assertEqual(len(ports),attempts)
+
+    async def test_retry_stops_on_revocation(self):
+        opened=asyncio.Event()
+        loop=asyncio.get_running_loop()
+        ports=[]
+        def factory(role,allowed):
+            device=Port(role,allowed)
+            def fail():
+                loop.call_soon_threadsafe(opened.set)
+                raise OSError()
+            device.open=fail
+            ports.append(device)
+            return device
+        self.sound.factory=factory
+        job=asyncio.create_task(self.sound.set("desktop",True))
+        await asyncio.wait_for(opened.wait(),3)
+        self.permission=False
+        with self.assertRaises((OSError,PermissionError)):
+            await job
+        self.assertEqual(len(ports),1)
+        self.assertFalse(self.route.active)
+
     async def test_physical_opt_in(self):
         with self.assertRaises(PermissionError):
             await self.sound.set("speaker",True)

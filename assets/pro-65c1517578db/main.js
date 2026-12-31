@@ -80,6 +80,7 @@ class Studio {
     const left = $('#left'), right = $('#right')
     make($('#switcher'),'desktop','桌面','desktop')
     make($('#switcher'),'windows','应用窗口','windows')
+    make($('#headerTools'),'peers','在线设备','peers','peer-count')
     make($('#headerTools'),'focus','无干扰模式','focus','icon-only')
     make($('#headerTools'),'full','网页全屏','expand','icon-only')
     $('#health').onclick = () => this.tools.diagnostics()
@@ -115,6 +116,7 @@ class Studio {
       this.buttons[id].push(key)
     }
     drag('focus','退出无干扰','exit',[0,0])
+    drag('peers','在线设备','peers',[1,0])
     drag('movie','视频模式','movie',[1,1])
     drag('keys','网页键盘','keyboard',[0,1])
   }
@@ -226,6 +228,19 @@ class Studio {
     $('#frameRate').textContent = still ? '画面静止' : this.online && this.sample?.fps != null ? decimal(this.sample.fps) + ' fps' : '— fps'
     const lag = this.sample?.ice ?? this.sample?.latency
     $('#latency').textContent = this.online && lag != null ? decimal(lag) + ' ms' : '— ms'
+    const count = state.devices?.length || 0
+    if (this.peerCount!==count) {
+      this.peerCount=count
+      for (const b of this.buttons.peers) {
+        b.hidden = !count
+        b.dataset.count = count
+        b.title = '在线设备 · '+count+' 台'
+        b.setAttribute('aria-label',b.title)
+        b.classList.toggle('multiple',count>1)
+        const label=b.querySelector('span')
+        if (label) label.textContent=count+' 台在线'
+      }
+    }
     this.panel.tick?.()
     const canView = this.link?.ready && this.access !== 'locked'
     const canOperate = this.online && this.access === 'control'
@@ -236,7 +251,7 @@ class Studio {
       movie:this.options.movie, camera:this.mode === 'camera',power:state.power?.mode && state.power.mode !== 'normal'
     }
     for (const [id,buttons] of Object.entries(this.buttons)) {
-      const always = ['settings','focus','full'].includes(id)
+      const always = ['settings','focus','full','peers'].includes(id)
       const viewOnly = ['power','quality','movie'].includes(id)
       for (const el of buttons) {
         const enabled = always || Boolean(viewOnly ? canView : canOperate)
@@ -373,6 +388,7 @@ class Studio {
     switch (id) {
       case 'desktop': return this.switch({mode:'desktop'})
       case 'windows': case 'apps': return this.tools.list(id)
+      case 'peers': return this.tools.peers()
       case 'display': return this.tools.display()
       case 'quality': return this.tools.quality()
       case 'settings': return this.tools.settings()
@@ -713,7 +729,11 @@ class Studio {
       case 'state': {
         if (detail.revision < this.accessRevision) break
         const initial = !this.host
+        const prior = this.host?.devices || []
         this.host = detail
+        if (detail.devices?.some(d=>!d.mine && !prior.some(p=>p.visit===d.visit))) {
+          this.toast('有其他设备正在访问 · 共 '+detail.devices.length+' 台在线',3500)
+        }
         this.permission(detail,initial)
         if (!initial && (detail.power.mode === 'deep') !== !!this.parked) this.onPower(detail.power)
         if (detail.view !== 'off' && !detail.switching && !detail.pending) {
@@ -799,6 +819,7 @@ class Studio {
     this.link = null
     current?.close()
     this.sample = this.host = this.sourceError = null
+    if (this.panel.current==='peers') this.panel.close()
     this.sourceRetries = 0
     this.attempt++
     this.switching = false

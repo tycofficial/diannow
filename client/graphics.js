@@ -1,5 +1,8 @@
 // Symbols share a 24-unit grid, 1.7-unit strokes and square optical alignment.
 const paths = {
+  peers: 'M3 5h11q2 0 2 2v2M10 17H3V5M5 20h5M7.5 17v3 M14 10h6q1 0 1 1v9q0 1-1 1h-6q-1 0-1-1v-9q0-1 1-1 M16.6 18.5h.8',
+  phone: 'M7 3h10q1 0 1 1v16q0 1-1 1H7q-1 0-1-1V4q0-1 1-1 M11 18h2 M10 3h4',
+  tablet: 'M4 4h16q1 0 1 1v14q0 1-1 1H4q-1 0-1-1V5q0-1 1-1 M17 11v2',
   desktop: 'M5 4h14q2 0 2 2v10H3V6q0-2 2-2z M8 20h8M12 16v4',
   windows: 'M3 8h13v12H3z M8 8V4h13v12h-5M3 12h13',
   apps: 'M4 4h6v6H4z M14 4h6v6h-6z M4 14h6v6H4z M14 14h6v6h-6z',

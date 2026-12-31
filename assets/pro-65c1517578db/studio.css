@@ -338,3 +338,34 @@ body.focus #stage { background: #0b0c0e }
   #keyboard .key-row:first-child { flex: .85 }
 }
 @media (prefers-reduced-motion: reduce) { *,*::before,*::after { animation:none!important; transition:none!important } }
+
+/* Authenticated viewer presence. Keep the focus handle out of the way when alone. */
+.peer-count { height:32px; min-height:30px; gap:5px; padding:0 9px; color:#cdd2da;
+  border:1px solid var(--rule); background:#25282e; font-size:12px; white-space:nowrap }
+.peer-count svg { width:17px; height:17px }
+.peer-count.multiple, #float button[data-tool=peers].multiple {
+  color:var(--green); background:#18362e; border-color:#436254 }
+#float [data-tool=peers][data-count="1"] { visibility:hidden; pointer-events:none }
+#float [data-tool=peers]::after { content:attr(data-count); position:absolute; right:1px; top:1px;
+  background:#18362e; border-radius:7px; font:600 11px/14px system-ui; width:14px }
+.peer-list { display:grid; gap:7px }
+.peer-item { display:grid; grid-template-columns:22px minmax(0,1fr) auto; gap:10px; align-items:center;
+  padding:12px; background:#191b1f; border:1px solid var(--rule); border-radius:9px }
+.peer-item svg { color:#c3cbd6 }
+.peer-item strong,.peer-item small { display:block; overflow-wrap:anywhere; unicode-bidi:plaintext }
+.peer-item strong { font-size:14px; font-weight:600 }
+.peer-item small { margin-top:4px; font-size:12px; line-height:1.5; color:var(--secondary) }
+.peer-item span { color:var(--secondary); font-size:12px }
+.peer-item .other { color:var(--green) }
+.peer-name { display:grid; grid-template-columns:minmax(0,1fr) auto; gap:8px }
+.peer-name input { min-width:0; font-size:16px }
+@media (max-width:870px) {
+  #headerTools:has(.peer-count:not([hidden])) #health span { display:none }
+  #headerTools:has(.peer-count:not([hidden])) #health { min-width:22px; margin-right:1px }
+  .peer-count { padding-inline:7px }
+}
+@media (max-width:400px) {
+  .peer-count span { display:none }
+  .peer-count::after { content:attr(data-count) ' 台' }
+}
+@media (max-width:345px) { .brand strong { display:none } }

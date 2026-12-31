@@ -20,6 +20,7 @@ from .power import Emergency,shutdown
 from .signal import DOMAINS
 from .sound import Audio
 from .stream import Stream
+from .presence import devices, identify
 
 
 class Session:
@@ -27,6 +28,7 @@ class Session:
         self.peer_id = client
         self.answer_digest = None
         self.authenticated = False
+        self.slot,self.form,self.display_name = 0,"",""
         self.signing_in = False
         self.adopted = False
         self.pending_park = None
@@ -133,6 +135,7 @@ class Session:
                 self.authenticated = True
                 self.epoch = self.host.guard.epoch
                 self.activity = self.verified = time.monotonic()
+                identify(self,None)
                 self.host.note("authorized")
                 self.host.schedule_media()
                 if self.control():
@@ -183,6 +186,7 @@ class Session:
         target = self.target
         active = target.mode if target and self.want_video else "off"
         status = dict(build=RELEASE,access=self.host.guard.mode,power=self.host.power.info(),view=active,
+                      devices=devices(self),
                       highPriority=self.host.high_priority(),
                       revision=self.host.guard.epoch,pending=self.epoch!=self.host.guard.epoch,
                       switching=self.changing,hidden=self.hidden,tier=self.tier.tier,hz=self.tier.hz,
@@ -375,6 +379,7 @@ class Session:
     async def command(self, req):
         op = req["op"]
         if op=="state":
+            identify(self,req.get("form"),req.get("deviceLabel"))
             return self.state()
         if op=="hide":
             self.hidden = True

@@ -1,4 +1,4 @@
-import { node, button } from './graphics.js'
+import { node, button, glyph } from './graphics.js'
 import { $ } from './panels.js'
 
 const tiers = [['auto','自动'],['480','480p'],['576','1K'],['1080','1080p'],['1440','2K'],['2160','4K']]
@@ -174,6 +174,69 @@ export class Tools {
       app.movie()
       this.quality()
     },app.options.movie))
+  }
+
+  peers() {
+    const app=this.app, panel=app.panel
+    panel.open('peers','在线设备',true)
+    const names={iphone:'iPhone',ipad:'iPad',android:'安卓手机',tablet:'平板',win:'Windows 电脑',
+      mac:'Mac',computer:'电脑',phone:'手机'}
+    const modes={desktop:'电脑桌面',window:'应用窗口',camera:'摄像头',isolated:'仅查看',ready:'已连接',background:'后台待命',waiting:'等待心跳'}
+    const list=node('div','peer-list')
+    list.setAttribute('aria-live','polite')
+    const name=node('input')
+    name.type='text'
+    name.maxLength=24
+    name.autocomplete='off'
+    name.placeholder='例如 我的手机'
+    name.setAttribute('aria-label','本机名称')
+    name.value=app.link?.localLabel || ''
+    const form=node('form','peer-name')
+    const save=button('保存',()=>{},null,'primary')
+    save.type='submit'
+    form.append(name,save)
+    form.onsubmit=e=>{
+      e.preventDefault()
+      const owner=app.link
+      if (save.disabled || !owner?.ready) return
+      save.disabled=true
+      app.run(async()=>{
+        try {
+          await owner.nameDevice(name.value)
+          if (app.link===owner) {
+            name.blur()
+            app.toast(name.value.trim()?'本机名称已更新':'已恢复自动名称')
+          }
+        } finally { save.disabled=false }
+      })
+    }
+    let last=''
+    panel.tick=()=>{
+      const devices=app.host?.devices || []
+      const stamp=JSON.stringify(devices.map(d=>[d.number,d.name,d.kind,d.mode,d.mine,Math.floor(d.seconds/60)]))
+      if (last===stamp) return
+      last=stamp
+      $('#panelTitle').textContent='在线设备 · '+devices.length+' 台'
+      list.replaceChildren(...devices.map(d=>{
+        const kind=names[d.kind] || '设备'
+        const item=node('div','peer-item')
+        const icon=['iphone','android','phone'].includes(d.kind)?'phone':
+          ['ipad','tablet'].includes(d.kind)?'tablet':d.kind?'desktop':'peers'
+        const label=node('div')
+        const duplicate=d.name && devices.some(x=>x.number!==d.number && x.name===d.name)
+        const title=node('strong','',d.name ? d.name+(duplicate?' · '+d.number:'') : kind+' '+d.number)
+        const minutes=Math.floor(d.seconds/60)
+        const age=minutes<1?'刚刚连接':minutes<60?'已连接 '+minutes+' 分钟':'已连接 '+Math.floor(minutes/60)+' 小时 '+minutes%60+' 分钟'
+        label.append(title,node('small','',(d.name?kind+' · ':'')+(modes[d.mode] || '已连接')+' · '+age))
+        item.append(glyph(icon,21),label,node('span',d.mine?'self':d.mode==='waiting'?'pending':'other',d.mine?'本机':d.mode==='waiting'?'确认中':'在线'))
+        return item
+      }))
+    }
+    panel.add(list)
+    panel.caption('本机名称')
+    panel.add(form)
+    panel.explain('其他已连接的设备可以看到这个名称。清空后保存即可恢复自动名称。同一浏览器的多个标签页只计一次。')
+    panel.tick()
   }
 
   diagnostics() {

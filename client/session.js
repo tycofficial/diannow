@@ -2,6 +2,28 @@ import { PlayoutClock } from './playout.js'
 import { FrameGuard } from './display.js'
 import { Portal, directory, identifier, defer, deadline } from './portal.js'
 
+function deviceForm() {
+  const ua = navigator.userAgent || ''
+  if (/iPad/i.test(ua) || (/Macintosh/i.test(ua) && navigator.maxTouchPoints>1)) return 'ipad'
+  if (/iPhone|iPod/i.test(ua)) return 'iphone'
+  if (/Android/i.test(ua)) return /Mobile/i.test(ua) ? 'android' : 'tablet'
+  if (/Windows/i.test(ua)) return 'win'
+  if (/Macintosh/i.test(ua)) return 'mac'
+  if (/Mobile/i.test(ua)) return 'phone'
+  return navigator.maxTouchPoints>1 ? 'tablet' : 'computer'
+}
+
+async function defaultModel() {
+  if (!['android','tablet'].includes(deviceForm())) return ''
+  try {
+    const d=await navigator.userAgentData?.getHighEntropyValues?.(['model'])
+    if (d?.model) return d.model.slice(0,24)
+  } catch { /* model names are optional */ }
+  const match = navigator.userAgent.match(/;\s*([^;()]{2,32}?)\s+Build\//)
+  const name = match?.[1]?.trim()
+  return name && !/^K$|^wv$|^Linux$|^Android\s/i.test(name) ? name.slice(0,24) : ''
+}
+
 const page = identifier()
 const servers = ['hitv.com', 'chat.bilibili.com', 'miwifi.com', 'cloudflare.com']
   .map(host => ({ urls: 'stun:stun.' + host + ':3478' }))
@@ -155,6 +177,13 @@ export class Link {
   }
 
   get active() { return !this.abort.signal.aborted }
+  get labelKey() {
+    const {host,authEpoch}=this.portal.record
+    return 'pro.deviceLabel.'+host+'.'+authEpoch
+  }
+  get localLabel() {
+    try { return localStorage.getItem(this.labelKey)?.trim() || '' } catch { return '' }
+  }
   get ready() { return this.active && this.authorized && this.ctl?.open }
   phase(value, text) { if (this.active) this.emit('progress', { value, text }) }
 
@@ -192,7 +221,13 @@ export class Link {
     this.lastControl = sample()
     this.phase(83, '确认控制通道')
     this.timer = setInterval(() => this.pulse().catch(() => {}), 1180)
-    const state = await this.call('state')
+    const label=this.localLabel
+    const state = await this.call('state',{form:deviceForm(),deviceLabel:label})
+    if (!label) defaultModel().then(model=>{
+      if (!model || !this.ready || this.named || this.localLabel) return
+      this.model=model
+      return this.call('state',{deviceLabel:model})
+    }).catch(()=>{})
     if (!this.active) return
     this.permission = state.access
     this.emit('state', state)
@@ -453,6 +488,18 @@ export class Link {
       if (this.inFlight.size > 48) this.inFlight.delete(this.inFlight.keys().next().value)
     }
     lane.send({ ...data, op, seq, ack })
+  }
+
+  async nameDevice(value) {
+    this.named=true
+    const name=Array.from(value.trim()).slice(0,24).join('')
+    const deviceLabel=name || this.model || await defaultModel()
+    const state=await this.call('state',{form:deviceForm(),deviceLabel})
+    try {
+      if (name) localStorage.setItem(this.labelKey,name)
+      else localStorage.removeItem(this.labelKey)
+    } catch { this.emit('notice',{text:'本次已改名，浏览器未保存'}) }
+    if (this.active) this.emit('state',state)
   }
 
   async setQuality(profile, quiet = false) {

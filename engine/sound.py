@@ -238,13 +238,29 @@ class Audio(MediaStreamTrack):
             try:
                 if role!="speaker":
                     await asyncio.to_thread(self.router.request,self.owner,flow)
-                await asyncio.to_thread(device.open)
+                try:
+                    await asyncio.to_thread(device.open)
+                except OSError as exc:
+                    # Only a fresh desktop capture may retry. Keep this viewer's
+                    # cable lease while the first device instance is disposed.
+                    if not output or restart or isinstance(exc,PermissionError) or not allowed():
+                        raise
+                    await asyncio.to_thread(device.close)
+                    device = None
+                    await asyncio.sleep(.16)
+                    if not allowed():
+                        raise PermissionError()
+                    device = self.factory(role,allowed)
+                    await asyncio.to_thread(device.open)
                 if not allowed():
                     raise PermissionError()
             except BaseException:
-                await asyncio.to_thread(device.close)
-                if role!="speaker":
-                    await asyncio.to_thread(self.router.release,self.owner,flow)
+                try:
+                    if device is not None:
+                        await asyncio.to_thread(device.close)
+                finally:
+                    if role!="speaker":
+                        await asyncio.to_thread(self.router.release,self.owner,flow)
                 raise
             if output:
                 self.output = device

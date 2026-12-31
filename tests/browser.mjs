@@ -43,7 +43,7 @@ export async function lab(options, run) {
       args: ['--no-first-run', '--no-proxy-server', '--disable-background-networking', '--mute-audio', '--use-fake-device-for-media-stream',
         '--use-fake-ui-for-media-stream', '--disable-component-update', '--disable-extensions'] })
     const context = await browser.newContext({ viewport: { width: 1280, height: 780 }, permissions: ['microphone'], locale: 'zh-CN' })
-    await context.addInitScript(({ base, lab, direct, reflect }) => {
+    const prepare = context => context.addInitScript(({ base, lab, direct, reflect }) => {
       window.lab = async () => (await fetch('/_lab', { headers: { 'X-Lab': lab } })).json()
       if (reflect) {
         const PC = RTCPeerConnection
@@ -91,13 +91,19 @@ export async function lab(options, run) {
         constructor(settings) { super({ ...settings, iceServers: [] }) }
       }
     }, { base, lab, direct, reflect })
+    await prepare(context)
+    const newViewer = async options => {
+      const viewer = await browser.newContext({ permissions: ['microphone'], locale:'zh-CN', ...options })
+      await prepare(viewer)
+      return viewer.newPage()
+    }
     const page = await context.newPage()
     page.on('pageerror', e => console.error('page', e.message, e.stack?.slice(0, 360)))
     page.on('console', msg => {
       if (['error','warning'].includes(msg.type()) && !msg.text().includes('favicon')) console.error(msg.type(), msg.text().slice(0, 180))
     })
     check()
-    const work = run({ page, context, browser, base, status })
+    const work = run({ page, context, browser, base, status, newViewer })
     if (!quietOnly) await work
     else await Promise.race([work, new Promise((_,reject)=>{
       guard = setInterval(()=>{
