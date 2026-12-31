@@ -165,6 +165,8 @@ def run_window(cap):
             first = grab.read()
             if not cover_edges(first,cap.edges) or not resembles(sample(first),reference):
                 return
+            if cap.stopper.is_set() or not cap.allowed() or cap.target_size!=(rect.width,rect.height):
+                return
             due = last_change = checked = time.perf_counter()
             cap.direct = True
             mismatch = 0
@@ -186,9 +188,11 @@ def run_window(cap):
                             return
                     checked = now
                 pixels = grab.read()
+                if not cap.direct or cap.stopper.is_set() or not cap.allowed() or not eligible(app):
+                    return
                 if not cover_edges(pixels,cap.edges):
                     return
-                if grab.matches(cap.box.latest):
+                if grab.matches(cap.box.newest):
                     cap.box.unchanged()
                 elif cap.box.publish(pixels):
                     last_change = now

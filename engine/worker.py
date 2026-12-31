@@ -62,6 +62,9 @@ class Pump:
         self.started = time.perf_counter()
         self.broken = False
         self.queue_ms = 0.
+        self.size_seen = self.selection = None
+        self.renew_task = self.check_task = None
+        self.renewed = 0
 
     def background(self, fn):
         task = asyncio.create_task(fn)
@@ -101,6 +104,8 @@ class Pump:
                 previous,self.input = self.input,fresh
                 self.target = target
                 self.current = sid
+                self.selection = entry
+                self.size_seen = None
                 self.broken = False
                 self.video.profile(config)
                 self.video.switch(fresh.box,entry["mode"])
@@ -118,7 +123,6 @@ class Pump:
     async def images(self):
         idx = 0
         seen = 0
-        size_run = None
         while self.active:
             packet = await self.video.recv()
             # AMF releases picture N only on submission N+1. At idle this can
@@ -138,24 +142,86 @@ class Pump:
                 self.describe()
             # stdout is an inherited private pipe. The parent consumes each packet
             # immediately and enforces its queue limit before forwarding to RTP.
-            emit(b"V",self.current,self.video.codec.headers.normalize(bytes(packet)),idx,tick)
-            # Tell the parent once per stable resize. A stalled renderer can
-            # return one transitional frame. Duplicates do not advance series.
-            if self.target and self.target.app and self.input:
-                image = self.input.box.latest
-                if image and image.series>=2:
-                    signature = (self.current,image.number-image.series)
-                    if size_run!=signature:
-                        size_run = signature
-                        h,w = image.pixels.shape[:2]
-                        emit(b"D",self.current,dict(w=w,h=h,at=image.born))
+            born = self.video.rescue_born if self.video.on_rescue else self.video.primary_born
+            # V records use the optional sequence field to carry the time
+            # between capture and packet availability. No extra pipe writes.
+            marker = idx if born is None else 0x80000000 | max(0,min(0x7fffffff,round((now-born)*1e6)))
+            emit(b"V",self.current,self.video.sending_codec.headers.normalize(bytes(packet)),marker,tick)
+            self.size_report()
+
+    def size_report(self, *, repeat=False):
+        if not self.target or not self.target.app or not self.input:
+            return False
+        proof = self.input.box.confirmation()
+        if not proof:
+            return False
+        w,h,at = proof
+        signature = (self.current,w,h)
+        if repeat or self.size_seen!=signature:
+            self.size_seen = signature
+            emit(b"D",self.current,dict(w=w,h=h,at=at))
+        return True
+
+    async def verify_size(self, sid, since, expected):
+        # The dimensions are a property of capture, not of a slow encoder.
+        limit = time.perf_counter()+1.25
+        while self.active and sid==self.current and sid==self.wanted and time.perf_counter()<limit:
+            proof = self.input.box.confirmation() if self.input else None
+            if proof and proof[2]>=since and proof[:2]==expected:
+                self.size_report(repeat=True)
+                return
+            await asyncio.sleep(.035)
+
+    async def renew(self, sid, req):
+        # Recheck exactly the selected target. Keep feeding the existing
+        # encoder until the replacement supplies a verified picture.
+        def current():
+            return self.active and sid==self.current
+        fresh = None
+        ok = False
+        try:
+            if (not current() or sid!=self.wanted or not self.selection
+                    or self.selection["mode"]=="camera" or self.changing.locked()):
+                return
+            async with self.changing:
+                target = await asyncio.to_thread(unpack,self.selection)
+                if not current() or sid!=self.wanted:
+                    return
+                fresh = await open_capture(target,self.video.output.hz,current)
+                if not current() or sid!=self.wanted or fresh.box.closed or not fresh.box.latest:
+                    return
+                previous, self.input = self.input, fresh
+                self.target = target
+                self.broken = False
+                self.size_seen = None
+                self.video.switch(fresh.box,target.mode,same_source=True)
+                fresh = None
+                self.renewed += 1
+                ok = True
+                if previous:
+                    self.background(previous.end())
+        except (PermissionError,ValueError,RuntimeError,OSError):
+            pass
+        finally:
+            if current():
+                emit(b'R',sid,dict(id=req,ok=ok))
+            if fresh:
+                await fresh.end()
+
+    def check_closed(self):
+        if self.input and self.input.box.closed and not self.broken:
+            self.broken = True
+            # No window titles, exception text or process identifiers on the wire.
+            reason = self.input.box.failure
+            code = reason if reason in ("OSError","ValueError","RuntimeError","MemoryError") else "closed"
+            emit(b"X",self.current,dict(cause=code))
 
     def describe(self):
         src = self.input
         if not src:
             return
         m = self.video.metrics()
-        m.update(encoderLagMs=round(self.queue_ms,1),backend='WindowDC' if getattr(src,'direct',False) else src.backend,sourceClock=src.box.serial,
+        m.update(sameSourceRefresh=self.renewed,encoderLagMs=round(self.queue_ms,1),backend='WindowDC' if getattr(src,'direct',False) else src.backend,sourceClock=src.box.serial,
                  observations=src.box.observations,sourceState=src.box.state())
         pic = src.box.latest
         if pic:
@@ -163,13 +229,15 @@ class Pump:
         emit(b"M",self.current,m)
 
     async def counters(self):
+        last = time.perf_counter()
         while self.active:
-            await asyncio.sleep(1)
+            await asyncio.sleep(.20)
             if self.input and not self.broken:
-                if self.input.box.closed:
-                    self.broken = True
-                    emit(b"X",self.current,dict(error="图像源已停止"))
-                self.describe()
+                self.check_closed()
+                now = time.perf_counter()
+                if now-last>=.95:
+                    self.describe()
+                    last = now
 
     async def commands(self):
         async for line in command_lines(sys.stdin.fileno()):
@@ -181,7 +249,19 @@ class Pump:
                 break
             if action=="select":
                 self.wanted = cmd["ticket"]
+                for task in (self.renew_task,self.check_task):
+                    if task:
+                        task.cancel()
                 self.next_job = self.background(self.prepare(cmd))
+            elif action=="confirm" and cmd["ticket"]==self.current:
+                if self.check_task:
+                    self.check_task.cancel()
+                self.check_task = self.background(self.verify_size(self.current,cmd["since"],(cmd["w"],cmd["h"])))
+            elif action=="renew" and cmd["ticket"]==self.current:
+                if not self.renew_task or self.renew_task.done():
+                    self.renew_task = self.background(self.renew(self.current,cmd["id"]))
+            elif action=="stopRenew" and cmd["ticket"]==self.current and self.renew_task:
+                self.renew_task.cancel()
             elif action=="profile":
                 self.video.profile(Profile(cmd["tier"],cmd["hz"]))
                 if self.input and self.input.backend=="Camera":
@@ -216,6 +296,9 @@ class Pump:
 
 
 if __name__=="__main__":
+    # This process is created only for an authorized remote viewer and
+    # exits on pause. Never change the priority of the selected application.
+    win.InteractivePriority().update(True)
     win.enable_dpi()
     # Report actual import boundaries before capture has been requested. A
     # slow machine can spend several seconds loading the codec and GPU DLLs.

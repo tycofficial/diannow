@@ -9,6 +9,7 @@ from fractions import Fraction
 import av
 from aiortc import MediaStreamTrack
 from aiortc.mediastreams import MediaStreamError
+from .playout import Marks
 
 CLOCK = Fraction(1,48000)
 SAMPLES = 960
@@ -77,9 +78,16 @@ class Cushion:
                 channels[index] = (last[channel]*(count-1-i)+channels[index]*i)//(count-1)
         return bytes(samples)+frame[count*STRIDE:]
 
-    def take(self, n=UNIT):
+    def take(self, n=UNIT, *, marks=None):
         with self.lock:
             available = len(self.content)
+            if marks is not None:
+                # The producer can fill or trim the FIFO between two reads.
+                # Time exactly the block returned under this same lock.
+                if available<n or self.priming:
+                    marks.reset()
+                else:
+                    marks.next = time.perf_counter()-available/(48000*STRIDE)
             if available<n or (self.priming and available<self.minimum):
                 if self.priming:
                     return bytes(n)
@@ -187,6 +195,7 @@ class Audio(MediaStreamTrack):
         self.output = None
         self.input = None
         self.origin = time.perf_counter()
+        self.marks = Marks()
         self.deadline = 0.
         self.pts = -SAMPLES
         self.gate = asyncio.Lock()
@@ -213,6 +222,7 @@ class Audio(MediaStreamTrack):
             if now:
                 if output:
                     self.output = None
+                    self.marks.reset()
                     self.ready.clear()
                 else:
                     self.input = None
@@ -272,6 +282,7 @@ class Audio(MediaStreamTrack):
                 continue
 
     async def recv(self):
+        self.marks.sent()
         while self.readyState=="live" and not self.disposed:
             await self.ready.wait()
             if self.disposed:
@@ -311,7 +322,7 @@ class Audio(MediaStreamTrack):
             refill = .0002 if surplus < -1 and not dev.data.priming else 0.
             self.deadline += .02+refill-min(.003,max(0,surplus-1)*.0007)
             frame = av.AudioFrame(format="s16",layout="stereo",samples=SAMPLES)
-            frame.planes[0].update(dev.data.take())
+            frame.planes[0].update(dev.data.take(marks=self.marks))
             frame.sample_rate,frame.time_base = 48000,CLOCK
             self.pts += SAMPLES
             frame.pts = self.pts

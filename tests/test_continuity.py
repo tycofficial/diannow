@@ -1,0 +1,321 @@
+"""Deterministic capture, slow codec and recovery checks. Only generated pixels."""
+import asyncio
+import threading
+import time
+from types import SimpleNamespace
+from unittest import IsolatedAsyncioTestCase, TestCase
+from unittest.mock import Mock
+
+import av
+import numpy as np
+
+from engine.frames import Latest, SampleClock
+from engine.link import payload
+from engine.session import Session
+from engine.stream import Stream, WorkerExited, is_idr
+from engine.video import Video
+from engine.worker import Pump
+
+
+def pixels(value=33, w=96, h=54):
+    image = np.full((h,w,4),value,dtype=np.uint8)
+    image[:,:,3] = 255
+    return image
+
+
+class CaptureProgress(TestCase):
+    def test_push_source_delivers_last_change_without_another_callback(self):
+        now = [1.]
+        box = Latest(60,lambda:now[0])
+        box.limit_until = 9.
+        for n in range(4):
+            now[0] += 1/15
+            self.assertTrue(box.publish(pixels(10+n),n+1,retain=True))
+        before = box.serial
+        for n in range(7):
+            now[0] += .002
+            img = pixels(100+n)
+            self.assertTrue(box.publish(img,n+10,retain=True))
+            self.assertFalse(box.publish(img,n+10,retain=True))
+            img[:] = 0
+        self.assertEqual(box.serial,before)
+        self.assertEqual(box.suppressed,13)
+        now[0] += 1
+        last = box.pick(before,0.,now[0])
+        self.assertEqual(last.number,before+1)
+        self.assertEqual(last.pixels[2,3,0],106)
+        self.assertIsNone(box.deferred)
+        self.assertFalse(last.pixels.flags.writeable)
+
+    def test_deferred_copy_never_crosses_size_change_or_revocation(self):
+        now = [1.]
+        b = Latest(15,lambda:now[0])
+        for n in range(3):
+            now[0] += 1/15
+            b.publish(pixels(n),n+1,retain=True)
+        b.publish(pixels(7),51,retain=True)
+        self.assertIsNotNone(b.deferred)
+        b.publish(pixels(75,84),52,retain=True)
+        self.assertIsNone(b.deferred)
+        self.assertEqual(b.latest.pixels.shape[1],84)
+        b.publish(pixels(90,84),53,retain=True)
+        b.close('RuntimeError')
+        b.close()
+        self.assertIsNone(b.newest)
+        self.assertEqual(b.failure,'RuntimeError')
+
+    def test_second_capture_read_can_confirm_a_static_resize(self):
+        now = [2.]
+        b = Latest(60,lambda:now[0])
+        b.publish(pixels())
+        b.pick(0,0,0)
+        self.assertIsNone(b.confirmation())
+        now[0] = 3.
+        b.unchanged()
+        self.assertEqual(b.confirmation(),(96,54,3.))
+        self.assertEqual(b.latest.series,1)
+        b.publish(pixels(72,82))
+        self.assertIsNone(b.confirmation())
+        b.close()
+        self.assertIsNone(b.confirmation())
+
+    def test_slow_source_flushes_pending_hardware_picture_once(self):
+        c = SampleClock()
+        c.note(10.,60,1)
+        hold = c.bounds(10.,60)[1]
+        self.assertLess(hold,10.040)
+        c.note(hold,60,1)
+        self.assertGreater(c.bounds(hold,60)[1],10.08)
+
+
+class EncodingContinuity(IsolatedAsyncioTestCase):
+    async def test_blocked_encoder_displays_new_pixels_then_returns_on_idr(self):
+        video = Video(lambda:True,accelerated=False)
+        gate = threading.Event()
+        primed = threading.Event()
+        source = Latest()
+        original = video.codec.encode
+        def slow(*args):
+            primed.set()
+            gate.wait(7)
+            return original(*args)
+        decoder = av.CodecContext.create('h264','r')
+        async def colour():
+            packet = await asyncio.wait_for(video.recv(),3.5)
+            encoded = video.sending_codec.headers.normalize(bytes(packet))
+            pictures = decoder.decode(av.Packet(encoded))
+            self.assertEqual(len(pictures),1)
+            return pictures[0].to_ndarray(format="gray").mean(),is_idr(encoded)
+        try:
+            source.publish(pixels(18,1280,720))
+            video.switch(source,"window")
+            self.assertLess((await colour())[0],45)
+            video.codec.encode = slow
+            await asyncio.sleep(.03)
+            source.publish(pixels(32,1280,720))
+            job = asyncio.create_task(colour())
+            self.assertTrue(await asyncio.to_thread(primed.wait,1.))
+            await asyncio.sleep(.05)
+            source.publish(pixels(223,1280,720))
+            value,key = await job
+            self.assertTrue(key and video.on_rescue)
+            self.assertGreater(value,200)
+            self.assertEqual(video.metrics()["frameWidth"],1024)
+            source.publish(pixels(80,1280,720))
+            middle,_ = await colour()
+            self.assertTrue(60<middle<100)
+            gate.set()
+            source.publish(pixels(162,1280,720))
+            value,key = await colour()
+            self.assertTrue(key)
+            self.assertFalse(video.on_rescue)
+            self.assertTrue(140<value<180)
+            self.assertEqual(video.metrics()["frameWidth"],1280)
+        finally:
+            gate.set()
+            video.stop()
+
+    async def test_skipping_a_generation_cannot_reuse_a_different_windows_codec(self):
+        video = Video(lambda:True,accelerated=False)
+        def change(value, same=False):
+            source = Latest()
+            source.publish(pixels(value))
+            video.switch(source,"window",same_source=same)
+        try:
+            change(18)
+            await asyncio.wait_for(video.recv(),2.)
+            prior = video.codec.codec
+            # Window B is refreshed before the hardware thread can open B.
+            change(68)
+            change(170,True)
+            first = await asyncio.wait_for(video.recv(),2.)
+            self.assertIsNot(prior,video.codec.codec)
+            self.assertTrue(first.is_keyframe)
+            retained = video.codec.codec
+            encode = video.codec.encode
+            late = SimpleNamespace(pts=-1,is_keyframe=True)
+            def delayed(*args):
+                video.codec.encode = encode
+                encode(*args)
+                video.codec.pending.appendleft(late)
+            video.codec.encode = delayed
+            change(224,True)
+            packet = await asyncio.wait_for(video.recv(),2.)
+            self.assertIsNot(packet,late)
+            self.assertIs(retained,video.codec.codec)
+            self.assertTrue(packet.is_keyframe)
+            self.assertEqual(video.primary_born,video.source.latest.born)
+        finally:
+            video.stop()
+
+    async def test_revoked_or_replaced_capture_never_returns_preview(self):
+        grant = [True]
+        video = Video(lambda:grant[0],accelerated=False)
+        source = Latest()
+        source.publish(pixels())
+        video.switch(source,'window')
+        loop = asyncio.get_running_loop()
+        try:
+            epoch = video.era
+            grant[0] = False
+            self.assertIsNone(await video._cover_gap(loop,source,epoch))
+            grant[0] = True
+            other = Latest()
+            other.publish(pixels(255))
+            video.switch(other,'window')
+            self.assertIsNone(await video._cover_gap(loop,source,epoch))
+            self.assertIsNone(video.rescue_pool)
+            video.switch(other,'camera')
+            self.assertIsNone(await video._cover_gap(loop,other,video.era))
+        finally:
+            video.stop()
+
+
+class RecoverySignals(IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.granted = True
+        self.reader = asyncio.StreamReader()
+        self.stream = s = Stream(lambda:self.granted,Mock())
+        s.generation = s.accepted = 7
+        s.process = SimpleNamespace(returncode=None,stdout=self.reader)
+        s.push = Mock()
+        self.job = asyncio.create_task(s._consume(s.process))
+
+    async def asyncTearDown(self):
+        self.stream.process = None
+        self.job.cancel()
+        await asyncio.gather(self.job,return_exceptions=True)
+
+    async def test_first_frame_disappears_during_switch(self):
+        s = self.stream
+        s.generation = 8
+        s.pending[8] = asyncio.get_running_loop().create_future()
+        self.reader.feed_data(payload(b'X',8,dict(cause="OSError")))
+        with self.assertRaises(WorkerExited):
+            await asyncio.wait_for(s.pending[8],.5)
+        self.assertEqual(s.closed_reason,"OSError")
+        s.fault.assert_not_called()
+
+    async def test_only_matching_ticket_and_operation_can_refresh(self):
+        s = self.stream
+        job = asyncio.create_task(s.renew())
+        await asyncio.sleep(0)
+        self.reader.feed_data(payload(b'R',5,dict(id=1,ok=True)))
+        self.reader.feed_data(payload(b'R',7,dict(id=3,ok=True)))
+        await asyncio.sleep(.02)
+        self.assertFalse(job.done())
+        self.reader.feed_data(payload(b'R',7,dict(id=1,ok=True)))
+        self.assertTrue(await asyncio.wait_for(job,.4))
+        self.assertEqual(s.accepted,7)
+        self.assertEqual(s.restarts,0)
+        self.assertIsNone(s.renewal)
+
+    async def test_withdrawal_cancels_a_refresh(self):
+        job = asyncio.create_task(self.stream.renew())
+        await asyncio.sleep(0)
+        self.granted = False
+        self.stream.invalidate()
+        self.reader.feed_data(payload(b'R',7,dict(id=1,ok=True)))
+        self.assertFalse(await asyncio.wait_for(job,.4))
+
+    async def test_no_sensitive_reason_fields_in_worker_report(self):
+        s = self.stream
+        self.reader.feed_data(payload(b'X',7,dict(cause="private details here")))
+        await asyncio.sleep(.02)
+        self.assertEqual(s.evidence()["cause"],"closed")
+        s.fault.assert_called_once_with("source")
+
+    async def test_host_ready_is_not_a_presentation(self):
+        s = Session.__new__(Session)
+        s.video = self.stream
+        s.can_send = lambda:True
+        s.host = SimpleNamespace(note=Mock())
+        s.recovery_receipt = 4,"stalled",10.,13.,7
+        s.video.delivered = 13.2
+        s.confirm_recovery(dict(age=1500,fps=4),14.)
+        s.confirm_recovery(dict(age=150,fps=0),14.)
+        s.host.note.assert_not_called()
+        s.confirm_recovery(dict(age=120,fps=5),14.)
+        s.host.note.assert_called_once_with("recover-shown","stalled",serial=4,ms=4000,displayedMs=3880)
+        self.assertIsNone(s.recovery_receipt)
+
+
+class SessionPriority(TestCase):
+    def test_high_is_scoped_to_a_live_request(self):
+        from engine.windows import InteractivePriority
+        p = InteractivePriority.__new__(InteractivePriority)
+        p.handle = 5
+        current = [0x4000]
+        p.read = lambda _h:current[0]
+        calls = []
+        def write(_h,next_class):
+            calls.append(next_class)
+            current[0] = next_class
+            return True
+        p.write = write
+        p.live = False
+        p.saved = None
+        for flag in (False,True,True,False,False):
+            p.update(flag)
+        self.assertEqual(calls,[0x80,0x4000])
+        p.update(True)
+        current[0] = 0x20  # A local user overrode priority while connected.
+        p.update(False)
+        self.assertEqual(calls,[0x80,0x4000,0x80])
+        self.assertEqual(current[0],0x20)
+
+    def test_pcm_timestamp_is_invalid_when_silent_or_repriming(self):
+        from engine.playout import Marks
+        from engine.sound import Cushion, UNIT
+        queue = Cushion(2)
+        marks = Marks()
+        queue.put(bytes(UNIT*2))
+        queue.take(marks=marks)
+        self.assertIsNone(marks.next)
+        now = time.perf_counter()
+        queue.take(marks=marks)
+        self.assertTrue(now-.0201<=marks.next<=time.perf_counter()-.0199)
+        marks.sender = SimpleNamespace(_RTCRtpSender__rtp_timestamp=10)
+        marks.sent()
+        self.assertTrue(marks.samples)
+        queue.take(marks=marks)
+        self.assertFalse(marks.samples)
+        self.assertIsNone(marks.next)
+
+    def test_clock_marks_reset_and_age_out(self):
+        from engine.playout import Marks
+        audio = Marks()
+        video = Marks(.055,64)
+        sender = SimpleNamespace(_RTCRtpSender__rtp_timestamp=23)
+        audio.sender = video.sender = sender
+        audio.next = 32.4
+        audio.sent()
+        for i,at in enumerate((31.8,32.1,32.1,32.11,32.3)):
+            sender._RTCRtpSender__rtp_timestamp = 40+i
+            video.next = at
+            video.sent()
+        self.assertEqual(video.relative_to(audio,32.6),
+                         dict(audio=23,video=[[40,-600.0],[41,-300.0],[44,-100.0]]))
+        self.assertIsNone(video.relative_to(audio,34.))
+        video.reset()
+        self.assertIsNone(video.relative_to(audio,32.6))

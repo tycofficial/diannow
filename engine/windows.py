@@ -27,6 +27,31 @@ def entry(dll, name, result, *args):
     return f
 
 
+class InteractivePriority:
+    """Windows High during an authorized session. Restore the launcher's class."""
+    HIGH = 0x80
+    def __init__(self):
+        self.handle = entry(kernel,"GetCurrentProcess",H)()
+        self.read = entry(kernel,"GetPriorityClass",U,H)
+        self.write = entry(kernel,"SetPriorityClass",B,H,U)
+        self.saved = None
+        self.live = False
+
+    def update(self, live):
+        if self.live==live:
+            return
+        self.live = live
+        current = self.read(self.handle)
+        if live:
+            if current in (0x40,0x4000,0x20,0x8000) and self.write(self.handle,self.HIGH):
+                self.saved = current
+        elif self.saved is not None:
+            if current==self.HIGH and not self.write(self.handle,self.saved):
+                self.live = True  # Retry restoration on the next status tick.
+                return
+            self.saved = None
+
+
 def enable_dpi():
     return bool(entry(user,"SetProcessDpiAwarenessContext",B,P)(-4))
 

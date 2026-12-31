@@ -18,7 +18,10 @@ BASE = Fraction(1, 90000)
 
 class H264:
     """Bounded, no-lookahead AVC encoder. It is only touched by its owner thread."""
-    def __init__(self, accelerated=True):
+    def __init__(self, accelerated=True, *, preview=False):
+        self.preview = preview
+        self.open_ms = 0.
+        self.empty_submits = 0
         self.hw = accelerated
         self.codec = None
         self.format = None
@@ -37,6 +40,7 @@ class H264:
         old, self.codec = self.codec, None
         self.headers = RandomAccess()
         self.pending.clear()
+        self.empty_submits = 0
         self.cached = self.format = None
         if old is not None:
             try:
@@ -45,6 +49,7 @@ class H264:
                 pass
 
     def _open(self, w, h, hz):
+        opened = time.perf_counter()
         self.reset()
         for name in (["h264_amf", "libx264"] if self.hw else ["libx264"]):
             try:
@@ -63,11 +68,12 @@ class H264:
                                        high_motion_quality_boost_enable="0", latency="true")
                 else:
                     ctx.pix_fmt = "yuv420p"
-                    ctx.thread_count = 2
+                    ctx.thread_count = 1 if self.preview else 2
                     ctx.options = dict(tune="zerolatency", preset="ultrafast", profile="baseline",
                                        **{"x264-params":"scenecut=0:rc-lookahead=0:sync-lookahead=0:bframes=0"})
                 ctx.open()
                 self.codec, self.format = ctx, (w,h,hz)
+                self.open_ms = (time.perf_counter()-opened)*1000
                 self.key_at = -100.
                 return
             except (ValueError, RuntimeError, av.FFmpegError):
@@ -83,7 +89,7 @@ class H264:
         image = item.pixels
         ih, iw = image.shape[:2]
         w, h = size
-        if (w,h) != (iw&~1, ih&~1):
+        if not self.preview and (w,h) != (iw&~1, ih&~1):
             if self.cached is None or self.cached[0] is not item:
                 import cv2
                 scaled = cv2.resize(image, (w,h), interpolation=cv2.INTER_LINEAR)
@@ -93,9 +99,13 @@ class H264:
             image = self.cached[1]
         else:
             self.cached = None
-        picture = av.VideoFrame.from_numpy_buffer(image[:h], format="bgra", width=w)
-        if self.codec.pix_fmt != "bgra":
-            picture = picture.reformat(format=self.codec.pix_fmt, threads=2)
+        if self.preview:
+            picture = av.VideoFrame.from_numpy_buffer(image,format="bgra")
+            picture = picture.reformat(w,h,"yuv420p",interpolation="FAST_BILINEAR",threads=1)
+        else:
+            picture = av.VideoFrame.from_numpy_buffer(image[:h], format="bgra", width=w)
+            if self.codec.pix_fmt != "bgra":
+                picture = picture.reformat(format=self.codec.pix_fmt, threads=2)
         picture.pts, picture.time_base = pts, BASE
         self.key_due = self.key_due or force
         if self.key_at < 0 or (self.key_due and start - self.key_at >= .2):
@@ -118,7 +128,8 @@ class H264:
             self.out_time = max(self.out_time+1, stamp)
             p.time_base, p.pts, p.dts = BASE, self.out_time, self.out_time
             self.pending.append(p)
-        if len(self.pending)>8:
+        self.empty_submits = 0 if packets else self.empty_submits+1
+        if len(self.pending)>8 or (self.empty_submits>=8 and self.hw):
             # A broken delayed encoder is replaced at an independent picture.
             self.reset()
             self.hw = False
@@ -135,6 +146,12 @@ class Video:
         self.pressure = Pressure()
         self.clock = SampleClock()
         self.codec = H264(accelerated)
+        self.rescue = H264(False,preview=True)
+        self.encoding = self.rescue_pool = None
+        self.rescue_epoch = self.rescue_number = -1
+        self.rescue_started = self.rescue_age = self.switched_at = 0.
+        self.rescue_count = self.rescue_frames = self.rescue_errors = 0
+        self.on_rescue = False
         self.codec_pool = ThreadPoolExecutor(1,thread_name_prefix="Diannow-AVC")
         self.source: Latest | None = None
         self.alive = asyncio.Event()
@@ -144,6 +161,7 @@ class Video:
         self.era = 0
         self.sent, self.changes = Rate(), Rate()
         self.last_source_age = 0.
+        self.primary_born = self.rescue_born = None
         self.last_wait = 0.
         self.submitted = {}
         self.last_sent = self.base
@@ -152,7 +170,8 @@ class Video:
         self._jobs = set()
         self._disposed = False
         self._last_request = 0.
-        self._encoded_epoch = -1
+        self._encoded_epoch = self._continue_epoch = -1
+        self._resume_idr = False
 
     def bind(self, sender):
         # aiortc's built-in keyframe flag only covers raw Frame tracks.
@@ -172,10 +191,15 @@ class Video:
             with source.ready:
                 source.ready.notify_all()
 
-    def switch(self, source, mode, region=None):
+    def switch(self, source, mode, region=None, *, same_source=False):
         previous = self.source
         self.era += 1
+        # Only a validated refresh of the same worker ticket can retain the
+        # codec and its references. Window/desktop switches always reset it.
+        self._continue_epoch = self.era if same_source and previous and source and mode==self.mode else -1
         self.source, self.mode, self.region = source, mode, region
+        self.switched_at = time.perf_counter()
+        self.on_rescue = False
         self.changes = Rate()
         self.reset.set()
         self.refresh.set()
@@ -202,13 +226,36 @@ class Video:
         while src is self.source and self.era == era and not src.closed:
             if self.reset.is_set() or era != self._encoded_epoch:
                 self.reset.clear()
-                self.codec.reset()
+                # Logical switches can overtake an outstanding hardware
+                # encode. Only reuse an encoder that really opened the
+                # immediately preceding generation of this same selection.
+                self._resume_idr = self._continue_epoch==era and self._encoded_epoch==era-1
+                self._resume_skips = 0
+                if self._resume_idr:
+                    self.codec.pending.clear()
+                    self.codec.key_at = -100.
+                else:
+                    self.codec.reset()
                 self.clock = SampleClock()
                 self._encoded_epoch = era
                 self.submitted.clear()
             if self.codec.pending:
                 packet = self.codec.pending.popleft()
                 captured = self.submitted.pop(packet.pts,None)
+                if self._resume_idr:
+                    # AMF may first return a queued picture from before the
+                    # refresh. Start at an independent frame from this source.
+                    if captured is None or not packet.is_keyframe:
+                        self._resume_skips += 1
+                        if self._resume_skips>=3:
+                            # Bounded fallback for a driver without usable PTS.
+                            self.codec.reset()
+                            self._resume_idr = False
+                            self.submitted.clear()
+                        self.refresh.set()
+                        continue
+                    self._resume_idr = False
+                self.primary_born = captured
                 self.last_source_age = (time.perf_counter()-captured)*1000 if captured is not None else None
                 return packet
             config = self.output
@@ -248,6 +295,60 @@ class Video:
                 self.clock.flush = 2
         return None
 
+    @property
+    def sending_codec(self):
+        return self.rescue if self.on_rescue else self.codec
+
+    def _preview(self, item, config, era, force, stamp):
+        # Only this thread ever touches the short-lived software encoder.
+        # Do not share delayed pictures or reference frames across sources.
+        if self.rescue_epoch!=era:
+            self.rescue.reset()
+            self.rescue_epoch = era
+        cap = Profile("480" if config.tier=="480" else "576",15)
+        size = cap.fit(item.pixels.shape[1],item.pixels.shape[0])
+        self.rescue.encode(item,size,15,stamp,force)
+        return self.rescue.pending.popleft() if self.rescue.pending else None
+
+    def _valid(self, src, era):
+        return (self.readyState=="live" and self.allowed() and src is self.source
+                and era==self.era and not src.closed)
+
+    async def _cover_gap(self, loop, src, era):
+        # A GPU open/encode can block its owner thread. While it is blocked,
+        # deliver real pixels from the same live capture. Never replay an old
+        # window or use the monitor to stand in for a selected window.
+        item = src.newest
+        if item is None or self.mode=="camera" or not self._valid(src,era):
+            return None
+        now = time.perf_counter()
+        if not self.on_rescue:
+            self.rescue_started = now
+            self.on_rescue = True
+            self.rescue_count += 1
+            self.rescue_epoch = -1
+            self.rescue_number = -1
+        # A fallback that displays at most ten frames per second does
+        # not need a 120 Hz polling source. Keep its last change available.
+        self.pressure.local_until = max(self.pressure.local_until, now+.65)
+        src.limit_until = self.pressure.local_until
+        if self.rescue_pool is None:
+            self.rescue_pool = ThreadPoolExecutor(1,thread_name_prefix="Diannow-Preview")
+        force = self.rescue_number<0 or self._last_request>self.last_sent
+        stamp = round((now-self.base)*90000)
+        try:
+            packet = await loop.run_in_executor(self.rescue_pool,self._preview,item,self.output,era,force,stamp)
+        except (av.FFmpegError, ValueError, RuntimeError):
+            self.rescue_errors += 1
+            return None
+        if not self._valid(src,era) or packet is None:
+            return None
+        self.rescue_number = item.number
+        self.rescue_frames += 1
+        self.rescue_born = item.born
+        self.rescue_age = (time.perf_counter()-item.born)*1000
+        return packet
+
     async def recv(self):
         loop = asyncio.get_running_loop()
         while self.readyState=="live":
@@ -257,14 +358,51 @@ class Video:
             src, era = self.source, self.era
             if src is None:
                 continue
-            packet = await loop.run_in_executor(self.codec_pool,self._encode,src,era)
-            if era != self.era or self.source is not src or not self.allowed():
+            if src.closed:
+                self.alive.clear()
                 continue
-            if packet is None:
-                if src.closed:
-                    self.alive.clear()
-                await asyncio.sleep(.015)
-                continue
+            if self.encoding is None:
+                self.encoding = (loop.run_in_executor(self.codec_pool,self._encode,src,era),era)
+            work, active_era = self.encoding
+            # Normal motion and the 450 ms idle heartbeat never start another
+            # encoder. A new source may have a cold hardware setup cost.
+            if self.on_rescue:
+                latest = src.newest
+                idle = latest is not None and latest.number==self.rescue_number
+                delay = .32 if idle and self._last_request<=self.last_sent else .105
+            else:
+                delay = .62 if self.last_sent>self.switched_at else .48
+            if not work.done():
+                await asyncio.wait((work,),timeout=delay)
+            if work.done():
+                self.encoding = None
+                try:
+                    packet = work.result()
+                except (RuntimeError,ValueError,av.FFmpegError):
+                    if active_era==self.era:
+                        raise
+                    continue
+                if active_era!=era or not self._valid(src,era):
+                    continue
+                if packet is None:
+                    await asyncio.sleep(.015)
+                    continue
+                if self.on_rescue:
+                    # The old codec may have completed a picture that was
+                    # submitted before the fallback. Resume on a new IDR only.
+                    if (not packet.is_keyframe or self.base+packet.pts/90000<self.rescue_started
+                            or (self.rescue_born is not None and (self.primary_born is None
+                                or self.primary_born<self.rescue_born))):
+                        self.request_key()
+                        continue
+                    self.on_rescue = False
+                    self.rescue_pool.submit(self.rescue.reset)
+            else:
+                if not self._valid(src,era):
+                    continue
+                packet = await self._cover_gap(loop,src,era)
+                if packet is None:
+                    continue
             self.last_sent = time.perf_counter()
             self.sent.add(self.last_sent)
             return packet
@@ -294,14 +432,17 @@ class Video:
         src.limit_until = self.pressure.local_until
 
     def metrics(self):
-        src, enc = self.source, self.codec
+        src, enc = self.source, self.sending_codec
         fmt = enc.format or (0,0,0)
+        age = self.rescue_age if self.on_rescue else self.last_source_age
         return dict(mode=self.mode, targetFps=self.output.hz, qualityTier=self.output.tier,
                     localLimit=time.perf_counter()<self.pressure.local_until,
                     frameWidth=fmt[0], frameHeight=fmt[1], sourceFps=src.rate.hz() if src else 0,
                     sendFps=self.sent.hz(), newFrameFps=self.changes.hz(),
                     encodeMs=round(enc.mean,2),captureWaitMs=round(self.last_wait,1),
-                    sourceAgeMs=round(self.last_source_age,1) if self.last_source_age is not None else None,
+                    sourceAgeMs=round(age,1) if age is not None else None,
+                    openMs=round(enc.open_ms,1),previewActive=self.on_rescue,previewCount=self.rescue_count,
+                    previewFrames=self.rescue_frames,previewErrors=self.rescue_errors,
                     encoder="idle" if not fmt[0] else ("AMF" if enc.hw else "CPU"),
                     repeatedHeaders=enc.headers.repeated, adaptive=self.pressure.reason, scale=self.pressure.scale, restarts=enc.failures)
 
@@ -316,4 +457,7 @@ class Video:
         self.alive.set()
         self.codec_pool.submit(self.codec.reset)
         self.codec_pool.shutdown(wait=False)
+        if self.rescue_pool:
+            self.rescue_pool.submit(self.rescue.reset)
+            self.rescue_pool.shutdown(wait=False)
         self.readyState = 'ended'

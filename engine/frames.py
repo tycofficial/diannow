@@ -71,11 +71,13 @@ class Picture:
 
 
 class Latest:
-    """Own exactly one immutable BGRA image per source. Producers never queue."""
+    """One published picture and at most one replacement from a push source."""
     def __init__(self, fps=60, clock=time.perf_counter):
         self.clock = clock
         self.fps = fps
         self.latest: Picture | None = None
+        self.deferred: Picture | None = None
+        self.same_size = 0
         self.serial = 0
         self.observations = 0
         self.last_check = None
@@ -93,9 +95,34 @@ class Latest:
 
     def unchanged(self):
         """A real successful read without a pixel change is not a new image."""
-        if not self.closed:
-            self.observations += 1
-            self.last_check = self.clock()
+        with self.ready:
+            if not self.closed:
+                self.observations += 1
+                self.last_check = self.clock()
+                if self.latest is not None:
+                    self.same_size += 1
+
+    def confirmation(self):
+        # Count actual capture reads, including unchanged pixels. Encoding
+        # another copy of a static image never constitutes a second read.
+        with self.ready:
+            if self.closed or self.latest is None or self.same_size < 2:
+                return None
+            h,w = self.latest.pixels.shape[:2]
+            return w,h,self.last_check
+
+    @property
+    def newest(self):
+        return self.deferred or self.latest
+
+    def _present(self, picture, now):
+        period = 1/self.cadence(now)
+        slack = min(.0045,period*.29)
+        self.serial = picture.number
+        self.due = max(now - period*.45, min(now+slack, self.due)) + period
+        self.latest = picture
+        self.deferred = None
+        self.rate.add(now)
 
     def state(self):
         recent = self.latest
@@ -106,7 +133,7 @@ class Latest:
             return "waiting"
         return "still" if now-recent.born>1.5 else "motion"
 
-    def publish(self, image, tick=None, *, owned=False):
+    def publish(self, image, tick=None, *, owned=False, retain=False):
         if self.closed:
             return False
         now = self.clock()
@@ -118,7 +145,7 @@ class Latest:
         slack = min(.0045,period*.29)
         key = (tick, w, h) if tick else None
         if last is not None and ((key is not None and key == self.last_tick)
-                or (now+slack < self.due and last.pixels.shape == image.shape)):
+                or (not retain and now+slack < self.due and last.pixels.shape == image.shape)):
             self.suppressed += 1
             return False
         # WGC's memory belongs to a callback. Only the accepted image is copied.
@@ -127,14 +154,21 @@ class Latest:
         with self.ready:
             if self.closed:
                 return False
+            last = self.latest
+            same = last is not None and last.pixels.shape==frame.shape
             self.observations += 1
             self.last_check = now
-            self.serial += 1
-            self.due = max(now - period*.45, min(now+slack, self.due)) + period
+            self.same_size = self.same_size+1 if same else 1
             self.last_tick = key
-            series = last.series+1 if last and last.pixels.shape==frame.shape else 1
-            self.latest = Picture(self.serial, now, frame, series)
-            self.rate.add(now)
+            picture = Picture(self.serial+1,now,frame,last.series+1 if same else 1)
+            if retain and same and now+slack<self.due:
+                # WGC may not call us again until the next input. Drop the
+                # intermediate copy, never the final change before silence.
+                if self.deferred is not None:
+                    self.suppressed += 1
+                self.deferred = picture
+            else:
+                self._present(picture,now)
             self.ready.notify_all()
         return True
 
@@ -143,22 +177,28 @@ class Latest:
         with self.ready:
             while not self.closed:
                 now = self.clock()
+                urgent = interrupt is not None and interrupt.is_set()
+                if self.deferred is not None and (urgent or now>=min(self.due,latest)):
+                    self._present(self.deferred,now)
                 item = self.latest
-                if item and interrupt is not None and interrupt.is_set():
+                if item and urgent:
                     return item
                 if now >= earliest and item and (item.number > after or now >= latest):
                     return item
                 if now >= latest and not item:
                     return None
                 wake = earliest if earliest > now else latest
+                if self.deferred is not None:
+                    wake = min(wake,self.due)
                 self.ready.wait(max(.0002, wake-now))
             return None
 
     def close(self, failure=None):
         with self.ready:
             self.closed = True
-            self.failure = failure
-            self.latest = None
+            self.failure = self.failure or failure
+            self.latest = self.deferred = None
+            self.same_size = 0
             self.ready.notify_all()
 
 
@@ -364,7 +404,10 @@ class SampleClock:
         self.next = min(now+.001, self.next)+period if abs(self.next-now)<.45*period else now+period
         self.last = now
         changed = number != self.serial
-        self.flush = 2 if changed else max(0, self.flush-1)
+        # AMF needs one subsequent submission to release a real picture.
+        # Do not schedule a second duplicate at 66 ms for a 10–13 Hz source.
+        # Random access points can still request two explicit flushes.
+        self.flush = 1 if changed else max(0, self.flush-1)
         self.idle = 0 if changed else min(30, self.idle+1)
         self.serial = number
         return changed

@@ -1,3 +1,4 @@
+import { PlayoutClock } from './playout.js'
 import { Portal, directory, identifier, defer, deadline } from './portal.js'
 
 const page = identifier()
@@ -116,9 +117,17 @@ export class Link {
     this.emit = emit
     this.login = login
     this.options = options
+    this.playout = new PlayoutClock()
     this.captureMs = 80
     this.encodeAge = 25
     this.appliedLead = 0
+    this.playoutConfirmed = -Infinity
+    this.repairBegan = this.repairGrace = -Infinity
+    this.pendingMedia = false
+    this.localRefresh = -Infinity
+    this.markBias = null
+    this.motionHz = 60
+    this.lastCount = null
     this.lastPlayout = -Infinity
     this.abort = new AbortController()
     this.inFlight = new Map()
@@ -256,7 +265,18 @@ export class Link {
     const el = this.screen
     const onFrame = (at, meta) => {
       if (!this.active) return
-      if (el.readyState >= 2 && el.videoWidth && (meta || el.currentTime !== this.lastShown)) {
+      // Older WebViews can advance currentTime even while the decoder is
+      // frozen. Prefer the number of actual, non-dropped video pictures.
+      let changed = !!meta
+      if (!meta) {
+        const q = el.getVideoPlaybackQuality?.()
+        const count = Number.isFinite(q?.totalVideoFrames)
+          ? q.totalVideoFrames-(q.droppedVideoFrames||0) : el.webkitDecodedFrameCount
+        changed = Number.isFinite(count) ? count>0 && count!==this.lastCount : el.currentTime!==this.lastShown
+        this.lastCount = count
+      }
+      if (el.readyState >= 2 && el.videoWidth && changed) {
+        if (this.options.movie && this.options.sound) this.playout.frame(meta,this.voice?.receiver)
         const composed = meta?.presentedFrames
         const last = this.telemetry.composited
         const count = composed && last && composed > last ? Math.min(240, composed-last) : 1
@@ -280,6 +300,11 @@ export class Link {
   control(packet) {
     if (!this.active) return
     this.lastControl = sample()
+    if (packet.event==='switch' && packet.step==='repair' || packet.event==='fitting' && packet.active) {
+      this.mediaRepair(true)
+    } else if (packet.event==='resumed' || packet.event==='repairFailed' || packet.event==='fitting') {
+      this.mediaRepair(false)
+    }
     if (packet.event==='state' || packet.event==='access') {
       const access = packet.access || packet.data?.access
       if (this.permission === 'control' && access !== 'control') this.releaseMic()
@@ -296,19 +321,63 @@ export class Link {
     } else if (packet.event === 'state') {
       const queue = packet.data?.audio?.queueMs
       const v = packet.data?.video
+      if (packet.data?.switching && !this.hold) this.mediaRepair(true)
+      else if (!packet.data?.switching && this.pendingMedia) this.mediaRepair(false)
       // Do not align an audio stream to the age of a static slide. A
       // low-refresh source in motion is different: it can already be late.
       if (v?.sourceState === 'motion' && v.newFrameFps >= 7 && Number.isFinite(v.sourceAgeMs)) {
-        this.encodeAge += .2*(Math.min(105,Math.max(5,v.sourceAgeMs))-this.encodeAge)
+        this.encodeAge += .24*(Math.min(210,Math.max(5,v.sourceAgeMs+(v.pipeMs||0)))-this.encodeAge)
+        this.motionHz += .3*(Math.min(120,v.newFrameFps)-this.motionHz)
       }
       if (Number.isFinite(queue)) {
         this.captureMs += .26*(Math.min(210,Math.max(20,queue))-this.captureMs)
-        const delta = Math.abs(this.alignment()-this.appliedLead)
-        if (this.options.movie && delta>=25 && sample()-this.lastPlayout>=3500) this.movie(true)
+        if (this.options.movie && this.options.sound && this.permission==='control') {
+          this.adjustMovie(packet.data?.timing,sample())
+        }
       }
       this.emit('state', packet.data)
     }
     else if (packet.event) this.emit(packet.event, packet)
+  }
+
+  mediaRepair(starting, now = sample()) {
+    if (starting) {
+      // Renewals do not extend this deadline. A lost completion must never
+      // leave an overlay or stall recovery indefinitely.
+      if (this.latestAppearance>this.repairBegan || !Number.isFinite(this.repairBegan)) this.repairBegan=now
+      this.pendingMedia = true
+      this.repairGrace = this.repairBegan+16500
+    } else if (this.pendingMedia) {
+      this.pendingMedia = false
+      this.repairGrace = Math.min(this.repairBegan+17500,now+1750)
+    }
+  }
+
+  recoverVideo(data, now = sample()) {
+    if (this.hold || this.stopped || !this.streaming || document.hidden || this.permission==='locked') return
+    const busy = now<this.repairGrace && data.age<18500
+    if (data.age>1600 && this.fix<1) {
+      this.fix = 1
+      this.screen.play().catch(() => this.emit('tapVideo'))
+      this.ctl.send({op:'refresh'})
+    } else if (data.age>3200 && this.fix<2 && !busy) {
+      this.fix = 2
+      // If the decoder is still producing pictures but the element stopped
+      // presenting, rebind that same track once. Never create another peer.
+      const track = this.picture?.receiver?.track
+      if (data.received>0 && track?.readyState==='live' && now-this.localRefresh>12000) {
+        this.localRefresh = now
+        try {
+          this.screen.srcObject = new MediaStream([track])
+          this.screen.play().catch(() => this.emit('tapVideo'))
+          this.ctl.send({op:'refresh'})
+          return
+        } catch { /* A native decoder without rebinding still has host repair. */ }
+      }
+      this.ctl.send({op:'refresh',restart:true})
+    } else if (data.age>10400 && !busy) {
+      return this.videoIssue(new Error('画面接收中断'))
+    }
   }
 
   async pulse() {
@@ -324,15 +393,7 @@ export class Link {
       const data = await deadline(this.telemetry.report(this.peer, this.options.movie), 1600, '统计暂不可用')
       this.emit('telemetry', data)
       this.ctl.send(data)
-      if (!this.streaming) return
-      if (data.age > 1600 && this.fix < 1) {
-        this.fix = 1
-        this.screen.play().catch(() => this.emit('tapVideo'))
-        this.ctl.send({ op: 'refresh' })
-      } else if (data.age > 3200 && this.fix < 2) {
-        this.fix = 2
-        this.ctl.send({ op: 'refresh', restart: true })
-      } else if (data.age > 10400) await this.videoIssue(new Error('画面接收中断'))
+      await this.recoverVideo(data)
     } finally { this.probing = false }
   }
 
@@ -436,13 +497,41 @@ export class Link {
     if (!this.options.sound || this.permission !== 'control') return 0
     // Audio is held before Opus encoding; the video pipeline takes the latest
     // frame. Offset only presentation, leaving the control channel untouched.
-    const lead = this.captureMs + 130 - this.encodeAge
-    return Math.round(Math.max(0,Math.min(220,lead))/5)*5
+    const sourceDelay = Math.min(85,Math.max(0,1000/this.motionHz-17))
+    const lead = this.captureMs + 100 - this.encodeAge - .7*sourceDelay
+    return Math.round(Math.max(5,Math.min(220,lead))/5)*5
+  }
+
+  adjustMovie(timing, now) {
+    const measured = this.playout.observe(timing,now)
+    const elapsed = now-this.lastPlayout
+    if (Number.isFinite(measured) && this.playout.spread<185) {
+      this.playoutConfirmed = now
+      if (elapsed<2050) return
+      this.markBias = this.markBias==null ? measured : .65*measured+.35*this.markBias
+      if (Math.abs(this.markBias)<18) return
+      const step = Math.max(-90,Math.min(65,.8*this.markBias))
+      const next = Math.max(5,Math.min(220,Math.round((this.appliedLead+step)/5)*5))
+      if (Math.abs(next-this.appliedLead)>=10) {
+        this.applyPlayout(true,next)
+        this.markBias = null
+      }
+    } else if (now-this.playoutConfirmed>6000 && elapsed>3500) {
+      const estimated = this.alignment()
+      if (Math.abs(estimated-this.appliedLead)>=25) this.applyPlayout(true,estimated)
+    }
   }
 
   movie(enabled) {
+    this.playout.reset()
+    this.markBias = null
+    this.playoutConfirmed = -Infinity
+    this.applyPlayout(enabled, enabled ? this.alignment() : 0)
+  }
+
+  applyPlayout(enabled, lead) {
     this.lastPlayout = sample()
-    this.appliedLead = enabled ? this.alignment() : 0
+    this.appliedLead = lead
     for (const [receiver, normal] of [[this.picture?.receiver, 0], [this.voice?.receiver, 155]]) {
       if (!receiver) continue
       const ms = enabled ? 230+(receiver===this.picture?.receiver ? this.appliedLead : 0) : normal

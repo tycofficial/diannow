@@ -17,6 +17,7 @@ from aiortc.mediastreams import MediaStreamError
 
 from .access import compact
 from .frames import Burst, Profile, Rate
+from .playout import Marks
 from .link import NoFirstFrame, receive
 
 BASE = Fraction(1,90000)
@@ -58,11 +59,17 @@ class Stream(MediaStreamTrack):
         super().__init__()
         self.allowed,self.fault = allowed,fault
         self.output = Profile()
+        self.marks = Marks(.055,64)
         self.process = self.consumer = None
         self.pending = {}
         self.events = asyncio.Queue(maxsize=4)
         self.bounds = None
         self.bounds_changed = asyncio.Event()
+        self.renewal = None
+        self.renew_id = 0
+        self.closed_reason = ""
+        self.last_worker = 0.
+        self.pipe_ms = 0.
         self.generation = self.accepted = 0
         self.last_image = 0.
         self.requested = 0.
@@ -98,6 +105,7 @@ class Stream(MediaStreamTrack):
         self.recovery_clock = None
 
     def bind(self, sender):
+        self.marks.sender = sender
         sender._send_keyframe = self.request_key
         resend = getattr(sender,"_retransmit",None)
         if not resend:
@@ -141,6 +149,7 @@ class Stream(MediaStreamTrack):
 
     def metrics(self):
         return dict(self.data,burstCuts=self.bursts,localWarnings=self.pressure_signals,
+                    pipeMs=round(self.pipe_ms,1),captureFailure=self.closed_reason,
                     startupMs=dict(self.timings),startupStalls=self.startup_stalls,
                     stalledStage=self.last_stall,selectMs=dict(self.select_times),
                     deliveryFps=self.sent.hz(),queueDrops=self.dropped,
@@ -226,6 +235,7 @@ class Stream(MediaStreamTrack):
                     print('received',kind,ticket,seq,len(body),file=sys.stderr,flush=True)
                 if self.process is not proc:
                     break
+                self.last_worker = time.monotonic()
                 if kind==b'S':
                     if ticket in (0,self.generation) and body in (b'codec',b'native',b'ready',b'prepare',b'target',b'capture'):
                         self.phase,self.phase_at = body.decode('ascii'),time.monotonic()
@@ -243,6 +253,16 @@ class Stream(MediaStreamTrack):
                         cls = NoFirstFrame if failure.get("retry") is True else RuntimeError
                         opening.set_exception(cls(failure["error"]))
                     continue
+                if kind==b"R":
+                    receipt = json.loads(body)
+                    pending = self.renewal
+                    if (pending and ticket==pending[0]==self.accepted and receipt.get('id')==pending[1]
+                            and not pending[2].done()):
+                        valid = receipt.get("ok") is True and self.allowed()
+                        if valid:
+                            self.closed_reason = ""
+                        pending[2].set_result(valid)
+                    continue
                 if kind==b"D":
                     size = json.loads(body)
                     self.bounds = (ticket,size["w"],size["h"],size["at"])
@@ -252,7 +272,17 @@ class Stream(MediaStreamTrack):
                     self.data = json.loads(body)
                     continue
                 if kind==b"X":
-                    self.fault("source")
+                    self.closed_reason = "closed"
+                    with contextlib.suppress(ValueError,TypeError,AttributeError):
+                        cause = json.loads(body).get("cause")
+                        if cause in ("OSError","ValueError","RuntimeError","MemoryError"):
+                            self.closed_reason = cause
+                    if opening and not opening.done():
+                        # The worker has already released the old target. Do not
+                        # leave the switch waiting for an impossible first IDR.
+                        opening.set_exception(WorkerExited("采集源在首帧之前失效"))
+                    elif ticket==self.accepted and self.allowed():
+                        self.fault("source")
                     continue
                 if kind!=b"V":
                     continue
@@ -273,6 +303,8 @@ class Stream(MediaStreamTrack):
                     self.delivered = time.monotonic()
                     self.clear()
                     self.accepted = ticket
+                    self.marks.reset()
+                    self.closed_reason = ""
                     self.waiting_key = False
                     opening.set_result(self.data.copy())
                 if ticket!=self.accepted or not self.allowed():
@@ -289,11 +321,14 @@ class Stream(MediaStreamTrack):
                     self.clear()
                     self.lose_reference()
                 if self.decodable(clock,body):
-                    self.events.put_nowait((ticket,clock,body))
+                    age = (seq & 0x7fffffff)/1e6 if seq & 0x80000000 else None
+                    captured = clock/90000-age if age is not None else None
+                    self.events.put_nowait((ticket,clock,body,captured))
         except (ValueError,OSError,asyncio.IncompleteReadError,RuntimeError):
             pass
         finally:
             if proc is self.process:
+                self._cancel_renew()
                 for p in tuple(self.pending.values()):
                     if not p.done():
                         p.set_exception(WorkerExited("视频子进程已退出"))
@@ -340,10 +375,49 @@ class Stream(MediaStreamTrack):
             await asyncio.wait((wait,),timeout=min(.30,left))
         return wait.result()
 
-    async def settled(self, size, since, timeout=.68):
+    async def renew(self, timeout=2.1):
+        """Refresh the same source without shutting down its encoder or sender."""
+        if not self.accepted or not self.active or self.pending or self.renewal or not self.allowed():
+            return False
+        ticket = self.accepted
+        self.renew_id += 1
+        request = self.renew_id
+        waiter = asyncio.get_running_loop().create_future()
+        self.renewal = (ticket,request,waiter)
+        try:
+            self.push(dict(op="renew",ticket=ticket,id=request))
+            restored = await asyncio.wait_for(waiter,timeout)
+            return bool(restored and self.accepted==ticket and self.allowed() and self.active)
+        except TimeoutError:
+            if self.accepted==ticket:
+                self.push(dict(op="stopRenew",ticket=ticket,id=request))
+            return False
+        finally:
+            self.renewal = None
+
+    def _cancel_renew(self):
+        if self.renewal:
+            future = self.renewal[2]
+            if not future.done():
+                future.set_result(False)
+
+    def evidence(self):
+        now = time.monotonic()
+        def elapsed(at):
+            return min(99999,round((now-at)*1000)) if at else None
+        return dict(active=self.active,accepted=bool(self.accepted),phase=self.phase,
+                    inboundMs=elapsed(self.last_image),outputMs=elapsed(self.delivered),
+                    workerMs=elapsed(self.last_worker),awaitIdr=self.waiting_key,
+                    buffered=self.events.qsize(),cause=self.closed_reason,
+                    startupStalls=self.startup_stalls,workerRestarts=self.restarts,
+                    pressure=self.pressure_signals,drops=self.dropped)
+
+    async def settled(self, size, since, timeout=.85):
         """Reuse capture only on fresh proof from this exact selection."""
         ticket = self.accepted
         deadline = time.perf_counter()+timeout
+        if ticket and self.allowed() and getattr(self,"process",None) and self.active:
+            self.push(dict(op="confirm",ticket=ticket,since=since,w=size[0],h=size[1]))
         while ticket and ticket==self.accepted and self.allowed():
             bounds = self.bounds
             if bounds and bounds[:3]==(ticket,*size) and bounds[3]>=since:
@@ -424,11 +498,12 @@ class Stream(MediaStreamTrack):
                         self.push(dict(op="cancel",ticket=ticket))
 
     async def recv(self):
+        self.marks.sent()
         while self.readyState=="live":
             item = await self.events.get()
             if item is None:
                 break
-            ticket,clock,body = item
+            ticket,clock,body = item[:3]
             if ticket!=self.accepted or not self.allowed():
                 continue
             # A blocked sender can also make a previously fresh packet stale.
@@ -436,6 +511,7 @@ class Stream(MediaStreamTrack):
                 continue
             self.recovery_clock = None
             sent_clock = round(time.perf_counter()*90000)
+            self.pipe_ms = max(0,min(2000,(sent_clock-clock)/90))
             if self.base is None:
                 self.base = sent_clock
             self.stamp = max(sent_clock-self.base,self.stamp+1)
@@ -443,6 +519,7 @@ class Stream(MediaStreamTrack):
             packet.pts,packet.dts,packet.time_base = self.stamp,self.stamp,BASE
             self.delivered = time.monotonic()
             self.sent.add()
+            self.marks.next = item[3] if len(item)>3 else None
             return packet
         raise MediaStreamError
 
@@ -451,6 +528,10 @@ class Stream(MediaStreamTrack):
         self._discard()
 
     def _discard(self):
+        self.marks.reset()
+        self._cancel_renew()
+        self.bounds = None
+        self.bounds_changed.set()
         self.recovery_clock = None
         self.accepted = 0
         self.clear()

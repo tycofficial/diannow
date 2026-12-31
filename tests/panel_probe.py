@@ -33,7 +33,10 @@ def vacant():
 
 
 class Counter:
-    latest = None
+    latest = newest = None
+
+    def cadence(self, now):
+        return self.fps
     closed = False
     failure = None
     fps = 60

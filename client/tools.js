@@ -181,6 +181,9 @@ export class Tools {
     panel.open('health','连接状态',true)
     panel.summary(() => {
       const v = app.host?.video || {}, st = app.sample || {}
+      const clock = app.link?.playout
+      const measured = app.options?.movie && app.options.sound && clock?.offset!=null &&
+        performance.now()-clock.last<4500 && clock.spread<185
       return [
         ...videoValues(app),
         ['网络往返', decimal(st.ice) + ' ms'],
@@ -192,6 +195,12 @@ export class Tools {
         ['接收缓冲',st.buffer == null ? '暂无样本' : decimal(st.buffer) + ' ms'],
         ['距上次显示', st.age == null ? '等待画面' : decimal(st.age) + ' ms'],
         ['采集进程重启', String(v.workerRestarts ?? '—')],
+        ['原位恢复',String(v.sameSourceRefresh ?? '—')],
+        ['备用编码',v.previewActive ? '正在接替' : v.previewCount!=null ? v.previewCount+' 次' : '—'],
+        ...(app.options?.movie && app.options.sound ? [['音画偏差估计', measured
+          ? (Math.abs(clock.offset)<5 ? '小于 5 ms' : '声音'+(clock.offset<0?'早':'晚')+Math.round(Math.abs(clock.offset))+' ms')
+          : '暂无样本']] : []),
+        ['远控进程优先级', app.host?.highPriority ? '高' : '系统默认'],
         ['本次采样丢包',String(st.loss ?? '—')],
         ['采集 / 编码器',(v.backend || '—') + ' / ' + (v.encoder || '—')],
         ['媒体路径', app.host?.link?.route ? '直连 · ' + app.host.link.route : '协商中'],

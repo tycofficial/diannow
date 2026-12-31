@@ -403,6 +403,11 @@ async def serve(folder,seconds,width,height,freeze,static,public_broker,generate
                     and os.environ.get("PRO_BLOCK_FIXTURE")=="1"):
                 if any(s.authenticated and s.video.accepted for s in host.sessions.values()):
                     time.sleep(1.2 if req.query['pauseLoop']=='short' else 5.)
+            if (generated and static and not public_broker and os.environ.get("PRO_VIDEO_FAULTS")=="1"
+                    and req.query.get("jam") in ("codec","capture")):
+                for s in host.sessions.values():
+                    if s.authenticated and s.video.accepted and s.video.worker_module=="tests.feed":
+                        s.video.push(dict(op="fixture",fault=req.query["jam"]))
             if generated and not public_broker and "traffic" in req.query:
                 from tests.traffic import Bottleneck
                 for session in host.sessions.values():

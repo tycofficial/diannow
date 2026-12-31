@@ -16,7 +16,7 @@ from .guard import Guard
 from .layout import Layout
 from .power import Power
 from .signal import Broker,Exchange
-from .windows import enable_dpi
+from .windows import InteractivePriority,enable_dpi
 
 
 class Host:
@@ -44,6 +44,7 @@ class Host:
         self.launch = asyncio.Lock()
         self.energy = asyncio.Lock()
         self.power_generation = 0
+        self.priority = InteractivePriority()
 
     def note(self, event, reason=None, **extra):
         self.last = dict(at=int(time.time()),event=event)
@@ -135,14 +136,24 @@ class Host:
                     and not old.ended and old.created<session.created):
                 old.run(old.close())
 
+    def high_priority(self):
+        return self.priority.live and self.priority.read(self.priority.handle)==self.priority.HIGH
+
+    def schedule_media(self):
+        self.priority.update(not self.power.parked and self.guard.mode!="locked"
+                             and any(s.current() and not s.hidden and s.pending_park is None
+                                     for s in self.sessions.values()))
+
     def depart(self, session):
         self.sessions.pop(session.owner,None)
         self.samples.pop(session.owner,None)
+        self.schedule_media()
         self.note("departed")
 
     def snapshot(self):
         clients = [s for s in self.sessions.values() if s.joined and s.authenticated and not s.ended]
         return dict(name=NAME,build=RELEASE,mediaBuild=RELEASE,pid=os.getpid(),
+                    highPriority=self.high_priority(),
                     registered=self.broker.live,updated=int(time.time()),offers=self.offers,answers=self.answers,
                     lastBrokerRoute="direct",lastSignal=self.last,desktopSessions=len(clients),
                     pendingRequests=len(self.exchange.requests),nativeErrors=self.failures,
@@ -172,6 +183,7 @@ class Host:
         saved = checked = 0
         while not self.halt.is_set():
             active = bool(self.sessions)
+            self.schedule_media()
             step = .5 if active else 2.
             last = time.monotonic()
             await asyncio.sleep(step)
@@ -235,6 +247,7 @@ class Host:
             await asyncio.gather(*tasks,return_exceptions=True)
             await self.exchange.close()
             await asyncio.gather(*(s.close() for s in list(self.sessions.values())),return_exceptions=True)
+            self.priority.update(False)
             self.guard.stop()
             self.note("exit")
             await self.statistics()

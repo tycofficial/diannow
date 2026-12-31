@@ -12,7 +12,7 @@ from engine import RELEASE
 
 CLIENT = ROOT/"client"
 PUBLISHED = ("index.html","studio.css","emblem.svg","graphics.js","input.js","main.js",
-             "panels.js","portal.js","session.js","tools.js","transfers.js")
+             "panels.js","portal.js","session.js","playout.js","tools.js","transfers.js")
 
 
 def build():

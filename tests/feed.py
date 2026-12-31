@@ -2,6 +2,7 @@
 No desktop access. The published count is separate from display capture rates.
 """
 import asyncio
+import json
 import os
 import threading
 import time
@@ -48,12 +49,13 @@ class Scroll:
         self.exit = threading.Event()
 
         def feed():
+            rate = max(1,min(60,int(os.environ.get('PRO_SOURCE_HZ','60'))))
             t0 = time.perf_counter()
             last = -1
             while not self.exit.is_set() and wanted():
                 now = time.perf_counter()
-                sample = max(last+1, int((now-t0)*60))
-                deadline = t0 + sample/60
+                sample = max(last+1, int((now-t0)*rate))
+                deadline = t0 + sample/rate
                 if now < deadline:
                     time.sleep(deadline-now)
                 last = sample
@@ -91,4 +93,29 @@ if __name__ == "__main__":
     # Use the same Target contract as a real worker, with no Windows handle.
     worker.unpack = lambda request: worker.Target(request['mode'])
     worker.open_capture = open_chart
-    asyncio.run(worker.Pump().main())
+    pump = worker.Pump()
+    if os.environ.get("PRO_VIDEO_FAULTS")=="1":
+        # Only the disposable chart worker understands these messages.
+        pause = threading.Event()
+        commands,encode = worker.command_lines,pump.video.codec.encode
+
+        async def fixtures(fd):
+            async for line in commands(fd):
+                if line:
+                    cmd = json.loads(line)
+                    if cmd.get("op")=="fixture":
+                        if cmd["fault"]=="codec":
+                            pause.set()
+                        elif cmd["fault"]=="capture" and pump.input:
+                            pump.input.box.close('OSError')
+                        continue
+                yield line
+
+        def controlled_encode(*args):
+            if pause.is_set():
+                pause.clear()
+                time.sleep(4.6)
+            return encode(*args)
+        worker.command_lines = fixtures
+        pump.video.codec.encode = controlled_encode
+    asyncio.run(pump.main())

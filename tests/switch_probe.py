@@ -34,6 +34,10 @@ def jam():
                 return
         if fault=="exit":
             return
+        if fault=="closed":
+            write(b'X',ticket,dict(cause="OSError"))
+            time.sleep(16)
+            return
         if fault=="empty":
             write(b'E',ticket,dict(error="test source unavailable",retry=True))
             write(b'V',1,b'\0\0\0\1\x65still')
@@ -103,7 +107,7 @@ async def exercise(fault, revoke=False):
 
 
 async def run():
-    for kind in (sys.argv[1:] or ('capture','prepare','exit','target','dispatch','empty','invalid','revoke')):
+    for kind in (sys.argv[1:] or ('capture','prepare','exit','closed','target','dispatch','empty','invalid','revoke')):
         await asyncio.wait_for(exercise('capture' if kind=='revoke' else kind,kind=='revoke'),17)
 
 

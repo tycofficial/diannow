@@ -73,6 +73,9 @@ class Session:
         self.issues = 0
         self.retry_at = 0.
         self.pending_repair = False
+        self.recovery_receipt = None
+        self.recovery_number = 0
+        self.silent_interval = 9.
         self.last_seen_source = 0
         self.last_watch = self.created
         self.late_watch = -1e9
@@ -130,6 +133,7 @@ class Session:
                 self.epoch = self.host.guard.epoch
                 self.activity = self.verified = time.monotonic()
                 self.host.note("authorized")
+                self.host.schedule_media()
                 if self.control():
                     self.run(self.video.preload(self.control))
         except Exception as exc:
@@ -178,10 +182,13 @@ class Session:
         target = self.target
         active = target.mode if target and self.want_video else "off"
         status = dict(build=RELEASE,access=self.host.guard.mode,power=self.host.power.info(),view=active,
+                      highPriority=self.host.high_priority(),
                       revision=self.host.guard.epoch,pending=self.epoch!=self.host.guard.epoch,
                       switching=self.changing,hidden=self.hidden,tier=self.tier.tier,hz=self.tier.hz,
                       independent=bool(target and target.detached),video=self.video.metrics(),
                       link=self.stats,**self.audio.report())
+        if self.control() and self.can_send() and self.audio.output and self.rx.get("movie"):
+            status["timing"] = self.video.marks.relative_to(self.audio.marks)
         if self.control() and target and target.app:
             status["window"] = target.app.title
         return status
@@ -240,6 +247,7 @@ class Session:
                          and Pressure.number(v,1e9)}
                 clean["movie"] = msg.get("movie") is True
                 self.rx = clean
+                self.confirm_recovery(clean,self.activity)
                 if self.viewer_check:
                     self.confirm_viewer(clean,self.activity)
                 self.video.feedback(clean,self.stats.get("rtt",0.))
@@ -462,6 +470,7 @@ class Session:
         self.input.release()
         self.changing = True
         self.hidden = False
+        self.host.schedule_media()
         prev_mode,self.selected = self.selected,mode
         prev_video,self.want_video = self.want_video,True
         chosen = None
@@ -497,7 +506,9 @@ class Session:
             self.last_progress = time.monotonic()
             self.last_seen_source = 0
             self.last_frame = round((self.last_progress-started)*1000,1)
-            self.host.note("first-frame",ms=self.last_frame)
+            self.recovery_receipt = None
+            self.silent_interval = 9.
+            self.host.note("first-frame",ms=self.last_frame,mode=mode,request="resume" if resume else "view")
             if old and old is not chosen and old.app:
                 await asyncio.to_thread(self.layout.release,self.owner,old,
                                         minimize_if=self.control if old is minimize else None)
@@ -545,6 +556,7 @@ class Session:
         if viewport!=target.view:
             self.sizing = target
             self.changing = True
+            self.send(dict(event="fitting",active=True))
             try:
                 await self.finish_positions(target)
                 if not self.can_send() or self.target is not target:
@@ -559,10 +571,13 @@ class Session:
                 old = self.video.data
                 captured = old.get("sourceWidth"),old.get("sourceHeight")
                 if size!=(before.width,before.height) or captured!=size:
-                    # A healthy capture pool usually follows the window. Keep
-                    # it when two different frames confirm the new dimensions.
-                    # If only a transition arrived, reopen this same app.
+                    # Observe fresh capture reads, even when the pixels stop
+                    # moving or the hardware encoder is still switching sizes.
                     followed = await self.video.settled(size,since)
+                    if not followed and self.can_send() and self.target is target:
+                        followed = await self.video.renew(2.25)
+                        self.host.note("fit-renew","ready" if followed else "pending",
+                                       ms=round((time.perf_counter()-since)*1000))
                     if not self.can_send() or self.target is not target:
                         raise PermissionError()
                     # Resolution changes already open the encoder with an
@@ -576,6 +591,7 @@ class Session:
             finally:
                 self.sizing = None
                 self.changing = False
+                self.send(dict(event="fitting",active=False))
                 if self.target is target and not self.video.accepted:
                     self.broken("resize")
         return dict(tip=target.help,independent=target.detached)
@@ -602,6 +618,7 @@ class Session:
                 await self.finish_park()
 
     async def suspend(self, restore=True):
+        self.recovery_receipt = None
         self.want_video = False
         self.video.invalidate()
         self.input.release()
@@ -653,6 +670,23 @@ class Session:
               and self.video.delivered>=asked and not self.video.stalled(now)):
             self.viewer_check = None
 
+    def confirm_recovery(self, report, now):
+        receipt = self.recovery_receipt
+        if not receipt:
+            return
+        serial,why,started,finished,ticket = receipt
+        if not self.can_send() or self.video.accepted!=ticket or now-finished>20:
+            self.recovery_receipt = None
+            return
+        # Count a new presentation after our own frame handoff, never a later
+        # 'view' RPC or the accumulated frame count of the old ticket.
+        age = report.get("age")
+        if (age is not None and report.get("fps",0)>0 and age<1000*(now-finished)
+                and self.video.delivered>finished and not self.video.waiting_key):
+            self.recovery_receipt = None
+            self.host.note("recover-shown",why,serial=serial,ms=round((now-started)*1000),
+                           displayedMs=round((now-started)*1000-age))
+
     def check_video(self, now):
         delayed = now-self.last_watch>1.1
         self.last_watch = now
@@ -683,9 +717,11 @@ class Session:
         if seen!=self.last_seen_source:
             self.last_progress = now
             self.last_seen_source = seen
-        elif now-self.last_progress>9:
+        elif now-self.last_progress>getattr(self,"silent_interval",9.):
             self.last_progress = now
             self.broken("silent")
+        if seen>3 and self.video.data.get("sourceState")=="motion":
+            self.silent_interval = 9.
 
     def broken(self, why):
         if not self.can_send() or self.pending_repair or self.changing or not self.target:
@@ -719,33 +755,71 @@ class Session:
                     self.input.release()
                 if why!="silent":
                     self.send(dict(event="switch",mode=self.target.mode,step="repair"))
-                self.host.note("recover",why)
+                started = time.monotonic()
+                self.recovery_number = getattr(self,"recovery_number",0)+1
+                self.recovery_receipt = None
+                serial = self.recovery_number
+                proof = self.video.evidence() if isinstance(self.video,Stream) else {}
+                self.host.note("recover",why,serial=serial,mode=self.target.mode,**proof)
                 previous = self.video.data.get("backend","")
-                if why in ("process","stalled") or self.issues:
-                    self.video.restarts += 1
-                    await self.video.pause()
                 target = self.target
                 if not target.permitted(self.host.guard.mode):
                     await self.lost_source("独立显示器已断开")
                     return
-                if target.app and (not target.app.available() or win.minimized(target.app.hwnd)):
-                    await self.lost_source("应用窗口已关闭或最小化，可另选窗口或返回电脑桌面。")
+                if target.app:
+                    available = target.app.available()
+                    if not available or win.minimized(target.app.hwnd):
+                        self.host.note("source-unavailable","minimized" if available else "closed",serial=serial)
+                        await self.lost_source("应用窗口已关闭或最小化，可另选窗口或返回电脑桌面。")
+                        return
+                if target.mode=="camera":
+                    await self.lost_source("摄像头连接已停止，请重新选择。")
                     return
-                if target.mode in ("desktop","isolated") and not seamless:
+                # A worker that is still answering can replace just the same
+                # capture pool, retaining the sender, audio, and input channel.
+                responsive = self.video.active and self.video.accepted and started-getattr(self.video,"last_worker",0)<1.65
+                renewed = False
+                if responsive and not self.issues and why in ("source","silent","stalled","viewer"):
+                    if why=="stalled" and self.video.stalled(started):
+                        self.video.ease()
+                    renewed = await self.video.renew(1.35 if why=="stalled" else 2.1)
+                    if renewed and not seamless:
+                        end = time.monotonic()+1.25
+                        while self.can_send() and self.video.stalled(time.monotonic()) and time.monotonic()<end:
+                            await asyncio.sleep(.05)
+                        renewed = not self.video.stalled(time.monotonic())
+                    if not self.can_send() or self.target is not failed:
+                        return
+                if not renewed and (why in ("process","stalled") or self.issues):
+                    self.video.restarts += 1
+                    await self.video.pause()
+                if not renewed and target.mode in ("desktop","isolated") and not seamless:
                     target = await asyncio.to_thread(self.layout.desktop,self.owner,view_only=target.mode=="isolated",
                               high=self.explicit_high,index=0 if target.panel.primary else target.panel.number)
-                await self.video.select(target,self.tier,avoid=previous if why in ("source","viewer","stalled") else "")
+                if not renewed:
+                    await self.video.select(target,self.tier,avoid=previous if why in ("source","viewer") else "")
                 if not self.can_send():
                     await self.video.pause()
                     return
                 self.target = target
                 self.issues = 0
-                self.last_progress = time.monotonic()
-                self.retry_at = time.monotonic()+3
+                self.last_progress = finish = time.monotonic()
+                self.retry_at = finish+3
+                self.viewer_check = None
+                self.last_seen_source = self.video.data.get("observations",0)
+                if why=="silent":
+                    self.silent_interval = min(36.,getattr(self,"silent_interval",9.)*2)
+                self.recovery_receipt = (serial,why,started,finish,self.video.accepted)
+                self.host.note("recover-ready",why,serial=serial,ms=round((finish-started)*1000),
+                               action="refresh" if renewed else "select")
                 if why!="silent":
                     self.send(dict(event="resumed",mode=target.mode))
         except Exception as exc:
-            self.host.note("recover-error",type(exc).__name__)
+            self.host.note("recover-error",type(exc).__name__,operation=why,
+                           serial=getattr(self,"recovery_number",0),
+                           stage=getattr(self.video,"last_stall",""))
+            if why!="silent" and self.can_send():
+                self.send(dict(event="repairFailed"))
             self.issues += 1
             self.retry_at = time.monotonic()+min(9,1.7*self.issues)
             if self.issues>=3:

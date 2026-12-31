@@ -218,7 +218,7 @@ class Handoff(IsolatedAsyncioTestCase):
         from unittest.mock import AsyncMock
         s = self.peer
         old = s.target
-        s.host = Record(guard=Record(mode='control'),power=Record(parked=False))
+        s.host = Record(guard=Record(mode='control'),power=Record(parked=False),schedule_media=Mock())
         s.tier,s.owner = object(),object()
         s.layout = Record(desktop=Mock(return_value=Target("desktop")))
         s.selected,s.explicit_high = "window",False

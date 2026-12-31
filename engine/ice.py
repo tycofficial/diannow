@@ -109,6 +109,8 @@ def peer(video, audio):
     codec(screen,"video/h264")
     codec(voice,"audio/opus")
     video.bind(screen.sender)
+    if hasattr(audio,"marks"):
+        audio.marks.sender = voice.sender
     pc.on("track",lambda track:audio.listen(track) if track.kind=="audio" else None)
     return pc
 

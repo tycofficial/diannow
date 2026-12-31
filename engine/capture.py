@@ -82,12 +82,18 @@ class Capture:
                             self.probe = threading.Thread(target=run_window,args=(self,),daemon=True,name="Diannow-Window")
                             self.probe.start()
                     if self.direct:
-                        return
+                        # A blocked GetWindowDC/BitBlt must not prevent this
+                        # same window's WGC callback from taking over.
+                        last = self.box.last_check
+                        if last is not None and time.perf_counter()-last<.42:
+                            return
+                        self.direct = False
+                        self.retry = t+8.
                 pixels = frame.frame_buffer
-                if equal_pixels(pixels, self.box.latest):
+                if equal_pixels(pixels, self.box.newest):
                     self.box.unchanged()
                 else:
-                    self.box.publish(pixels,frame.timespan)
+                    self.box.publish(pixels,frame.timespan,retain=True)
             except Exception as exc:
                 self.box.close(type(exc).__name__)
                 capture_control.stop()
