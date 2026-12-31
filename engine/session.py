@@ -76,7 +76,7 @@ class Session:
         self.last_seen_source = 0
         self.last_watch = self.created
         self.late_watch = -1e9
-        self.catch_up = False
+        self.catch_up = 0.
         self.viewer_check = None
         self.last_progress = self.created
         self.last_cursor = None
@@ -639,7 +639,7 @@ class Session:
         # The keyframe has been requested. Give the next receiver report one
         # opportunity to confirm actual presentation, without blocking input.
         if (self.video.active and self.video.accepted
-                and (now-self.last_watch>1.1 or now-self.late_watch<1.5)):
+                and (now-self.last_watch>1.1 or now-self.late_watch<1.5 or now-self.video.last_overload<5)):
             if not self.viewer_check or self.viewer_check[0]!=self.video.generation:
                 self.viewer_check = (self.video.generation,now)
             return
@@ -658,16 +658,19 @@ class Session:
         self.last_watch = now
         if delayed:
             self.late_watch = now
+            self.video.ease()
         if self.video.stalled(now):
-            # Both the pipe consumer and RTP sender share this loop. After a
-            # late tick allow one pass to drain them, not a new 3-second timer.
-            if delayed and not self.catch_up and self.video.active and self.video.accepted:
-                self.catch_up = True
-                self.video.request_key()
-            else:
-                self.broken("stalled")
+            # Both the pipe consumer and RTP sender share this loop. Give a
+            # busy live worker one bounded chance to return a fresh IDR.
+            if (delayed or now-self.video.last_overload<5) and self.video.active and self.video.accepted:
+                if not self.catch_up:
+                    self.catch_up = now+.85
+                    self.video.request_key()
+                if now<self.catch_up:
+                    return
+            self.broken("stalled")
             return
-        self.catch_up = False
+        self.catch_up = 0.
         if self.viewer_check:
             generation,asked = self.viewer_check
             if generation!=self.video.generation:
@@ -789,7 +792,7 @@ class Session:
             self.input.expire()
             if not self.can_send() or self.changing:
                 self.last_watch = now
-                self.catch_up = False
+                self.catch_up = 0.
                 self.viewer_check = None
             else:
                 self.cursor()

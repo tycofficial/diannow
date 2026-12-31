@@ -16,7 +16,8 @@ function videoValues(app) {
     ['源画面', shape(input.sourceWidth,input.sourceHeight)],
     ['浏览器实收', shape(el.videoWidth, el.videoHeight)],
     ['新画面 / 显示', decimal(input.newFrameFps) + ' / ' + decimal(stats.fps) + ' fps'],
-    ['传输上限', qualityName(app.profile().tier) + ' · ' + app.rate + ' 帧'],
+    ['设置上限', qualityName(app.profile().tier) + ' · ' + app.rate + ' 帧'],
+    ...(input.localLimit ? [['主机降载', '临时目标 15 帧']] : []),
     ['自适应', input.sourceState === 'still' && stats.age < 1350 ? '静止节能' : input.adaptive || '准备中']
   ]
 }
@@ -188,7 +189,9 @@ export class Tools {
         ['本次采样卡顿',String(st.freeze ?? '—')],
         ['编码 / 解码', decimal(v.encodeMs) + ' / ' + decimal(st.decode) + ' ms'],
         ['接收速率',decimal(st.bitrate) + ' Mbps'],
-        ['接收缓冲',decimal(st.buffer) + ' ms'],
+        ['接收缓冲',st.buffer == null ? '暂无样本' : decimal(st.buffer) + ' ms'],
+        ['距上次显示', st.age == null ? '等待画面' : decimal(st.age) + ' ms'],
+        ['采集进程重启', String(v.workerRestarts ?? '—')],
         ['本次采样丢包',String(st.loss ?? '—')],
         ['采集 / 编码器',(v.backend || '—') + ' / ' + (v.encoder || '—')],
         ['媒体路径', app.host?.link?.route ? '直连 · ' + app.host.link.route : '协商中'],

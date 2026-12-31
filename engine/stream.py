@@ -93,6 +93,9 @@ class Stream(MediaStreamTrack):
         self.last_stall = ""
         self.burst = Burst()
         self.bursts = 0
+        self.last_overload = -1e9
+        self.pressure_signals = 0
+        self.recovery_clock = None
 
     def bind(self, sender):
         sender._send_keyframe = self.request_key
@@ -124,7 +127,7 @@ class Stream(MediaStreamTrack):
 
     def request_key(self):
         t = time.monotonic()
-        if t-self.requested>.18:
+        if t-self.requested>(.36 if self.waiting_key and t-self.last_overload<3 else .18):
             self.key_requests += 1
             self.requested = t
             self.push(dict(op="key"))
@@ -137,7 +140,8 @@ class Stream(MediaStreamTrack):
         self.push(dict(op="quality",report=report,rtt=rtt))
 
     def metrics(self):
-        return dict(self.data,burstCuts=self.bursts,startupMs=dict(self.timings),startupStalls=self.startup_stalls,
+        return dict(self.data,burstCuts=self.bursts,localWarnings=self.pressure_signals,
+                    startupMs=dict(self.timings),startupStalls=self.startup_stalls,
                     stalledStage=self.last_stall,selectMs=dict(self.select_times),
                     deliveryFps=self.sent.hz(),queueDrops=self.dropped,
                     workerRestarts=self.restarts,videoActive=self.active,idr=self.idr,keyRequests=self.key_requests,
@@ -149,19 +153,37 @@ class Stream(MediaStreamTrack):
                 or now-self.delivered>3.1
                 or (self.waiting_key and now-self.waiting_since>1.7))
 
-    @staticmethod
-    def expired(clock):
-        # The worker and the sender use the same system performance counter.
-        # Slow-changing content still has a fresh packet-availability clock.
-        return time.perf_counter()-clock/90000 > .25
+    def ease(self):
+        now = time.monotonic()
+        if now-self.last_overload>=1 and self.active and self.allowed():
+            self.last_overload = now
+            self.pressure_signals += 1
+            self.push(dict(op="backpressure"))
+
+    def expired(self, clock, body):
+        # The worker and sender share the performance counter. A late
+        # independent frame can break a starvation cycle, never a delta.
+        age = time.perf_counter()-clock/90000
+        if age<=.25:
+            return False
+        # Admission at the pipe clears waiting_key. Preserve the same decision
+        # for this one timestamp at dequeue, still subject to the hard deadline.
+        starving = (self.waiting_key or not self.accepted or time.monotonic()-self.delivered>.65
+                    or self.recovery_clock==clock)
+        if starving and age<.72 and is_idr(body):
+            self.recovery_clock = clock
+            self.ease()
+            return False
+        return True
 
     def lose_reference(self):
+        self.ease()
         if not self.waiting_key:
             self.waiting_since = time.monotonic()
             self.waiting_key = True
 
     def decodable(self, clock, body):
-        if self.expired(clock):
+        if self.expired(clock,body):
             self.lose_reference()
         elif not self.waiting_key:
             return True
@@ -193,6 +215,8 @@ class Stream(MediaStreamTrack):
         self.timings["spawn"] = round((time.perf_counter()-self.launched)*1000)
         self.process = process
         self.consumer = asyncio.create_task(self._consume(process))
+        if time.monotonic()-self.last_overload<7 and self.allowed():
+            self.push(dict(op="backpressure"))
 
     async def _consume(self, proc):
         try:
@@ -238,7 +262,8 @@ class Stream(MediaStreamTrack):
                     continue
                 if opening and not opening.done():
                     # Never acknowledge a handoff with a picture we will discard.
-                    if self.expired(clock) or not is_idr(body):
+                    if self.expired(clock,body) or not is_idr(body):
+                        self.ease()
                         self.dropped += 1
                         self.request_key()
                         continue
@@ -303,6 +328,10 @@ class Stream(MediaStreamTrack):
         budget = {"spawn":4.8,"codec":4.8,"native":4.8,"ready":1.65,"dispatch":1.55,"prepare":1.8,
                   "target":3.5 if window and self.accepted else 5.9,"capture":1.65}
         sent = time.monotonic()
+        if sent-self.last_overload<12:
+            # Recent measured backpressure can delay the first hardware
+            # encode. Preserve the overall deadline and the retry limit.
+            budget.update(spawn=6.,codec=5.2,native=5.2,capture=3.1)
         while not wait.done():
             phase_limit = max(sent,self.phase_at)+budget.get(self.phase,5.)
             left = min(last,phase_limit)-time.monotonic()
@@ -405,6 +434,7 @@ class Stream(MediaStreamTrack):
             # A blocked sender can also make a previously fresh packet stale.
             if not self.decodable(clock,body):
                 continue
+            self.recovery_clock = None
             sent_clock = round(time.perf_counter()*90000)
             if self.base is None:
                 self.base = sent_clock
@@ -421,6 +451,7 @@ class Stream(MediaStreamTrack):
         self._discard()
 
     def _discard(self):
+        self.recovery_clock = None
         self.accepted = 0
         self.clear()
         for p in tuple(self.pending.values()):

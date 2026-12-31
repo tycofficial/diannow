@@ -133,7 +133,7 @@ class Capture:
                     self.box.unchanged()
                 elif self.box.publish(pixels):
                     last_change = when
-                hz = min(self.box.fps, 12 if when-last_change > 2. else 30)
+                hz = min(self.box.cadence(when), 12 if when-last_change > 2. else 30)
                 time.sleep(max(.001, 1/hz-(time.perf_counter()-when)))
 
     def stop(self):

@@ -96,6 +96,57 @@ class Feedback(TestCase):
                 last=w*h
         self.assertEqual(last,3840*2160)
 
+    def test_closed_lid_slow_codec_recovers_without_confusing_it_with_loss(self):
+        p = Pressure()
+        for i in range(6):
+            r = dict(seq=i,age=32,received=8,loss=0,ice=8,latency=18)
+            p.update(i,r,8,124,60,11,8)
+            self.assertEqual(p.scale,1. if i==0 else .8)
+        self.assertEqual(p.reason,'编码负载')
+        self.assertTrue(p.update(6,dict(seq=6,received=8),8,105,60,10,8))
+        self.assertEqual(p.scale,.65)
+        for i in range(7,16):
+            p.update(i,dict(seq=i,age=22,received=12,loss=0),8,8,60,12,12)
+        self.assertEqual(p.scale,.65)
+        for i in range(16,35):
+            p.update(i,dict(seq=i,age=22,received=24,loss=0),8,8,60,12,24)
+        self.assertEqual(p.scale,1.)
+
+    def test_delayed_single_packet_cannot_force_reconfiguration(self):
+        p = Pressure()
+        for i in range(40):
+            self.assertFalse(p.backpressure(i*.01))
+        self.assertEqual(p.scale,1.)
+        self.assertLess(p.local_until,9)
+        self.assertFalse(p.backpressure(12))
+        self.assertTrue(p.backpressure(13))
+        self.assertEqual(p.scale,.8)
+        p.congested(14)
+        self.assertFalse(p.backpressure(18))
+        self.assertEqual(p.scale,.5)
+
+    def test_quiet_page_with_stale_encoder_measurement_stays_at_full_resolution(self):
+        p = Pressure()
+        for i in range(12):
+            r = dict(seq=i,age=120,received=2,loss=0,ice=12)
+            self.assertFalse(p.update(i,r,12,182,60,0,2))
+        self.assertEqual(p.scale,1.)
+        self.assertLess(p.local_until,0)
+
+    def test_pacing_returns_to_requested_rate_and_keys_are_immediate(self):
+        from engine.frames import Latest,SampleClock
+        source = Latest(60)
+        source.limit_until = 8.
+        self.assertEqual(source.cadence(7.5),15)
+        self.assertEqual(source.cadence(8.),60)
+        cadence = SampleClock()
+        cadence.note(5.,60,1)
+        a,b = cadence.bounds(5.,60,busy=True)
+        self.assertGreaterEqual(a-5.,.066)
+        self.assertGreaterEqual(b,a)
+        self.assertEqual(cadence.bounds(5.,60,urgent=True,busy=True)[0],5.)
+        self.assertLess(cadence.bounds(5.,60)[0]-5.,.0167)
+
     def test_a_quiet_page_is_not_congestion(self):
         p = Pressure()
         for i in range(40):

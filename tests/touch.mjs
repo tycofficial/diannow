@@ -28,6 +28,18 @@ app.keys = new Keyboard($('#keyboard'),(op,data)=>{
 },()=>{},()=>app.keys.show(false),()=>!window.switchingView)
 app.panel = new Drawer(app)
 const tool = new Tools(app)
+window.showHealth = limit => {
+  app.profile = () => ({tier:'1080'})
+  app.rate = 60
+  app.host = {video:{sourceWidth:1920,sourceHeight:1080,newFrameFps:11.5,
+    localLimit:limit,workerRestarts:0,adaptive:limit?'编码负载':'原始画质'}}
+  app.sample = {age:46,fps:12.5,buffer:limit?null:23.4}
+  app.screen = {videoWidth:1280,videoHeight:720}
+  if(app.panel.current==='health')app.panel.tick()
+  else tool.diagnostics()
+  const box = $('#panel .summary')
+  return {values:box.textContent,overflow:box.scrollWidth>box.clientWidth+1}
+}
 const layer = $('#float')
 app.focus = () => {
   document.body.classList.add('focus')
@@ -143,6 +155,11 @@ try {
     await page.locator('#keyboard [data-code="Dismiss"]').tap()
     await page.locator('#float [aria-label="退出"]').tap()
     assert(!(await page.locator('#float').isVisible()))
+    const busy = await page.evaluate(()=>showHealth(true))
+    assert(!busy.overflow && busy.values.includes('临时目标 15 帧') &&
+      busy.values.includes('1080p · 60 帧') && busy.values.includes('暂无样本'))
+    const normal = await page.evaluate(()=>showHealth(false))
+    assert(!normal.overflow && !normal.values.includes('主机降载') && normal.values.includes('23.4 ms'))
   }
   missing=true
   await page.addInitScript(()=>{

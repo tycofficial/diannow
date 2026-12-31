@@ -182,6 +182,7 @@ class Video:
         if previous is not None and previous is not source:
             previous.close()
         if source:
+            source.limit_until = self.pressure.local_until
             self.alive.set()
         else:
             self.alive.clear()
@@ -218,7 +219,7 @@ class Video:
             if key:
                 self.refresh.clear()
             before = time.perf_counter()
-            earliest, latest = self.clock.bounds(before,hz,key)
+            earliest, latest = self.clock.bounds(before,hz,key,busy=before<self.pressure.local_until)
             if self.codec.key_due:
                 latest = min(latest,max(earliest,self.codec.key_at+.201))
             frame = src.pick(-1 if key else self.clock.serial,earliest,latest,self.refresh)
@@ -273,6 +274,13 @@ class Video:
         if self.source and self.pressure.congested(time.perf_counter()):
             self.request_key()
 
+    def backpressure(self):
+        changed = self.pressure.backpressure(time.perf_counter())
+        if self.source:
+            self.source.limit_until = self.pressure.local_until
+        if changed:
+            self.request_key()
+
     def feedback(self, report, rtt):
         src = self.source
         picture = src.latest if src else None
@@ -283,11 +291,13 @@ class Video:
         if self.pressure.update(time.perf_counter(),report,rtt,self.codec.mean,
                                 self.output.hz,src.rate.hz(),self.sent.hz(),width*height):
             self.request_key()
+        src.limit_until = self.pressure.local_until
 
     def metrics(self):
         src, enc = self.source, self.codec
         fmt = enc.format or (0,0,0)
         return dict(mode=self.mode, targetFps=self.output.hz, qualityTier=self.output.tier,
+                    localLimit=time.perf_counter()<self.pressure.local_until,
                     frameWidth=fmt[0], frameHeight=fmt[1], sourceFps=src.rate.hz() if src else 0,
                     sendFps=self.sent.hz(), newFrameFps=self.changes.hz(),
                     encodeMs=round(enc.mean,2),captureWaitMs=round(self.last_wait,1),

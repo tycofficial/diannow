@@ -87,6 +87,8 @@ class Telemetry {
     if (!video || !base?.video) return report
     const elapsed = at - base.at
     const change = key => clamp(video[key] - base.video[key])
+    const emitted = change('jitterBufferEmittedCount')
+    const buffered = video.jitterBufferDelay - base.video.jitterBufferDelay
     return Object.assign(report, {
       fps: rate(this.displayed, base.count, elapsed),
       received: Number.isFinite(video.framesDecoded) && Number.isFinite(base.video.framesDecoded)
@@ -99,7 +101,7 @@ class Telemetry {
       ...(Number.isFinite(video.totalAssemblyTime) && Number.isFinite(base.video.totalAssemblyTime) &&
           change('framesAssembledFromMultiplePackets') >= 8 && elapsed >= 300
         ? { assembly: 1000 * change('totalAssemblyTime') / elapsed } : {}),
-      buffer: 1000 * change('jitterBufferDelay') / Math.max(1, change('jitterBufferEmittedCount')),
+      buffer: emitted > 0 && Number.isFinite(buffered) && buffered >= 0 ? 1000 * buffered / emitted : null,
       decode: 1000 * change('totalDecodeTime') / Math.max(1, change('framesDecoded')),
       bitrate: change('bytesReceived') * 8 / elapsed / 1000,
       width: video.frameWidth, height: video.frameHeight

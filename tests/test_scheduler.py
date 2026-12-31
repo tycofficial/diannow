@@ -102,6 +102,25 @@ class QueueAge(IsolatedAsyncioTestCase):
         self.assertEqual(self.v.accepted,7)
         self.assertTrue(bytes(await asyncio.wait_for(self.v.recv(),.8)).endswith(b"now"))
 
+    async def test_busy_pipe_requests_relief_only_once_per_burst(self):
+        self.v.delivered = time.monotonic()
+        for _ in range(3):
+            self.frame(b"\x41old",.4)
+        self.frame(b"\x65recovery",.45)
+        self.assertTrue(bytes(await asyncio.wait_for(self.v.recv(),1)).endswith(b"recovery"))
+        sent = [call.args[0]['op'] for call in self.v.push.call_args_list]
+        self.assertEqual(sent.count("backpressure"),1)
+        self.assertEqual(sent.count("key"),1)
+        self.assertFalse(self.v.waiting_key)
+        self.assertEqual(self.v.dropped,3)
+
+    async def test_late_keyframe_does_not_replace_a_healthy_stream(self):
+        self.v.delivered = time.monotonic()
+        self.frame(b"\x65expired",.45)
+        self.frame(b"\x65current")
+        self.assertTrue(bytes(await asyncio.wait_for(self.v.recv(),1)).endswith(b"current"))
+        self.assertEqual(self.v.dropped,1)
+
     async def test_fresh_dependent_frames_stay_in_order(self):
         self.frame(b"\x65one")
         self.frame(b"\x41two")
@@ -133,6 +152,7 @@ class Recovery(IsolatedAsyncioTestCase):
         v.generation = v.accepted = 4
         v.process = State(returncode=None)
         v.request_key = Mock()
+        v.push = Mock()
         v.last_image = v.delivered = time.monotonic()-5
         self.now = time.monotonic()
         s.last_progress = s.last_watch = self.now-5
@@ -148,6 +168,18 @@ class Recovery(IsolatedAsyncioTestCase):
         s.video.request_key.assert_called_once()
         s.broken.assert_not_called()
         s.check_video(now+1.3)
+        s.broken.assert_called_once_with('stalled')
+
+    def test_recent_backpressure_grace_does_not_repeat(self):
+        s,now = self.peer,self.now
+        s.broken = Mock()
+        s.last_watch = now-.25
+        s.video.last_overload = now-.6
+        for offset in (0,.25,.5,.75):
+            s.check_video(now+offset)
+            s.broken.assert_not_called()
+        s.video.request_key.assert_called_once()
+        s.check_video(now+1)
         s.broken.assert_called_once_with('stalled')
 
     def test_normal_ticks_do_not_extend_a_true_timeout(self):

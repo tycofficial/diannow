@@ -86,6 +86,10 @@ class Latest:
         self.ready = threading.Condition()
         self.rate = Rate()
         self.suppressed = 0
+        self.limit_until = -1e9
+
+    def cadence(self, now):
+        return min(self.fps,15) if now<self.limit_until else self.fps
 
     def unchanged(self):
         """A real successful read without a pixel change is not a new image."""
@@ -110,7 +114,7 @@ class Latest:
         if min(h, w) < 2 or max(w, h)>8192 or w*h > 16_777_216:
             return False
         last = self.latest
-        period = 1/self.fps
+        period = 1/self.cadence(now)
         slack = min(.0045,period*.29)
         key = (tick, w, h) if tick else None
         if last is not None and ((key is not None and key == self.last_tick)
@@ -193,6 +197,28 @@ class Pressure:
         self.assembly_at = -1e9
         self.last_probe = -1e9
         self.cooldown = -1e9
+        self.local_until = -1e9
+        self.last_warning = -1e9
+
+    def backpressure(self, now):
+        # A single late scheduler tick limits redundant work only. Require
+        # independent evidence on a later tick before reopening the codec.
+        self.local_until = now + 8
+        if now-self.last_warning<.8:
+            return False
+        sustained = now-self.last_warning<5
+        self.last_warning = now
+        if not sustained:
+            return False
+        self.cooldown = max(self.cooldown,now+10)
+        if self.scale<=.65 or now-self.last_change<5:
+            return False
+        self.scale = .8 if self.scale>.8 else .65
+        self.reason = "编码负载"
+        self.bad = self.good = 0
+        self.assembly.clear()
+        self.last_change = now
+        return True
 
     @staticmethod
     def number(value, maximum):
@@ -238,6 +264,11 @@ class Pressure:
                     or self.number(received,500) and received<.32*sent)
         if lossy and loss>=24 and starving:
             return self.congested(now)
+        # A 10–12 Hz closed-lid compositor never reaches 60% of a 60 Hz
+        # request. Slow encoding is still costly even at that source rate.
+        if encode_ms>=max(72.,1100/fps) and (fresh>=2 or sent>=5):
+            if self.backpressure(now):
+                return True
         buffered = self.number(delay, 60000) and delay > 125 and not report.get("movie")
         busy = fresh >= .6*fps and sent < .75*fresh and encode_ms > 950/fps
         decoding = self.number(decoded, 10000) and decoded > 1300/fps and sent > .7*fps
@@ -275,7 +306,7 @@ class Pressure:
             load = sorted(self.assembly)[-2] if len(self.assembly)>=3 else None
             if load is not None and load>.30:
                 return False
-            if now<self.cooldown:
+            if now<max(self.cooldown,self.local_until):
                 return False
             # Larger-than-HD sources use a finer ramp beyond the HD budget.
             # One successful 540p interval cannot prove a 4K path.
@@ -311,7 +342,7 @@ class SampleClock:
         self.flush = 0
         self.idle = 0
 
-    def bounds(self, now, hz, urgent=False):
+    def bounds(self, now, hz, urgent=False, *, busy=False):
         if not self.serial or urgent:
             return now, now+.4
         # Publication already owns the cadence. A second full-frame delay
@@ -319,7 +350,10 @@ class SampleClock:
         start = self.last + .35/hz
         # Slow down gradually after motion. Abruptly changing from 60 Hz to
         # one sample per half-second builds decoder jitter on the return edge.
-        if self.flush:
+        if busy:
+            start = self.last+1/min(15,hz)
+            hold = .08 if self.flush else min(.45,.16+.045*self.idle)
+        elif self.flush:
             hold = max(.033, 1.6/hz)
         else:
             hold = min(.45, max(1/hz, .060 + .018*max(0,self.idle-2)))

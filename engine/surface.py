@@ -193,7 +193,7 @@ def run_window(cap):
                 elif cap.box.publish(pixels):
                     last_change = now
                 idle = now-last_change
-                hz = min(cap.box.fps,15 if idle>2 else 30 if idle>.4 else 120)
+                hz = min(cap.box.cadence(now),15 if idle>2 else 30 if idle>.4 else 120)
                 due = max(due+1/hz,time.perf_counter()+.0003)
                 # CPython on Windows implements sleep with a high precision timer.
                 # Event.wait(8 ms) on this machine actually waited 15–16 ms.

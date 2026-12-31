@@ -191,6 +191,8 @@ class Pump:
                 self.video.request_key()
             elif action=="burst":
                 self.video.congestion()
+            elif action=="backpressure":
+                self.video.backpressure()
             elif action=="quality":
                 self.video.feedback(cmd["report"],cmd["rtt"])
             elif action=="cancel" and cmd["ticket"]==self.wanted:
