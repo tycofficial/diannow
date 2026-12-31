@@ -1,0 +1,549 @@
+import { Portal, directory, identifier, defer, deadline } from './portal.js'
+
+const page = identifier()
+const servers = ['hitv.com', 'chat.bilibili.com', 'miwifi.com', 'cloudflare.com']
+  .map(host => ({ urls: 'stun:stun.' + host + ':3478' }))
+const sample = performance.now.bind(performance)
+const delay = ms => new Promise(resolve => setTimeout(resolve, ms))
+const rate = (a, b, dt) => Math.max(0, (a - b) * 1000 / Math.max(dt, 1))
+const clamp = (number, fallback = 0) => Number.isFinite(number) ? Math.max(0, number) : fallback
+
+export class Lane {
+  constructor(channel, event) {
+    this.channel = channel
+    this.jobs = new Map()
+    this.serial = 0
+    this.ready = defer()
+    this.ready.promise.catch(() => {})
+    channel.binaryType = 'arraybuffer'
+    channel.onopen = () => this.ready.resolve()
+    channel.onclose = () => this.dispose()
+    channel.onmessage = ({ data }) => {
+      if (typeof data !== 'string') return event({ event: 'bytes', data })
+      let obj
+      try { obj = JSON.parse(data) } catch { return }
+      const job = this.jobs.get(obj.id)
+      if (!job) { event(obj); return }
+      if (obj.ok) job.resolve(obj.data)
+      else job.reject(new Error(obj.error || '操作失败'))
+    }
+  }
+
+  get open() { return this.channel.readyState === 'open' }
+  send(message) {
+    if (!this.open) return false
+    try {
+      this.channel.send(ArrayBuffer.isView(message) || message instanceof ArrayBuffer ? message : JSON.stringify(message))
+      return true
+    } catch { return false }
+  }
+
+  async call(op, data = {}, ms = 10500) {
+    const id = ++this.serial
+    const job = defer()
+    this.jobs.set(id, job)
+    try {
+      if (!this.send({ ...data, op, id })) throw new Error('连接尚未就绪')
+      return await deadline(job.promise, ms, '主机响应超时')
+    } finally { this.jobs.delete(id) }
+  }
+
+  dispose() {
+    const err = new Error('连接已结束')
+    this.ready.reject(err)
+    for (const job of this.jobs.values()) job.reject(err)
+    this.jobs.clear()
+  }
+}
+
+class Telemetry {
+  constructor() {
+    this.previous = null
+    this.seq = 0
+    this.displayed = 0
+    this.composited = 0
+    this.presented = sample()
+    this.lastIce = null
+    this.ping = this.input = null
+    this.inputAt = -Infinity
+  }
+
+  async report(peer, movie) {
+    const stats = await peer.getStats()
+    let video, route
+    stats.forEach(row => {
+      if (row.type === 'inbound-rtp' && (row.kind || row.mediaType) === 'video' && !row.isRemote) video = row
+      if (row.type === 'transport' && row.selectedCandidatePairId) this.lastIce = row.selectedCandidatePairId
+      if (row.type === 'candidate-pair' && row.state === 'succeeded' && row.nominated) route = row
+    })
+    route = stats.get(this.lastIce) || route
+    const at = sample()
+    const base = this.previous
+    this.previous = { video, at, count: this.displayed }
+    const report = { op: 'stats', seq: ++this.seq, age: at - this.presented, movie,
+      latency: at-this.inputAt < 4800 ? this.input : this.ping,
+      measuredInput: at-this.inputAt < 4800,
+      ice: Number.isFinite(route?.currentRoundTripTime) ? 1000*route.currentRoundTripTime : null }
+    if (!video || !base?.video) return report
+    const elapsed = at - base.at
+    const change = key => clamp(video[key] - base.video[key])
+    return Object.assign(report, {
+      fps: rate(this.displayed, base.count, elapsed),
+      received: Number.isFinite(video.framesDecoded) && Number.isFinite(base.video.framesDecoded)
+        ? rate(video.framesDecoded, base.video.framesDecoded, elapsed) : null,
+      loss: change('packetsLost'), freeze: change('freezeCount'), dropped: change('framesDropped'),
+      pli: change('pliCount'), fir: change('firCount'), nack: change('nackCount'), keys: change('keyFramesDecoded'),
+      arrived: change('framesReceived'), presented: change('framesRendered'),
+      // Fraction of this interval spent assembling multi-packet frames.
+      // Browsers without this statistic must not report an idle network.
+      ...(Number.isFinite(video.totalAssemblyTime) && Number.isFinite(base.video.totalAssemblyTime) &&
+          change('framesAssembledFromMultiplePackets') >= 8 && elapsed >= 300
+        ? { assembly: 1000 * change('totalAssemblyTime') / elapsed } : {}),
+      buffer: 1000 * change('jitterBufferDelay') / Math.max(1, change('jitterBufferEmittedCount')),
+      decode: 1000 * change('totalDecodeTime') / Math.max(1, change('framesDecoded')),
+      bitrate: change('bytesReceived') * 8 / elapsed / 1000,
+      width: video.frameWidth, height: video.frameHeight
+    })
+  }
+}
+
+export class Link {
+  constructor(screen, audio, emit, login, options) {
+    this.screen = screen
+    this.audio = audio
+    this.emit = emit
+    this.login = login
+    this.options = options
+    this.captureMs = 80
+    this.encodeAge = 25
+    this.appliedLead = 0
+    this.lastPlayout = -Infinity
+    this.abort = new AbortController()
+    this.inFlight = new Map()
+    this.telemetry = new Telemetry()
+    this.lastControl = sample()
+    this.sequence = 0
+    this.latestAppearance = 0
+    this.stopped = false
+    this.permission = 'locked'
+    this.mediaGeneration = 0
+    this.streaming = false
+    this.hold = true
+    this.microphone = null
+    this.events = []
+    this.lastShown = -1
+    this.fix = 0
+    this.nextRetry = 0
+    this.quality = null
+  }
+
+  get active() { return !this.abort.signal.aborted }
+  get ready() { return this.active && this.authorized && this.ctl?.open }
+  phase(value, text) { if (this.active) this.emit('progress', { value, text }) }
+
+  async connect(force = false) {
+    this.phase(4, '读取电脑信息')
+    const record = await directory()
+    if (!this.active) return
+    this.phase(13, '联系电脑')
+    const portal = new Portal(record, this.abort.signal)
+    this.portal = portal
+    try {
+      const offer = this.establish()
+      offer.catch(() => {})
+      await Promise.all([portal.open(), portal.identity(force)])
+      if (!this.active) return
+      this.phase(29, '准备直连')
+      const description = await offer
+      if (!this.active) return
+      this.phase(43, '等待电脑应答')
+      const answer = await portal.offer(page,description,n=>this.phase(43,'等待应答 · 已补发 '+n+' 次'))
+      if (!this.active) return
+      this.phase(62, '建立直连')
+      await this.peer.setRemoteDescription(answer)
+    } finally { portal.close() }
+    await deadline(this.ctl.ready.promise,12500,'直连未建立，请检查两端网络')
+    if (!this.active) return
+    this.phase(74, '验证设备')
+    const remembered = await portal.authenticate(this.ctl, this.login)
+    if (!this.active) return
+    if (this.picture.receiver.track.readyState === 'ended' || this.voice.receiver.track.readyState === 'ended') {
+      throw new Error('媒体通道已关闭')
+    }
+    if (remembered === false) this.emit('notice',{text:'浏览器未保存授权，刷新后可能需要重新配对'})
+    this.authorized = true
+    this.lastControl = sample()
+    this.phase(83, '确认控制通道')
+    this.timer = setInterval(() => this.pulse().catch(() => {}), 1180)
+    const state = await this.call('state')
+    if (!this.active) return
+    this.permission = state.access
+    this.emit('state', state)
+    this.emit('channel', state)
+    if (state.pending || state.access === 'locked' || state.power.mode === 'deep') return
+    this.phase(90, '请求画面')
+    try {
+      await this.setQuality(this.options.profile())
+      if (!this.active || this.stopped || this.permission!==state.access) return
+      const video = this.view({ mode: state.access === 'control' ? 'desktop' : 'isolated' }, true)
+      // The control lane is ordered. Put capture first so slow audio device
+      // enumeration cannot hold up the first image.
+      if (state.access === 'control') this.enableDevices()
+      await video
+    } catch (error) {
+      if (!this.active || this.stopped || error?.name==='MediaPaused') return
+      if (state.access === 'view') { this.emit('unavailable', error.message); return }
+      if (!this.ready) throw error
+      return this.videoIssue(error)
+    }
+    if (!this.active || this.stopped || !this.streaming) return
+    this.phase(100, '已连接')
+  }
+
+  async establish() {
+    const pc = this.peer = new RTCPeerConnection({ iceServers: servers, bundlePolicy: 'max-bundle',
+      rtcpMuxPolicy: 'require', iceCandidatePoolSize: 0 })
+    this.picture = pc.addTransceiver('video', { direction: 'recvonly' })
+    this.voice = pc.addTransceiver('audio', { direction: 'sendrecv' })
+    const preferred = window.RTCRtpReceiver?.getCapabilities?.('video')?.codecs
+      ?.filter(c => /video\/(H264|rtx)$/i.test(c.mimeType))
+    if (preferred?.some(c => /h264/i.test(c.mimeType)) && this.picture.setCodecPreferences) {
+      try { this.picture.setCodecPreferences(preferred) } catch { /* Host selects AVC. */ }
+    }
+    this.ctl = new Lane(pc.createDataChannel('control'), value => this.control(value))
+    this.motion = new Lane(pc.createDataChannel('motion', { ordered: false, maxRetransmits: 0 }), () => {})
+    this.files = new Lane(pc.createDataChannel('files'), data => this.emit('file', data))
+    this.ctl.channel.addEventListener('close', () => this.fail('控制通道已断开'))
+    pc.ontrack = ({ track }) => {
+      if (!this.active) return
+      const screen = track.kind === 'video'
+      track.addEventListener('ended', () => {
+        if (this.active) this.fail('媒体通道已关闭')
+      }, {once:true})
+      const el = screen ? this.screen : this.audio
+      el.srcObject = new MediaStream([track])
+      if (screen) {
+        el.muted = true
+        this.watch()
+        el.play().catch(() => this.active && this.emit('tapVideo'))
+      }
+      this.movie(this.options.movie)
+    }
+    pc.onconnectionstatechange = () => {
+      if (pc.connectionState === 'failed') this.fail('网络连接已中断')
+    }
+    pc.oniceconnectionstatechange = () => {
+      if (pc.iceConnectionState === 'failed') this.fail('两端无法直连')
+    }
+    const enough = defer()
+    let timer
+    pc.onicecandidate = e => {
+      if (!e.candidate) enough.resolve()
+      else if (e.candidate.type === 'srflx' || e.candidate.candidate.includes(' typ srflx ')) {
+        timer ||= setTimeout(enough.resolve, 145)
+      }
+    }
+    await pc.setLocalDescription(await pc.createOffer())
+    await Promise.race([enough.promise, delay(1180)])
+    clearTimeout(timer)
+    pc.onicecandidate = null
+    return pc.localDescription.sdp
+  }
+
+  watch() {
+    const el = this.screen
+    const onFrame = (at, meta) => {
+      if (!this.active) return
+      if (el.readyState >= 2 && el.videoWidth && (meta || el.currentTime !== this.lastShown)) {
+        const composed = meta?.presentedFrames
+        const last = this.telemetry.composited
+        const count = composed && last && composed > last ? Math.min(240, composed-last) : 1
+        this.telemetry.composited = composed || 0
+        this.lastShown = el.currentTime
+        this.latestAppearance = sample()
+        this.telemetry.presented = this.latestAppearance
+        this.telemetry.displayed += count
+        this.fix = 0
+        if (!this.streaming && !this.stopped) {
+          this.streaming = true
+          this.emit('frame', { width: el.videoWidth, height: el.videoHeight })
+        }
+      }
+      if (el.requestVideoFrameCallback) this.videoCallback = el.requestVideoFrameCallback(onFrame)
+      else this.raf = requestAnimationFrame(t => onFrame(t, null))
+    }
+    onFrame(0, null)
+  }
+
+  control(packet) {
+    if (!this.active) return
+    this.lastControl = sample()
+    if (packet.event==='state' || packet.event==='access') {
+      const access = packet.access || packet.data?.access
+      if (this.permission === 'control' && access !== 'control') this.releaseMic()
+      this.permission = access
+    }
+    if (packet.event === 'pong') this.telemetry.ping = this.lastControl - packet.stamp
+    else if (packet.event === 'input') {
+      const start = this.inFlight.get(packet.seq)
+      if (start) {
+        this.telemetry.input = this.lastControl - start
+        this.telemetry.inputAt = this.lastControl
+      }
+      this.inFlight.delete(packet.seq)
+    } else if (packet.event === 'state') {
+      const queue = packet.data?.audio?.queueMs
+      const v = packet.data?.video
+      // Do not align an audio stream to the age of a static slide. A
+      // low-refresh source in motion is different: it can already be late.
+      if (v?.sourceState === 'motion' && v.newFrameFps >= 7 && Number.isFinite(v.sourceAgeMs)) {
+        this.encodeAge += .2*(Math.min(105,Math.max(5,v.sourceAgeMs))-this.encodeAge)
+      }
+      if (Number.isFinite(queue)) {
+        this.captureMs += .26*(Math.min(210,Math.max(20,queue))-this.captureMs)
+        const delta = Math.abs(this.alignment()-this.appliedLead)
+        if (this.options.movie && delta>=25 && sample()-this.lastPlayout>=3500) this.movie(true)
+      }
+      this.emit('state', packet.data)
+    }
+    else if (packet.event) this.emit(packet.event, packet)
+  }
+
+  async pulse() {
+    if (!this.ready || this.probing) return
+    const detached = this.peer.iceConnectionState === 'disconnected' || this.peer.connectionState === 'disconnected'
+    if (sample() - this.lastControl > (detached ? 4300 : 11500) && !document.hidden) {
+      return this.fail(detached ? '网络直连已中断' : '电脑未回应')
+    }
+    this.ctl.send({ op: 'ping', stamp: sample() })
+    if (this.stopped || document.hidden || this.hold) return
+    this.probing = true
+    try {
+      const data = await deadline(this.telemetry.report(this.peer, this.options.movie), 1600, '统计暂不可用')
+      this.emit('telemetry', data)
+      this.ctl.send(data)
+      if (!this.streaming) return
+      if (data.age > 1600 && this.fix < 1) {
+        this.fix = 1
+        this.screen.play().catch(() => this.emit('tapVideo'))
+        this.ctl.send({ op: 'refresh' })
+      } else if (data.age > 3200 && this.fix < 2) {
+        this.fix = 2
+        this.ctl.send({ op: 'refresh', restart: true })
+      } else if (data.age > 10400) await this.videoIssue(new Error('画面接收中断'))
+    } finally { this.probing = false }
+  }
+
+  call(op, args, ms) {
+    if (!this.ready) return Promise.reject(new Error('请等待电脑连接'))
+    return this.ctl.call(op, args, ms)
+  }
+
+  input(op, data) {
+    if (!this.ready || this.hold || this.stopped || this.permission !== 'control') return
+    const moving = op === 'pointer' && data.do === 'move'
+    const seq = ++this.sequence
+    const lane = moving && this.motion.open ? this.motion : this.ctl
+    if (moving && lane.channel.bufferedAmount > 8192) return
+    const ack = !moving && data.do !== 'relative' && data.do !== 'clear'
+    if (ack) {
+      this.inFlight.set(seq, sample())
+      if (this.inFlight.size > 48) this.inFlight.delete(this.inFlight.keys().next().value)
+    }
+    lane.send({ ...data, op, seq, ack })
+  }
+
+  async setQuality(profile) {
+    const result = await this.call('quality', profile)
+    this.quality = profile
+    if (result.tip) this.emit('notice', { text: result.tip })
+  }
+
+  async view(spec, initial = false) {
+    this.hold = true
+    this.stopped = false
+    const before = this.latestAppearance
+    if (!initial) this.emit('transition', spec)
+    try {
+      const result = await this.call('view', spec, 15500)
+      const ack = sample()
+      if (initial) this.phase(97, '等待首帧')
+      this.screen.play().catch(() => this.emit('tapVideo'))
+      const next = initial ? before : ack
+      const base = this.screen.getVideoPlaybackQuality?.()?.totalVideoFrames || 0
+      let retry = 0
+      while (this.active && this.latestAppearance <= next) {
+        if (this.stopped || this.permission === 'locked') throw new DOMException('画面已暂停','MediaPaused')
+        const elapsed = sample() - ack
+        const decoded = this.screen.getVideoPlaybackQuality?.()?.totalVideoFrames || 0
+        if (elapsed > 180 && this.screen.readyState >= 2 && !this.screen.paused && this.screen.videoWidth && decoded > base) {
+          this.latestAppearance = this.telemetry.presented = sample()
+          if (!this.streaming) {
+            this.streaming = true
+            this.emit('frame',{width:this.screen.videoWidth,height:this.screen.videoHeight})
+          }
+          break
+        }
+        if (elapsed > 1200 && !retry) {
+          this.ctl.send({ op:'refresh' })
+          retry = 1
+        }
+        if (elapsed > 2600 && retry === 1) {
+          this.ctl.send({ op:'refresh',restart:true })
+          retry = 2
+        }
+        if (elapsed > 8200) throw new Error('未收到新画面，请重新选择窗口')
+        await delay(24)
+      }
+      if (!this.active) throw new DOMException('已断开','AbortError')
+      if (this.stopped || this.permission === 'locked') throw new DOMException('画面已暂停','MediaPaused')
+      this.emit('selected', { ...result, spec })
+      return result
+    } finally {
+      this.hold = false
+      if (!initial) this.emit('settled')
+    }
+  }
+
+  async videoIssue(error) {
+    if (!this.ready || this.stopped || this.permission === 'locked') return
+    const access = this.permission
+    try {
+      // Keep a working authenticated data channel alive while restarting media.
+      // 'hide' releases the worker and audio but retains the chosen target.
+      const state = await this.park()
+      if (!this.ready || this.permission !== access || state.pending || state.power.mode === 'deep') return
+      const text = error?.message || '画面暂时不可用'
+      if (access === 'view') this.emit('unavailable',text)
+      else this.emit('sourceLost',{text,retry:true,revision:state.revision})
+    } catch {
+      if (this.active && this.permission === access) this.fail('电脑未回应画面请求')
+    }
+  }
+
+  async park() {
+    this.input('key', { do: 'clear' })
+    this.stopped = true
+    this.streaming = false
+    this.releaseMic()
+    this.audio.pause()
+    return this.call('hide')
+  }
+
+  alignment() {
+    if (!this.options.sound || this.permission !== 'control') return 0
+    // Audio is held before Opus encoding; the video pipeline takes the latest
+    // frame. Offset only presentation, leaving the control channel untouched.
+    const lead = this.captureMs + 130 - this.encodeAge
+    return Math.round(Math.max(0,Math.min(220,lead))/5)*5
+  }
+
+  movie(enabled) {
+    this.lastPlayout = sample()
+    this.appliedLead = enabled ? this.alignment() : 0
+    for (const [receiver, normal] of [[this.picture?.receiver, 0], [this.voice?.receiver, 155]]) {
+      if (!receiver) continue
+      const ms = enabled ? 230+(receiver===this.picture?.receiver ? this.appliedLead : 0) : normal
+      try {
+        if ('jitterBufferTarget' in receiver) receiver.jitterBufferTarget = ms
+        else if ('playoutDelayHint' in receiver) receiver.playoutDelayHint = ms / 1000
+      } catch { /* Native lip-sync remains enabled. */ }
+    }
+  }
+
+  async sound(active) {
+    const element = this.audio
+    if (!active) element.pause()
+    const play = active ? element.play().then(() => true, () => false) : null
+    await this.call('audio', { role: 'desktop', enabled: active })
+    if (this.options.movie) this.movie(true)
+    if (active && !await Promise.race([play, delay(1700).then(() => !element.paused)])) this.emit('tapAudio')
+  }
+
+  enableDevices() {
+    if (this.options.sound) this.sound(true).catch(e => this.active && this.emit('audioError', e))
+    if (this.options.mic && !this.microphone) this.mic(true).catch(e => this.active && this.emit('micError', e))
+  }
+
+  get requesting() { return !!this.micJob }
+
+  releaseMic() {
+    this.mediaGeneration++
+    this.microphone?.getTracks().forEach(t => t.stop())
+    this.microphone = null
+    this.voice?.sender.replaceTrack(null).catch(() => {})
+    this.emit('mic', false)
+  }
+
+  async mic(enable) {
+    if (!enable) {
+      this.releaseMic()
+      await this.call('audio', { role: 'mic', enabled: false })
+      return
+    }
+    if (!navigator.mediaDevices?.getUserMedia) throw new Error('此内置浏览器不提供麦克风，请用系统浏览器打开原网址')
+    const wanted = () => this.ready && !this.playing && !this.stopped && this.permission === 'control' && this.options.mic
+    if (!wanted() || this.microphone) return
+    if (this.micJob) {
+      // A permission prompt can survive backgrounding the tab. Remember a
+      // new explicit request without opening a second prompt in parallel.
+      this.micJob.resume = this.mediaGeneration
+      return
+    }
+    const job = this.micJob = { epoch:this.mediaGeneration }
+    const valid = () => job.epoch === this.mediaGeneration && wanted()
+    let input
+    try {
+      input = await navigator.mediaDevices.getUserMedia({ audio: {
+        echoCancellation: true, noiseSuppression: true, autoGainControl: true }, video: false })
+      if (!valid()) {
+        input.getTracks().forEach(t => t.stop())
+        return
+      }
+      this.microphone = input
+      const track = input.getAudioTracks()[0]
+      if (!track || track.readyState === 'ended') throw new Error('麦克风已断开')
+      track.onended = () => {
+        if (this.active && this.microphone === input) this.mic(false).catch(() => {})
+      }
+      await this.call('audio', { role: 'mic', enabled: true })
+      if (!valid()) {
+        if (this.microphone === input) this.releaseMic()
+        if (this.ready) this.call('audio', { role:'mic', enabled:false }).catch(() => {})
+        return
+      }
+      await this.voice.sender.replaceTrack(track)
+      if (valid() && this.microphone === input) this.emit('mic', true)
+    } catch (e) {
+      const relevant = valid() || (!input && wanted() && job.resume === this.mediaGeneration)
+      if (input && this.microphone === input) this.releaseMic()
+      if (this.ready && input) this.call('audio', { role:'mic', enabled:false }).catch(() => {})
+      if (relevant) throw e
+    } finally {
+      this.micJob = null
+      if (input && wanted() && !this.microphone && job.resume === this.mediaGeneration &&
+          job.epoch !== this.mediaGeneration) await this.mic(true)
+    }
+  }
+
+  fail(message) {
+    if (!this.active) return
+    this.emit('error', new Error(message))
+  }
+
+  close() {
+    if (!this.active) return
+    this.ctl?.send({ op: 'bye' })
+    this.abort.abort()
+    clearInterval(this.timer)
+    this.releaseMic()
+    this.ctl?.dispose()
+    this.files?.dispose()
+    this.motion?.dispose()
+    this.peer?.close()
+    if (this.videoCallback) this.screen.cancelVideoFrameCallback?.(this.videoCallback)
+    if (this.raf) cancelAnimationFrame(this.raf)
+    this.screen.srcObject = null
+    this.audio.srcObject = null
+  }
+}

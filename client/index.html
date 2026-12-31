@@ -1,0 +1,114 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+  <meta name="theme-color" content="#151619">
+  <meta name="color-scheme" content="dark">
+  <meta name="referrer" content="no-referrer">
+  <meta name="robots" content="noindex,nofollow">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <title>Diannow Pro</title>
+  <link rel="icon" href="__ASSET__/emblem.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="__ASSET__/studio.css">
+  <link rel="modulepreload" href="__ASSET__/portal.js">
+  <link rel="modulepreload" href="__ASSET__/session.js">
+  <script type="module" src="__ASSET__/main.js"></script>
+</head>
+<body>
+  <main id="studio">
+    <header id="titlebar">
+      <div class="brand"><img src="__ASSET__/emblem.svg" alt="" width="30" height="30"><strong>Diannow Pro</strong></div>
+      <div id="switcher" role="group" aria-label="画面模式"></div>
+      <div id="headerTools">
+        <button id="health" aria-label="连接状态"><i></i><span>连接中</span></button>
+      </div>
+    </header>
+    <nav id="left" class="rail" aria-label="电脑功能"></nav>
+    <section id="stage" aria-label="电脑画面">
+      <div id="surface">
+        <video id="screen" muted playsinline autoplay disablepictureinpicture disableremoteplayback></video>
+        <div id="pointer" hidden>
+          <svg viewBox="0 0 24 26" width="21" height="23"><path d="M3 2v20l5-5 4 7 4-2-4-7h8z" fill="#fff" stroke="#111" stroke-width="1.4" stroke-linejoin="round"/></svg>
+        </div>
+      </div>
+      <div id="grip" hidden></div>
+    </section>
+    <nav id="right" class="rail" aria-label="操作工具"></nav>
+    <div id="keyboard" hidden aria-label="网页键盘"></div>
+    <footer id="bottom">
+      <div id="viewInfo"><span id="viewTitle">电脑桌面</span><small id="dimension"></small></div>
+      <div id="statusline"><span id="currentQuality">自动</span><span id="frameRate">— fps</span><span id="latency">— ms</span></div>
+    </footer>
+    <section id="connect" aria-live="polite">
+      <div class="connection">
+        <div class="orbit"><i></i><i></i><i></i><img src="__ASSET__/emblem.svg" alt="" width="48" height="48"></div>
+        <h1 id="connectionTitle">正在连接电脑</h1>
+        <div id="progressRow">
+          <div id="bar" role="progressbar" aria-label="连接进度" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><i></i></div>
+          <b id="percent">0%</b>
+        </div>
+        <p id="phase">准备连接</p>
+        <div id="recovery" class="button-row" hidden></div>
+      </div>
+    </section>
+    <aside id="float" hidden aria-label="无干扰工具"></aside>
+  </main>
+  <audio id="sound" playsinline></audio>
+  <div id="shade" hidden></div>
+  <aside id="drawer" role="dialog" aria-modal="true" aria-labelledby="panelTitle" hidden>
+    <header><h2 id="panelTitle"></h2><div id="panelTools"></div></header>
+    <section id="panel"></section>
+  </aside>
+  <dialog id="modal"><div id="dialogContent"></div></dialog>
+  <div id="toast" role="status" aria-live="polite" hidden></div>
+  <div id="cues" hidden></div>
+  <input type="file" id="chooser" multiple hidden>
+  <input type="file" id="music" accept="audio/*" hidden>
+  <script>
+    // This recovery control must still work when the module itself is missing.
+    (() => {
+      function incomplete() {
+        if (document.body.dataset.state) return
+        document.getElementById('connectionTitle').textContent = '页面还没有加载完整'
+        document.getElementById('progressRow').hidden = true
+        const phase = document.getElementById('phase')
+        const actions = document.getElementById('recovery')
+        phase.textContent = '浏览器尚未完成加载。可以稍候或重新打开原网址。'
+        const retry = document.createElement('button')
+        retry.type = 'button'
+        retry.className = 'primary'
+        retry.textContent = '重新加载原网址'
+        retry.onclick = async () => {
+          if (document.body.dataset.state) return
+          retry.disabled = true
+          const address = new URL('./',location.href)
+          let timer
+          try {
+            await Promise.race([
+              fetch(address,{cache:'reload',credentials:'omit',redirect:'error'}).then(response=>{
+                if (!response.ok) throw Error()
+                return response.text()
+              }),
+              new Promise((_,reject)=>{timer=setTimeout(reject,5500)})
+            ])
+            if (document.body.dataset.state) return
+            if (location.href===address.href) location.reload()
+            else location.replace(address.href)
+          } catch {
+            if (!document.body.dataset.state) phase.textContent = '当前无法加载页面。网络恢复后请重试。'
+          } finally {
+            clearTimeout(timer)
+            retry.disabled = false
+          }
+        }
+        actions.replaceChildren(retry)
+        actions.hidden = false
+      }
+      const timeout = setTimeout(incomplete,11000)
+      window.addEventListener('load',()=>{clearTimeout(timeout);incomplete()},{once:true})
+    })()
+  </script>
+  <noscript>请在浏览器中启用 JavaScript 以连接电脑。</noscript>
+</body>
+</html>

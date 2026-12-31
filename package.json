@@ -1,9 +1,9 @@
 {
-  "name": "diannao-remote-desktop",
+  "name": "diannow-pro",
+  "version": "1.0.0",
   "private": true,
   "type": "module",
   "scripts": {
-    "build": "node scripts/build.mjs",
-    "validate": "node scripts/validate-artifact.mjs"
+    "check": "node tests/direct.mjs"
   }
 }

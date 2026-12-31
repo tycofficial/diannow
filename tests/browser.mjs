@@ -1,0 +1,89 @@
+import { spawn } from 'node:child_process'
+import { once } from 'node:events'
+import { createInterface } from 'node:readline'
+import { chromium as fallback } from './driver.mjs'
+
+export const delay = ms => new Promise(r => setTimeout(r, ms))
+
+export async function lab(options, run) {
+  const reflect = process.env.PRO_REFLECT === '1'
+  const direct = reflect || process.env.PRO_DIRECT === '1'
+  if (reflect) options.push('--reflect')
+  if (direct) options.push('--public-broker')
+  const child = spawn(process.env.PRO_PYTHON || 'python', ['-B', '-u', '-m', 'tests.lab', ...options], {
+    windowsHide: true, stdio: ['ignore', 'pipe', 'inherit']
+  })
+  const exit = once(child, 'exit')
+  let browser, status
+  try {
+    const lines = createInterface({ input: child.stdout })
+    const first = await Promise.race([once(lines, 'line'), exit.then(() => { throw new Error('Lab exited') })])
+    const { lab, port } = JSON.parse(first[0])
+    const base = 'http://127.0.0.1:' + port
+    status = (q = '') => fetch(base + '/_lab?' + q, { headers: { 'X-Lab': lab } }).then(r => r.json())
+    browser = await fallback.launch({ headless: true, executablePath: process.env.CHROME_PATH || undefined,
+      args: ['--no-first-run', '--no-proxy-server', '--disable-background-networking', '--mute-audio', '--use-fake-device-for-media-stream',
+        '--use-fake-ui-for-media-stream', '--disable-component-update', '--disable-extensions'] })
+    const context = await browser.newContext({ viewport: { width: 1280, height: 780 }, permissions: ['microphone'], locale: 'zh-CN' })
+    await context.addInitScript(({ base, lab, direct, reflect }) => {
+      window.lab = async () => (await fetch('/_lab', { headers: { 'X-Lab': lab } })).json()
+      if (reflect) {
+        const PC = RTCPeerConnection
+        window.RTCPeerConnection = class extends PC {
+          constructor(configuration) {
+            super(configuration)
+            this.addEventListener('icecandidate',e=>console.warn('candidate-type',e.candidate?.type || 'complete'))
+            this.addEventListener('iceconnectionstatechange',()=>console.warn('browser-ice',this.iceConnectionState))
+            this.addEventListener('icecandidateerror',e=>console.warn('gathering',e.errorCode))
+            setTimeout(async()=>{
+              if (this.connectionState==='closed') return
+              const stats=await this.getStats()
+              stats.forEach(s=>{
+                if(s.type==='candidate-pair') console.warn('path',s.state,stats.get(s.localCandidateId)?.candidateType,
+                  stats.get(s.remoteCandidateId)?.candidateType,s.requestsSent,s.responsesReceived)
+              })
+            },6100)
+          }
+        }
+      }
+      if (direct) {
+        const Original = window.WebSocket
+        window.WebSocket = class extends Original {
+          constructor(url, protocols) {
+            super(url,protocols)
+            this.addEventListener('close',e=>console.warn('signal end',e.code,e.wasClean))
+            this.addEventListener('message',e=>console.warn('signal got',JSON.parse(e.data).type,e.data.length))
+          }
+          send(data) { console.warn('signal wrote',JSON.parse(data).type,data.length); return super.send(data) }
+        }
+        return
+      }
+      const Original = window.WebSocket
+      window.WebSocket = class extends Original {
+        constructor(value, protocols) {
+          const url = new URL(value)
+          if (url.hostname !== '0.peerjs.com') throw new Error('Unexpected broker')
+          const endpoint = new URL(base.replace('http:', 'ws:') + '/peerjs' + url.search)
+          endpoint.searchParams.set('lab', lab)
+          super(endpoint.href, protocols)
+        }
+      }
+      const Peer = window.RTCPeerConnection
+      window.RTCPeerConnection = class extends Peer {
+        constructor(settings) { super({ ...settings, iceServers: [] }) }
+      }
+    }, { base, lab, direct, reflect })
+    const page = await context.newPage()
+    page.on('pageerror', e => console.error('page', e.message, e.stack?.slice(0, 360)))
+    page.on('console', msg => {
+      if (['error','warning'].includes(msg.type()) && !msg.text().includes('favicon')) console.error(msg.type(), msg.text().slice(0, 180))
+    })
+    await run({ page, context, browser, base, status })
+  } finally {
+    await browser?.close()
+    if (status) await status('stop').catch(() => {})
+    else child.kill()
+    const [code] = await exit
+    if (code) throw new Error('Fixture exit ' + code)
+  }
+}

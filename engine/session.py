@@ -1,0 +1,795 @@
+"""One authorized page. The data connection survives capture and codec replacement."""
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import hmac
+import os
+import secrets
+import time
+
+from . import RELEASE, windows as win
+from .access import TICKET,decrypt,encrypt,raw
+from .channels import Files,deliver,human,read
+from .controls import InputDesk
+from .frames import Profile,Pressure
+from .ice import answer,peer,route_stats
+from .layout import Target,Viewport
+from .negotiation import digest
+from .power import Emergency,shutdown
+from .signal import DOMAINS
+from .sound import Audio
+from .stream import Stream
+
+
+class Session:
+    def __init__(self, host, device, key, page, client):
+        self.peer_id = client
+        self.answer_digest = None
+        self.authenticated = False
+        self.signing_in = False
+        self.adopted = False
+        self.pending_park = None
+        self.host,self.device,self.key,self.page = host,device,key,page
+        self.owner = secrets.token_hex(12)
+        self.channels = {}
+        self.layout = host.layout
+        self.epoch = host.guard.epoch
+        self.created = self.activity = self.verified = time.monotonic()
+        self.joined = None
+        self.ended = False
+        self.transport_lost = False
+        self.closed = asyncio.Event()
+        self.tasks = set()
+        self.operation = asyncio.Lock()
+        self.control_pending = 0
+        self.want_video = False
+        self.hidden = False
+        self.changing = False
+        self.sizing = None
+        self.video = Stream(self.can_send,self.broken)
+        self.audio = Audio(host.router,self.owner,lambda: self.control() and not self.hidden,
+                           speaker_allowed=lambda: not self.host.power.active)
+        self.pc = peer(self.video,self.audio)
+        self.pc.on("connectionstatechange",self.ice_update)
+        self.pc.on("iceconnectionstatechange",self.ice_update)
+        self.video.on("ended",lambda:self.terminal("video"))
+        self.audio.on("ended",lambda:self.terminal("audio"))
+        self.pc.on("datachannel",self.attach)
+        self.files = Files(self)
+        self.emergency = Emergency()
+        self.permissions = {}
+        self.target = None
+        self.selected = None
+        self.tier = Profile()
+        self.explicit_high = False
+        self.window_choices,self.launchers = {},{}
+        self.input = InputDesk(self.can_input)
+        self.queued_inputs = []
+        self.moving_window = False
+        self.last_error = self.last_repair = self.last_notice = 0.
+        self.stats = {}
+        self.rx = {}
+        self.issues = 0
+        self.retry_at = 0.
+        self.pending_repair = False
+        self.last_seen_source = 0
+        self.last_progress = self.created
+        self.last_cursor = None
+        self.last_frame = 0.
+        self.watch = self.run(self.monitor())
+        self.watch.add_done_callback(self.monitor_ended)
+
+    def monitor_ended(self, job):
+        if not self.ended:
+            self.run(self.close())
+
+    def run(self, future):
+        task = asyncio.create_task(future)
+        self.tasks.add(task)
+
+        def completed(job):
+            self.tasks.discard(job)
+            if not job.cancelled() and job.exception():
+                self.host.note("session-job",type(job.exception()).__name__)
+
+        task.add_done_callback(completed)
+        return task
+
+    async def negotiate(self, sdp):
+        result = await answer(self.pc,sdp,getattr(self.host,"servers",DOMAINS),paired=self.device.startswith("d-"))
+        self.answer_digest = digest(result)
+        return result
+
+    async def authenticate(self, msg):
+        """Only this RPC may run before both pairing and channel validation."""
+        try:
+            rid, ticket = msg["id"],msg["ticket"]
+            if type(rid) is not int or not isinstance(ticket,str) or not TICKET.fullmatch(ticket):
+                raise ValueError()
+            secret = self.key
+            route = self.peer_id,self.host.store.host,self.device,ticket
+            request = decrypt(secret,msg["box"],"ask",*route)
+            if not self.answer_digest or request.get("answer")!=self.answer_digest:
+                raise PermissionError()
+            result = await self.host.exchange.dispatch(self.peer_id,self.device,secret,request)
+            result["answer"] = self.answer_digest
+            if self.ended:
+                return
+            payload = encrypt(secret,result,"reply",*route)
+            if not deliver(self.channels.get("control"),dict(id=rid,ok=True,data=dict(box=payload))):
+                raise ConnectionError()
+            if result.get("accepted") is True or ("secret" in result and "handle" in result):
+                if "secret" in result:
+                    self.device,self.key = result["handle"],raw(result["secret"],32)
+                self.authenticated = True
+                self.epoch = self.host.guard.epoch
+                self.activity = self.verified = time.monotonic()
+                self.host.note("authorized")
+                if self.control():
+                    self.run(self.video.preload(self.control))
+        except Exception as exc:
+            self.host.note("login-error",type(exc).__name__)
+            self.run(self.close())
+        finally:
+            self.signing_in = False
+
+    def ice_update(self):
+        status = self.pc.connectionState
+        if status=="connected" and self.joined is None:
+            self.joined = self.activity = time.monotonic()
+            self.host.note("connected")
+        if status in ("closed","failed") or self.pc.iceConnectionState in ("closed","failed"):
+            self.terminal("ice")
+
+    def terminal(self, reason):
+        # An RTP sender can close its permanent track before the aggregate
+        # connection state changes. Reopening capture on that track cannot
+        # work. Release this viewer only and let it negotiate a fresh peer.
+        if self.ended or self.transport_lost:
+            return
+        self.transport_lost = True
+        self.host.note("transport-ended",reason)
+        self.run(self.close())
+
+    def current(self):
+        return (self.authenticated and not self.ended and not self.transport_lost
+                and self.host.guard.epoch==self.epoch)
+
+    def control(self):
+        return self.current() and self.host.guard.mode=="control" and not self.host.power.parked and self.pending_park is None
+
+    def can_input(self):
+        # Resizing the very same authenticated app need not interrupt typing.
+        # A real source switch, first image, lock or worker loss is different.
+        stable = not self.changing or (self.sizing is not None and self.sizing is self.target)
+        return stable and self.control() and not self.hidden and self.want_video and bool(self.video.accepted)
+
+    def can_send(self):
+        if not self.current() or self.pending_park is not None or self.hidden or self.host.power.parked or not self.want_video:
+            return False
+        return self.control() or (self.host.guard.mode=="view" and self.selected=="isolated")
+
+    def state(self):
+        target = self.target
+        active = target.mode if target and self.want_video else "off"
+        status = dict(build=RELEASE,access=self.host.guard.mode,power=self.host.power.info(),view=active,
+                      revision=self.host.guard.epoch,pending=self.epoch!=self.host.guard.epoch,
+                      switching=self.changing,hidden=self.hidden,tier=self.tier.tier,hz=self.tier.hz,
+                      independent=bool(target and target.detached),video=self.video.metrics(),
+                      link=self.stats,**self.audio.report())
+        if self.control() and target and target.app:
+            status["window"] = target.app.title
+        return status
+
+    def send(self, data):
+        return (self.authenticated and not self.ended and not self.transport_lost
+                and deliver(self.channels.get("control"),data))
+
+    def status(self):
+        self.send(dict(event="state",data=self.state()))
+
+    def notice(self, text):
+        if time.monotonic()-self.last_notice>.7:
+            self.last_notice = time.monotonic()
+            self.send(dict(event="notice",text=text))
+
+    def attach(self, channel):
+        label = channel.label
+        if label not in ("control","motion","files") or label in self.channels:
+            channel.close()
+            return
+        self.channels[label] = channel
+        if label=="files":
+            self.files.attach(channel)
+            return
+        if label=="control":
+            channel.on("close",lambda:None if self.ended else self.run(self.close()))
+        channel.on("message",lambda buf:self.message(buf,label))
+
+    def message(self, data, label):
+        if self.ended or self.transport_lost:
+            return
+        try:
+            msg = read(data)
+            op = msg["op"]
+            if not self.authenticated:
+                if label=="control" and op=="auth" and not self.signing_in:
+                    self.signing_in = True
+                    self.run(self.authenticate(msg))
+                elif label=="control" and op=="bye":
+                    self.run(self.close())
+                return
+            if label=="motion" and (op!="pointer" or msg.get("do")!="move"):
+                return
+            self.activity = time.monotonic()
+            if label=="control" and not self.adopted and op!="bye":
+                # A request after the authentication reply confirms handover.
+                self.host.adopt(self)
+                self.adopted = True
+            if op=="ping":
+                self.send(dict(event="pong",stamp=msg.get("stamp")))
+            elif op=="stats":
+                clean = {k:v for k,v in msg.items() if k in ("seq","ice","decode","fps","buffer","age","loss",
+                         "dropped","received","bitrate","freeze","width","height","latency","pli","fir","nack","keys",
+                         "arrived","presented","assembly")
+                         and Pressure.number(v,1e9)}
+                clean["movie"] = msg.get("movie") is True
+                self.rx = clean
+                self.video.feedback(clean,self.stats.get("rtt",0.))
+            elif op in ("key","pointer"):
+                self.viewer_input(msg)
+            elif op=="refresh":
+                if self.can_send():
+                    self.video.request_key()
+                    if msg.get("restart") is True:
+                        self.broken("viewer")
+            elif op=="bye":
+                self.run(self.close())
+            else:
+                rid = msg.get("id")
+                if type(rid) is not int:
+                    return
+                if self.control_pending>=14:
+                    self.send(dict(id=rid,ok=False,error="请求过多，请稍等"))
+                else:
+                    self.control_pending += 1
+                    self.run(self.rpc(msg,self.host.guard.epoch))
+        except Exception as exc:
+            if label!="motion":
+                self.notice(human(exc))
+
+    def deliver_input(self,target,msg,start):
+        self.input.handle(target,msg)
+        if msg.get("ack"):
+            self.send(dict(event="input",seq=msg.get("seq"),cost=round((time.perf_counter()-start)*1000,2)))
+
+    def viewer_input(self,msg):
+        start = time.perf_counter()
+        if msg.get("do")=="clear":
+            self.queued_inputs.clear()
+            self.input.release()
+            return
+        if not self.can_input() or (self.changing and msg["op"]!="key"):
+            return
+        if not self.moving_window and not self.input.reveal_plan(self.target,msg):
+            self.deliver_input(self.target,msg,start)
+            return
+        if len(self.queued_inputs)>=56:
+            self.queued_inputs.clear()
+            self.input.release()
+            self.notice("操作过快，请重试")
+            return
+        if (self.queued_inputs and msg.get("do")=="move"
+                and self.queued_inputs[-1][1].get("do")=="move"):
+            self.queued_inputs.pop()
+        self.queued_inputs.append((self.target,msg,start,self.input.revision))
+        if not self.moving_window:
+            self.moving_window = True
+            self.run(self.position_inputs())
+
+    async def position_inputs(self):
+        try:
+            while self.queued_inputs:
+                target,msg,start,revision = self.queued_inputs.pop(0)
+                def current():
+                    return self.target is target and self.input.revision==revision and self.can_input()
+                if not current():
+                    continue
+                try:
+                    plan = self.input.reveal_plan(target,msg)
+                    if plan:
+                        await self.input.reveal(target,plan,current)
+                    if current():
+                        self.deliver_input(target,msg,start)
+                except Exception as exc:
+                    self.input.release()
+                    self.notice(human(exc))
+        finally:
+            self.moving_window = False
+
+    async def rpc(self, msg, epoch):
+        rid = msg["id"]
+        try:
+            async with self.operation:
+                if self.ended:
+                    return
+                if epoch!=self.host.guard.epoch:
+                    raise PermissionError()
+                if self.pending_park is not None:
+                    await self.finish_park()
+                data = await self.command(msg)
+                if epoch!=self.host.guard.epoch:
+                    raise PermissionError()
+            self.send(dict(id=rid,ok=True,data=data if data is not None else {}))
+        except Exception as exc:
+            self.send(dict(id=rid,ok=False,error=human(exc)))
+            self.host.note("rpc-error",type(exc).__name__)
+        finally:
+            self.control_pending -= 1
+
+    def catalogue(self, items):
+        self.window_choices = {secrets.token_hex(10):app for app in items}
+        return [dict(ref=ref,title=app.title,app=app.name,minimized=bool(win.minimized(app.hwnd)),
+                     selected=bool(self.target and self.target.app and self.target.app.hwnd==app.hwnd))
+                for ref,app in self.window_choices.items()]
+
+    async def command(self, req):
+        op = req["op"]
+        if op=="state":
+            return self.state()
+        if op=="hide":
+            self.hidden = True
+            await self.suspend(restore=False)
+            return self.state()
+        if op=="power":
+            if not self.current() or self.host.guard.mode!="control":
+                raise PermissionError()
+            return await self.host.set_power(req["mode"],self)
+        if op=="view":
+            return await self.choose(req)
+        if op=="quality":
+            if not self.current() or self.host.guard.mode=="locked":
+                raise PermissionError()
+            return await self.quality(req)
+        if not self.control():
+            raise PermissionError()
+        if op=="windows":
+            return self.catalogue(await asyncio.to_thread(win.windows))
+        if op=="apps":
+            if not self.launchers or req.get("refresh"):
+                items = await asyncio.to_thread(win.start_items)
+                self.launchers = {secrets.token_hex(10):(name,path) for name,path in items}
+            return [dict(ref=k,title=v[0]) for k,v in self.launchers.items()]
+        if op=="open":
+            item = self.launchers.get(req["ref"])
+            if not item or not item[1].is_file() or not self.control():
+                raise ValueError("应用列表已变化，请刷新")
+            await asyncio.to_thread(os.startfile,str(item[1]))
+            return dict(title=item[0])
+        if op=="monitors":
+            panels = await asyncio.to_thread(win.screens)
+            return [p.describe() for p in panels if p.name!=self.layout.created]
+        if op=="fit":
+            return await self.resize(req)
+        if op=="windowAction":
+            target = self.target
+            if not target or not target.app or not target.app.available():
+                raise RuntimeError("请先选择应用窗口")
+            hwnd = target.app.hwnd
+            action = req.get("action")
+            if action=="focus":
+                win.activate(hwnd)
+            elif action in ("maximize","restore"):
+                win.show_async(hwnd,3 if action=="maximize" else 9)
+            elif action=="minimize":
+                await self.choose(dict(mode="desktop"),minimize=target)
+            else:
+                raise ValueError()
+            return {}
+        if op=="grant":
+            purpose = req["purpose"]
+            if purpose not in ("camera","speaker") or not self.host.exchange.gate.accessories.take(self.device):
+                raise ValueError("请稍后再试")
+            authorized = await asyncio.to_thread(self.host.store.check_accessory,req.pop("password",None))
+            if not authorized or not self.control():
+                raise ValueError("附加功能密码不正确")
+            self.permissions[purpose] = time.monotonic()+300
+            return dict(validFor=300)
+        if op=="audio":
+            role = req["role"]
+            enabled = req.get("enabled") is True
+            if role=="speaker" and enabled:
+                self.require("speaker")
+                if self.host.power.active:
+                    raise RuntimeError("静音模式下不能向电脑扬声器发送声音")
+            await self.audio.set(role,enabled)
+            return self.audio.report()
+        if op=="enhance" and self.target and self.target.mode=="camera":
+            self.video.enhance = req.get("value") is True
+            self.video.profile(self.tier)
+            return dict(enhanced=self.video.enhance)
+        if op=="powerOffPrepare":
+            return self.emergency.prepare()
+        if op=="powerOffConfirm":
+            if self.emergency.confirm(req.get("token")) and self.control():
+                await asyncio.to_thread(shutdown)
+            return {}
+        raise ValueError("不支持的操作")
+
+    def require(self, purpose):
+        if self.permissions.get(purpose,0)<=time.monotonic():
+            raise ValueError("请先验证附加功能密码")
+
+    async def quality(self, req):
+        config = Profile(str(req["tier"]),req["hz"])
+        before = self.explicit_high
+        self.explicit_high = req.get("explicit") is True and config.tier in ("1440","2160")
+        self.tier = config
+        target = self.target
+        if (target and target.mode=="desktop" and self.control() and self.want_video and
+                before!=self.explicit_high and target.panel.primary):
+            panel = await asyncio.to_thread(self.layout.desktop,self.owner,high=self.explicit_high)
+            if panel.panel!=target.panel:
+                return await self.choose(dict(mode="desktop"))
+            target.help = panel.help
+        self.video.profile(config)
+        return dict(tier=config.tier,hz=config.hz,tip=target.help if target else "")
+
+    async def choose(self, req, *, minimize=None):
+        if self.host.power.parked or not self.current() or self.host.guard.mode=="locked":
+            raise PermissionError()
+        old = self.target
+        mode = req["mode"]
+        resume = mode=="resume"
+        if resume:
+            mode = old.mode if old else "desktop"
+        if self.host.guard.mode=="view":
+            mode = "isolated"
+        elif mode=="isolated":
+            mode = "desktop"
+        if mode not in ("desktop","window","camera","isolated"):
+            raise ValueError("没有此模式")
+        self.input.release()
+        self.changing = True
+        self.hidden = False
+        prev_mode,self.selected = self.selected,mode
+        prev_video,self.want_video = self.want_video,True
+        chosen = None
+        started = time.monotonic()
+        self.send(dict(event="switch",step="source",mode=mode))
+        try:
+            if mode=="camera":
+                self.require("camera")
+                chosen = Target("camera")
+            elif mode=="window":
+                app = old.app if resume and old else self.window_choices.get(req.get("ref"))
+                if not app or not app.available():
+                    raise RuntimeError("窗口已关闭或列表已更新")
+                layout = Viewport.parse(req["viewport"],self.tier.tier) if "viewport" in req else old.view if resume else None
+                if not layout:
+                    raise ValueError("请选择窗口大小")
+                chosen = await asyncio.to_thread(self.layout.application,self.owner,app,layout,self.control)
+            else:
+                index = req.get("screen",0)
+                if resume and old and old.panel and not old.panel.primary:
+                    index = old.panel.number
+                chosen = await asyncio.to_thread(self.layout.desktop,self.owner,
+                            view_only=mode=="isolated",high=self.explicit_high and self.control(),index=index)
+            if not self.can_send() or not chosen.permitted(self.host.guard.mode):
+                raise PermissionError()
+            self.send(dict(event="switch",step="frame",mode=mode))
+            info = await self.video.select(chosen,self.tier)
+            if not self.can_send():
+                raise PermissionError()
+            self.target = chosen
+            self.pending_repair = False
+            self.issues = 0
+            self.last_progress = time.monotonic()
+            self.last_seen_source = 0
+            self.last_frame = round((self.last_progress-started)*1000,1)
+            self.host.note("first-frame",ms=self.last_frame)
+            if old and old is not chosen and old.app:
+                await asyncio.to_thread(self.layout.release,self.owner,old,
+                                        minimize_if=self.control if old is minimize else None)
+            if mode!="desktop" and self.explicit_high:
+                await asyncio.to_thread(self.layout.release_resolution,self.owner)
+            return dict(mode=mode,video=info,tip=chosen.help,independent=chosen.detached,elapsed=self.last_frame)
+        except Exception:
+            if chosen and chosen.app and chosen is not old:
+                await asyncio.to_thread(self.layout.release,self.owner,chosen)
+            self.selected = prev_mode
+            self.want_video = prev_video
+            if not self.video.accepted:
+                if self.want_video and old:
+                    self.broken("select")
+                else:
+                    await self.video.pause()
+                    await asyncio.to_thread(self.layout.release_resolution,self.owner)
+            raise
+        finally:
+            self.changing = False
+            self.status()
+
+    async def finish_positions(self, target):
+        # Stop admitting new pointer coordinates, but let a point followed
+        # by typing reach the old geometry in order. A hung window gets one
+        # short grace interval. Stale coordinates are never replayed.
+        until = time.monotonic()+.25
+        while self.moving_window and time.monotonic()<until and self.can_input():
+            await asyncio.sleep(.009)
+        if self.moving_window or self.input.buttons:
+            revision = self.input.revision
+            held,self.queued_inputs = self.queued_inputs,[]
+            self.input.release(pointer_only=True)
+            for original,msg,start,version in held:
+                if (msg["op"]=="key" and original is target and self.target is target
+                        and version==revision and self.can_input()):
+                    self.deliver_input(target,msg,start)
+
+    async def resize(self, req):
+        target = self.target
+        if not target or not target.app or not self.can_send():
+            raise RuntimeError("请先打开应用窗口")
+        viewport = Viewport.parse(req["viewport"],self.tier.tier)
+        if viewport!=target.view:
+            self.sizing = target
+            self.changing = True
+            try:
+                await self.finish_positions(target)
+                if not self.can_send() or self.target is not target:
+                    raise PermissionError()
+                before = target.rect()
+                since = time.perf_counter()
+                await asyncio.to_thread(self.layout.application,self.owner,target.app,viewport,self.control)
+                if not self.can_send() or self.target is not target:
+                    raise PermissionError()
+                after = target.rect()
+                size = after.width,after.height
+                old = self.video.data
+                captured = old.get("sourceWidth"),old.get("sourceHeight")
+                if size!=(before.width,before.height) or captured!=size:
+                    # A healthy capture pool usually follows the window. Keep
+                    # it when two different frames confirm the new dimensions.
+                    # If only a transition arrived, reopen this same app.
+                    followed = await self.video.settled(size,since)
+                    if not self.can_send() or self.target is not target:
+                        raise PermissionError()
+                    # Resolution changes already open the encoder with an
+                    # independent frame. Avoid a second one on a healthy path.
+                    if not followed:
+                        await self.video.select(target,self.tier)
+                    self.last_progress = time.monotonic()
+                    self.last_seen_source = 0
+                else:
+                    self.video.request_key()
+            finally:
+                self.sizing = None
+                self.changing = False
+        return dict(tip=target.help,independent=target.detached)
+
+    def begin_park(self, generation):
+        self.pending_park = generation
+        self.permissions.clear()
+        self.want_video = False
+        self.video.invalidate()
+        self.files.abort()
+        self.input.release()
+
+    async def finish_park(self):
+        generation = self.pending_park
+        if generation is None:
+            return
+        await self.suspend()
+        if self.pending_park==generation:
+            self.pending_park = None
+
+    async def park_generation(self, generation):
+        async with self.operation:
+            if self.pending_park==generation and not self.ended:
+                await self.finish_park()
+
+    async def suspend(self, restore=True):
+        self.want_video = False
+        self.video.invalidate()
+        self.input.release()
+        self.files.abort()
+        self.pending_repair = False
+        await asyncio.gather(self.video.pause(),self.audio.pause(),return_exceptions=True)
+        if restore:
+            await asyncio.to_thread(self.layout.release,self.owner)
+            self.target = self.selected = None
+        self.status()
+
+    def access_changed(self):
+        if self.epoch==self.host.guard.epoch:
+            return
+        self.want_video = False
+        self.video.invalidate()
+        self.input.release()
+        self.permissions.clear()
+        self.files.abort()
+        self.send(dict(event="access",access=self.host.guard.mode,revision=self.host.guard.epoch,pending=True))
+        self.run(self.reset_access())
+
+    async def reset_access(self):
+        async with self.operation:
+            if self.ended or self.epoch==self.host.guard.epoch:
+                return
+            await self.suspend()
+            self.epoch = self.host.guard.epoch
+            self.window_choices.clear()
+            self.launchers.clear()
+            self.send(dict(event="access",access=self.host.guard.mode,revision=self.epoch,pending=False))
+
+    def broken(self, why):
+        if not self.can_send() or self.pending_repair or self.changing or not self.target:
+            return
+        if time.monotonic()<self.retry_at:
+            return
+        self.pending_repair = True
+        self.run(self.repair(why,self.target,self.video.generation))
+
+    async def lost_source(self, message):
+        await self.suspend()
+        if self.current() and not self.host.power.parked:
+            self.send(dict(event="sourceLost",text=message,revision=self.epoch))
+
+    async def repair(self, why, failed, generation):
+        try:
+            async with self.operation:
+                if not self.can_send() or self.target is not failed or generation!=self.video.generation:
+                    return
+                # Windows can stop callbacks on a *healthy* static app. A
+                # same-source check leaves the old stream in place until an
+                # IDR arrives, so it must never interrupt an active drag or
+                # discard the first keystroke after a long pause.
+                seamless = (why=="silent" and not self.issues and self.video.active
+                            and self.video.accepted and self.target.mode!="camera")
+                if not seamless:
+                    self.changing = True
+                    self.queued_inputs.clear()
+                    self.input.release()
+                if why!="silent":
+                    self.send(dict(event="switch",mode=self.target.mode,step="repair"))
+                self.host.note("recover",why)
+                previous = self.video.data.get("backend","")
+                if why in ("process","stalled") or self.issues:
+                    self.video.restarts += 1
+                    await self.video.pause()
+                target = self.target
+                if not target.permitted(self.host.guard.mode):
+                    await self.lost_source("独立显示器已断开")
+                    return
+                if target.app and (not target.app.available() or win.minimized(target.app.hwnd)):
+                    await self.lost_source("应用窗口已关闭或最小化，可另选窗口或返回电脑桌面。")
+                    return
+                if target.mode in ("desktop","isolated") and not seamless:
+                    target = await asyncio.to_thread(self.layout.desktop,self.owner,view_only=target.mode=="isolated",
+                              high=self.explicit_high,index=0 if target.panel.primary else target.panel.number)
+                await self.video.select(target,self.tier,avoid=previous if why in ("source","viewer","stalled") else "")
+                if not self.can_send():
+                    await self.video.pause()
+                    return
+                self.target = target
+                self.issues = 0
+                self.last_progress = time.monotonic()
+                self.retry_at = time.monotonic()+3
+                if why!="silent":
+                    self.send(dict(event="resumed",mode=target.mode))
+        except Exception as exc:
+            self.host.note("recover-error",type(exc).__name__)
+            self.issues += 1
+            self.retry_at = time.monotonic()+min(9,1.7*self.issues)
+            if self.issues>=3:
+                self.notice("采集未恢复，可重新选择窗口或返回桌面")
+        finally:
+            self.pending_repair = self.changing = False
+            self.status()
+
+    def cursor(self):
+        if not self.target or not self.can_input() or self.target.mode=="camera":
+            return
+        x,y = win.mouse_position()
+        if (x,y)==self.last_cursor:
+            return
+        self.last_cursor = x,y
+        try:
+            b = self.target.rect()
+            u,v = (x-b.x)/max(1,b.width-1),(y-b.y)/max(1,b.height-1)
+            if 0<=u<=1 and 0<=v<=1:
+                self.input.hover = (u,v)
+                self.send(dict(event="cursor",u=round(u,5),v=round(v,5)))
+        except Exception:
+            return
+
+    async def monitor(self):
+        mark = stats = checked = time.monotonic()
+        while not self.ended:
+            await asyncio.sleep(.25 if self.can_send() else 1)
+            now = time.monotonic()
+            if not self.authenticated:
+                if now-self.created>(166 if self.joined and self.device.startswith('r-') else 26):
+                    self.run(self.close())
+                    return
+                continue
+            if now-self.activity>(85 if self.hidden else 28 if self.joined else 21):
+                self.run(self.close())
+                return
+            if now-self.verified>12:
+                valid = await asyncio.to_thread(self.host.store.valid,self.device,self.key)
+                if not valid:
+                    self.run(self.close())
+                    return
+                self.verified = now
+            self.input.expire()
+            if self.can_send() and not self.changing:
+                self.cursor()
+                metric = self.video.data
+                if (not self.video.active or not self.video.accepted or now-self.video.last_image>3.1
+                        or now-self.video.delivered>3.1
+                        or (self.video.waiting_key and now-self.video.waiting_since>1.7)):
+                    self.broken("stalled")
+                elif metric.get("observations",0)!=self.last_seen_source:
+                    self.last_progress = now
+                    self.last_seen_source = metric["observations"]
+                elif now-self.last_progress>9:
+                    # Refresh a wedged native source even without a mouse event.
+                    self.last_progress = now
+                    self.broken("silent")
+                if self.target and now-checked>2.5:
+                    checked = now
+                    if self.target.panel and not self.target.app:
+                        try:
+                            panels = await asyncio.to_thread(win.screens)
+                        except OSError:
+                            self.broken('display')
+                            continue
+                        if self.target and self.target.panel not in panels:
+                            self.video.invalidate()
+                            self.broken("display")
+                    if self.target and self.target.app:
+                        app = self.target.app
+                        if not app.available() or win.minimized(app.hwnd):
+                            self.broken("source")
+            if self.joined and now-mark>=1.25:
+                mark = now
+                with contextlib.suppress(Exception):
+                    self.stats = await route_stats(self.pc)
+                self.status()
+            if now-stats>=6:
+                stats = now
+                if self.files.storage.temp and now-self.files.storage.changed>120:
+                    self.files.abort()
+                if self.want_video:
+                    self.host.sample(self)
+                if not self.operation.locked():
+                    with contextlib.suppress(Exception):
+                        await self.audio.inspect()
+
+    async def close(self):
+        if self.ended:
+            await self.closed.wait()
+            return
+        self.ended = True
+        self.input.release()
+        self.video.invalidate()
+        self.key = b""
+        self.permissions.clear()
+        try:
+            await asyncio.gather(self.files.close(),self.audio.close(),self.video.pause(),return_exceptions=True)
+            self.video.stop()
+            self.run_close_handlers()
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(self.pc.close(),3)
+            await asyncio.to_thread(self.layout.release,self.owner)
+            if self.video.shutdown:
+                await asyncio.gather(self.video.shutdown,return_exceptions=True)
+        finally:
+            self.host.depart(self)
+            self.closed.set()
+
+    def run_close_handlers(self):
+        for job in tuple(self.tasks):
+            if job is not asyncio.current_task():
+                job.cancel()

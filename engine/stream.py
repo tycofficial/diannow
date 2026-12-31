@@ -1,0 +1,409 @@
+"""Encoded video with bounded backpressure, hot source switching and restart."""
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import json
+import os
+import subprocess
+import sys
+import time
+from fractions import Fraction
+from pathlib import Path
+
+import av
+from aiortc import MediaStreamTrack
+from aiortc.mediastreams import MediaStreamError
+
+from .access import compact
+from .frames import Burst, Profile, Rate
+from .link import NoFirstFrame, receive
+
+BASE = Fraction(1,90000)
+PROJECT = Path(__file__).resolve().parents[1]
+
+
+def is_idr(data):
+    offset = 0
+    while True:
+        index = data.find(b"\x00\x00\x01",offset)
+        if index<0 or index+3>=len(data):
+            return False
+        offset = index+3
+        kind = data[offset]&31
+        if kind==5:
+            return True
+        if kind==1:
+            return False
+
+
+def command(target, profile, ticket, enhance=False, avoid=""):
+    obj = dict(op="select",mode=target.mode,tier=profile.tier,hz=profile.hz,ticket=ticket,enhance=enhance,avoid=avoid)
+    if target.app:
+        obj.update(hwnd=target.app.hwnd,pid=target.app.owner,**{"class":target.app.kind})
+    elif target.panel:
+        obj.update(screen=target.panel.name)
+    return obj
+
+
+class Stream(MediaStreamTrack):
+    kind = "video"
+    worker_module = 'engine.worker'
+
+    def __init__(self, allowed, fault):
+        super().__init__()
+        self.allowed,self.fault = allowed,fault
+        self.output = Profile()
+        self.process = self.consumer = None
+        self.pending = {}
+        self.events = asyncio.Queue(maxsize=4)
+        self.bounds = None
+        self.bounds_changed = asyncio.Event()
+        self.generation = self.accepted = 0
+        self.last_image = 0.
+        self.requested = 0.
+        self.stamp = -1
+        self.base = None
+        self.sent = Rate()
+        self.data = {}
+        self.waiting_key = False
+        self.dropped = 0
+        self.idr = self.key_requests = 0
+        self.keyframes = 0
+        self.last_refresh = 0.
+        self.permission_generation = 0
+        self.delivered = 0.
+        self.waiting_since = 0.
+        self.current_key_gap = 0.
+        self.restarts = 0
+        self.roll = asyncio.Lock()
+        self.shutdown = None
+        self.enhance = False
+        self.timings = {}
+        self.launched = 0.
+        self.phase = "spawn"
+        self.phase_at = 0.
+        self.startup_stalls = 0
+        self.last_stall = ""
+        self.burst = Burst()
+        self.bursts = 0
+
+    def bind(self, sender):
+        sender._send_keyframe = self.request_key
+        resend = getattr(sender,"_retransmit",None)
+        if not resend:
+            return
+
+        async def on_nack(seq):
+            now = time.monotonic()
+            if self.accepted and self.active and self.burst.record(seq,now):
+                # Respond at the sender, before a periodic browser report.
+                # Keep normal WebRTC retransmission for missing packet IDs.
+                self.bursts += 1
+                self.push(dict(op="burst"))
+            await resend(seq)
+        sender._retransmit = on_nack
+
+    @property
+    def active(self):
+        return self.process is not None and self.process.returncode is None
+
+    def push(self, data):
+        if not self.active:
+            return
+        sink = self.process.stdin
+        if not sink.is_closing():
+            with contextlib.suppress(OSError,RuntimeError):
+                sink.write((compact(data)+"\n").encode())
+
+    def request_key(self):
+        t = time.monotonic()
+        if t-self.requested>.18:
+            self.key_requests += 1
+            self.requested = t
+            self.push(dict(op="key"))
+
+    def profile(self, profile):
+        self.output = profile
+        self.push(dict(op="profile",tier=profile.tier,hz=profile.hz,enhance=self.enhance))
+
+    def feedback(self, report, rtt):
+        self.push(dict(op="quality",report=report,rtt=rtt))
+
+    def metrics(self):
+        return dict(self.data,burstCuts=self.bursts,startupMs=dict(self.timings),startupStalls=self.startup_stalls,
+                    stalledStage=self.last_stall,deliveryFps=self.sent.hz(),queueDrops=self.dropped,
+                    workerRestarts=self.restarts,videoActive=self.active,idr=self.idr,keyRequests=self.key_requests,
+                    keyframes=self.keyframes,keyGapMs=round(self.current_key_gap,1))
+
+    def clear(self):
+        while not self.events.empty():
+            self.events.get_nowait()
+
+    async def _spawn(self):
+        python = Path(sys.executable).with_name("python.exe")
+        if not python.is_file():
+            python = Path(sys.executable)
+        pipe = asyncio.subprocess.PIPE
+        flags = subprocess.CREATE_NO_WINDOW if os.name=="nt" else 0
+        binary = sys._base_executable if os.name=='nt' else str(python)
+        self.timings = {}
+        self.launched = time.perf_counter()
+        self.phase,self.phase_at = "spawn",time.monotonic()
+        process = await asyncio.create_subprocess_exec(binary,"-B","-u","-m",self.worker_module,
+                     cwd=PROJECT,creationflags=flags,stdin=pipe,stdout=pipe,stderr=None if os.getenv('DIANNOW_DIAG') else asyncio.subprocess.DEVNULL,
+                     env=dict(os.environ,__PYVENV_LAUNCHER__=str(python),OPENBLAS_NUM_THREADS="1",OMP_NUM_THREADS="1",
+                              PYTHONUTF8="1",PYTHONNOUSERSITE="1",OPENCV_LOG_LEVEL="ERROR"))
+        self.timings["spawn"] = round((time.perf_counter()-self.launched)*1000)
+        self.process = process
+        self.consumer = asyncio.create_task(self._consume(process))
+
+    async def _consume(self, proc):
+        try:
+            while self.process is proc:
+                kind,ticket,seq,clock,body = await receive(proc.stdout)
+                if os.getenv('DIANNOW_DIAG') and seq<2:
+                    print('received',kind,ticket,seq,len(body),file=sys.stderr,flush=True)
+                if self.process is not proc:
+                    break
+                if kind==b'S':
+                    if ticket in (0,self.generation) and body in (b'ready',b'prepare',b'target',b'capture'):
+                        self.phase,self.phase_at = body.decode('ascii'),time.monotonic()
+                        self.timings.setdefault(body.decode('ascii'),round((time.perf_counter()-self.launched)*1000))
+                    continue
+                opening = self.pending.get(ticket)
+                if ticket!=self.accepted and not opening:
+                    continue
+                if kind==b"E":
+                    if opening and not opening.done():
+                        failure = json.loads(body)
+                        cls = NoFirstFrame if failure.get("retry") is True else RuntimeError
+                        opening.set_exception(cls(failure["error"]))
+                    continue
+                if kind==b"D":
+                    size = json.loads(body)
+                    self.bounds = (ticket,size["w"],size["h"],size["at"])
+                    self.bounds_changed.set()
+                    continue
+                if kind==b"M":
+                    self.data = json.loads(body)
+                    continue
+                if kind==b"X":
+                    self.fault("source")
+                    continue
+                if kind!=b"V":
+                    continue
+                if opening and 'frame' not in self.timings:
+                    self.timings['frame'] = round((time.perf_counter()-self.launched)*1000)
+                if not self.allowed():
+                    if opening and not opening.done():
+                        opening.set_exception(PermissionError())
+                    continue
+                if opening and not opening.done():
+                    self.delivered = time.monotonic()
+                    self.clear()
+                    self.accepted = ticket
+                    self.waiting_key = False
+                    opening.set_result(self.data.copy())
+                if ticket!=self.accepted or not self.allowed():
+                    continue
+                self.last_image = time.monotonic()
+                if is_idr(body):
+                    self.idr += 1
+                    self.current_key_gap = 1000*(self.last_image - (self.last_refresh or self.last_image))
+                    self.last_refresh = self.last_image
+                if any(a in body for a in (b'\x00\x00\x01\x67',b'\x00\x00\x01\x27')):
+                    self.keyframes += 1
+                if self.events.full():
+                    self.dropped += self.events.qsize()
+                    self.clear()
+                    self.waiting_since = time.monotonic()
+                    self.waiting_key = True
+                    self.request_key()
+                if self.waiting_key:
+                    # Resume only at an independent AVC picture after backpressure.
+                    if not is_idr(body):
+                        self.dropped += 1
+                        self.request_key()
+                        continue
+                    self.waiting_key = False
+                self.events.put_nowait((ticket,clock,body))
+        except (ValueError,OSError,asyncio.IncompleteReadError,RuntimeError):
+            pass
+        finally:
+            if proc is self.process:
+                for p in tuple(self.pending.values()):
+                    if not p.done():
+                        p.set_exception(NoFirstFrame("视频子进程已退出"))
+                if self.accepted or not self.pending:
+                    self.fault("process")
+
+    async def preload(self, permitted, *, lifetime=10.):
+        """Overlap imports with ICE only for an authenticated remote request.
+        No capture command, display selection or audio routing happens here.
+        """
+        async with self.roll:
+            if self.active or self.readyState!="live" or not permitted():
+                return
+            await self._terminate()
+            generation = self.permission_generation
+            await self._spawn()
+            if generation!=self.permission_generation or not permitted() or self.readyState!="live":
+                await self._terminate()
+                return
+            proc = self.process
+        await asyncio.sleep(lifetime)
+        async with self.roll:
+            if self.process is proc and not self.accepted and not self.pending:
+                await self._terminate()
+
+    async def _first(self, wait, last, check_progress):
+        if not check_progress:
+            return await asyncio.wait_for(wait,max(.01,last-time.monotonic()))
+        # Only a cold image process needs this probe. A slow capture API gets
+        # time for its native fallbacks. A stuck handshake or encoder should
+        # not spend that same time holding up the first picture.
+        budget = {"spawn":4.8,"ready":1.65,"prepare":1.8,"target":5.9,"capture":1.65}
+        sent = time.monotonic()
+        while not wait.done():
+            phase_limit = max(sent,self.phase_at)+budget.get(self.phase,5.)
+            left = min(last,phase_limit)-time.monotonic()
+            if left <= 0:
+                raise TimeoutError()
+            await asyncio.wait((wait,),timeout=min(.30,left))
+        return wait.result()
+
+    async def settled(self, size, since, timeout=.68):
+        """Reuse capture only on fresh proof from this exact selection."""
+        ticket = self.accepted
+        deadline = time.perf_counter()+timeout
+        while ticket and ticket==self.accepted and self.allowed():
+            bounds = self.bounds
+            if bounds and bounds[:3]==(ticket,*size) and bounds[3]>=since:
+                return True
+            self.bounds_changed.clear()
+            remaining = deadline-time.perf_counter()
+            if remaining<=0:
+                break
+            try:
+                await asyncio.wait_for(self.bounds_changed.wait(),remaining)
+            except TimeoutError:
+                break
+        return False
+
+    async def select(self, target, config, avoid=""):
+        async with self.roll:
+            generation = self.permission_generation
+            def permitted():
+                return generation==self.permission_generation and self.readyState=="live" and self.allowed()
+
+            start = time.monotonic()
+            cold = not self.accepted or not self.active
+            for attempt in range(2):
+                if not permitted():
+                    raise PermissionError("远控权限已变化")
+                if not self.active:
+                    await self._terminate()
+                    if not permitted():
+                        raise PermissionError()
+                    await self._spawn()
+                    if not permitted():
+                        await self._terminate()
+                        raise PermissionError()
+                self.output = config
+                self.generation += 1
+                ticket = self.generation
+                wait = asyncio.get_running_loop().create_future()
+                self.pending[ticket] = wait
+                self.push(command(target,config,ticket,self.enhance,avoid))
+                # A source switch owns the existing stream. Never try a
+                # different target or open the camera a second time here.
+                rescue = cold and not attempt and target.mode!="camera"
+                limit = start + (12.7 if attempt else 8.5 if cold else 6.5)
+                try:
+                    result = await self._first(wait,limit,rescue)
+                    if not permitted():
+                        raise PermissionError()
+                    return result
+                except (TimeoutError,NoFirstFrame) as exc:
+                    if isinstance(exc,NoFirstFrame) and not rescue:
+                        raise RuntimeError(str(exc)) from exc
+                    wait.cancel()
+                    self.startup_stalls += 1
+                    self.last_stall = self.phase if cold else "switch"
+                    await self._terminate(stuck=True)
+                    if not permitted():
+                        raise PermissionError() from exc
+                    if not rescue or time.monotonic()-start>9.2:
+                        raise RuntimeError("采集超时，正在恢复") from exc
+                    self.restarts += 1
+                finally:
+                    self.pending.pop(ticket,None)
+                    if not wait.done():
+                        wait.cancel()
+                    if self.accepted!=ticket:
+                        self.push(dict(op="cancel",ticket=ticket))
+
+    async def recv(self):
+        while self.readyState=="live":
+            item = await self.events.get()
+            if item is None:
+                break
+            ticket,clock,body = item
+            if ticket!=self.accepted or not self.allowed():
+                continue
+            if self.base is None:
+                self.base = clock
+            self.stamp = max(clock-self.base,self.stamp+1)
+            packet = av.Packet(body)
+            packet.pts,packet.dts,packet.time_base = self.stamp,self.stamp,BASE
+            self.delivered = time.monotonic()
+            self.sent.add()
+            return packet
+        raise MediaStreamError
+
+    def invalidate(self):
+        self.permission_generation += 1
+        self._discard()
+
+    def _discard(self):
+        self.accepted = 0
+        self.clear()
+        for p in tuple(self.pending.values()):
+            if not p.done():
+                p.set_exception(PermissionError("画面已经停止"))
+
+    async def _terminate(self, *, stuck=False):
+        self._discard()
+        proc,task = self.process,self.consumer
+        self.process = self.consumer = None
+        self.data = {}
+        if proc:
+            if proc.returncode is None and proc.stdin:
+                with contextlib.suppress(OSError,RuntimeError):
+                    proc.stdin.close()
+            try:
+                await asyncio.wait_for(proc.wait(),.18 if stuck else 1.3)
+            except TimeoutError:
+                with contextlib.suppress(OSError,ProcessLookupError):
+                    proc.kill()
+                with contextlib.suppress(Exception):
+                    await asyncio.wait_for(proc.wait(),1)
+        if task:
+            task.cancel()
+            await asyncio.gather(task,return_exceptions=True)
+
+    async def pause(self):
+        self.invalidate()
+        async with self.roll:
+            await self._terminate()
+        if self.readyState!='live':
+            self.events.put_nowait(None)
+
+    def stop(self):
+        if self.readyState!="live":
+            return
+        super().stop()
+        self.invalidate()
+        self.events.put_nowait(None)
+        self.shutdown = asyncio.create_task(self.pause())

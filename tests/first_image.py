@@ -1,0 +1,110 @@
+"""Reproduce stuck media startup without ever touching the desktop or a camera."""
+import asyncio
+import json
+import os
+import sys
+import time
+
+from engine.link import payload
+
+
+def delayed():
+    phase = os.environ['PRO_FIRST_PHASE']
+    if phase in ('empty','fault'):
+        from engine import worker
+        from engine.link import NoFirstFrame
+        worker.unpack = lambda request: request
+        async def empty(*args,**kwargs):
+            if phase=='empty':
+                raise NoFirstFrame('controlled empty source')
+            await asyncio.sleep(20)
+        worker.open_capture = empty
+        async def drive():
+            pump = worker.Pump()
+            async def fault():
+                while not pump.wanted:
+                    await asyncio.sleep(.01)
+                await asyncio.sleep(.12)
+                raise RuntimeError('controlled pipeline fault')
+            if phase=='fault':
+                pump.images = fault
+            try:
+                await pump.main()
+            except RuntimeError:
+                if phase!='fault':
+                    raise
+        asyncio.run(drive())
+        return
+    if phase!='spawn':
+        sys.stdout.buffer.write(payload(b'S',0,b'ready'))
+        sys.stdout.buffer.flush()
+        if phase!='ready':
+            job = json.loads(sys.stdin.buffer.readline())
+            for stage in (b'prepare',b'target',b'capture'):
+                sys.stdout.buffer.write(payload(b'S',job['ticket'],stage))
+                sys.stdout.buffer.flush()
+                if phase==stage.decode():
+                    break
+    time.sleep(20)
+
+
+async def check(phase, revoke=False):
+    from engine.stream import Stream,Profile,is_idr
+    from engine.layout import Target
+
+    class Probe(Stream):
+        calls = 0
+        async def _spawn(self):
+            self.calls += 1
+            self.worker_module = 'tests.first_image' if self.calls==1 else 'tests.feed'
+            await super()._spawn()
+    os.environ['PRO_IN_DELAY'] = '1'
+    os.environ['PRO_GENERATED_SIZE'] = '720x450'
+    os.environ['PRO_FIRST_PHASE'] = phase
+    faults = []
+    active = True
+    stream = Probe(lambda:active,faults.append)
+    before = time.monotonic()
+    try:
+        job = asyncio.create_task(stream.select(Target('desktop'), Profile('576',60)))
+        if revoke:
+            for _ in range(100):
+                if stream.phase==phase:
+                    break
+                await asyncio.sleep(.02)
+            assert stream.phase==phase
+            active = False
+            stream.invalidate()
+            try:
+                await job
+            except PermissionError:
+                pass
+            else:
+                raise AssertionError('restarted after permission loss')
+            assert not stream.accepted and stream.calls==1
+        else:
+            await job
+            picture = await asyncio.wait_for(stream.recv(),1)
+            assert is_idr(bytes(picture))
+            assert stream.generation==stream.accepted==2 and stream.calls==2
+            expected = 'target' if phase in ('fault','empty') else phase
+            assert stream.restarts==1 and not faults and stream.last_stall==expected, (stream.last_stall,faults)
+        print(phase, "revoked" if revoke else "recovered",stream.calls,
+              round((time.monotonic()-before)*1000),"ms",flush=True)
+    finally:
+        stream.stop()
+        await stream.shutdown
+        assert not stream.active and not stream.pending
+
+
+async def main():
+    await check('capture',True)
+    for phase in ('capture','ready','spawn','empty','fault'):
+        await asyncio.wait_for(check(phase),16)
+
+
+if __name__=="__main__":
+    if os.environ.get('PRO_IN_DELAY'):
+        delayed()
+    else:
+        asyncio.run(main())
