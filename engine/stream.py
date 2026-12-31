@@ -46,6 +46,10 @@ def command(target, profile, ticket, enhance=False, avoid=""):
     return obj
 
 
+class WorkerExited(NoFirstFrame):
+    """The pipe closed before a replacement picture was delivered."""
+
+
 class Stream(MediaStreamTrack):
     kind = "video"
     worker_module = 'engine.worker'
@@ -83,6 +87,8 @@ class Stream(MediaStreamTrack):
         self.launched = 0.
         self.phase = "spawn"
         self.phase_at = 0.
+        self.select_times = {}
+        self.selection_started = 0.
         self.startup_stalls = 0
         self.last_stall = ""
         self.burst = Burst()
@@ -132,7 +138,8 @@ class Stream(MediaStreamTrack):
 
     def metrics(self):
         return dict(self.data,burstCuts=self.bursts,startupMs=dict(self.timings),startupStalls=self.startup_stalls,
-                    stalledStage=self.last_stall,deliveryFps=self.sent.hz(),queueDrops=self.dropped,
+                    stalledStage=self.last_stall,selectMs=dict(self.select_times),
+                    deliveryFps=self.sent.hz(),queueDrops=self.dropped,
                     workerRestarts=self.restarts,videoActive=self.active,idr=self.idr,keyRequests=self.key_requests,
                     keyframes=self.keyframes,keyGapMs=round(self.current_key_gap,1))
 
@@ -169,7 +176,10 @@ class Stream(MediaStreamTrack):
                 if kind==b'S':
                     if ticket in (0,self.generation) and body in (b'ready',b'prepare',b'target',b'capture'):
                         self.phase,self.phase_at = body.decode('ascii'),time.monotonic()
-                        self.timings.setdefault(body.decode('ascii'),round((time.perf_counter()-self.launched)*1000))
+                        if 'frame' not in self.timings:
+                            self.timings[self.phase] = round((time.perf_counter()-self.launched)*1000)
+                        if ticket and ticket in self.pending:
+                            self.select_times[self.phase] = round((self.phase_at-self.selection_started)*1000)
                     continue
                 opening = self.pending.get(ticket)
                 if ticket!=self.accepted and not opening:
@@ -193,8 +203,10 @@ class Stream(MediaStreamTrack):
                     continue
                 if kind!=b"V":
                     continue
-                if opening and 'frame' not in self.timings:
-                    self.timings['frame'] = round((time.perf_counter()-self.launched)*1000)
+                if opening and not opening.done():
+                    if 'frame' not in self.timings:
+                        self.timings['frame'] = round((time.perf_counter()-self.launched)*1000)
+                    self.select_times['frame'] = round((time.monotonic()-self.selection_started)*1000)
                 if not self.allowed():
                     if opening and not opening.done():
                         opening.set_exception(PermissionError())
@@ -234,8 +246,9 @@ class Stream(MediaStreamTrack):
             if proc is self.process:
                 for p in tuple(self.pending.values()):
                     if not p.done():
-                        p.set_exception(NoFirstFrame("视频子进程已退出"))
-                if self.accepted or not self.pending:
+                        p.set_exception(WorkerExited("视频子进程已退出"))
+                # During a handoff, select owns this failure and any retry.
+                if not self.pending:
                     self.fault("process")
 
     async def preload(self, permitted, *, lifetime=10.):
@@ -257,13 +270,13 @@ class Stream(MediaStreamTrack):
             if self.process is proc and not self.accepted and not self.pending:
                 await self._terminate()
 
-    async def _first(self, wait, last, check_progress):
+    async def _first(self, wait, last, check_progress, *, window=False):
         if not check_progress:
             return await asyncio.wait_for(wait,max(.01,last-time.monotonic()))
-        # Only a cold image process needs this probe. A slow capture API gets
-        # time for its native fallbacks. A stuck handshake or encoder should
-        # not spend that same time holding up the first picture.
-        budget = {"spawn":4.8,"ready":1.65,"prepare":1.8,"target":5.9,"capture":1.65}
+        # Both startup and handoff can stall. Give the desktop backends room
+        # to fall back without giving the same long timeout to a blocked encoder.
+        budget = {"spawn":4.8,"ready":1.65,"dispatch":1.55,"prepare":1.8,
+                  "target":3.5 if window and self.accepted else 5.9,"capture":1.65}
         sent = time.monotonic()
         while not wait.done():
             phase_limit = max(sent,self.phase_at)+budget.get(self.phase,5.)
@@ -299,6 +312,10 @@ class Stream(MediaStreamTrack):
 
             start = time.monotonic()
             cold = not self.accepted or not self.active
+            # Fit RPCs have a shorter deadline than the initial connection.
+            deadline = start + (12.7 if cold else 9.15)
+            self.select_times = {}
+            self.selection_started = start
             for attempt in range(2):
                 if not permitted():
                     raise PermissionError("远控权限已变化")
@@ -315,26 +332,34 @@ class Stream(MediaStreamTrack):
                 ticket = self.generation
                 wait = asyncio.get_running_loop().create_future()
                 self.pending[ticket] = wait
+                if self.accepted:
+                    self.phase,self.phase_at = "dispatch",time.monotonic()
                 self.push(command(target,config,ticket,self.enhance,avoid))
-                # A source switch owns the existing stream. Never try a
-                # different target or open the camera a second time here.
-                rescue = cold and not attempt and target.mode!="camera"
-                limit = start + (12.7 if attempt else 8.5 if cold else 6.5)
+                # Retry the same target once on worker loss. Never re-open
+                # a camera or silently substitute the desktop for an app.
+                rescue = not attempt and target.mode!="camera"
+                limit = deadline if attempt else start + (8.5 if cold else 6.5)
                 try:
-                    result = await self._first(wait,limit,rescue)
+                    result = await self._first(wait,limit,rescue,window=target.mode=="window")
                     if not permitted():
                         raise PermissionError()
                     return result
                 except (TimeoutError,NoFirstFrame) as exc:
-                    if isinstance(exc,NoFirstFrame) and not rescue:
-                        raise RuntimeError(str(exc)) from exc
+                    if not permitted():
+                        raise PermissionError() from exc
+                    if isinstance(exc,NoFirstFrame) and not isinstance(exc,WorkerExited):
+                        # A rejected new source can leave the previous stream
+                        # completely healthy. Keep its ticket, worker and picture.
+                        if self.accepted or not rescue:
+                            raise RuntimeError(str(exc)) from exc
                     wait.cancel()
                     self.startup_stalls += 1
-                    self.last_stall = self.phase if cold else "switch"
+                    self.last_stall = self.phase if cold or attempt else "switch/"+self.phase
+                    self.select_times["failure"] = round((time.monotonic()-start)*1000)
                     await self._terminate(stuck=True)
                     if not permitted():
                         raise PermissionError() from exc
-                    if not rescue or time.monotonic()-start>9.2:
+                    if not rescue or deadline-time.monotonic()<1.35:
                         raise RuntimeError("采集超时，正在恢复") from exc
                     self.restarts += 1
                 finally:

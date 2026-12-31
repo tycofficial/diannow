@@ -22,6 +22,7 @@ class RevealPlan(TestCase):
         self.can = True
         self.input = InputDesk(lambda:self.can)
         self.target = surface()
+        self.hit = self.enterContext(patch.object(win,"front_at",return_value=None))
 
     def plan(self,u,v,action="tap"):
         return self.input.reveal_plan(self.target,dict(op="pointer",do=action,u=u,v=v))
@@ -51,6 +52,30 @@ class RevealPlan(TestCase):
                     point = self.plan(.25,i/100)
                     dy = point[1] if point else start
                     self.assertTrue(0<=dy+round(2559*i/100)<1040,(start,i,dy))
+
+    def test_visible_taskbar_can_overlap_the_reported_work_area(self):
+        self.target.panel.work = win.Box(0,0,1920,1080)
+        self.hit.return_value = 444
+        boxes = {333:win.Box(0,0,2079,1440),444:win.Box(0,1008,1920,72)}
+        with patch.object(win,"class_name",return_value="Shell_TrayWnd"), \
+             patch.object(win,"window_box",side_effect=lambda h,*_:boxes[h]):
+            self.assertEqual(self.plan(.86,.72,"wheel"),(0,-432))
+            self.assertIsNone(self.plan(.86,.72,"move"))
+        with patch.object(win,"class_name",return_value="OtherWindow"), \
+             patch.object(win,"window_box",side_effect=lambda h,*_:boxes[h]):
+            self.assertIsNone(self.plan(.86,.72))
+
+    def test_shift_for_secondary_bar_does_not_resize_or_leave_the_screen(self):
+        self.target.panel.work = win.Box(-1920,0,1920,1080)
+        self.hit.return_value = 444
+        boxes = {333:win.Box(-1920,0,2090,1440),444:win.Box(-1920,0,84,1080)}
+        with patch.object(win,"class_name",return_value="Shell_SecondaryTrayWnd"), \
+             patch.object(win,"window_box",side_effect=lambda h,*_:boxes[h]):
+            self.assertEqual(self.plan(.01,.5,"press"),(-1836,0))
+            boxes[444] = win.Box(-1920,0,1920,75)
+            self.assertEqual(self.plan(.45,.02,"tap"),(-1920,75))
+            boxes[444] = win.Box(-75,0,75,1080)
+            self.assertEqual(self.plan(.9,.5,"double"),(-2165,0))
 
     def test_key_up_does_not_depend_on_foreground_window(self):
         self.input.held["ControlLeft"] = True
@@ -188,6 +213,34 @@ class Handoff(IsolatedAsyncioTestCase):
             gate.set()
             await self.task
             s.input.handle.assert_called_once_with(s.target,self.key)
+
+    async def test_failed_switch_only_restores_when_the_old_pipeline_is_lost(self):
+        from unittest.mock import AsyncMock
+        s = self.peer
+        old = s.target
+        s.host = Record(guard=Record(mode='control'),power=Record(parked=False))
+        s.tier,s.owner = object(),object()
+        s.layout = Record(desktop=Mock(return_value=Target("desktop")))
+        s.selected,s.explicit_high = "window",False
+        s.can_send = s.current = lambda:True
+        s.send = s.status = Mock()
+        s.video.select = AsyncMock(side_effect=RuntimeError("lost"))
+        s.video.generation = 1
+        s.retry_at = 0.
+        s.pending_repair = False
+        s.repair = AsyncMock()
+        with self.assertRaisesRegex(RuntimeError,"lost"):
+            await s.choose(dict(mode="desktop"))
+        self.assertFalse(s.changing or s.pending_repair)
+        s.repair.assert_not_called()
+        s.video.accepted = 0
+        with self.assertRaisesRegex(RuntimeError,"lost"):
+            await s.choose(dict(mode="desktop"))
+        self.assertFalse(s.changing)
+        self.assertIs(s.target,old)
+        self.assertEqual(s.selected,"window")
+        await self.task
+        s.repair.assert_awaited_once_with("select",old,1)
 
     async def test_silent_refresh_is_transparent_to_first_key(self):
         from unittest.mock import AsyncMock

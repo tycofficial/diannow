@@ -500,15 +500,16 @@ class Session:
                 await asyncio.to_thread(self.layout.release,self.owner,chosen)
             self.selected = prev_mode
             self.want_video = prev_video
-            if not self.video.accepted:
-                if self.want_video and old:
-                    self.broken("select")
-                else:
-                    await self.video.pause()
-                    await asyncio.to_thread(self.layout.release_resolution,self.owner)
+            if not self.video.accepted and not (self.want_video and old):
+                await self.video.pause()
+                await asyncio.to_thread(self.layout.release_resolution,self.owner)
             raise
         finally:
             self.changing = False
+            # broken() ignores in-flight switches. Schedule restoration only
+            # after we have put back the previous selection and cleared its flag.
+            if self.want_video and old and self.target is old and not self.video.accepted:
+                self.broken("select")
             self.status()
 
     async def finish_positions(self, target):
@@ -566,6 +567,8 @@ class Session:
             finally:
                 self.sizing = None
                 self.changing = False
+                if self.target is target and not self.video.accepted:
+                    self.broken("resize")
         return dict(tip=target.help,independent=target.detached)
 
     def begin_park(self, generation):

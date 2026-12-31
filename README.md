@@ -68,6 +68,9 @@ node tests/session-rates.mjs
 | `node tests/permissions.mjs` | 一次性登录和虚拟麦克风。检查授权晚到、用户取消、重连和后台恢复。 |
 | `node tests/congestion.mjs` | 本地生成的 1080p 滚动测试图。只在测试会话内模拟上行带宽变化，检查限速期间持续出画、控制请求回复和恢复后实际分辨率。 |
 | `node tests/gestures.mjs` | 在手机和横屏平板尺寸下，通过 Chrome 触摸输入和隔离 WebRTC 主机检查滑动、拖动、右键、取消及触控板。 |
+| `node tests/gestures-windows.mjs` | 临时 Windows 窗口会取得焦点。检查普通窗口、任务栏遮挡处以及横竖 2K 的滚轮、拖动和右键。可设置 `PRO_LIVE_STATUS` 指向主机的状态文件，在检测到新会话时退出。 |
+| `python -B -m tests.first_image` | 在隔离进程中模拟首次出图失败，验证超时与权限收回。 |
+| `python -B -m tests.switch_probe` | 在已有画面后分别模拟采集卡住、进程退出、目标不可用及取消授权。检查是否保留可用画面或重新取得同一目标的独立帧。 |
 | `node tests/native-app.mjs` | 临时 Chrome 窗口，检查横竖屏排版、键盘分区、静置后自发换色和窗口还原。 |
 | `node tests/reflow.mjs` | 在实际 Windows 测试程序中分开测量调尺寸回执和首个符合尺寸的视频帧。 |
 | `node tests/oversize.mjs` | 在测试程序中验证横竖 2K 画面解码、鼠标与触控坐标，以及退出后的窗口处理。 |

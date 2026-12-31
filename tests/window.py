@@ -85,6 +85,12 @@ def show(seconds, width, height, freeze, token):
     root.bind("<Button-1>",click)
     if os.environ.get("PRO_CHECK_EDGE")=="1":
         root.bind("<ButtonRelease-1>",lambda _:print("released",flush=True))
+    if os.environ.get("PRO_GESTURE_NATIVE")=="1":
+        root.bind("<MouseWheel>",lambda e:print("wheel",e.delta,flush=True))
+        root.bind("<Button-3>",lambda _:print("right-down",flush=True))
+        root.bind("<ButtonRelease-3>",lambda _:print("right-up",flush=True))
+        root.bind("<B1-Motion>",lambda _:print("held-motion",flush=True))
+        root.bind("<ButtonRelease-1>",lambda _:print("left-up",flush=True))
     root.after(60,render)
     root.mainloop()
     print("drawn",frame,round(frame/(time.perf_counter()-base),2),flush=True)

@@ -120,6 +120,82 @@ class FirstImage(IsolatedAsyncioTestCase):
         self.assertFalse(stream.pending)
 
 
+class WarmSelection(IsolatedAsyncioTestCase):
+    def setUp(self):
+        from types import SimpleNamespace as Item
+        from engine.frames import Profile
+        self.granted = True
+        self.stream = v = Stream(lambda:self.granted,lambda _:None)
+        self.profile = Profile()
+        self.commands = []
+        v.process = Item(returncode=None)
+        v.accepted = v.generation = 1
+        v.push = lambda packet:self.commands.append(packet)
+        async def spawn():
+            v.process = Item(returncode=None)
+        async def terminate(**options):
+            v._discard()
+            v.process = None
+        v._spawn,v._terminate = spawn,terminate
+
+    async def test_stalled_app_retried_at_most_once_with_exact_identity(self):
+        from engine.layout import Target
+        from types import SimpleNamespace as Item
+        v = self.stream
+        app = Item(hwnd=50,owner=37,kind="measured")
+        async def stuck(wait,*args,**kw):
+            self.assertTrue(kw["window"])
+            raise TimeoutError()
+        v._first = stuck
+        with self.assertRaises(RuntimeError):
+            await v.select(Target("window",app=app),self.profile)
+        selected = [cmd for cmd in self.commands if cmd["op"]=="select"]
+        self.assertEqual([(s["mode"],s["hwnd"],s["pid"]) for s in selected],[("window",50,37)]*2)
+        self.assertEqual(v.restarts,1)
+        self.assertFalse(v.active or v.pending or v.accepted)
+
+    async def test_stalled_camera_never_reopens(self):
+        from engine.layout import Target
+        from engine.stream import WorkerExited
+        for reason in (TimeoutError,WorkerExited):
+            self.setUp()
+            async def unavailable(wait,*args,**kw):
+                raise reason()
+            self.stream._first = unavailable
+            with self.assertRaises(RuntimeError):
+                await self.stream.select(Target("camera"),self.profile)
+            self.assertEqual([x["op"] for x in self.commands].count("select"),1)
+            self.assertFalse(self.stream.active or self.stream.pending)
+
+    async def test_permission_withdrawn_during_dead_worker_cleanup(self):
+        from engine.layout import Target
+        from engine.stream import WorkerExited
+        v = self.stream
+        async def lost(*args,**kw):
+            raise WorkerExited()
+        async def stop(**kw):
+            v._discard()
+            v.process = None
+            self.granted = False
+        v._first,v._terminate = lost,stop
+        with self.assertRaises(PermissionError):
+            await v.select(Target("window"),self.profile)
+        self.assertFalse(v.pending or v.active)
+        self.assertEqual([x["op"] for x in self.commands].count("select"),1)
+
+    async def test_negative_response_keeps_good_source(self):
+        from engine.layout import Target
+        from engine.link import NoFirstFrame
+        async def empty(*args,**kw):
+            raise NoFirstFrame("test")
+        self.stream._first = empty
+        with self.assertRaisesRegex(RuntimeError,"test"):
+            await self.stream.select(Target("window"),self.profile)
+        self.assertTrue(self.stream.active)
+        self.assertEqual(self.stream.accepted,1)
+        self.assertFalse(self.stream.pending or self.stream.restarts)
+
+
 class WindowHandoff(IsolatedAsyncioTestCase):
     async def simulate(self, sizes, allowed=lambda:True):
         from engine.capture import open_capture

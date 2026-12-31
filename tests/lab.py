@@ -179,6 +179,28 @@ class LabSession(Session):
                 elif msg.get("op")=="pointer":
                     check_edges = os.environ.get("PRO_CHECK_EDGE")=="1"
                     action = msg.get("do")
+                    gesture = os.environ.get("PRO_GESTURE_NATIVE")=="1" and target.mode=="window"
+                    if gesture and action in ("wheel","move","press","release","tap"):
+                        # Every event goes to the test window's visible client area only.
+                        # Do not initiate or continue a drag when the real PC is in use.
+                        if self.host.guard.mode!="control":
+                            return
+                        live = os.environ.get("PRO_LIVE_STATUS")
+                        if live:
+                            try:
+                                current = json.loads(Path(live).read_text(encoding="utf-8-sig"))
+                            except (ValueError, OSError):
+                                return
+                            if current.get("desktopSessions") or current.get("pendingLogin") or current.get("lidOpen"):
+                                self.input.release(pointer_only=True)
+                                return
+                        x,y = target.rect().point(msg["u"],msg["v"])
+                        self.host.audit.append([int(time.time()*1000),"mapped",action,win.front_at(x,y)==target.app.hwnd,x,y])
+                        if win.front_at(x,y)==target.app.hwnd and 0.06 < msg["u"] < .94 and .12 < msg["v"] < .95:
+                            original(target,msg)
+                        elif self.input.buttons:
+                            self.input.release(pointer_only=True)
+                        return
                     if action!="tap" and not (check_edges and action in ("press","release")):
                         return
                     x,y = target.rect().point(msg["u"],msg["v"])
@@ -193,6 +215,8 @@ class LabSession(Session):
         self.input.handle = restricted
 
     def viewer_input(self,msg):
+        if os.environ.get("PRO_GESTURE_NATIVE")=="1" and msg.get("op")=="pointer":
+            self.host.audit.append([int(time.time()*1000),"arrival",msg.get("do"),self.can_input(),self.changing])
         if msg.get("codes")==["F8"]:
             self.host.audit.append([time.time_ns()//1000000,"sent-F8",self.changing,self.can_input()])
         return super().viewer_input(msg)

@@ -102,6 +102,35 @@ def packed(x,y):
     return (x&65535)|((y&65535)<<16)
 
 
+def exposed_work(work, window, x, y):
+    """Exclude a visible shell bar at the proposed landing point.
+
+    On auto-hide desktops Windows can report rcWork equal to the entire
+    monitor, even while the taskbar is covering a strip of that monitor.
+    Never infer work-area changes from unrelated foreground applications.
+    """
+    top = win.front_at(x,y)
+    if not top or top==window or win.class_name(top) not in ("Shell_TrayWnd","Shell_SecondaryTrayWnd"):
+        return work
+    try:
+        bar = win.window_box(top,False)
+    except RuntimeError:
+        return work  # Explorer withdrew the bar during the hit test.
+    left,top = max(work.x,bar.x),max(work.y,bar.y)
+    right = min(work.x+work.width,bar.x+bar.width)
+    bottom = min(work.y+work.height,bar.y+bar.height)
+    if not (left<=x<right and top<=y<bottom):
+        return work
+    width,height = right-left,bottom-top
+    if width>=work.width*.75 and height<work.height*.4:
+        if top==work.y or bottom==work.y+work.height:
+            return win.Box(work.x,bottom if top==work.y else work.y,work.width,work.height-height)
+    if height>=work.height*.75 and width<work.width*.4:
+        if left==work.x or right==work.x+work.width:
+            return win.Box(right if left==work.x else work.x,work.y,work.width-width,work.height)
+    return work
+
+
 class InputDesk:
     def __init__(self, allowed):
         self.allowed = allowed
@@ -258,8 +287,13 @@ class InputDesk:
             # placement with this particular control near the work center.
             centered = start + low + room//2 - pos
             return max(low+room-extent,min(low,centered))
-        dx = origin(area.x,area.width,x,work.x,work.width)
-        dy = origin(area.y,area.height,y,work.y,work.height)
+        def placement(span):
+            return (origin(area.x,area.width,x,span.x,span.width),
+                    origin(area.y,area.height,y,span.y,span.height))
+        dx,dy = placement(work)
+        exposed = exposed_work(work,target.app.hwnd,x+dx-area.x,y+dy-area.y)
+        if exposed!=work:
+            dx,dy = placement(exposed)
         if (dx,dy)!=(area.x,area.y):
             return dx,dy
 
