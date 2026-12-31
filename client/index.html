@@ -13,7 +13,16 @@
   <link rel="stylesheet" href="__ASSET__/studio.css">
   <link rel="modulepreload" href="__ASSET__/portal.js">
   <link rel="modulepreload" href="__ASSET__/session.js">
+  <link rel="modulepreload" href="__ASSET__/graphics.js">
+  <link rel="modulepreload" href="__ASSET__/input.js">
+  <link rel="modulepreload" href="__ASSET__/tools.js">
+  <link rel="modulepreload" href="__ASSET__/panels.js">
+  <link rel="modulepreload" href="__ASSET__/transfers.js">
   <script type="module" src="__ASSET__/main.js"></script>
+  <script type="module" async>
+    import { prepareDirectory } from '__ASSET__/portal.js'
+    prepareDirectory()
+  </script>
 </head>
 <body>
   <main id="studio">

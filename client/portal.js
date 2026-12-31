@@ -84,13 +84,42 @@ async function stored(name, value) {
   }
 }
 
-export async function directory() {
+// The shell and first connection share a single, short-lived GET. A later
+// reconnect must observe the current directory, even in the same document.
+let firstLookup = null, started = false
+export function prepareDirectory() {
+  if (started || firstLookup || !isSecureContext || !subtle ||
+      typeof window.RTCPeerConnection?.prototype?.addTransceiver !== 'function' ||
+      typeof window.WebSocket !== 'function') return
+  const job = readDirectory()
+  job.catch(() => {}) // the main module may still be loading or fail to load
+  firstLookup = { job, at: performance.now() }
+}
+
+export function directory() {
+  started = true
+  const early = firstLookup
+  firstLookup = null
+  return early && performance.now()-early.at < 8500 ? early.job : readDirectory()
+}
+
+async function readDirectory() {
   if (!isSecureContext || !subtle) throw new Error('请在浏览器中用 HTTPS 打开原网址')
-  const response = await deadline(fetch('./wifi/host-directory.json', {
-    cache: 'no-store', credentials: 'omit', redirect: 'error'
-  }), 8500, '暂时无法读取电脑信息')
-  if (!response.ok) throw new Error('暂时读不到电脑信息')
-  const d = await response.json()
+  const abort = new AbortController()
+  const timer = setTimeout(() => abort.abort(), 8500)
+  let d
+  try {
+    const response = await fetch('./wifi/host-directory.json', {
+      cache: 'no-store', credentials: 'omit', redirect: 'error', signal: abort.signal
+    })
+    if (!response.ok) throw new Error('暂时读不到电脑信息')
+    d = await response.json()
+  } catch (error) {
+    if (abort.signal.aborted) throw new Error('暂时无法读取电脑信息')
+    throw error
+  } finally {
+    clearTimeout(timer)
+  }
   if (!/^dn24-[a-f0-9]{32}$/.test(d.host) || !/^[\w-]{87}$/.test(d.publicKey)
     || !/^[a-f0-9]{32}$/.test(d.authEpoch) || d.captchaRequired !== true) throw new Error('电脑配对信息不完整')
   return d

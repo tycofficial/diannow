@@ -375,6 +375,16 @@ async def serve(folder,seconds,width,height,freeze,static,public_broker,generate
 
     async def desktop_file(req):
         wanted = req.match_info["name"] or "index.html"
+        if generated and static and not public_broker and os.environ.get("PRO_STARTUP_TEST")=="1":
+            if wanted=="index.html" and req.query.get("serial")=="1":
+                import re
+                html = (path/"index.html").read_text(encoding="utf8")
+                html = re.sub(r'  <script type="module" async>.*?</script>', '',html,flags=re.S)
+                html = re.sub(r'^ +<link rel="modulepreload" [^>]*?/(input|panels|transfers|tools|graphics)\.js">$',
+                              '',html,flags=re.M)
+                return web.Response(text=html,content_type="text/html",headers={"Cache-Control":"no-store"})
+            if wanted.startswith("assets/") or wanted=="wifi/host-directory.json":
+                await asyncio.sleep(.26)
         if wanted=="wifi/host-directory.json":
             return web.json_response(host.store.directory())
         if wanted=='favicon.ico':
