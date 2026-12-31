@@ -74,6 +74,10 @@ class Session:
         self.retry_at = 0.
         self.pending_repair = False
         self.last_seen_source = 0
+        self.last_watch = self.created
+        self.late_watch = -1e9
+        self.catch_up = False
+        self.viewer_check = None
         self.last_progress = self.created
         self.last_cursor = None
         self.last_frame = 0.
@@ -236,6 +240,8 @@ class Session:
                          and Pressure.number(v,1e9)}
                 clean["movie"] = msg.get("movie") is True
                 self.rx = clean
+                if self.viewer_check:
+                    self.confirm_viewer(clean,self.activity)
                 self.video.feedback(clean,self.stats.get("rtt",0.))
             elif op in ("key","pointer"):
                 self.viewer_input(msg)
@@ -243,7 +249,7 @@ class Session:
                 if self.can_send():
                     self.video.request_key()
                     if msg.get("restart") is True:
-                        self.broken("viewer")
+                        self.viewer_stalled(self.activity)
             elif op=="bye":
                 self.run(self.close())
             else:
@@ -324,7 +330,10 @@ class Session:
             self.send(dict(id=rid,ok=True,data=data if data is not None else {}))
         except Exception as exc:
             self.send(dict(id=rid,ok=False,error=human(exc)))
-            self.host.note("rpc-error",type(exc).__name__)
+            # No titles, arguments, file names or keyboard data in diagnostics.
+            kind = msg.get("op")
+            scope = kind if kind in ("view","quality","fit","windowAction","windows","monitors","audio") else "other"
+            self.host.note("rpc-error",type(exc).__name__,operation=scope)
         finally:
             self.control_pending -= 1
 
@@ -625,6 +634,56 @@ class Session:
             self.launchers.clear()
             self.send(dict(event="access",access=self.host.guard.mode,revision=self.epoch,pending=False))
 
+    def viewer_stalled(self, now):
+        # A refresh sent during a blocked event loop may already be obsolete.
+        # The keyframe has been requested. Give the next receiver report one
+        # opportunity to confirm actual presentation, without blocking input.
+        if (self.video.active and self.video.accepted
+                and (now-self.last_watch>1.1 or now-self.late_watch<1.5)):
+            if not self.viewer_check or self.viewer_check[0]!=self.video.generation:
+                self.viewer_check = (self.video.generation,now)
+            return
+        self.broken("viewer")
+
+    def confirm_viewer(self, report, now):
+        generation,asked = self.viewer_check
+        if generation!=self.video.generation:
+            self.viewer_check = None
+        elif (report.get("fps",0)>0 and report.get("age",1e9)<min(650,1000*(now-asked))
+              and self.video.delivered>=asked and not self.video.stalled(now)):
+            self.viewer_check = None
+
+    def check_video(self, now):
+        delayed = now-self.last_watch>1.1
+        self.last_watch = now
+        if delayed:
+            self.late_watch = now
+        if self.video.stalled(now):
+            # Both the pipe consumer and RTP sender share this loop. After a
+            # late tick allow one pass to drain them, not a new 3-second timer.
+            if delayed and not self.catch_up and self.video.active and self.video.accepted:
+                self.catch_up = True
+                self.video.request_key()
+            else:
+                self.broken("stalled")
+            return
+        self.catch_up = False
+        if self.viewer_check:
+            generation,asked = self.viewer_check
+            if generation!=self.video.generation:
+                self.viewer_check = None
+            elif now-asked>=1.65:
+                self.viewer_check = None
+                self.broken("viewer")
+                return
+        seen = self.video.data.get("observations",0)
+        if seen!=self.last_seen_source:
+            self.last_progress = now
+            self.last_seen_source = seen
+        elif now-self.last_progress>9:
+            self.last_progress = now
+            self.broken("silent")
+
     def broken(self, why):
         if not self.can_send() or self.pending_repair or self.changing or not self.target:
             return
@@ -642,6 +701,8 @@ class Session:
         try:
             async with self.operation:
                 if not self.can_send() or self.target is not failed or generation!=self.video.generation:
+                    return
+                if why=="stalled" and not self.video.stalled(time.monotonic()):
                     return
                 # Windows can stop callbacks on a *healthy* static app. A
                 # same-source check leaves the old stream in place until an
@@ -726,20 +787,13 @@ class Session:
                     return
                 self.verified = now
             self.input.expire()
-            if self.can_send() and not self.changing:
+            if not self.can_send() or self.changing:
+                self.last_watch = now
+                self.catch_up = False
+                self.viewer_check = None
+            else:
                 self.cursor()
-                metric = self.video.data
-                if (not self.video.active or not self.video.accepted or now-self.video.last_image>3.1
-                        or now-self.video.delivered>3.1
-                        or (self.video.waiting_key and now-self.video.waiting_since>1.7)):
-                    self.broken("stalled")
-                elif metric.get("observations",0)!=self.last_seen_source:
-                    self.last_progress = now
-                    self.last_seen_source = metric["observations"]
-                elif now-self.last_progress>9:
-                    # Refresh a wedged native source even without a mouse event.
-                    self.last_progress = now
-                    self.broken("silent")
+                self.check_video(now)
                 if self.target and now-checked>2.5:
                     checked = now
                     if self.target.panel and not self.target.app:

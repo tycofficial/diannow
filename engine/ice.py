@@ -102,6 +102,10 @@ def peer(video, audio):
     pc = RTCPeerConnection(cfg)
     screen = pc.addTransceiver(video,direction="sendonly")
     voice = pc.addTransceiver(audio,direction="sendrecv")
+    # The client renders the two tracks separately and sets an explicit
+    # playout offset in movie mode. A shared MSID can also apply native lip
+    # sync and delay interactive video behind the audio jitter buffer.
+    voice.sender._stream_id = "audio-"+audio.id
     codec(screen,"video/h264")
     codec(voice,"audio/opus")
     video.bind(screen.sender)

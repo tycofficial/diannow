@@ -143,6 +143,35 @@ class Stream(MediaStreamTrack):
                     workerRestarts=self.restarts,videoActive=self.active,idr=self.idr,keyRequests=self.key_requests,
                     keyframes=self.keyframes,keyGapMs=round(self.current_key_gap,1))
 
+    def stalled(self, now):
+        # Bytes read from the worker alone don't prove delivery to RTP.
+        return (not self.active or not self.accepted or now-self.last_image>3.1
+                or now-self.delivered>3.1
+                or (self.waiting_key and now-self.waiting_since>1.7))
+
+    @staticmethod
+    def expired(clock):
+        # The worker and the sender use the same system performance counter.
+        # Slow-changing content still has a fresh packet-availability clock.
+        return time.perf_counter()-clock/90000 > .25
+
+    def lose_reference(self):
+        if not self.waiting_key:
+            self.waiting_since = time.monotonic()
+            self.waiting_key = True
+
+    def decodable(self, clock, body):
+        if self.expired(clock):
+            self.lose_reference()
+        elif not self.waiting_key:
+            return True
+        elif is_idr(body):
+            self.waiting_key = False
+            return True
+        self.dropped += 1
+        self.request_key()
+        return False
+
     def clear(self):
         while not self.events.empty():
             self.events.get_nowait()
@@ -174,7 +203,7 @@ class Stream(MediaStreamTrack):
                 if self.process is not proc:
                     break
                 if kind==b'S':
-                    if ticket in (0,self.generation) and body in (b'ready',b'prepare',b'target',b'capture'):
+                    if ticket in (0,self.generation) and body in (b'codec',b'native',b'ready',b'prepare',b'target',b'capture'):
                         self.phase,self.phase_at = body.decode('ascii'),time.monotonic()
                         if 'frame' not in self.timings:
                             self.timings[self.phase] = round((time.perf_counter()-self.launched)*1000)
@@ -203,15 +232,19 @@ class Stream(MediaStreamTrack):
                     continue
                 if kind!=b"V":
                     continue
-                if opening and not opening.done():
-                    if 'frame' not in self.timings:
-                        self.timings['frame'] = round((time.perf_counter()-self.launched)*1000)
-                    self.select_times['frame'] = round((time.monotonic()-self.selection_started)*1000)
                 if not self.allowed():
                     if opening and not opening.done():
                         opening.set_exception(PermissionError())
                     continue
                 if opening and not opening.done():
+                    # Never acknowledge a handoff with a picture we will discard.
+                    if self.expired(clock) or not is_idr(body):
+                        self.dropped += 1
+                        self.request_key()
+                        continue
+                    if 'frame' not in self.timings:
+                        self.timings['frame'] = round((time.perf_counter()-self.launched)*1000)
+                    self.select_times['frame'] = round((time.monotonic()-self.selection_started)*1000)
                     self.delivered = time.monotonic()
                     self.clear()
                     self.accepted = ticket
@@ -229,17 +262,9 @@ class Stream(MediaStreamTrack):
                 if self.events.full():
                     self.dropped += self.events.qsize()
                     self.clear()
-                    self.waiting_since = time.monotonic()
-                    self.waiting_key = True
-                    self.request_key()
-                if self.waiting_key:
-                    # Resume only at an independent AVC picture after backpressure.
-                    if not is_idr(body):
-                        self.dropped += 1
-                        self.request_key()
-                        continue
-                    self.waiting_key = False
-                self.events.put_nowait((ticket,clock,body))
+                    self.lose_reference()
+                if self.decodable(clock,body):
+                    self.events.put_nowait((ticket,clock,body))
         except (ValueError,OSError,asyncio.IncompleteReadError,RuntimeError):
             pass
         finally:
@@ -275,7 +300,7 @@ class Stream(MediaStreamTrack):
             return await asyncio.wait_for(wait,max(.01,last-time.monotonic()))
         # Both startup and handoff can stall. Give the desktop backends room
         # to fall back without giving the same long timeout to a blocked encoder.
-        budget = {"spawn":4.8,"ready":1.65,"dispatch":1.55,"prepare":1.8,
+        budget = {"spawn":4.8,"codec":4.8,"native":4.8,"ready":1.65,"dispatch":1.55,"prepare":1.8,
                   "target":3.5 if window and self.accepted else 5.9,"capture":1.65}
         sent = time.monotonic()
         while not wait.done():
@@ -377,9 +402,13 @@ class Stream(MediaStreamTrack):
             ticket,clock,body = item
             if ticket!=self.accepted or not self.allowed():
                 continue
+            # A blocked sender can also make a previously fresh packet stale.
+            if not self.decodable(clock,body):
+                continue
+            sent_clock = round(time.perf_counter()*90000)
             if self.base is None:
-                self.base = clock
-            self.stamp = max(clock-self.base,self.stamp+1)
+                self.base = sent_clock
+            self.stamp = max(sent_clock-self.base,self.stamp+1)
             packet = av.Packet(body)
             packet.pts,packet.dts,packet.time_base = self.stamp,self.stamp,BASE
             self.delivered = time.monotonic()

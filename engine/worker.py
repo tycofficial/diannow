@@ -17,7 +17,6 @@ from .capture import open_capture
 from .frames import Profile
 from .layout import Target
 from .link import NoFirstFrame, command_lines, payload
-from .video import Video
 
 
 def unpack(request):
@@ -50,6 +49,7 @@ def debug(event):
 
 class Pump:
     def __init__(self):
+        from .video import Video
         self.active = True
         self.current = 0
         self.wanted = 0
@@ -215,12 +215,17 @@ class Pump:
 
 if __name__=="__main__":
     win.enable_dpi()
+    # Report actual import boundaries before capture has been requested. A
+    # slow machine can spend several seconds loading the codec and GPU DLLs.
+    emit(b'S',0,b'codec')
+    pump = Pump()
+    emit(b'S',0,b'native')
     # Some Windows numeric DLLs consult CRT stream state on first load.
     # Initialize before the first blocking pipe read in the command thread.
     import numpy
     import windows_capture
     try:
-        asyncio.run(Pump().main())
+        asyncio.run(pump.main())
     except Exception as exc:
         debug(type(exc).__name__)
         # Never print frame data onto the protocol pipe.

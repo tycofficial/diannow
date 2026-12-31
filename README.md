@@ -64,6 +64,7 @@ node tests/session-rates.mjs
 
 | 测试 | 范围 |
 | --- | --- |
+| `node tests/scheduler.mjs` | 本地临时主机用测试图模拟 5 秒调度停顿。核对连接、关键帧、恢复后的缓冲和变色标记到屏幕的延迟。`PRO_SHORT_GAP=1` 改测 1.2 秒。用 `PRO_LIVE_STATUS` 指向真实主机的状态文件时，程序会避开正在使用的连接。 |
 | `node tests/startup.mjs` | 隔离本地服务器，每个资源固定延迟 260 毫秒。交替比较六次串行与并行启动，检查每次启动只读一次连接信息且未完成登录。 |
 | `node tests/touch.mjs` | 离线触控与小屏布局。设置 `PRO_WEBKIT=1` 可复测 WebKit。 |
 | `node tests/permissions.mjs` | 一次性登录和虚拟麦克风。检查授权晚到、用户取消、重连和后台恢复。 |

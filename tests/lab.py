@@ -397,6 +397,12 @@ async def serve(folder,seconds,width,height,freeze,static,public_broker,generate
             answers = [q.code for q in host.exchange.gate.openings.values() if q.code]
             if "stop" in req.query:
                 closed.set()
+            # Only the local authenticated fixture can delay its own event
+            # loop. No operating-system changes or capture of a real display.
+            if (generated and not public_broker and static and "pauseLoop" in req.query
+                    and os.environ.get("PRO_BLOCK_FIXTURE")=="1"):
+                if any(s.authenticated and s.video.accepted for s in host.sessions.values()):
+                    time.sleep(1.2 if req.query['pauseLoop']=='short' else 5.)
             if generated and not public_broker and "traffic" in req.query:
                 from tests.traffic import Bottleneck
                 for session in host.sessions.values():
