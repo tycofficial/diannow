@@ -43,6 +43,11 @@ export class PlayoutClock {
     if (this.frames.size>240) this.frames.delete(this.frames.keys().next().value)
   }
 
+  estimate(now) {
+    if (!Number.isFinite(this.offset) || now-this.last>=4500 || this.spread>=185) return null
+    return Math.round(this.offset)
+  }
+
   observe(anchor, now) {
     if (!Array.isArray(anchor?.video) || !Number.isFinite(anchor.audio)) return null
     const offsets = []

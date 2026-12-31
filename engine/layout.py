@@ -35,6 +35,10 @@ class Viewport:
             raise ValueError("窗口适配选项无效")
         return cls(w,h,z,native,compact)
 
+    def matches(self, rect):
+        w,h = rect.width,rect.height
+        return min(w,h)>0 and abs((w*self.height)/(h*self.width)-1)<=.016+2/min(w,h)
+
     def fit(self, min_w=360,min_h=282,limit=2560,*,density=1.):
         # Change the logical size only for viewport or text-zoom changes.
         # A quality switch cannot silently make the same UI text smaller.
@@ -135,7 +139,11 @@ def adjust(app, view, work, authorized):
     bounds = Bounds(view,(width,height))
     tip = ""
     compact = False
-    for attempt in range(4):
+    reposted = False
+    budget = time.monotonic()+1.08
+    for attempt in range(5):
+        if time.monotonic()>=budget:
+            break
         outer,inner = win.window_box(hwnd,False),win.window_box(hwnd)
         change_x = inner.x-outer.x
         change_y = inner.y-outer.y
@@ -150,15 +158,25 @@ def adjust(app, view, work, authorized):
             return tip
         if not win.reposition(hwnd,box,compact=compact):
             break
-        end = time.monotonic()+.22
+        # SWP_ASYNCWINDOWPOS can update the position and then the outer
+        # bounds before the DWM-visible client size. Do not infer an app's
+        # size constraints from its old rectangle or a position-only move.
+        end = min(budget,time.monotonic()+.255)
+        stable = 0
+        last = None
         while time.monotonic()<end:
             time.sleep(.016)
+            if not authorized() or not app.available():
+                raise RuntimeError("操作权限已变化")
             current = win.window_box(hwnd)
+            measured = current.width,current.height
             if abs(current.width-width)+abs(current.height-height) <= 4:
                 if not view.pixels and density!=win.window_density(hwnd):
                     break
                 return tip
-            if current!=inner and time.monotonic()>end-.14:
+            stable = stable+1 if measured==last else 0
+            last = measured
+            if stable>=2 and measured!=(inner.width,inner.height) and time.monotonic()>end-.16:
                 break
         actual = win.window_box(hwnd)
         moved = win.window_density(hwnd)
@@ -171,6 +189,12 @@ def adjust(app, view, work, authorized):
             continue
         if min(actual.width,actual.height)<2:
             break
+        if (not reposted and (actual.width,actual.height)==(inner.width,inner.height)
+                and not view.matches(actual) and not compact and attempt<4):
+            reposted = True
+            # A slow GUI may still be restoring from maximized state. Reuse
+            # the same request, never manufacture a rotation or resize jiggle.
+            continue
         tip = "受应用尺寸限制，已按可用大小适配" if view.pixels else ""
         if abs(actual.width/actual.height/bounds.ratio-1)<.012:
             return tip

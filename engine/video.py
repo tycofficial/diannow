@@ -124,6 +124,8 @@ class H264:
         cost = (time.perf_counter()-start)*1000
         self.mean = cost if not self.mean else .84*self.mean + .16*cost
         for p in packets:
+            if p.is_keyframe or not self.headers.pps or not self.headers.sps:
+                self.headers.remember(bytes(p))
             stamp = int(p.pts * (p.time_base or BASE)/BASE) if p.pts is not None else pts
             self.out_time = max(self.out_time+1, stamp)
             p.time_base, p.pts, p.dts = BASE, self.out_time, self.out_time
@@ -148,6 +150,8 @@ class Video:
         self.codec = H264(accelerated)
         self.rescue = H264(False,preview=True)
         self.encoding = self.rescue_pool = None
+        self.handoff = None
+        self.preview_job = None
         self.rescue_epoch = self.rescue_number = -1
         self.rescue_started = self.rescue_age = self.switched_at = 0.
         self.rescue_count = self.rescue_frames = self.rescue_errors = 0
@@ -191,7 +195,13 @@ class Video:
             with source.ready:
                 source.ready.notify_all()
 
+    def _interrupt_wait(self):
+        pending,self.handoff = self.handoff,None
+        if pending is not None and not pending.done():
+            pending.set_result(None)
+
     def switch(self, source, mode, region=None, *, same_source=False):
+        self._interrupt_wait()
         previous = self.source
         self.era += 1
         # Only a validated refresh of the same worker ticket can retain the
@@ -200,6 +210,7 @@ class Video:
         self.source, self.mode, self.region = source, mode, region
         self.switched_at = time.perf_counter()
         self.on_rescue = False
+        self.rescue_born = None
         self.changes = Rate()
         self.reset.set()
         self.refresh.set()
@@ -305,8 +316,12 @@ class Video:
         if self.rescue_epoch!=era:
             self.rescue.reset()
             self.rescue_epoch = era
-        cap = Profile("480" if config.tier=="480" else "576",15)
-        size = cap.fit(item.pixels.shape[1],item.pixels.shape[0])
+        # Do not switch decoder dimensions twice on a brief AMF stall.
+        # Keep even the cropped sizes (e.g. 1230x898) bit-for-bit identical.
+        w,h = item.pixels.shape[1],item.pixels.shape[0]
+        size = config.fit(w,h,self.pressure.scale)
+        if size[0]*size[1]>2560*1440:
+            size = Profile("1080",15).fit(w,h)
         self.rescue.encode(item,size,15,stamp,force)
         return self.rescue.pending.popleft() if self.rescue.pending else None
 
@@ -314,12 +329,21 @@ class Video:
         return (self.readyState=="live" and self.allowed() and src is self.source
                 and era==self.era and not src.closed)
 
+    def _preview_finished(self, job):
+        # A previous source can finish after a switch. Consume its exception
+        # without publishing anything and allow at most one outstanding job.
+        if not job.cancelled():
+            job.exception()
+        if self.preview_job is job:
+            self.preview_job = None
+
     async def _cover_gap(self, loop, src, era):
         # A GPU open/encode can block its owner thread. While it is blocked,
         # deliver real pixels from the same live capture. Never replay an old
         # window or use the monitor to stand in for a selected window.
         item = src.newest
-        if item is None or self.mode=="camera" or not self._valid(src,era):
+        if (item is None or self.mode=="camera" or not self._valid(src,era)
+                or self.preview_job is not None):
             return None
         now = time.perf_counter()
         if not self.on_rescue:
@@ -337,7 +361,22 @@ class Video:
         force = self.rescue_number<0 or self._last_request>self.last_sent
         stamp = round((now-self.base)*90000)
         try:
-            packet = await loop.run_in_executor(self.rescue_pool,self._preview,item,self.output,era,force,stamp)
+            job = loop.run_in_executor(self.rescue_pool,self._preview,item,self.output,era,force,stamp)
+            self.preview_job = job
+            job.add_done_callback(self._preview_finished)
+            if self.handoff is None:
+                self.handoff = loop.create_future()
+            while not job.done():
+                await asyncio.wait((job,self.handoff),timeout=.19,return_when=asyncio.FIRST_COMPLETED)
+                if not self._valid(src,era):
+                    return None
+                if not job.done() and self.encoding and self.encoding[0].done():
+                    # Do not block a healthy primary behind a delayed preview.
+                    # Discard its reference state before another fallback.
+                    self.rescue_epoch = -1
+                    self.rescue_number = -1
+                    return None
+            packet = job.result()
         except (av.FFmpegError, ValueError, RuntimeError):
             self.rescue_errors += 1
             return None
@@ -364,16 +403,21 @@ class Video:
             if self.encoding is None:
                 self.encoding = (loop.run_in_executor(self.codec_pool,self._encode,src,era),era)
             work, active_era = self.encoding
-            # Normal motion and the 450 ms idle heartbeat never start another
-            # encoder. A new source may have a cold hardware setup cost.
+            # A switch must not be queued behind the previous window's
+            # encoder. A single wake-up future is shared by the whole source.
             if self.on_rescue:
                 latest = src.newest
                 idle = latest is not None and latest.number==self.rescue_number
-                delay = .32 if idle and self._last_request<=self.last_sent else .105
+                large = self.rescue.format and self.rescue.format[0]*self.rescue.format[1]>1600000
+                delay = .32 if idle and self._last_request<=self.last_sent else (.16 if large else .105)
             else:
-                delay = .62 if self.last_sent>self.switched_at else .48
+                delay = .24 if self.last_sent>self.switched_at else .48
+                if active_era!=era:
+                    delay = .30
             if not work.done():
-                await asyncio.wait((work,),timeout=delay)
+                if self.handoff is None:
+                    self.handoff = loop.create_future()
+                await asyncio.wait((work,self.handoff),timeout=delay,return_when=asyncio.FIRST_COMPLETED)
             if work.done():
                 self.encoding = None
                 try:
@@ -400,6 +444,14 @@ class Video:
             else:
                 if not self._valid(src,era):
                     continue
+                if not self.on_rescue and self.last_sent>self.switched_at:
+                    # A quiet desktop normally waits up to 450 ms. Only
+                    # accelerate rescue for a newly captured picture that
+                    # has not made it to the blocked sender yet.
+                    latest = src.newest
+                    if ((latest is None or latest.born<=self.last_sent)
+                            and time.perf_counter()-self.last_sent<.62):
+                        continue
                 packet = await self._cover_gap(loop,src,era)
                 if packet is None:
                     continue
@@ -450,6 +502,7 @@ class Video:
         if self._disposed:
             return
         self._disposed = True
+        self._interrupt_wait()
         self.era += 1
         if self.source:
             self.source.close()

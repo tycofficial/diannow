@@ -381,6 +381,8 @@ class SampleClock:
         self.serial = 0
         self.flush = 0
         self.idle = 0
+        self.changed_at = None
+        self.sparse = False
 
     def bounds(self, now, hz, urgent=False, *, busy=False):
         if not self.serial or urgent:
@@ -394,9 +396,13 @@ class SampleClock:
             start = self.last+1/min(15,hz)
             hold = .08 if self.flush else min(.45,.16+.045*self.idle)
         elif self.flush:
-            hold = max(.033, 1.6/hz)
+            # A slow compositor may take 80–100 ms to supply the next frame.
+            # Submit one prompt follow-up so a delayed AMF picture is not
+            # held until then. Do not force this on a steady high-rate source.
+            hold = max(.012,.90/hz) if self.sparse else max(.033, 1.6/hz)
         else:
-            hold = min(.45, max(1/hz, .060 + .018*max(0,self.idle-2)))
+            floor = .115 if self.sparse else .060
+            hold = min(.45, max(1/hz, floor + .018*max(0,self.idle-2)))
         return start, max(start, self.last+hold)
 
     def note(self, now, hz, number):
@@ -404,6 +410,10 @@ class SampleClock:
         self.next = min(now+.001, self.next)+period if abs(self.next-now)<.45*period else now+period
         self.last = now
         changed = number != self.serial
+        if changed:
+            self.sparse = (self.changed_at is not None and hz>=30
+                           and now-self.changed_at>max(.046,1.85*period))
+            self.changed_at = now
         # AMF needs one subsequent submission to release a real picture.
         # Do not schedule a second duplicate at 66 ms for a 10–13 Hz source.
         # Random access points can still request two explicit flushes.

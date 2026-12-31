@@ -243,9 +243,14 @@ class Session:
             elif op=="stats":
                 clean = {k:v for k,v in msg.items() if k in ("seq","ice","decode","fps","buffer","age","loss",
                          "dropped","received","bitrate","freeze","width","height","latency","pli","fir","nack","keys",
-                         "arrived","presented","assembly")
+                         "arrived","presented","assembly","freezeTotal","freezeMs")
                          and Pressure.number(v,1e9)}
                 clean["movie"] = msg.get("movie") is True
+                if clean["movie"]:
+                    for key in ("syncLead","syncOffset"):
+                        value = msg.get(key)
+                        if type(value) is int and -900<=value<=900:
+                            clean[key] = value
                 self.rx = clean
                 self.confirm_recovery(clean,self.activity)
                 if self.viewer_check:
@@ -256,7 +261,12 @@ class Session:
             elif op=="refresh":
                 if self.can_send():
                     self.video.request_key()
-                    if msg.get("restart") is True:
+                    if (msg.get("decoder") is True and self.video.accepted and not self.changing
+                            and self.activity-getattr(self,"decoder_refresh",-10.)>4):
+                        self.decoder_refresh = self.activity
+                        self.video.push(dict(op="decoder",ticket=self.video.accepted))
+                        self.host.note("decoder-refresh","surface")
+                    elif msg.get("restart") is True:
                         self.viewer_stalled(self.activity)
             elif op=="bye":
                 self.run(self.close())
@@ -470,9 +480,9 @@ class Session:
         self.input.release()
         self.changing = True
         self.hidden = False
-        self.host.schedule_media()
         prev_mode,self.selected = self.selected,mode
         prev_video,self.want_video = self.want_video,True
+        self.host.schedule_media()
         chosen = None
         started = time.monotonic()
         self.send(dict(event="switch",step="source",mode=mode))
@@ -553,7 +563,15 @@ class Session:
         if not target or not target.app or not self.can_send():
             raise RuntimeError("请先打开应用窗口")
         viewport = Viewport.parse(req["viewport"],self.tier.tier)
-        if viewport!=target.view:
+        verify = req.get("verify") is True and viewport==target.view
+        if verify:
+            actual = target.rect()
+            captured = self.video.data.get("sourceWidth"),self.video.data.get("sourceHeight")
+            exact = viewport.matches(actual)
+            if exact and captured==(actual.width,actual.height):
+                self.video.request_key()
+                return dict(tip="",independent=target.detached)
+        if viewport!=target.view or verify:
             self.sizing = target
             self.changing = True
             self.send(dict(event="fitting",active=True))
@@ -563,11 +581,15 @@ class Session:
                     raise PermissionError()
                 before = target.rect()
                 since = time.perf_counter()
-                await asyncio.to_thread(self.layout.application,self.owner,target.app,viewport,self.control)
+                if not verify or not exact:
+                    await asyncio.to_thread(self.layout.application,self.owner,target.app,viewport,self.control)
                 if not self.can_send() or self.target is not target:
                     raise PermissionError()
                 after = target.rect()
                 size = after.width,after.height
+                if verify:
+                    self.host.note("window-fit","matched" if viewport.matches(after) else "limited",
+                                   ms=round((time.perf_counter()-since)*1000))
                 old = self.video.data
                 captured = old.get("sourceWidth"),old.get("sourceHeight")
                 if size!=(before.width,before.height) or captured!=size:
@@ -594,7 +616,7 @@ class Session:
                 self.send(dict(event="fitting",active=False))
                 if self.target is target and not self.video.accepted:
                     self.broken("resize")
-        return dict(tip=target.help,independent=target.detached)
+        return dict(tip="" if verify and viewport.matches(after) else target.help,independent=target.detached)
 
     def begin_park(self, generation):
         self.pending_park = generation

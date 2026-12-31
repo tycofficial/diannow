@@ -1,7 +1,7 @@
 import asyncio
 from unittest import IsolatedAsyncioTestCase, TestCase
 
-from engine.avc import RandomAccess, kinds
+from engine.avc import RandomAccess, kinds, configured_idr
 from engine.stream import Stream, is_idr
 
 
@@ -21,6 +21,22 @@ class VideoRecovery(TestCase):
         self.aud = b"\x09aud"
         self.seed = section(self.sps,self.pps,self.nal)
         self.assertEqual(self.v.normalize(self.seed),self.seed)
+
+    def test_first_amf_configuration_survives_discarded_first_packet(self):
+        primary = RandomAccess()
+        backup = RandomAccess()
+        backup.remember(section(b"\x67preview",b"\x68backup",self.nal))
+        later = section(self.aud,self.nal)
+        self.assertFalse(configured_idr(primary.normalize(later)))
+        primary.remember(self.seed)  # stale IDR never reached the sender
+        outgoing = primary.normalize(later)
+        self.assertTrue(configured_idr(outgoing))
+        self.assertEqual(units(outgoing),[self.aud,self.sps,self.pps,self.nal])
+        self.assertNotIn(b'preview',outgoing)
+        self.assertFalse(configured_idr(section(self.pps,self.sps,self.nal)))
+        self.assertFalse(configured_idr(section(self.sps,self.pps,b"\x41delta")))
+        primary.remember(section(b"\x67new",self.nal))
+        self.assertFalse(configured_idr(primary.normalize(later)))
 
     def test_empty_and_delta_never_rewritten(self):
         for small in (b"",b"\0\0",b"\0\0\0\1",section(b"\x41delta")):

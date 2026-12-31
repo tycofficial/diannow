@@ -33,8 +33,9 @@ def chart(width, height):
 class Scroll:
     backend = "Generated"
 
-    def __init__(self, fps, wanted):
-        width, self.height = map(int, os.environ['PRO_GENERATED_SIZE'].split('x'))
+    def __init__(self, fps, wanted, size=None):
+        self.pending = None
+        width, self.height = size or map(int, os.environ['PRO_GENERATED_SIZE'].split('x'))
         pixels = chart(width, self.height)
         alternating = os.environ.get("PRO_ALTERNATING")=="1"
         markers = alternating or bool(os.environ.get("PRO_SYNC"))
@@ -49,6 +50,7 @@ class Scroll:
         self.exit = threading.Event()
 
         def feed():
+            nonlocal pixels
             rate = max(1,min(60,int(os.environ.get('PRO_SOURCE_HZ','60'))))
             t0 = time.perf_counter()
             last = -1
@@ -74,6 +76,12 @@ class Scroll:
                         start = 0
                 else:
                     item = bright if markers and int(time.time()//2)%2 else pixels
+                if self.pending:
+                    (w,h), self.pending = self.pending, None
+                    self.height = h
+                    item = pixels = chart(w,h)
+                if green.is_set():
+                    item = np.full_like(item,(0,135,0,255))
                 self.box.publish(item[start:start+self.height], sample+1, owned=True)
 
         self.runner = threading.Thread(target=feed, daemon=True)
@@ -85,8 +93,11 @@ class Scroll:
         await asyncio.to_thread(self.runner.join, .3)
 
 
-async def open_chart(_, fps, wanted, **kwargs):
-    return Scroll(fps, wanted)
+green = threading.Event()
+
+
+async def open_chart(target, fps, wanted, **kwargs):
+    return Scroll(fps, wanted, getattr(target,'size',None))
 
 
 if __name__ == "__main__":
@@ -94,7 +105,32 @@ if __name__ == "__main__":
     worker.unpack = lambda request: worker.Target(request['mode'])
     worker.open_capture = open_chart
     pump = worker.Pump()
-    if os.environ.get("PRO_VIDEO_FAULTS")=="1":
+    if os.environ.get("PRO_SWITCH_CHART")=="1":
+        def unpack_chart(request):
+            item = worker.Target(request['mode'])
+            index = request.get('hwnd')
+            if index:
+                item.app = True
+                item.size = {1:(800,600),2:(1280,720),3:(900,900)}[index]
+            if index==3:
+                green.set()
+            else:
+                green.clear()
+            return item
+        worker.unpack = unpack_chart
+        commands=worker.command_lines
+        async def shapes(fd):
+            async for line in commands(fd):
+                if line:
+                    cmd=json.loads(line)
+                    if cmd.get('op')=='shape':
+                        pump.input.pending = cmd['size']
+                        continue
+                    if cmd.get('op')=='decoder':
+                        green.clear()
+                yield line
+        worker.command_lines=shapes
+    elif os.environ.get("PRO_VIDEO_FAULTS")=="1":
         # Only the disposable chart worker understands these messages.
         pause = threading.Event()
         commands,encode = worker.command_lines,pump.video.codec.encode
@@ -118,4 +154,13 @@ if __name__ == "__main__":
             return encode(*args)
         worker.command_lines = fixtures
         pump.video.codec.encode = controlled_encode
+        # Identify backup frames by a test-only red tile. Both encoders now
+        # have identical dimensions, so size alone is never the evidence.
+        from dataclasses import replace
+        preview = pump.video.rescue.encode
+        def marked(item,*args):
+            pixels = item.pixels.copy()
+            pixels[100:152,80:132] = (15,14,242,255)
+            return preview(replace(item,pixels=pixels),*args)
+        pump.video.rescue.encode = marked
     asyncio.run(pump.main())

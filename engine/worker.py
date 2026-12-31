@@ -12,6 +12,7 @@ import sys
 import time
 
 from . import windows as win
+from .avc import configured_idr
 from .camera import Camera
 from .capture import open_capture
 from .frames import Profile
@@ -65,6 +66,7 @@ class Pump:
         self.size_seen = self.selection = None
         self.renew_task = self.check_task = None
         self.renewed = 0
+        self.media_timer = win.MediaTimer()
 
     def background(self, fn):
         task = asyncio.create_task(fn)
@@ -107,6 +109,7 @@ class Pump:
                 self.selection = entry
                 self.size_seen = None
                 self.broken = False
+                self.media_timer.update(True)
                 self.video.profile(config)
                 self.video.switch(fresh.box,entry["mode"])
                 fresh = None
@@ -123,6 +126,7 @@ class Pump:
     async def images(self):
         idx = 0
         seen = 0
+        decoder = None
         while self.active:
             packet = await self.video.recv()
             # AMF releases picture N only on submission N+1. At idle this can
@@ -133,21 +137,41 @@ class Pump:
             tick = round(now*90000)
             self.queue_ms = max(0., (now-self.video.base-packet.pts/90000)*1000)
             idx += 1
-            if seen!=self.current:
-                debug(('first',packet.size,packet.is_keyframe))
-                if not packet.is_keyframe:
+            codec = self.video.sending_codec
+            identity = (self.current,self.video.era,codec.headers)
+            encoded = codec.headers.normalize(bytes(packet))
+            # A source renewal, encoder reopen and preview hand-off may all
+            # keep the same ticket. Never cross one on an unconfigured IDR.
+            if identity!=decoder or packet.is_keyframe:
+                if not configured_idr(encoded):
+                    decoder = None
                     self.video.request_key()
+                    if packet.is_keyframe:
+                        if self.video.on_rescue:
+                            self.video.rescue_epoch = self.video.rescue_number = -1
+                        else:
+                            self.video.reset.set()
                     continue
-                seen = self.current
-                self.describe()
+                if identity!=decoder:
+                    decoder = identity
+                    self.describe()
+                    # Send another complete entry point after decoder setup.
+                    if seen:
+                        asyncio.get_running_loop().call_later(.40,self.confirm_decoder,identity)
+                    seen = self.current
             # stdout is an inherited private pipe. The parent consumes each packet
             # immediately and enforces its queue limit before forwarding to RTP.
             born = self.video.rescue_born if self.video.on_rescue else self.video.primary_born
             # V records use the optional sequence field to carry the time
             # between capture and packet availability. No extra pipe writes.
             marker = idx if born is None else 0x80000000 | max(0,min(0x7fffffff,round((now-born)*1e6)))
-            emit(b"V",self.current,self.video.sending_codec.headers.normalize(bytes(packet)),marker,tick)
+            emit(b"V",self.current,encoded,marker,tick)
             self.size_report()
+
+    def confirm_decoder(self, identity):
+        if (self.active and self.input and not self.input.box.closed and
+                identity==(self.current,self.video.era,self.video.sending_codec.headers)):
+            self.video.request_key()
 
     def size_report(self, *, repeat=False):
         if not self.target or not self.target.app or not self.input:
@@ -221,7 +245,7 @@ class Pump:
         if not src:
             return
         m = self.video.metrics()
-        m.update(sameSourceRefresh=self.renewed,encoderLagMs=round(self.queue_ms,1),backend='WindowDC' if getattr(src,'direct',False) else src.backend,sourceClock=src.box.serial,
+        m.update(sameSourceRefresh=self.renewed,workerTimerMs=self.media_timer.interval,encoderLagMs=round(self.queue_ms,1),backend='WindowDC' if getattr(src,'direct',False) else src.backend,sourceClock=src.box.serial,
                  observations=src.box.observations,sourceState=src.box.state())
         pic = src.box.latest
         if pic:
@@ -267,6 +291,9 @@ class Pump:
                 if self.input and self.input.backend=="Camera":
                     self.input.box.fps = min(self.input.box.fps,30)
                     self.input.enhancement = bool(cmd.get("enhance"))
+            elif action=="decoder" and self.current==cmd.get("ticket") and self.input:
+                self.video.reset.set()
+                self.video.request_key()
             elif action=="key":
                 self.video.request_key()
             elif action=="burst":
@@ -288,6 +315,7 @@ class Pump:
         finally:
             debug('closing')
             self.active = False
+            self.media_timer.update(False)
             self.video.stop()
             if self.input:
                 await self.input.end()

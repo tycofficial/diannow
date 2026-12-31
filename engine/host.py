@@ -16,7 +16,7 @@ from .guard import Guard
 from .layout import Layout
 from .power import Power
 from .signal import Broker,Exchange
-from .windows import InteractivePriority,enable_dpi
+from .windows import InteractivePriority,MediaTimer,enable_dpi
 
 
 class Host:
@@ -45,6 +45,7 @@ class Host:
         self.energy = asyncio.Lock()
         self.power_generation = 0
         self.priority = InteractivePriority()
+        self.media_timer = MediaTimer()
 
     def note(self, event, reason=None, **extra):
         self.last = dict(at=int(time.time()),event=event)
@@ -140,9 +141,11 @@ class Host:
         return self.priority.live and self.priority.read(self.priority.handle)==self.priority.HIGH
 
     def schedule_media(self):
-        self.priority.update(not self.power.parked and self.guard.mode!="locked"
-                             and any(s.current() and not s.hidden and s.pending_park is None
-                                     for s in self.sessions.values()))
+        active = (s for s in self.sessions.values() if s.current() and not s.hidden and s.pending_park is None)
+        available = not self.power.parked and self.guard.mode!="locked"
+        visible = tuple(active) if available else ()
+        self.priority.update(bool(visible))
+        self.media_timer.update(any(s.want_video for s in visible))
 
     def depart(self, session):
         self.sessions.pop(session.owner,None)
@@ -153,7 +156,7 @@ class Host:
     def snapshot(self):
         clients = [s for s in self.sessions.values() if s.joined and s.authenticated and not s.ended]
         return dict(name=NAME,build=RELEASE,mediaBuild=RELEASE,pid=os.getpid(),
-                    highPriority=self.high_priority(),
+                    highPriority=self.high_priority(),mediaTimerMs=self.media_timer.interval,
                     registered=self.broker.live,updated=int(time.time()),offers=self.offers,answers=self.answers,
                     lastBrokerRoute="direct",lastSignal=self.last,desktopSessions=len(clients),
                     pendingRequests=len(self.exchange.requests),nativeErrors=self.failures,
@@ -247,6 +250,7 @@ class Host:
             await asyncio.gather(*tasks,return_exceptions=True)
             await self.exchange.close()
             await asyncio.gather(*(s.close() for s in list(self.sessions.values())),return_exceptions=True)
+            self.media_timer.update(False)
             self.priority.update(False)
             self.guard.stop()
             self.note("exit")

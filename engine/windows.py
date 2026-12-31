@@ -27,6 +27,34 @@ def entry(dll, name, result, *args):
     return f
 
 
+class MediaTimer:
+    """Balance every successful timing request, without changing the power plan."""
+    def __init__(self):
+        self.api = None
+        self.interval = 0
+        self.denied = False
+
+    def update(self, active):
+        if bool(self.interval)==bool(active):
+            if not active:
+                self.denied = False
+            return
+        try:
+            if active and not self.denied:
+                # 2 ms was as effective here as 1 ms. This is per-process on
+                # supported Windows versions. Never hold it for idle pairing.
+                if self.api is None:
+                    self.api = c.WinDLL("winmm")
+                if self.api.timeBeginPeriod(2)==0:
+                    self.interval = 2
+                else:
+                    self.denied = True
+            elif not active and self.api.timeEndPeriod(self.interval)==0:
+                self.interval = 0
+        except (AttributeError,OSError):
+            self.denied = True
+
+
 class InteractivePriority:
     """Windows High during an authorized session. Restore the launcher's class."""
     HIGH = 0x80

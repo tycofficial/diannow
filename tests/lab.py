@@ -115,6 +115,40 @@ class TestLayout:
         return True
 
 
+class DelayedLayout:
+    """A synthetic tablet requests a new app while Windows still reports 4:3."""
+    def __init__(self):
+        from types import SimpleNamespace
+        self.app = None
+        self.apps = {str(i):SimpleNamespace(hwnd=i,owner=1,title="Chart "+str(i),name="Fixture",kind="Chart",available=lambda:True)
+                     for i in (1,2,3)}
+        self.current = None
+        self.push = None
+
+    def desktop(self,*args,**kwargs):
+        return Target("desktop")
+
+    def application(self,owner,app,view,allowed):
+        assert app in self.apps.values() and allowed()
+        if self.current and self.current.app is app:
+            self.current.view=view
+            self.current.help=""
+            self.current.size=view.fit()
+            self.push(dict(op="shape",size=self.current.size))
+            return self.current
+        target = self.current = Target("window",app=app,view=view,help="应用限制了宽高，已按实际比例完整显示")
+        target.size = (800,600) if app.hwnd==1 else (1280,720) if app.hwnd==2 else (900,900)
+        target.rect = lambda: win.Box(0,0,*target.size)
+        return target
+
+    def release(self,owner,target=None,**kwargs):
+        if not target or target is self.current:
+            self.current = None
+
+    def release_resolution(self,_):
+        pass
+
+
 class LabSession(Session):
     async def negotiate(self,sdp):
         if not self.host.reflect:
@@ -143,6 +177,9 @@ class LabSession(Session):
             self.video.worker_module = 'tests.feed'
         real_select = self.video.select
         async def test_selection(target, profile, avoid=''):
+            if isinstance(self.host.layout,DelayedLayout):
+                self.host.layout.push = self.video.push
+                return await real_select(target,profile,avoid)
             return await real_select(Target('window',app=self.host.layout.app),profile,avoid)
         self.video.select = test_selection
         if os.environ.get("PRO_TIMING")=="1":
@@ -234,6 +271,9 @@ class LabSession(Session):
         if req["op"]=="windows":
             if not self.control():
                 raise PermissionError()
+            if isinstance(self.host.layout,DelayedLayout):
+                self.window_choices=self.host.layout.apps
+                return [dict(ref=key,title="Chart "+key,app="Fixture") for key in self.window_choices]
             return self.catalogue([self.host.layout.app] if self.host.layout.app else [])
         if req["op"]=="apps":
             if not self.control():
@@ -349,6 +389,8 @@ async def serve(folder,seconds,width,height,freeze,static,public_broker,generate
     if app is None and child:
         raise RuntimeError("No test window")
     host.layout = TestLayout(app)
+    if generated and static and not public_broker and os.environ.get("PRO_SWITCH_CHART")=="1":
+        host.layout = DelayedLayout()
     host.testing = not generated and not fixture
     host.test_pid = actual_test_pid
     network = None

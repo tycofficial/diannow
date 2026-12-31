@@ -61,6 +61,7 @@ class Stream(MediaStreamTrack):
         self.output = Profile()
         self.marks = Marks(.055,64)
         self.process = self.consumer = None
+        self.pipe_closed = False
         self.pending = {}
         self.events = asyncio.Queue(maxsize=4)
         self.bounds = None
@@ -68,6 +69,7 @@ class Stream(MediaStreamTrack):
         self.renewal = None
         self.renew_id = 0
         self.closed_reason = ""
+        self.closed_ticket = 0
         self.last_worker = 0.
         self.pipe_ms = 0.
         self.generation = self.accepted = 0
@@ -123,7 +125,7 @@ class Stream(MediaStreamTrack):
 
     @property
     def active(self):
-        return self.process is not None and self.process.returncode is None
+        return self.process is not None and self.process.returncode is None and not getattr(self,'pipe_closed',False)
 
     def push(self, data):
         if not self.active:
@@ -222,6 +224,7 @@ class Stream(MediaStreamTrack):
                      env=dict(os.environ,__PYVENV_LAUNCHER__=str(python),OPENBLAS_NUM_THREADS="1",OMP_NUM_THREADS="1",
                               PYTHONUTF8="1",PYTHONNOUSERSITE="1",OPENCV_LOG_LEVEL="ERROR"))
         self.timings["spawn"] = round((time.perf_counter()-self.launched)*1000)
+        self.pipe_closed = False
         self.process = process
         self.consumer = asyncio.create_task(self._consume(process))
         if time.monotonic()-self.last_overload<7 and self.allowed():
@@ -261,6 +264,9 @@ class Stream(MediaStreamTrack):
                         valid = receipt.get("ok") is True and self.allowed()
                         if valid:
                             self.closed_reason = ""
+                            self.closed_ticket = 0
+                            self.bounds = None
+                            self.bounds_changed.set()
                         pending[2].set_result(valid)
                     continue
                 if kind==b"D":
@@ -273,6 +279,13 @@ class Stream(MediaStreamTrack):
                     continue
                 if kind==b"X":
                     self.closed_reason = "closed"
+                    if ticket==self.accepted:
+                        # A resize owns the operation lock, so its repair
+                        # callback may be suppressed. Wake the dimension
+                        # check directly instead of spending its full timeout.
+                        self.closed_ticket = ticket
+                        self.bounds = None
+                        self.bounds_changed.set()
                     with contextlib.suppress(ValueError,TypeError,AttributeError):
                         cause = json.loads(body).get("cause")
                         if cause in ("OSError","ValueError","RuntimeError","MemoryError"):
@@ -303,12 +316,20 @@ class Stream(MediaStreamTrack):
                     self.delivered = time.monotonic()
                     self.clear()
                     self.accepted = ticket
+                    self.closed_ticket = 0
                     self.marks.reset()
                     self.closed_reason = ""
                     self.waiting_key = False
                     opening.set_result(self.data.copy())
                 if ticket!=self.accepted or not self.allowed():
                     continue
+                # Buffered readexactly() calls can all finish in one turn
+                # after a short system stall. Give the waiting RTP consumer
+                # a chance to run before breaking a healthy reference chain.
+                if self.events.qsize()>=2 and not self.waiting_key:
+                    await asyncio.sleep(0)
+                    if self.process is not proc or ticket!=self.accepted or not self.allowed():
+                        continue
                 self.last_image = time.monotonic()
                 if is_idr(body):
                     self.idr += 1
@@ -328,6 +349,13 @@ class Stream(MediaStreamTrack):
             pass
         finally:
             if proc is self.process:
+                # EOF may precede returncode by an entire event-loop turn.
+                # Do not try a same-pipe repair or wait for another size.
+                self.pipe_closed = True
+                self.closed_ticket = self.accepted
+                self.closed_reason = "pipe-closed"
+                self.bounds = None
+                self.bounds_changed.set()
                 self._cancel_renew()
                 for p in tuple(self.pending.values()):
                     if not p.done():
@@ -412,13 +440,26 @@ class Stream(MediaStreamTrack):
                     startupStalls=self.startup_stalls,workerRestarts=self.restarts,
                     pressure=self.pressure_signals,drops=self.dropped)
 
+    @staticmethod
+    def dimension_budget(state, timeout):
+        # Four observed motion intervals are enough to see two new reads.
+        # A still or already overloaded renderer keeps the longer budget.
+        rate = state.get("sourceFps") or 0
+        if (state.get("sourceState")=="motion" and rate>=7
+                and not state.get("localLimit") and (state.get("encoderLagMs") or 0)<150):
+            return min(timeout,max(.42,4/rate))
+        return timeout
+
     async def settled(self, size, since, timeout=.85):
         """Reuse capture only on fresh proof from this exact selection."""
         ticket = self.accepted
-        deadline = time.perf_counter()+timeout
+        budget = self.dimension_budget(getattr(self,"data",{}),timeout)
+        deadline = time.perf_counter()+budget
         if ticket and self.allowed() and getattr(self,"process",None) and self.active:
             self.push(dict(op="confirm",ticket=ticket,since=since,w=size[0],h=size[1]))
         while ticket and ticket==self.accepted and self.allowed():
+            if getattr(self,"closed_ticket",0)==ticket:
+                return False
             bounds = self.bounds
             if bounds and bounds[:3]==(ticket,*size) and bounds[3]>=since:
                 return True
@@ -530,6 +571,7 @@ class Stream(MediaStreamTrack):
     def _discard(self):
         self.marks.reset()
         self._cancel_renew()
+        self.closed_ticket = 0
         self.bounds = None
         self.bounds_changed.set()
         self.recovery_clock = None

@@ -11,6 +11,8 @@ const receiver = {getSynchronizationSources:()=>[{rtpTimestamp:0xfffff010,timest
 for (let k=0;k<4;k++) probe.frame({rtpTimestamp:k,expectedDisplayTime:ref+10+k,receiveTime:ref-200},receiver)
 const anchor = {audio:0x000002d0,video:[[0,-150],[1,-149],[2,-148],[3,-147]]}
 assert.equal(probe.observe(anchor,1000),-60)
+assert.equal(probe.estimate(1350),-60)
+assert.equal(probe.estimate(5600),null)
 assert.equal(probe.observe(anchor,1200),null)
 probe.reset()
 assert.equal(probe.matches,0)
@@ -32,6 +34,13 @@ l.picture = {receiver:{jitterBufferTarget:null}}
 l.voice = {receiver:{jitterBufferTarget:null}}
 l.movie(true)
 const original = l.appliedLead
+const readings = new Map([['recv',{type:'inbound-rtp',kind:'video',freezeCount:3,totalFreezesDuration:.4816}]])
+const report = await l.telemetry.report({getStats:async()=>readings},true)
+assert.equal(report.freezeTotal,3)
+assert.equal(report.freezeMs,482)
+const missing = await l.telemetry.report({getStats:async()=>new Map()},false)
+assert(!('freezeTotal' in missing))
+assert(!('freezeMs' in missing))
 l.playout.observe = ()=>-110
 l.playout.spread = 35
 l.adjustMovie(null,l.lastPlayout+3000)

@@ -1,4 +1,5 @@
 import { Link } from './session.js'
+import { fitsScreen } from './display.js'
 import { button, glyph, node } from './graphics.js'
 import { Keyboard, Pointer, draggable } from './input.js'
 import { $, Drawer, Popups, Progress } from './panels.js'
@@ -167,6 +168,7 @@ class Studio {
         this.run(async () => {
           if (this.tier === 'auto') await this.apply()
           await this.fit()
+          this.checkWindow()
         })
       }, 205)
     }
@@ -182,6 +184,7 @@ class Studio {
     this.refit = refit
     this.screen.addEventListener('resize',() => {
       this.reflect()
+      this.checkWindow()
       if (this.pointer.pad && !this.pointer.contacts.size) this.pointer.cursor(this.pointer.point)
     })
     $('#music').addEventListener('change',e => {
@@ -285,16 +288,36 @@ class Studio {
     this.reflect()
   }
 
-  async fit() {
+  checkWindow() {
+    const selected = this.selection
+    if (!selected || this.mode!=='window' || selected.owner!==this.link) return
+    clearTimeout(this.checkTimer)
+    this.checkTimer = setTimeout(() => {
+      if (this.selection!==selected || this.link!==selected.owner || this.mode!=='window' ||
+          this.switching || this.paused || !this.online || !this.link?.ready || document.hidden) return
+      visualBounds()
+      const view = this.viewport()
+      const key = JSON.stringify(view)
+      if (key!==this.lastFit) return this.refit()
+      // One verification per settled size, even without a resize event.
+      if (selected.checked===key) return
+      if (fitsScreen(view,this.screen.videoWidth,this.screen.videoHeight)) return
+      selected.checked=key
+      this.run(() => this.fit(true))
+    },260)
+  }
+
+  async fit(verify = false) {
     if (this.mode !== 'window' || !this.online || this.paused || !this.link?.ready) return
     // At most one resize in flight. If the keyboard closes or the tablet
     // rotates back, re-read the viewport *after* the previous reply.
     if (this.fitJob?.owner === this.link) {
       this.fitJob.again = true
+      this.fitJob.verify ||= verify
       return this.fitJob.done
     }
-    if (JSON.stringify(this.viewport()) === this.lastFit) return
-    const job = { owner:this.link, again:true }
+    if (!verify && JSON.stringify(this.viewport()) === this.lastFit) return
+    const job = { owner:this.link, again:true, verify }
     this.fitJob = job
     job.done = this.resizeWindow(job).finally(() => {
       if (this.fitJob === job) this.fitJob = null
@@ -309,10 +332,12 @@ class Studio {
       job.again = false
       const viewport = this.viewport()
       const key = JSON.stringify(viewport)
-      if (key === this.lastFit) break
+      const verify = job.verify
+      job.verify = false
+      if (!verify && key === this.lastFit) break
       let result
       try {
-        result = await job.owner.call('fit',{viewport})
+        result = await job.owner.call('fit',verify ? {viewport,verify:true} : {viewport})
       } catch (e) {
         if (!valid()) return
         this.lastFit = ''
@@ -322,7 +347,11 @@ class Studio {
       if (!valid()) return
       this.lastFit = key
       if (key !== JSON.stringify(this.viewport())) job.again = true
-      else if (result.tip) this.toast(result.tip)
+      else if (verify && result.tip) this.toast(result.tip)
+      else if (!verify) {
+        if (this.selection) this.selection.checked=''
+        this.checkWindow()
+      }
     }
   }
 
@@ -484,8 +513,9 @@ class Studio {
     clearTimeout(this.resumeTimer)
     this.keys.reset()
     try {
-      if (focus) {
-        this.focus(true)
+      if (focus) this.focus(true)
+      if (spec.mode==='window') {
+        visualBounds()
         await frame()
         spec.viewport = this.viewport()
       }
@@ -556,6 +586,8 @@ class Studio {
       this.link.streaming = false
     }
     this.fitJob = null
+    this.selection = null
+    clearTimeout(this.checkTimer)
     this.mode = 'off'
     this.pixels = false
     this.lastFit = ''
@@ -697,7 +729,9 @@ class Studio {
         this.mode = detail.mode
         if (this.mode !== 'window') this.pixels = false
         this.lastFit = detail.spec.viewport ? JSON.stringify(detail.spec.viewport) : ''
-        if (detail.tip) this.toast(detail.tip)
+        this.selection = this.mode==='window' ? {owner:this.link,checked:''} : null
+        if (this.selection) this.checkWindow()
+        else if (detail.tip) this.toast(detail.tip)
         this.reflect()
         break
       case 'settled':

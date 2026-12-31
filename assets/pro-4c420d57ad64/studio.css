@@ -104,6 +104,7 @@ body[data-state="error"] #health i { background: #f08885 }
 #surface { transform-origin: center; -webkit-touch-callout: none }
 #screen { width: 100%; height: 100%; display: block; object-fit: contain; pointer-events: none; border: none }
 body[data-state="idle"] #surface, body[data-state="error"] #surface { pointer-events:none }
+#screen[data-repair] { opacity: 0 }
 #screen::-webkit-media-controls { display: none !important }
 #pointer { position: absolute; z-index: 2; filter: drop-shadow(0 1px 1px #0007); pointer-events: none; transform: translate(-2px,-2px) }
 #stage.direct { cursor: default }
@@ -137,7 +138,7 @@ body[data-state="idle"] #surface, body[data-state="error"] #surface { pointer-ev
 #percent { color: #d4d7de; font-weight: 500; font-size: 13px; width: 38px; text-align: right; font-variant-numeric: tabular-nums }
 #phase { font-size: 13px; margin-top: 12px; line-height: 1.6; color: var(--secondary); min-height: 21px; overflow-wrap: anywhere }
 #recovery { margin-top: 18px; justify-content: center; flex-wrap: wrap }
-#connect.transition { background: #0c0d11ce; pointer-events: auto }
+#connect.transition { background: #0c0d11; pointer-events: auto }
 #connect.transition::before, #connect.transition #progressRow, #connect.transition #phase { display: none }
 #connect.transition h1 { font-size: 14px }
 body:has(#connect:not([hidden])) #keyboard button:not([data-code=Dismiss]) { opacity:.44; cursor:wait }

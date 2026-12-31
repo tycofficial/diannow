@@ -182,14 +182,14 @@ export class Tools {
     panel.summary(() => {
       const v = app.host?.video || {}, st = app.sample || {}
       const clock = app.link?.playout
-      const measured = app.options?.movie && app.options.sound && clock?.offset!=null &&
-        performance.now()-clock.last<4500 && clock.spread<185
+      const measured = clock?.estimate?.(performance.now())
       return [
         ...videoValues(app),
         ['网络往返', decimal(st.ice) + ' ms'],
         [st.measuredInput ? '操作往返' : '控制通道往返', decimal(st.latency) + ' ms'],
         ['发送 / 解码', decimal(v.deliveryFps) + ' / ' + decimal(st.received) + ' fps'],
-        ['本次采样卡顿',String(st.freeze ?? '—')],
+        st.freezeTotal == null ? ['本次采样卡顿',String(st.freeze ?? '—')]
+          : ['本次连接停顿',st.freezeTotal+' 次'+(st.freezeMs == null ? '' : ' · 共 '+decimal(st.freezeMs/1000)+' 秒')],
         ['编码 / 解码', decimal(v.encodeMs) + ' / ' + decimal(st.decode) + ' ms'],
         ['接收速率',decimal(st.bitrate) + ' Mbps'],
         ['接收缓冲',st.buffer == null ? '暂无样本' : decimal(st.buffer) + ' ms'],
@@ -197,8 +197,8 @@ export class Tools {
         ['采集进程重启', String(v.workerRestarts ?? '—')],
         ['原位恢复',String(v.sameSourceRefresh ?? '—')],
         ['备用编码',v.previewActive ? '正在接替' : v.previewCount!=null ? v.previewCount+' 次' : '—'],
-        ...(app.options?.movie && app.options.sound ? [['音画偏差估计', measured
-          ? (Math.abs(clock.offset)<5 ? '小于 5 ms' : '声音'+(clock.offset<0?'早':'晚')+Math.round(Math.abs(clock.offset))+' ms')
+        ...(app.options?.movie && app.options.sound ? [['音画偏差估计', measured!=null
+          ? (Math.abs(measured)<5 ? '小于 5 ms' : '声音'+(measured<0?'早':'晚')+Math.abs(measured)+' ms')
           : '暂无样本']] : []),
         ['远控进程优先级', app.host?.highPriority ? '高' : '系统默认'],
         ['本次采样丢包',String(st.loss ?? '—')],

@@ -28,7 +28,10 @@ async ({base,status,page})=>{
     const scan=(t,m)=>{
       if (v.readyState>=2) {
         g.drawImage(v,10,25,7,9,0,0,1,1)
-        proof.push([Date.now(),m.rtpTimestamp,v.videoWidth,v.videoHeight,g.getImageData(0,0,1,1).data[1]>128])
+        const bright=g.getImageData(0,0,1,1).data[1]>128
+        g.drawImage(v,95,114,10,10,0,0,1,1)
+        const [red,green,blue]=g.getImageData(0,0,1,1).data
+        proof.push([Date.now(),m.rtpTimestamp,v.videoWidth,v.videoHeight,bright,red-Math.max(green,blue)>110])
       }
       v.requestVideoFrameCallback(scan)
     }
@@ -51,8 +54,9 @@ async ({base,status,page})=>{
   }
   const report=await page.evaluate(()=>[proof,document.body.dataset.state])
   const records=report[0],blocked=records.filter(r=>r[0]>=started+450 && r[0]<=started+4400)
-  const preview=blocked.filter(r=>r[2]===1024 && r[3]===576)
-  const resumed=records.find(r=>r[0]>started+4500 && r[2]===1280)
+  const preview=blocked.filter(r=>r[5])
+  assert(records.every(r=>r[2]===1280 && r[3]===720),'decoder size jumped during recovery')
+  const resumed=records.find(r=>r[0]>started+4500 && !r[5])
   const renewed=records.find(r=>r[0]>closeAt+200 && r[2]===1280)
   const recover=after.audit.filter(e=>e[1].startsWith('recover') && e[0]>=started)
   const metrics=after.metrics[0]||{}

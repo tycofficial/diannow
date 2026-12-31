@@ -16,6 +16,19 @@ def kinds(buf):
         word = following
 
 
+def configured_idr(data):
+    """A decoder starting here must see SPS, then PPS, then an IDR slice."""
+    state = 0
+    for kind,_,_ in kinds(data):
+        if kind==7:
+            state = 1
+        elif kind==8 and state:
+            state = 2
+        elif kind in (1,5):
+            return kind==5 and state==2
+    return False
+
+
 class RandomAccess:
     """Some AMF drivers send SPS/PPS only for the initial IDR.
 
@@ -25,6 +38,20 @@ class RandomAccess:
     def __init__(self):
         self.sps = self.pps = b""
         self.repeated = 0
+
+    def remember(self, data):
+        # Called on codec output, before a delayed packet can be superseded.
+        # A driver may send its only parameter sets on that discarded IDR.
+        for kind,at,stop in kinds(data):
+            if kind in (1,5):
+                break
+            if kind==7:
+                value = data[at:stop].rstrip(b"\0")
+                if value!=self.sps:
+                    self.pps = b""
+                self.sps = value
+            elif kind==8:
+                self.pps = data[at:stop].rstrip(b"\0")
 
     def normalize(self, data):
         got_sps = got_pps = False

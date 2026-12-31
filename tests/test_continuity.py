@@ -79,6 +79,22 @@ class CaptureProgress(TestCase):
         b.close()
         self.assertIsNone(b.confirmation())
 
+    def test_flush_releases_a_sparse_frame_promptly_then_waits_for_real_motion(self):
+        clock = SampleClock()
+        clock.note(1.,60,1)
+        clock.note(1.090,60,2)
+        earliest,release = clock.bounds(1.091,60)
+        self.assertTrue(1.090 < earliest < release <= 1.107)
+        self.assertFalse(clock.note(release,60,2))
+        start,deadline = clock.bounds(release,60)
+        self.assertLess(start,1.180)
+        self.assertGreater(deadline,1.200)
+        clock.note(1.180,60,3)
+        clock.note(1.197,60,4)
+        self.assertFalse(clock.sparse)
+        self.assertGreater(clock.bounds(1.197,60)[1],1.225)
+        self.assertGreater(clock.bounds(1.197,60,busy=True)[0],1.259)
+
     def test_slow_source_flushes_pending_hardware_picture_once(self):
         c = SampleClock()
         c.note(10.,60,1)
@@ -89,6 +105,83 @@ class CaptureProgress(TestCase):
 
 
 class EncodingContinuity(IsolatedAsyncioTestCase):
+    async def test_delayed_preview_yields_to_new_source_without_queueing(self):
+        video = Video(lambda:True,accelerated=False)
+        loop = asyncio.get_running_loop()
+        gate = threading.Event()
+        busy = threading.Event()
+        old,new = Latest(),Latest()
+        original = video._preview
+        def stuck(*args):
+            busy.set()
+            gate.wait(4.)
+            return original(*args)
+        try:
+            old.publish(pixels(11))
+            video.switch(old,'window')
+            video._preview = stuck
+            first = asyncio.create_task(video._cover_gap(loop,old,video.era))
+            self.assertTrue(await asyncio.to_thread(busy.wait,1.))
+            new.publish(pixels(215))
+            video.switch(new,'window')
+            self.assertIsNone(await asyncio.wait_for(first,.48))
+            for _ in range(3):
+                self.assertIsNone(await asyncio.wait_for(video._cover_gap(loop,new,video.era),.36))
+            self.assertFalse(gate.is_set())
+            self.assertIsNotNone(video.preview_job)
+            self.assertTrue((await asyncio.wait_for(video.recv(),1.)).is_keyframe)
+            self.assertFalse(video.on_rescue)
+            self.assertEqual(video.primary_born,new.latest.born)
+            self.assertEqual(video.rescue_frames,0)
+        finally:
+            gate.set()
+            video.stop()
+
+    async def test_switch_unblocks_sender_still_waiting_on_previous_window(self):
+        video = Video(lambda:True,accelerated=False)
+        gate = threading.Event()
+        busy = threading.Event()
+        old,new = Latest(),Latest()
+        original = video.codec.encode
+        def stuck(*args):
+            busy.set()
+            gate.wait(4)
+            return original(*args)
+        try:
+            old.publish(pixels(18))
+            video.switch(old,"window")
+            video.codec.encode = stuck
+            first = asyncio.create_task(video.recv())
+            self.assertTrue(await asyncio.to_thread(busy.wait,1.))
+            new.publish(pixels(234))
+            video.switch(new,"window")
+            packet = await asyncio.wait_for(first,.72)
+            self.assertTrue(packet.is_keyframe and video.on_rescue)
+            data = video.sending_codec.headers.normalize(bytes(packet))
+            picture = av.CodecContext.create("h264","r").decode(av.Packet(data))[0]
+            self.assertGreater(picture.to_ndarray(format="gray").mean(),200)
+            self.assertEqual(video.rescue_born,new.latest.born)
+            self.assertFalse(gate.is_set())
+        finally:
+            gate.set()
+            video.stop()
+
+    async def test_idle_heartbeat_does_not_pay_for_a_software_encoder(self):
+        video = Video(lambda:True,accelerated=False)
+        source = Latest()
+        source.publish(pixels(90))
+        video.switch(source,"window")
+        try:
+            await asyncio.wait_for(video.recv(),2)
+            video.clock.flush = 0
+            video.clock.idle = 30
+            video.clock.last = time.perf_counter()
+            await asyncio.wait_for(video.recv(),1.5)
+            self.assertFalse(video.on_rescue)
+            self.assertIsNone(video.rescue_pool)
+        finally:
+            video.stop()
+
     async def test_blocked_encoder_displays_new_pixels_then_returns_on_idr(self):
         video = Video(lambda:True,accelerated=False)
         gate = threading.Event()
@@ -120,7 +213,8 @@ class EncodingContinuity(IsolatedAsyncioTestCase):
             value,key = await job
             self.assertTrue(key and video.on_rescue)
             self.assertGreater(value,200)
-            self.assertEqual(video.metrics()["frameWidth"],1024)
+            self.assertEqual(video.metrics()["frameWidth"],1280)
+            self.assertEqual(video.metrics()["frameHeight"],720)
             source.publish(pixels(80,1280,720))
             middle,_ = await colour()
             self.assertTrue(60<middle<100)
@@ -206,6 +300,66 @@ class RecoverySignals(IsolatedAsyncioTestCase):
         self.job.cancel()
         await asyncio.gather(self.job,return_exceptions=True)
 
+    def test_confirmation_budget_tracks_healthy_motion_only(self):
+        motion = dict(sourceFps=11,sourceState="motion")
+        self.assertEqual(Stream.dimension_budget(motion,.85),.42)
+        self.assertEqual(Stream.dimension_budget(motion,.12),.12)
+        for changes in (dict(sourceFps=0),dict(sourceState="still"),dict(localLimit=True),dict(encoderLagMs=200)):
+            self.assertEqual(Stream.dimension_budget(motion|changes,.85),.85)
+
+    async def test_pipe_eof_interrupts_resize_even_before_process_status_updates(self):
+        s = self.stream
+        job = asyncio.create_task(s.settled((832,520),time.perf_counter(),2.5))
+        await asyncio.sleep(0)
+        self.reader.feed_eof()
+        self.assertFalse(await asyncio.wait_for(job,.45))
+        self.assertEqual(s.closed_ticket,7)
+        self.assertFalse(s.active)
+        self.assertFalse(await s.renew())
+        self.assertEqual(s.closed_reason,'pipe-closed')
+        s.fault.assert_called_once_with("process")
+
+    async def test_closed_pool_releases_resize_without_waiting_for_impossible_size(self):
+        s = self.stream
+        job = asyncio.create_task(s.settled((800,500),time.perf_counter(),2.5))
+        await asyncio.sleep(0)
+        self.reader.feed_data(payload(b'X',7,dict(cause="RuntimeError")))
+        self.assertFalse(await asyncio.wait_for(job,.45))
+        self.assertEqual(s.closed_ticket,7)
+        self.assertFalse(await s.settled((800,500),time.perf_counter(),0.))
+        waiter = asyncio.create_task(s.renew())
+        await asyncio.sleep(0)
+        self.reader.feed_data(payload(b'R',7,dict(id=1,ok=True)))
+        self.assertTrue(await asyncio.wait_for(waiter,.45))
+        self.assertEqual(s.closed_ticket,0)
+        s.bounds = (7,800,500,time.perf_counter())
+        self.assertTrue(await s.settled((800,500),0.,0.))
+
+    async def test_buffered_pipe_hands_a_short_burst_to_a_ready_sender(self):
+        s = self.stream
+        def frame(index):
+            return payload(b'V',7,bytes([0,0,0,1,0x41,index]),index,round(time.perf_counter()*90000))
+        async def send():
+            return [bytes(await s.recv())[-1] for _ in range(7)]
+        sender=asyncio.create_task(send())
+        await asyncio.sleep(0)
+        self.reader.feed_data(b"".join(frame(i) for i in range(7)))
+        self.assertEqual(await asyncio.wait_for(sender,.6),list(range(7)))
+        self.assertEqual(s.dropped,0)
+        self.assertEqual(s.key_requests,0)
+
+    async def test_blocked_sender_still_has_a_bounded_queue(self):
+        s = self.stream
+        data = bytes([0,0,0,1,0x41,11])
+        now = round(time.perf_counter()*90000)
+        self.reader.feed_data(b"".join(payload(b'V',7,data,i,now) for i in range(7)))
+        for _ in range(12):
+            await asyncio.sleep(0)
+        self.assertTrue(s.waiting_key)
+        self.assertTrue(s.events.empty())
+        self.assertEqual(s.dropped,7)
+        self.assertGreater(s.key_requests,0)
+
     async def test_first_frame_disappears_during_switch(self):
         s = self.stream
         s.generation = 8
@@ -261,6 +415,55 @@ class RecoverySignals(IsolatedAsyncioTestCase):
 
 
 class SessionPriority(TestCase):
+    def test_media_timer_balanced_and_retryable(self):
+        from engine.windows import MediaTimer
+        rate = MediaTimer()
+        rate.api = Mock()
+        rate.api.timeBeginPeriod.side_effect = [0,97,0]
+        rate.api.timeEndPeriod.side_effect = [0,97,0]
+        for active in (False,True,True,False,False):
+            rate.update(active)
+        rate.api.timeBeginPeriod.assert_called_once_with(2)
+        rate.api.timeEndPeriod.assert_called_once_with(2)
+        self.assertFalse(rate.interval)
+        for active in (True,True,True,False):
+            rate.update(active)
+        self.assertEqual(rate.api.timeBeginPeriod.call_count,2)
+        self.assertEqual(rate.api.timeEndPeriod.call_count,1)
+        rate.update(True)
+        self.assertEqual(rate.interval,2)
+        rate.update(False)
+        self.assertEqual(rate.interval,2)
+        rate.update(False)
+        self.assertFalse(rate.interval)
+
+    def test_park_hide_lock_and_depart_release_the_timer(self):
+        from engine.host import Host
+        s = SimpleNamespace(current=lambda:True,hidden=False,want_video=False,pending_park=None)
+        host = SimpleNamespace(power=SimpleNamespace(parked=False),guard=SimpleNamespace(mode="control"),
+                               sessions={1:s},priority=Mock(),media_timer=Mock())
+        def expect(timing):
+            Host.schedule_media(host)
+            host.media_timer.update.assert_called_with(timing)
+        expect(False)
+        s.want_video = True
+        expect(True)
+        s.hidden = True
+        expect(False)
+        s.hidden = False
+        s.pending_park = 2
+        expect(False)
+        s.pending_park = None
+        host.guard.mode = "locked"
+        expect(False)
+        host.guard.mode = "control"
+        host.power.parked = True
+        expect(False)
+        host.power.parked = False
+        expect(True)
+        host.sessions.clear()
+        expect(False)
+
     def test_high_is_scoped_to_a_live_request(self):
         from engine.windows import InteractivePriority
         p = InteractivePriority.__new__(InteractivePriority)

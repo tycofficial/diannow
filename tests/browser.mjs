@@ -1,4 +1,5 @@
 import { spawn } from 'node:child_process'
+import { readFileSync } from 'node:fs'
 import { once } from 'node:events'
 import { createInterface } from 'node:readline'
 import { chromium as fallback } from './driver.mjs'
@@ -6,6 +7,22 @@ import { chromium as fallback } from './driver.mjs'
 export const delay = ms => new Promise(r => setTimeout(r, ms))
 
 export async function lab(options, run) {
+  // Optional for hardware testing on a shared machine. Never use the live
+  // pairing or contact the installed host. Release the disposable browser
+  // and its worker when a real viewer arrives, even before authorization.
+  const quietOnly = process.env.PRO_IDLE_LAB === '1'
+  let baseline
+  const check = () => {
+    if (!quietOnly) return
+    const status = JSON.parse(readFileSync(process.env.PRO_LIVE_STATUS,'utf8').replace(/^\uFEFF/, ''))
+    baseline ??= [status.pid,status.offers]
+    if (!status.registered || Date.now()/1000-status.updated>55 ||
+        status.desktopSessions || status.pendingRequests ||
+        status.pid!==baseline[0] || status.offers!==baseline[1]) {
+      throw new Error('Live viewer takes precedence')
+    }
+  }
+  check()
   const reflect = process.env.PRO_REFLECT === '1'
   const direct = reflect || process.env.PRO_DIRECT === '1'
   if (reflect) options.push('--reflect')
@@ -14,13 +31,14 @@ export async function lab(options, run) {
     windowsHide: true, stdio: ['ignore', 'pipe', 'inherit']
   })
   const exit = once(child, 'exit')
-  let browser, status
+  let browser, status, guard
   try {
     const lines = createInterface({ input: child.stdout })
     const first = await Promise.race([once(lines, 'line'), exit.then(() => { throw new Error('Lab exited') })])
     const { lab, port } = JSON.parse(first[0])
     const base = 'http://127.0.0.1:' + port
     status = (q = '') => fetch(base + '/_lab?' + q, { headers: { 'X-Lab': lab } }).then(r => r.json())
+    check()
     browser = await fallback.launch({ headless: true, executablePath: process.env.CHROME_PATH || undefined,
       args: ['--no-first-run', '--no-proxy-server', '--disable-background-networking', '--mute-audio', '--use-fake-device-for-media-stream',
         '--use-fake-ui-for-media-stream', '--disable-component-update', '--disable-extensions'] })
@@ -78,8 +96,16 @@ export async function lab(options, run) {
     page.on('console', msg => {
       if (['error','warning'].includes(msg.type()) && !msg.text().includes('favicon')) console.error(msg.type(), msg.text().slice(0, 180))
     })
-    await run({ page, context, browser, base, status })
+    check()
+    const work = run({ page, context, browser, base, status })
+    if (!quietOnly) await work
+    else await Promise.race([work, new Promise((_,reject)=>{
+      guard = setInterval(()=>{
+        try { check() } catch (error) { reject(error) }
+      }, 900)
+    })])
   } finally {
+    clearInterval(guard)
     await browser?.close()
     if (status) await status('stop').catch(() => {})
     else child.kill()

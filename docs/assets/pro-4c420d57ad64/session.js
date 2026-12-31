@@ -1,4 +1,5 @@
 import { PlayoutClock } from './playout.js'
+import { FrameGuard } from './display.js'
 import { Portal, directory, identifier, defer, deadline } from './portal.js'
 
 const page = identifier()
@@ -85,6 +86,10 @@ class Telemetry {
       latency: at-this.inputAt < 4800 ? this.input : this.ping,
       measuredInput: at-this.inputAt < 4800,
       ice: Number.isFinite(route?.currentRoundTripTime) ? 1000*route.currentRoundTripTime : null }
+    // The host writes a sample every few seconds. Preserve the browser's
+    // totals even if a whole freeze fell between two of those samples.
+    if (Number.isFinite(video?.freezeCount)) report.freezeTotal = video.freezeCount
+    if (Number.isFinite(video?.totalFreezesDuration)) report.freezeMs = Math.round(1000*video.totalFreezesDuration)
     if (!video || !base?.video) return report
     const elapsed = at - base.at
     const change = key => clamp(video[key] - base.video[key])
@@ -113,6 +118,7 @@ class Telemetry {
 export class Link {
   constructor(screen, audio, emit, login, options) {
     this.screen = screen
+    this.guard = new FrameGuard(screen, reset => this.repairDecoder(reset))
     this.audio = audio
     this.emit = emit
     this.login = login
@@ -261,6 +267,17 @@ export class Link {
     return pc.localDescription.sdp
   }
 
+  repairDecoder(reset) {
+    if (!this.ready || this.stopped || document.hidden || this.permission==='locked') return
+    const track = this.picture?.receiver?.track
+    if (reset && track?.readyState==='live') {
+      this.localRefresh=sample()
+      try { this.screen.srcObject = new MediaStream([track]) } catch { /* fall back to a fresh keyframe */ }
+      this.screen.play().catch(() => this.emit('tapVideo'))
+    }
+    this.ctl.send({op:'refresh',decoder:reset})
+  }
+
   watch() {
     const el = this.screen
     const onFrame = (at, meta) => {
@@ -275,7 +292,8 @@ export class Link {
         changed = Number.isFinite(count) ? count>0 && count!==this.lastCount : el.currentTime!==this.lastShown
         this.lastCount = count
       }
-      if (el.readyState >= 2 && el.videoWidth && changed) {
+      if (el.readyState >= 2 && el.videoWidth && changed && !this.stopped &&
+          this.permission !== 'locked' && !document.hidden && this.guard.accept(meta,sample())) {
         if (this.options.movie && this.options.sound) this.playout.frame(meta,this.voice?.receiver)
         const composed = meta?.presentedFrames
         const last = this.telemetry.composited
@@ -294,7 +312,8 @@ export class Link {
       if (el.requestVideoFrameCallback) this.videoCallback = el.requestVideoFrameCallback(onFrame)
       else this.raf = requestAnimationFrame(t => onFrame(t, null))
     }
-    onFrame(0, null)
+    if (el.requestVideoFrameCallback) this.videoCallback = el.requestVideoFrameCallback(onFrame)
+    else onFrame(0, null)
   }
 
   control(packet) {
@@ -391,6 +410,11 @@ export class Link {
     this.probing = true
     try {
       const data = await deadline(this.telemetry.report(this.peer, this.options.movie), 1600, '统计暂不可用')
+      if (data.movie && this.options.sound && this.permission==='control') {
+        data.syncLead = this.appliedLead
+        const estimate = this.playout.estimate(sample())
+        if (estimate!=null) data.syncOffset = estimate
+      }
       this.emit('telemetry', data)
       this.ctl.send(data)
       await this.recoverVideo(data)
@@ -425,28 +449,20 @@ export class Link {
   async view(spec, initial = false) {
     this.hold = true
     this.stopped = false
+    this.guard.clear()
     const before = this.latestAppearance
     if (!initial) this.emit('transition', spec)
     try {
       const result = await this.call('view', spec, 15500)
       const ack = sample()
+      this.guard.begin(result.video,ack,!initial)
       if (initial) this.phase(97, '等待首帧')
       this.screen.play().catch(() => this.emit('tapVideo'))
       const next = initial ? before : ack
-      const base = this.screen.getVideoPlaybackQuality?.()?.totalVideoFrames || 0
       let retry = 0
       while (this.active && this.latestAppearance <= next) {
         if (this.stopped || this.permission === 'locked') throw new DOMException('画面已暂停','MediaPaused')
         const elapsed = sample() - ack
-        const decoded = this.screen.getVideoPlaybackQuality?.()?.totalVideoFrames || 0
-        if (elapsed > 180 && this.screen.readyState >= 2 && !this.screen.paused && this.screen.videoWidth && decoded > base) {
-          this.latestAppearance = this.telemetry.presented = sample()
-          if (!this.streaming) {
-            this.streaming = true
-            this.emit('frame',{width:this.screen.videoWidth,height:this.screen.videoHeight})
-          }
-          break
-        }
         if (elapsed > 1200 && !retry) {
           this.ctl.send({ op:'refresh' })
           retry = 1
@@ -487,6 +503,7 @@ export class Link {
   async park() {
     this.input('key', { do: 'clear' })
     this.stopped = true
+    this.guard.clear()
     this.streaming = false
     this.releaseMic()
     this.audio.pause()
@@ -626,6 +643,7 @@ export class Link {
     if (!this.active) return
     this.ctl?.send({ op: 'bye' })
     this.abort.abort()
+    this.guard.clear()
     clearInterval(this.timer)
     this.releaseMic()
     this.ctl?.dispose()
