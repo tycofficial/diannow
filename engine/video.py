@@ -337,6 +337,14 @@ class Video:
         if self.preview_job is job:
             self.preview_job = None
 
+    def _can_resume(self, packet):
+        # Once a preview was emitted the decoder has a different reference
+        # chain. Do not switch on an older picture even when it is an IDR.
+        return (packet is not None and packet.is_keyframe and packet.pts is not None
+                and self.base+packet.pts/90000>=self.rescue_started
+                and (self.rescue_born is None or (self.primary_born is not None
+                                                 and self.primary_born>=self.rescue_born)))
+
     async def _cover_gap(self, loop, src, era):
         # A GPU open/encode can block its owner thread. While it is blocked,
         # deliver real pixels from the same live capture. Never replay an old
@@ -347,15 +355,8 @@ class Video:
             return None
         now = time.perf_counter()
         if not self.on_rescue:
-            self.rescue_started = now
-            self.on_rescue = True
-            self.rescue_count += 1
             self.rescue_epoch = -1
             self.rescue_number = -1
-        # A fallback that displays at most ten frames per second does
-        # not need a 120 Hz polling source. Keep its last change available.
-        self.pressure.local_until = max(self.pressure.local_until, now+.65)
-        src.limit_until = self.pressure.local_until
         if self.rescue_pool is None:
             self.rescue_pool = ThreadPoolExecutor(1,thread_name_prefix="Diannow-Preview")
         force = self.rescue_number<0 or self._last_request>self.last_sent
@@ -366,22 +367,46 @@ class Video:
             job.add_done_callback(self._preview_finished)
             if self.handoff is None:
                 self.handoff = loop.create_future()
-            while not job.done():
-                await asyncio.wait((job,self.handoff),timeout=.19,return_when=asyncio.FIRST_COMPLETED)
+            primary = self.encoding[0] if self.encoding and self.encoding[1]==era else None
+            pending = {job,self.handoff}
+            if primary is not None:
+                pending.add(primary)
+            while True:
+                finished,_ = await asyncio.wait(pending,timeout=.19,return_when=asyncio.FIRST_COMPLETED)
                 if not self._valid(src,era):
                     return None
-                if not job.done() and self.encoding and self.encoding[0].done():
-                    # Do not block a healthy primary behind a delayed preview.
-                    # Discard its reference state before another fallback.
-                    self.rescue_epoch = -1
-                    self.rescue_number = -1
+                if not finished and primary is None and self.encoding and self.encoding[0].done():
+                    # Do not hold an obsolete hardware result behind a stalled
+                    # software job. The caller can ask for a fresh IDR now.
+                    self.rescue_epoch = self.rescue_number = -1
                     return None
+                if primary is not None and primary.done():
+                    # Starting a software job is not a decoder hand-off.
+                    # Yield to a usable hardware picture even if both futures
+                    # finished in this event loop turn. recv owns its result.
+                    failed = primary.cancelled() or primary.exception() is not None
+                    ready = None if failed else primary.result()
+                    usable = ready is not None and (not self.on_rescue or self._can_resume(ready))
+                    if usable or (failed and not job.done()):
+                        self.rescue_epoch = self.rescue_number = -1
+                        return None
+                    pending.discard(primary)
+                    primary = None
+                if job.done():
+                    break
             packet = job.result()
         except (av.FFmpegError, ValueError, RuntimeError):
             self.rescue_errors += 1
             return None
         if not self._valid(src,era) or packet is None:
             return None
+        if not self.on_rescue:
+            self.rescue_started = now
+            self.on_rescue = True
+            self.rescue_count += 1
+        # Throttle only a preview which actually reached the sender.
+        self.pressure.local_until = max(self.pressure.local_until,time.perf_counter()+.65)
+        src.limit_until = self.pressure.local_until
         self.rescue_number = item.number
         self.rescue_frames += 1
         self.rescue_born = item.born
@@ -434,9 +459,7 @@ class Video:
                 if self.on_rescue:
                     # The old codec may have completed a picture that was
                     # submitted before the fallback. Resume on a new IDR only.
-                    if (not packet.is_keyframe or self.base+packet.pts/90000<self.rescue_started
-                            or (self.rescue_born is not None and (self.primary_born is None
-                                or self.primary_born<self.rescue_born))):
+                    if not self._can_resume(packet):
                         self.request_key()
                         continue
                     self.on_rescue = False

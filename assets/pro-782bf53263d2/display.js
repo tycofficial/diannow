@@ -17,6 +17,7 @@ export class FrameGuard {
   constructor(screen, repair) {
     this.screen = screen
     this.repair = repair
+    this.serial = 0
     this.clear()
   }
 
@@ -32,6 +33,8 @@ export class FrameGuard {
   reveal() {
     clearTimeout(this.timer)
     this.timer = null
+    this.probe = 0
+    this.sourceGreen = null
     this.blocked = false
     if (this.screen.dataset) delete this.screen.dataset.repair
   }
@@ -57,7 +60,24 @@ export class FrameGuard {
     } catch { return false }
   }
 
-  recover(now) {
+  confirm(probe, green) {
+    if (!this.blocked || !this.probe || probe!==this.probe || typeof green!=='boolean') return
+    this.sourceGreen = green
+    if (green) this.reveal()
+  }
+
+  retrySource() {
+    if (!this.blocked) return
+    if (this.screen.readyState>=2 && !this.green()) return this.reveal()
+    // Older hosts cannot distinguish a real green slide from a bad decoder.
+    if (this.sourceGreen==null) return this.reveal()
+    this.repair('source')
+    this.timer = setTimeout(() => {
+      if (this.blocked && this.sourceGreen===false) this.repair('resume')
+    },5000)
+  }
+
+  recover() {
     if (this.blocked) return
     this.blocked = true
     if (this.screen.dataset) this.screen.dataset.repair = '1'
@@ -67,9 +87,9 @@ export class FrameGuard {
       if (!this.blocked) return
       if (!this.green() && this.screen.readyState>=2) { this.reveal(); return }
       this.attempted = performance.now()
-      this.repair(true)
-      // A genuine, solid green source must remain usable after one attempt.
-      this.timer = setTimeout(() => this.reveal(),1500)
+      this.probe = ++this.serial
+      this.timer = setTimeout(() => this.retrySource(),1450)
+      this.repair(true,this.probe)
     },220)
   }
 
@@ -85,10 +105,11 @@ export class FrameGuard {
       this.deadline=now+1550
       this.nextCheck=now
     }
+    if (this.blocked && now<this.nextCheck) return false
     if (this.blocked || (this.checks<8 && now<=this.deadline && now>=this.nextCheck)) {
-      this.nextCheck=now+(++this.checks<3 ? 0 : 185)
+      this.nextCheck=now+(this.blocked ? 70 : ++this.checks<3 ? 0 : 185)
       if (this.green() && (this.blocked || now-this.attempted>10000)) {
-        this.recover(now)
+        this.recover()
         return false
       }
       this.reveal()

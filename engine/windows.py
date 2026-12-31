@@ -380,6 +380,20 @@ def reposition(hwnd, bounds, *, compact=False):
     return bool(place(hwnd,None,bounds.x,bounds.y,bounds.width,bounds.height,flags))
 
 
+def request_normal(app):
+    # SW_RESTORE alone can bring a minimized window back maximized. Use
+    # the window's own workspace coordinates and leave the lease untouched.
+    if not app.available():
+        return False
+    try:
+        state = Position.from_buffer_copy(window_position(app.hwnd))
+    except (OSError,RuntimeError):
+        return False
+    state.flags = 4  # WPF_ASYNCWINDOWPLACEMENT, without RESTORETOMAXIMIZED
+    state.show = 1   # SW_SHOWNORMAL
+    return app.available() and bool(set_place(app.hwnd,c.byref(state)))
+
+
 def restore_window(app, saved, *, minimize=False):
     if not app.available():
         return False

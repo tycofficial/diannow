@@ -58,6 +58,7 @@ class Stream(MediaStreamTrack):
     def __init__(self, allowed, fault):
         super().__init__()
         self.allowed,self.fault = allowed,fault
+        self.confirm_surface = None
         self.output = Profile()
         self.marks = Marks(.055,64)
         self.process = self.consumer = None
@@ -268,6 +269,13 @@ class Stream(MediaStreamTrack):
                             self.bounds = None
                             self.bounds_changed.set()
                         pending[2].set_result(valid)
+                    continue
+                if kind==b"G":
+                    if ticket==self.accepted and self.allowed() and self.confirm_surface:
+                        checked = json.loads(body)
+                        probe,green = checked.get("probe"),checked.get("green")
+                        if type(probe) is int and type(green) is bool:
+                            self.confirm_surface(probe,green)
                     continue
                 if kind==b"D":
                     size = json.loads(body)

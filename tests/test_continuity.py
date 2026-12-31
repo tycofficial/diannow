@@ -14,7 +14,7 @@ from engine.link import payload
 from engine.session import Session
 from engine.stream import Stream, WorkerExited, is_idr
 from engine.video import Video
-from engine.worker import Pump
+from engine.worker import Pump, uniform_green
 
 
 def pixels(value=33, w=96, h=54):
@@ -24,6 +24,15 @@ def pixels(value=33, w=96, h=54):
 
 
 class CaptureProgress(TestCase):
+    def test_green_proof_is_only_a_boolean_for_the_selected_pixels(self):
+        p=pixels(0,w=96,h=54)
+        p[:,:,1]=135
+        self.assertIs(uniform_green(p),True)
+        p[6:18,9:24,0]=93
+        self.assertIs(uniform_green(p),False)
+        self.assertIs(uniform_green(pixels(255)),False)
+        self.assertIsNone(uniform_green(pixels(55,w=1,h=1)))
+
     def test_push_source_delivers_last_change_without_another_callback(self):
         now = [1.]
         box = Latest(60,lambda:now[0])
@@ -105,6 +114,63 @@ class CaptureProgress(TestCase):
 
 
 class EncodingContinuity(IsolatedAsyncioTestCase):
+    async def early_primary(self, *, shown=False, fresh=True, key=True):
+        video=Video(lambda:True,accelerated=False)
+        loop=asyncio.get_running_loop()
+        hold=threading.Event()
+        busy=threading.Event()
+        src=Latest()
+        primary=loop.create_future()
+        packet=SimpleNamespace(pts=90000,is_keyframe=key)
+        fallback=object()
+        def preview(*args):
+            busy.set()
+            hold.wait(2)
+            return fallback
+        try:
+            src.publish(pixels(168))
+            video.switch(src,'window')
+            video._preview=preview
+            video.encoding=(primary,video.era)
+            if shown:
+                video.on_rescue=True
+                video.rescue_count=1
+                video.rescue_number=2
+                video.rescue_born=src.latest.born-.015
+                video.rescue_started=video.base+.1
+            task=asyncio.create_task(video._cover_gap(loop,src,video.era))
+            self.assertTrue(await asyncio.to_thread(busy.wait,1))
+            video.primary_born=src.latest.born-(0 if fresh else .1)
+            primary.set_result(packet)
+            if shown and (not fresh or not key):
+                # A late reference frame must not displace the preview.
+                await asyncio.sleep(.022)
+                hold.set()
+                self.assertIs(await asyncio.wait_for(task,.5),fallback)
+                self.assertTrue(video.on_rescue)
+            else:
+                # The software job has not produced anything yet.
+                self.assertIsNone(await asyncio.wait_for(task,.46))
+                self.assertEqual(video.on_rescue,shown)
+                self.assertEqual(video.rescue_count,int(shown))
+                self.assertEqual(video.rescue_frames,0)
+                self.assertIs(await asyncio.wait_for(video.recv(),.55),packet)
+                self.assertFalse(video.on_rescue)
+                self.assertFalse(hold.is_set())
+        finally:
+            hold.set()
+            video.stop()
+
+    async def test_primary_finishes_while_first_preview_is_in_flight(self):
+        await self.early_primary(key=False)
+
+    async def test_fresh_primary_key_does_not_wait_for_another_preview(self):
+        await self.early_primary(shown=True)
+
+    async def test_stale_or_dependent_primary_must_not_preempt_preview(self):
+        await self.early_primary(shown=True,fresh=False)
+        await self.early_primary(shown=True,key=False)
+
     async def test_delayed_preview_yields_to_new_source_without_queueing(self):
         video = Video(lambda:True,accelerated=False)
         loop = asyncio.get_running_loop()

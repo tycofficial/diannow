@@ -37,6 +37,18 @@ def unpack(request):
     return Target(mode,panel=screen)
 
 
+def uniform_green(pixels):
+    # Test only the current authorized capture. No captured pixel or sample
+    # is sent to the control channel, written to disk or retained here.
+    if pixels.ndim!=3 or pixels.shape[2]<3 or min(pixels.shape[:2])<2:
+        return None
+    height,width = pixels.shape[:2]
+    grid = pixels[::max(1,height//14),::max(1,width//20),:3]
+    lo,hi = int(grid[:,:,1].min()),int(grid[:,:,1].max())
+    return bool((95<=lo<=183 or lo>=230) and hi-lo<=14
+                and grid[:,:,0].max()<=22 and grid[:,:,2].max()<=22)
+
+
 def emit(kind, ticket, body, *args):
     stream = sys.stdout.buffer
     stream.write(payload(kind,ticket,body,*args))
@@ -292,6 +304,12 @@ class Pump:
                     self.input.box.fps = min(self.input.box.fps,30)
                     self.input.enhancement = bool(cmd.get("enhance"))
             elif action=="decoder" and self.current==cmd.get("ticket") and self.input:
+                probe = cmd.get("probe")
+                item = self.input.box.newest
+                if type(probe) is int and item is not None and not self.input.box.closed:
+                    green = uniform_green(item.pixels)
+                    if green is not None:
+                        emit(b"G",self.current,dict(probe=probe,green=green))
                 self.video.reset.set()
                 self.video.request_key()
             elif action=="key":

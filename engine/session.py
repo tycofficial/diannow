@@ -48,6 +48,7 @@ class Session:
         self.changing = False
         self.sizing = None
         self.video = Stream(self.can_send,self.broken)
+        self.video.confirm_surface = self.confirm_surface
         self.audio = Audio(host.router,self.owner,lambda: self.control() and not self.hidden,
                            speaker_allowed=lambda: not self.host.power.active)
         self.pc = peer(self.video,self.audio)
@@ -197,6 +198,10 @@ class Session:
         return (self.authenticated and not self.ended and not self.transport_lost
                 and deliver(self.channels.get("control"),data))
 
+    def confirm_surface(self,probe,green):
+        if self.can_send() and not self.changing:
+            self.send(dict(event="decoderCheck",probe=probe,green=green))
+
     def status(self):
         self.send(dict(event="state",data=self.state()))
 
@@ -262,9 +267,15 @@ class Session:
                 if self.can_send():
                     self.video.request_key()
                     if (msg.get("decoder") is True and self.video.accepted and not self.changing
-                            and self.activity-getattr(self,"decoder_refresh",-10.)>4):
+                            and self.activity-getattr(self,"decoder_refresh",-10.)>
+                            (4 if getattr(self,"decoder_ticket",0)==self.video.accepted else .6)):
                         self.decoder_refresh = self.activity
-                        self.video.push(dict(op="decoder",ticket=self.video.accepted))
+                        self.decoder_ticket = self.video.accepted
+                        cmd = dict(op="decoder",ticket=self.video.accepted)
+                        probe = msg.get("probe")
+                        if type(probe) is int and 0<probe<=2147483647:
+                            cmd["probe"] = probe
+                        self.video.push(cmd)
                         self.host.note("decoder-refresh","surface")
                     elif msg.get("restart") is True:
                         self.viewer_stalled(self.activity)
@@ -568,8 +579,13 @@ class Session:
             actual = target.rect()
             captured = self.video.data.get("sourceWidth"),self.video.data.get("sourceHeight")
             exact = viewport.matches(actual)
-            if exact and captured==(actual.width,actual.height):
-                self.video.request_key()
+            bounds = self.video.bounds
+            size = actual.width,actual.height
+            confirmed = (bounds and bounds[0]==self.video.accepted and bounds[1:3]==size
+                         and 0<=time.perf_counter()-bounds[3]<1.5)
+            if exact and (confirmed or captured==size):
+                if not viewport.pixels:
+                    self.video.request_key()
                 return dict(tip="",independent=target.detached)
         if viewport!=target.view or verify:
             self.sizing = target

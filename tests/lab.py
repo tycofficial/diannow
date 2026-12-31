@@ -178,7 +178,8 @@ class LabSession(Session):
         real_select = self.video.select
         async def test_selection(target, profile, avoid=''):
             if isinstance(self.host.layout,DelayedLayout):
-                self.host.layout.push = self.video.push
+                loop = asyncio.get_running_loop()
+                self.host.layout.push = lambda cmd:loop.call_soon_threadsafe(self.video.push,cmd)
                 return await real_select(target,profile,avoid)
             return await real_select(Target('window',app=self.host.layout.app),profile,avoid)
         self.video.select = test_selection

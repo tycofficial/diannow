@@ -37,7 +37,12 @@ class Viewport:
 
     def matches(self, rect):
         w,h = rect.width,rect.height
-        return min(w,h)>0 and abs((w*self.height)/(h*self.width)-1)<=.016+2/min(w,h)
+        if min(w,h)<=0 or abs((w*self.height)/(h*self.width)-1)>.016+2/min(w,h):
+            return False
+        if self.pixels:
+            wanted_w,wanted_h = self.fit()
+            return w+4>=wanted_w and h+4>=wanted_h
+        return True
 
     def fit(self, min_w=360,min_h=282,limit=2560,*,density=1.):
         # Change the logical size only for viewport or text-zoom changes.
@@ -119,16 +124,38 @@ def narrow_browser(app, view, work, density):
     return width,round(width/ratio)
 
 
+def normalize_for_fit(app, authorized, limit):
+    hwnd = app.hwnd
+    if not win.maximized(hwnd) and not win.minimized(hwnd):
+        return True
+    if not authorized() or not app.available():
+        raise RuntimeError("操作权限已变化")
+    # A minimized window may have been maximized before the user left it.
+    # A GUI thread can finish its restore after its first WM_SIZE.
+    fallback = not win.request_normal(app)
+    retry = time.monotonic()+.15
+    if fallback:
+        win.show_async(hwnd,9)
+    while time.monotonic()<limit:
+        if not authorized() or not app.available():
+            raise RuntimeError("操作权限已变化")
+        if not win.maximized(hwnd) and not win.minimized(hwnd):
+            return True
+        if not fallback and time.monotonic()>=retry:
+            fallback = True
+            win.show_async(hwnd,9)
+        time.sleep(.015)
+    return not (win.maximized(hwnd) or win.minimized(hwnd))
+
+
 def adjust(app, view, work, authorized):
     """Account for invisible borders and application minimum window sizes."""
     hwnd = app.hwnd
     if not app.available() or not authorized():
         raise RuntimeError("无法操作此窗口")
-    if win.maximized(hwnd) or win.minimized(hwnd):
-        win.show_async(hwnd,9)
-        end = time.monotonic()+.55
-        while (win.maximized(hwnd) or win.minimized(hwnd)) and time.monotonic()<end:
-            time.sleep(.015)
+    waiting = "Windows 仍在还原窗口，暂时显示完整画面"
+    if not normalize_for_fit(app,authorized,time.monotonic()+.55):
+        return waiting
     if not authorized() or not app.available():
         raise RuntimeError("窗口不可用")
     win.activate(hwnd)
@@ -144,6 +171,10 @@ def adjust(app, view, work, authorized):
     for attempt in range(5):
         if time.monotonic()>=budget:
             break
+        # Some applications maximize again when activated. Never learn
+        # maximum constraints from that intermediate full-screen rectangle.
+        if not normalize_for_fit(app,authorized,min(budget,time.monotonic()+.38)):
+            return waiting
         outer,inner = win.window_box(hwnd,False),win.window_box(hwnd)
         change_x = inner.x-outer.x
         change_y = inner.y-outer.y
@@ -189,6 +220,8 @@ def adjust(app, view, work, authorized):
             continue
         if min(actual.width,actual.height)<2:
             break
+        if win.maximized(hwnd) or win.minimized(hwnd):
+            continue
         if (not reposted and (actual.width,actual.height)==(inner.width,inner.height)
                 and not view.matches(actual) and not compact and attempt<4):
             reposted = True
@@ -196,7 +229,7 @@ def adjust(app, view, work, authorized):
             # the same request, never manufacture a rotation or resize jiggle.
             continue
         tip = "受应用尺寸限制，已按可用大小适配" if view.pixels else ""
-        if abs(actual.width/actual.height/bounds.ratio-1)<.012:
+        if abs(actual.width/actual.height/bounds.ratio-1)<.012 and view.matches(actual):
             return tip
         if compact:
             break

@@ -54,6 +54,34 @@ assert.equal(l.appliedLead,next)
 l.playout.observe = ()=>95
 l.adjustMovie(null,l.lastPlayout+4100)
 assert(l.appliedLead>next && l.appliedLead<=220)
+const held=l.appliedLead
+l.playout.observe=()=>null
+l.markBias=-63
+l.motionHz=10
+l.encodeAge=203
+l.changeSourceTiming(3000)
+assert.equal(l.appliedLead,held)
+assert.equal(l.markBias,null)
+assert.equal(l.playout.estimate(3001),null)
+assert.equal(l.motionHz,60)
+assert.equal(l.encodeAge,25)
+l.adjustMovie(null,25000,false)
+assert.equal(l.appliedLead,held,'static screen must not shift audio')
+l.captureMs=210
+l.adjustMovie(null,30000,true)
+assert.equal(l.appliedLead,Math.min(220,held+40))
+let adjustments=0
+l.adjustMovie=()=>adjustments++
+const state={event:'state',data:{access:'control',audio:{queueMs:85},video:{sourceState:'motion',newFrameFps:60,sourceAgeMs:13}}}
+l.hold=true
+l.control(state)
+l.hold=false
+l.control({event:'fitting',active:true})
+l.control({...state,data:{...state.data,switching:true}})
+assert.equal(adjustments,0)
+l.control({event:'fitting',active:false})
+l.control(state)
+assert.equal(adjustments,1)
 l.movie(false)
 assert.equal(l.voice.receiver.jitterBufferTarget,155)
 assert.equal(l.picture.receiver.jitterBufferTarget,0)

@@ -118,7 +118,7 @@ class Telemetry {
 export class Link {
   constructor(screen, audio, emit, login, options) {
     this.screen = screen
-    this.guard = new FrameGuard(screen, reset => this.repairDecoder(reset))
+    this.guard = new FrameGuard(screen, (step,probe) => this.repairDecoder(step,probe))
     this.audio = audio
     this.emit = emit
     this.login = login
@@ -267,15 +267,23 @@ export class Link {
     return pc.localDescription.sdp
   }
 
-  repairDecoder(reset) {
+  repairDecoder(reset, probe) {
     if (!this.ready || this.stopped || document.hidden || this.permission==='locked') return
+    if (reset==='source') {
+      this.ctl.send({op:'refresh',restart:true})
+      return
+    }
+    if (reset==='resume') {
+      this.videoIssue(new Error('画面解码异常，正在重新获取同一画面')).catch(()=>{})
+      return
+    }
     const track = this.picture?.receiver?.track
     if (reset && track?.readyState==='live') {
       this.localRefresh=sample()
       try { this.screen.srcObject = new MediaStream([track]) } catch { /* fall back to a fresh keyframe */ }
       this.screen.play().catch(() => this.emit('tapVideo'))
     }
-    this.ctl.send({op:'refresh',decoder:reset})
+    this.ctl.send({op:'refresh',decoder:reset,probe})
   }
 
   watch() {
@@ -294,7 +302,8 @@ export class Link {
       }
       if (el.readyState >= 2 && el.videoWidth && changed && !this.stopped &&
           this.permission !== 'locked' && !document.hidden && this.guard.accept(meta,sample())) {
-        if (this.options.movie && this.options.sound) this.playout.frame(meta,this.voice?.receiver)
+        if (this.options.movie && this.options.sound && !this.hold && !this.pendingMedia)
+          this.playout.frame(meta,this.voice?.receiver)
         const composed = meta?.presentedFrames
         const last = this.telemetry.composited
         const count = composed && last && composed > last ? Math.min(240, composed-last) : 1
@@ -319,6 +328,7 @@ export class Link {
   control(packet) {
     if (!this.active) return
     this.lastControl = sample()
+    if (packet.event==='decoderCheck') return this.guard.confirm(packet.probe,packet.green)
     if (packet.event==='switch' && packet.step==='repair' || packet.event==='fitting' && packet.active) {
       this.mediaRepair(true)
     } else if (packet.event==='resumed' || packet.event==='repairFailed' || packet.event==='fitting') {
@@ -344,14 +354,17 @@ export class Link {
       else if (!packet.data?.switching && this.pendingMedia) this.mediaRepair(false)
       // Do not align an audio stream to the age of a static slide. A
       // low-refresh source in motion is different: it can already be late.
-      if (v?.sourceState === 'motion' && v.newFrameFps >= 7 && Number.isFinite(v.sourceAgeMs)) {
+      const stable = !this.hold && !this.pendingMedia && !this.stopped && !packet.data?.switching &&
+        !this.guard.blocked && !document.hidden && this.permission==='control'
+      const moving = stable && v?.sourceState === 'motion' && v.newFrameFps >= 7
+      if (moving && Number.isFinite(v.sourceAgeMs)) {
         this.encodeAge += .24*(Math.min(210,Math.max(5,v.sourceAgeMs+(v.pipeMs||0)))-this.encodeAge)
         this.motionHz += .3*(Math.min(120,v.newFrameFps)-this.motionHz)
       }
       if (Number.isFinite(queue)) {
         this.captureMs += .26*(Math.min(210,Math.max(20,queue))-this.captureMs)
-        if (this.options.movie && this.options.sound && this.permission==='control') {
-          this.adjustMovie(packet.data?.timing,sample())
+        if (stable && this.options.movie && this.options.sound) {
+          this.adjustMovie(packet.data?.timing,sample(),moving)
         }
       }
       this.emit('state', packet.data)
@@ -368,12 +381,14 @@ export class Link {
       this.repairGrace = this.repairBegan+16500
     } else if (this.pendingMedia) {
       this.pendingMedia = false
+      this.changeSourceTiming(now)
       this.repairGrace = Math.min(this.repairBegan+17500,now+1750)
     }
   }
 
   recoverVideo(data, now = sample()) {
     if (this.hold || this.stopped || !this.streaming || document.hidden || this.permission==='locked') return
+    if (this.guard.blocked && data.age<8000) return
     const busy = now<this.repairGrace && data.age<18500
     if (data.age>1600 && this.fix<1) {
       this.fix = 1
@@ -440,10 +455,10 @@ export class Link {
     lane.send({ ...data, op, seq, ack })
   }
 
-  async setQuality(profile) {
+  async setQuality(profile, quiet = false) {
     const result = await this.call('quality', profile)
     this.quality = profile
-    if (result.tip) this.emit('notice', { text: result.tip })
+    if (!quiet && result.tip) this.emit('notice', { text: result.tip })
   }
 
   async view(spec, initial = false) {
@@ -463,11 +478,11 @@ export class Link {
       while (this.active && this.latestAppearance <= next) {
         if (this.stopped || this.permission === 'locked') throw new DOMException('画面已暂停','MediaPaused')
         const elapsed = sample() - ack
-        if (elapsed > 1200 && !retry) {
+        if (elapsed > 1200 && !retry && !this.guard.blocked) {
           this.ctl.send({ op:'refresh' })
           retry = 1
         }
-        if (elapsed > 2600 && retry === 1) {
+        if (elapsed > 2600 && retry === 1 && !this.guard.blocked) {
           this.ctl.send({ op:'refresh',restart:true })
           retry = 2
         }
@@ -476,6 +491,7 @@ export class Link {
       }
       if (!this.active) throw new DOMException('已断开','AbortError')
       if (this.stopped || this.permission === 'locked') throw new DOMException('画面已暂停','MediaPaused')
+      this.changeSourceTiming(sample())
       this.emit('selected', { ...result, spec })
       return result
     } finally {
@@ -519,7 +535,17 @@ export class Link {
     return Math.round(Math.max(5,Math.min(220,lead))/5)*5
   }
 
-  adjustMovie(timing, now) {
+  changeSourceTiming(now) {
+    // Preserve the working playout targets and audio track. The new source
+    // has its own capture cadence and cannot use the old picture timestamps.
+    this.playout.reset()
+    this.markBias = null
+    this.playoutConfirmed = now
+    this.encodeAge = 25
+    this.motionHz = 60
+  }
+
+  adjustMovie(timing, now, moving = true) {
     const measured = this.playout.observe(timing,now)
     const elapsed = now-this.lastPlayout
     if (Number.isFinite(measured) && this.playout.spread<185) {
@@ -533,9 +559,9 @@ export class Link {
         this.applyPlayout(true,next)
         this.markBias = null
       }
-    } else if (now-this.playoutConfirmed>6000 && elapsed>3500) {
-      const estimated = this.alignment()
-      if (Math.abs(estimated-this.appliedLead)>=25) this.applyPlayout(true,estimated)
+    } else if (moving && now-this.playoutConfirmed>6000 && elapsed>3500) {
+      const delta = this.alignment()-this.appliedLead
+      if (Math.abs(delta)>=25) this.applyPlayout(true,this.appliedLead+Math.min(40,Math.max(-40,delta)))
     }
   }
 

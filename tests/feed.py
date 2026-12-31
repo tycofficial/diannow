@@ -112,7 +112,7 @@ if __name__ == "__main__":
             if index:
                 item.app = True
                 item.size = {1:(800,600),2:(1280,720),3:(900,900)}[index]
-            if index==3:
+            if index==3 and not os.environ.get('PRO_STUCK_BROWSER'):
                 green.set()
             else:
                 green.clear()

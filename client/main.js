@@ -271,12 +271,20 @@ class Studio {
     return { tier:this.tier === 'auto' ? tier : this.tier, hz:this.rate, explicit:this.tier !== 'auto' }
   }
 
-  async apply() {
+  async prepareWindow(owner, viewport) {
+    // The same selection can remove the toolbars and cross an automatic
+    // resolution boundary. Set that tier first, without fitting the old app.
+    if (viewport.pixels && owner.quality?.tier!==viewport.pixels) {
+      await owner.setQuality({...this.profile(),tier:viewport.pixels},true)
+    }
+  }
+
+  async apply(resize = true) {
     const request = this.profile()
     const owner = this.link
     if (JSON.stringify(owner?.quality) !== JSON.stringify(request)) await owner.setQuality(request)
     if (this.link !== owner) return
-    if (this.pixels && this.mode === 'window') {
+    if (resize && this.pixels && this.mode === 'window') {
       try { await this.fit() }
       catch (e) {
         this.pixels = false
@@ -301,10 +309,12 @@ class Studio {
       if (key!==this.lastFit) return this.refit()
       // One verification per settled size, even without a resize event.
       if (selected.checked===key) return
-      if (fitsScreen(view,this.screen.videoWidth,this.screen.videoHeight)) return
+      // Matching proportions alone cannot prove the requested pixel count.
+      // Let the host compare the native bounds before the encoder's scaling.
+      if (!view.pixels && fitsScreen(view,this.screen.videoWidth,this.screen.videoHeight)) return
       selected.checked=key
       this.run(() => this.fit(true))
-    },260)
+    },140)
   }
 
   async fit(verify = false) {
@@ -337,6 +347,9 @@ class Studio {
       if (!verify && key === this.lastFit) break
       let result
       try {
+        await this.prepareWindow(job.owner,viewport)
+        if (!valid()) return
+        if (key!==JSON.stringify(this.viewport())) { job.again=true; continue }
         result = await job.owner.call('fit',verify ? {viewport,verify:true} : {viewport})
       } catch (e) {
         if (!valid()) return
@@ -517,9 +530,11 @@ class Studio {
       if (spec.mode==='window') {
         visualBounds()
         await frame()
+        if (current !== this.link || !current.ready) return
         spec.viewport = this.viewport()
+        await this.prepareWindow(current,spec.viewport)
       }
-      if (current !== this.link) return
+      if (current !== this.link || !current.ready) return
       await current.view(spec)
       if (current !== this.link || !current.active) return
       this.render('ready',this.access === 'view' ? '仅查看' : '已连接')
@@ -666,10 +681,13 @@ class Studio {
       const revision = state.revision
       if (state.access === 'locked') return this.locked()
       if (state.power.mode === 'deep') return this.onPower(state.power)
-      await this.apply()
+      await this.apply(false)
+      if (!alive() || this.accessRevision !== revision || this.parked) return
+      const viewport = this.viewport()
+      await this.prepareWindow(owner,viewport)
       if (!alive() || this.accessRevision !== revision || this.parked) return
       owner.stopped = false
-      const video = owner.view({mode:'resume',viewport:this.viewport()})
+      const video = owner.view({mode:'resume',viewport})
       if (state.access === 'control') owner.enableDevices()
       await video
       if (!alive() || owner.stopped || this.accessRevision !== revision) return
