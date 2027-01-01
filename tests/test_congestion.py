@@ -36,6 +36,42 @@ class Feedback(TestCase):
         self.assertTrue(sample(11,15,21))
         self.assertEqual(p.scale,1.)
 
+    def test_low_effective_performance_needs_saturation_and_is_temporary(self):
+        p=Pressure()
+        for speed,load in ((19,12),(120,100),(0,100),(None,90),(float("nan"),97)):
+            self.assertFalse(p.capacity(1,speed,load))
+        self.assertEqual(p.scale,1.)
+        self.assertLess(p.drain_until,0)
+        self.assertTrue(p.capacity(2,19.05,97.24))
+        self.assertTrue(p.capacity(3,19.04,100))
+        self.assertFalse(p.capacity(4,113,70))
+        self.assertGreater(p.drain_until,4)
+        self.assertLess(p.drain_until,6)
+        self.assertLessEqual(p.local_until,7)
+        self.assertEqual(p.scale,1.)
+
+    def test_deep_queue_limits_capture_and_encoding_until_responsive(self):
+        from engine.frames import Latest,SampleClock
+        p=Pressure()
+        p.update(1,dict(seq=1,ice=11,latency=10),11,8,60,24,24)
+        p.update(2,dict(seq=2,ice=965,latency=972),16,8,60,24,24)
+        p.update(4,dict(seq=3,ice=2823,latency=905),30,8,60,4,4)
+        s=Latest(60)
+        s.limit_until=p.local_until
+        s.drain_until=p.drain_until
+        self.assertEqual(s.cadence(6.1),5)
+        self.assertEqual(s.cadence(7.6),15)
+        self.assertEqual(s.cadence(8.),60)
+        clock=SampleClock()
+        clock.note(5.,60,1)
+        start,end=clock.bounds(5.,60,busy=True,draining=True)
+        self.assertAlmostEqual(start,5.2)
+        self.assertGreaterEqual(end,start)
+        self.assertEqual(clock.bounds(5.,60,True,busy=True,draining=True)[0],5.)
+        self.assertLess(clock.bounds(5.,60)[0],5.02)
+        # A healthy second viewer has no shared queue or rate cap.
+        self.assertEqual(Latest(60).cadence(6.1),60)
+
     def test_queue_needs_two_signals_and_a_rise_over_route_baseline(self):
         p=Pressure()
         for n in range(1,12):

@@ -1,6 +1,7 @@
 """Exercise the production Host.open path with a disposable paired device.
 
-The Windows guard stays locked. The peers bind only the loopback address.
+The peers bind only the loopback address. Default tests keep the guard locked.
+Optional --generated uses a synthetic test guard and a chart-only source.
 No request to view or control hardware is made, even after verification.
 """
 from __future__ import annotations
@@ -9,6 +10,7 @@ import argparse
 import asyncio
 import contextlib
 import json
+import os
 import secrets
 import tempfile
 import time
@@ -48,7 +50,8 @@ async def roundtrip(host, handle, key, public):
     ticket = secrets.token_hex(16)
     base = time.perf_counter()
     peer = RTCPeerConnection(RTCConfiguration(iceServers=[],bundlePolicy=RTCBundlePolicy.MAX_BUNDLE))
-    peer.addTransceiver("video", direction="recvonly")
+    picture = peer.addTransceiver("video", direction="recvonly")
+    charts = getattr(host,"generated",False)
     peer.addTransceiver("audio", direction="sendrecv")
     lane = peer.createDataChannel("control")
     replies = asyncio.Queue()
@@ -73,7 +76,8 @@ async def roundtrip(host, handle, key, public):
         assert host.snapshot()["pendingLogin"]==1
         assert not host.snapshot()["desktopSessions"]
         session = next(s for s in host.sessions.values() if s.page==page)
-        assert not session.authenticated and not session.control() and not session.video.active
+        assert not session.authenticated and not session.control()
+        assert not session.video.accepted and (charts or not session.video.active)
         assert not session.can_send() and not session.can_input()
 
         async def call(op, **fields):
@@ -96,24 +100,57 @@ async def roundtrip(host, handle, key, public):
             return body
 
         hello = await auth("hello")
-        assert not session.authenticated and not session.video.active
+        assert not session.authenticated and not session.video.accepted
+        assert charts or not session.video.active
         reply = await auth("connect",nonce=hello["nonce"])
         assert reply["accepted"] and session.authenticated
-        state = await call("state")
-        assert state["access"]=="locked" and state["view"]=="off"
+        state = await call("state",connectionKind="open")
+        assert state["access"]==("control" if charts else "locked") and state["view"]=="off"
         assert not state["video"]["videoActive"] and host.snapshot()["desktopSessions"]==1
+        metrics={}
+        if charts:
+            assert not public and session.video.worker_module=="tests.feed"
+            view=await call("view",mode="desktop",confirmDisplay=True)
+            first=await asyncio.wait_for(picture.receiver.track.recv(),5)
+            assert (first.width,first.height)==(480,270)
+            metrics.update(decodeMs=elapsed(),warm=session.video.prepared)
+            assert not session.connection.shown
+            lane.send(compact(dict(op="visible",ticket=view["frameTicket"],browserMs=elapsed())))
+            second=await asyncio.wait_for(picture.receiver.track.recv(),4)
+            assert second.pts>first.pts
+            async with asyncio.timeout(2):
+                while not session.connection.shown:
+                    await asyncio.sleep(.01)
+            assert session.connection.stage=="visible"
         lane.send(compact(dict(op="bye")))
         await asyncio.wait_for(session.closed.wait(),6)
         assert len(host.sessions)==0
-        return dict(openMs=ready,verifiedAndClosedMs=elapsed())
+        assert not session.video.active and not session.video.accepted
+        return dict(openMs=ready,verifiedAndClosedMs=elapsed(),**metrics)
     finally:
         await peer.close()
 
 
-async def main(path, public, cycles=2):
+async def main(path, public, cycles=2, charts=False):
     handle,key = temporary_identity(path)
     host = Host(path)
     host.servers = ()
+    if charts:
+        if public:
+            raise ValueError("Generated media is local only")
+        from types import SimpleNamespace
+        from tests.lab import LabSession, SyntheticGuard, DummyRouter, DelayedLayout, LabPower
+        os.environ["PRO_GENERATED_SIZE"]="480x270"
+        os.environ["PRO_SOURCE_HZ"]="6"
+        host.guard=SyntheticGuard(host.access)
+        host.layout=DelayedLayout()
+        host.router=DummyRouter()
+        host.power=LabPower(path,host.router)
+        host.loaded=SimpleNamespace(Session=LabSession)
+        host.generated=True
+        host.calibration=host.reflect=host.testing=False
+        host.fail_views=0
+        host.audit=[]
     job = asyncio.create_task(host.broker.run()) if public else None
     try:
         if job:
@@ -127,6 +164,7 @@ async def main(path, public, cycles=2):
         if job:
             job.cancel()
             await asyncio.gather(job,return_exceptions=True)
+        await host.reserve.close()
         await host.exchange.close()
         await asyncio.gather(*(s.close() for s in tuple(host.sessions.values())), return_exceptions=True)
 
@@ -135,9 +173,12 @@ if __name__=="__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument('--public',action='store_true')
     parser.add_argument('--cycles',type=int,default=2,choices=range(1,21))
+    parser.add_argument('--generated',action='store_true')
     opts = parser.parse_args()
+    if opts.public and opts.generated:
+        parser.error('use local signaling for generated frames')
     if opts.public and opts.cycles>2:
         parser.error('use local signaling for repeated connections')
     with tempfile.TemporaryDirectory(prefix='pro-join-') as path:
         with patch('aioice.ice.get_host_addresses',return_value=['127.0.0.1']):
-            asyncio.run(main(Path(path),opts.public,opts.cycles))
+            asyncio.run(main(Path(path),opts.public,opts.cycles,opts.generated))

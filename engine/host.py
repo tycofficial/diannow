@@ -10,6 +10,7 @@ from pathlib import Path
 
 from . import NAME,RELEASE
 from .access import Vault,atom,pack
+from .capacity import Capacity
 from .connection import Connection
 from .endpoints import Router
 from .output import Speakers
@@ -43,6 +44,9 @@ class Host:
         self.cpu_sample = self.hot_since = None
         self.cpu_busy = None
         self.paced_at = -1e9
+        self.capacity = Capacity()
+        self.performance = None
+        self.measurement_due = asyncio.Event()
         self.minimum_mb = 0
         self.last_power_change = None
         self.notes = []
@@ -79,7 +83,7 @@ class Host:
         stats = dict(t=int(time.time()),pid=os.getpid(),ev="performance",**session.video.metrics(),
                      client=session.rx if fresh else {},firstFrameMs=session.last_frame,link=session.stats,
                      loopPeakMs=round(self.peak,1),frameTicket=session.video.accepted,
-                     cpuBusy=self.cpu_busy,**session.audio.report())
+                     cpuBusy=self.cpu_busy,cpuPerformance=getattr(self,"performance",None),**session.audio.report())
         if getattr(session,"connection",None):
             stats["flow"] = session.connection.flow
         self.samples[session.owner] = stats
@@ -270,10 +274,32 @@ class Host:
         for s in active:
             s.video.ease()
 
+    async def measure_capacity(self):
+        # One provider for all viewers. The first query can take a second:
+        # never load it on a negotiation, encoder or capture path.
+        while not self.halt.is_set():
+            await self.measurement_due.wait()
+            self.measurement_due.clear()
+            if self.cpu_busy is None:
+                continue
+            sample = await asyncio.to_thread(self.capacity.sample)
+            if self.capacity.disabled or self.halt.is_set():
+                return
+            if self.cpu_busy is None or not sample:
+                self.performance = None
+                continue
+            self.performance,busy = sample
+            if self.performance<38 and busy>=89:
+                for s in tuple(self.sessions.values()):
+                    if (s.can_send() and not s.changing and s.video.active
+                            and s.video.accepted and s.video.handed_ticket==s.video.accepted):
+                        s.video.push(dict(op="capacity",ticket=s.video.accepted,
+                                          performance=self.performance,busy=busy))
+
     async def observe(self):
         # Independent of status writes. Record long scheduling gaps even if
         # there was no active video session to generate a performance sample.
-        recorded = time.monotonic()
+        recorded = measured = time.monotonic()
         while not self.halt.is_set():
             step = .5 if self.sessions else 2.
             expected = time.monotonic()+step
@@ -282,6 +308,12 @@ class Host:
             lag = max(0,round((now-expected)*1000,1))
             self.peak = max(self.peak,lag)
             self.protect_control(now,lag)
+            if self.cpu_busy is None:
+                self.performance = None
+            elif (not self.capacity.disabled and now-measured>=.95 and
+                  any(s.can_send() and s.video.handed_ticket for s in self.sessions.values())):
+                measured = now
+                self.measurement_due.set()
             if lag>=750 or now-recorded>=120:
                 self.note("host-delay" if lag>=750 else "host-memory",
                           ms=lag,registered=self.broker.live,sessions=len(self.sessions),
@@ -356,7 +388,8 @@ class Host:
             self.note("power-error",type(exc).__name__)
         self.note("start",minimumMB=self.minimum_mb,**memory_sample())
         tasks = [asyncio.create_task(self.maintain(role,job))
-                 for role,job in (("status",self.clocks),("broker",self.broker.run),("monitor",self.observe))]
+                 for role,job in (("status",self.clocks),("broker",self.broker.run),("monitor",self.observe),
+                                  ("capacity",self.measure_capacity))]
         try:
             await self.halt.wait()
         finally:
@@ -369,6 +402,8 @@ class Host:
             self.media_timer.update(False)
             self.priority.update(False)
             self.guard.stop()
+            if self.capacity.api:
+                await asyncio.to_thread(self.capacity.close)
             self.note("exit")
             await self.statistics()
 

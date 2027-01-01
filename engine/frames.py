@@ -88,9 +88,11 @@ class Latest:
         self.ready = threading.Condition()
         self.rate = Rate()
         self.suppressed = 0
-        self.limit_until = -1e9
+        self.limit_until = self.drain_until = -1e9
 
     def cadence(self, now):
+        if now<self.drain_until:
+            return min(self.fps,5)
         return min(self.fps,15) if now<self.limit_until else self.fps
 
     def touch(self):
@@ -249,8 +251,19 @@ class Pressure:
         self.assembly_at = -1e9
         self.last_probe = -1e9
         self.cooldown = -1e9
-        self.local_until = -1e9
+        self.local_until = self.drain_until = -1e9
         self.last_warning = -1e9
+
+    def capacity(self, now, performance, busy):
+        # A ~400 MHz episode on a 2.1 GHz laptop can begin before any
+        # receiver report. Low frequency by itself is normal when idle.
+        if (not self.number(performance,500) or not self.number(busy,100)
+                or performance<=0 or performance>=38 or busy<89):
+            return False
+        self.local_until = max(self.local_until,now+4.)
+        self.drain_until = max(self.drain_until,now+2.6)
+        self.good = 0
+        return True
 
     def backpressure(self, now):
         # A single late scheduler tick limits redundant work only. Require
@@ -326,10 +339,15 @@ class Pressure:
             self.route_floor = min(self.route_floor or ice,ice)
         baseline = self.route_floor or 0.
         threshold = max(260,baseline+175,baseline*1.8)
-        queue = (sent>=5 and self.number(ice,60000) and self.number(control,60000)
+        queue = ((sent>=5 or now<self.drain_until) and self.number(ice,60000) and self.number(control,60000)
                  and min(ice,control)>threshold)
         self.queued_reports = self.queued_reports+1 if queue else 0
         if queue and (self.queued_reports>=2 or min(ice,control)>max(750,baseline*3)):
+            # Resolution alone did not unblock multi-second queues. Cut
+            # production for that viewer before encoding, never discard
+            # packets from an already-encoded reference chain.
+            if min(ice,control)>max(700,baseline*2.5):
+                self.drain_until = now+3.5
             self.local_until = max(self.local_until,now+4.)
             self.cooldown = max(self.cooldown,now+7.)
             return self.congested(now)
@@ -413,7 +431,7 @@ class SampleClock:
         self.changed_at = None
         self.sparse = False
 
-    def bounds(self, now, hz, urgent=False, *, busy=False):
+    def bounds(self, now, hz, urgent=False, *, busy=False, draining=False):
         if not self.serial or urgent:
             return now, now+.4
         # Publication already owns the cadence. A second full-frame delay
@@ -421,7 +439,10 @@ class SampleClock:
         start = self.last + .35/hz
         # Slow down gradually after motion. Abruptly changing from 60 Hz to
         # one sample per half-second builds decoder jitter on the return edge.
-        if busy:
+        if draining:
+            start = self.last+1/min(5,hz)
+            hold = max(.20,min(.45,.17+.05*self.idle))
+        elif busy:
             start = self.last+1/min(15,hz)
             hold = .08 if self.flush else min(.45,.16+.045*self.idle)
         elif self.flush:

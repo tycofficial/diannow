@@ -375,6 +375,8 @@ class Pump:
                 self.video.request_key()
             elif action=="burst":
                 self.video.congestion()
+            elif action=="capacity" and self.current==cmd.get("ticket"):
+                self.video.capacity(cmd.get("performance"),cmd.get("busy"))
             elif action=="backpressure":
                 self.video.backpressure()
             elif action=="quality":

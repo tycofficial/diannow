@@ -219,6 +219,7 @@ class Video:
             previous.close()
         if source:
             source.limit_until = self.pressure.local_until
+            source.drain_until = self.pressure.drain_until
             self.alive.set()
         else:
             self.alive.clear()
@@ -291,7 +292,8 @@ class Video:
             if key:
                 self.refresh.clear()
             before = time.perf_counter()
-            earliest, latest = self.clock.bounds(before,hz,key,busy=before<self.pressure.local_until)
+            earliest, latest = self.clock.bounds(before,hz,key,busy=before<self.pressure.local_until,
+                                                 draining=before<self.pressure.drain_until)
             if self.codec.key_due:
                 latest = min(latest,max(earliest,self.codec.key_at+.201))
             frame = src.pick(-1 if key else self.clock.serial,earliest,latest,self.refresh)
@@ -457,6 +459,10 @@ class Video:
                 delay = .32 if idle and self._last_request<=self.last_sent else (.16 if large else .105)
             else:
                 delay = .24 if self.last_sent>self.switched_at else .48
+                # Intentional pacing is not an encoder hang. Leave room
+                # for a full sampling interval before starting CPU rescue.
+                if time.perf_counter()<self.pressure.drain_until:
+                    delay = max(delay,.46)
                 if active_era!=era:
                     delay = .30
             if not work.done():
@@ -503,6 +509,12 @@ class Video:
             return packet
         raise asyncio.CancelledError
 
+    def capacity(self, performance, busy):
+        src = self.source
+        if src and self.pressure.capacity(time.perf_counter(),performance,busy):
+            src.limit_until = self.pressure.local_until
+            src.drain_until = self.pressure.drain_until
+
     def congestion(self):
         if self.source and self.pressure.congested(time.perf_counter()):
             self.request_key()
@@ -525,6 +537,7 @@ class Video:
                                 self.output.hz,src.rate.hz(),self.sent.hz(),width*height):
             self.request_key()
         src.limit_until = self.pressure.local_until
+        src.drain_until = self.pressure.drain_until
 
     def metrics(self):
         src, enc = self.source, self.sending_codec
@@ -532,6 +545,7 @@ class Video:
         age = self.rescue_age if self.on_rescue else self.last_source_age
         return dict(mode=self.mode, targetFps=self.output.hz, qualityTier=self.output.tier,
                     localLimit=time.perf_counter()<self.pressure.local_until,
+                    draining=time.perf_counter()<self.pressure.drain_until,
                     frameWidth=fmt[0], frameHeight=fmt[1], sourceFps=src.rate.hz() if src else 0,
                     sendFps=self.sent.hz(), newFrameFps=self.changes.hz(),
                     encodeMs=round(enc.mean,2),captureWaitMs=round(self.last_wait,1),

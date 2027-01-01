@@ -193,6 +193,47 @@ class Progress(unittest.TestCase):
 
 
 class Retirement(unittest.IsolatedAsyncioTestCase):
+    async def test_capacity_does_no_work_until_requested_and_skips_retired_tickets(self):
+        wake=asyncio.Event()
+        meter=NS(disabled=False,sample=Mock(return_value=(19.05,97)))
+        def viewer(ticket):
+            return NS(can_send=lambda:True,changing=False,
+                      video=NS(active=True,accepted=ticket,handed_ticket=ticket,push=Mock()))
+        live,other,retired,hidden=viewer(4),viewer(5),viewer(6),viewer(7)
+        retired.video.handed_ticket=5
+        hidden.can_send=lambda:False
+        h=NS(halt=asyncio.Event(),capacity=meter,cpu_busy=None,measurement_due=wake,
+             sessions=dict(a=live,b=other,c=retired,d=hidden))
+        job=asyncio.create_task(Host.measure_capacity(h))
+        try:
+            wake.set()
+            await asyncio.sleep(0)
+            meter.sample.assert_not_called()
+            h.cpu_busy=100
+            wake.set()
+            async with asyncio.timeout(2):
+                while not live.video.push.called:
+                    await asyncio.sleep(.01)
+            meter.sample.assert_called_once()
+            for s in (live,other):
+                s.video.push.assert_called_once_with(dict(op="capacity",ticket=s.video.accepted,
+                                                     performance=19.05,busy=97))
+            retired.video.push.assert_not_called()
+            hidden.video.push.assert_not_called()
+        finally:
+            job.cancel()
+            await asyncio.gather(job,return_exceptions=True)
+
+    async def test_missing_counter_does_not_force_slow_video(self):
+        from engine.capacity import Capacity
+        meter=Capacity()
+        with patch("engine.capacity.c.WinDLL",side_effect=OSError("missing")) as dll:
+            self.assertIsNone(meter.sample())
+            self.assertIsNone(meter.sample())
+            dll.assert_called_once()
+        self.assertTrue(meter.disabled)
+        meter.close()
+
     async def test_audio_only_failure_does_not_drop_video_or_control(self):
         jobs=[]
         s=NS(ended=False,transport_lost=False,authenticated=True,activity=time.monotonic(),
