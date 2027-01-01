@@ -290,7 +290,7 @@ class LabSession(Session):
             return await super().command(req)
         if req["op"]=="power" and self.host.generated:
             return await super().command(req)
-        if req["op"] not in ("view","state","quality","fit","audio","hide","monitors","powerOffPrepare"):
+        if req["op"] not in ("view","state","quality","fit","audio","hide","monitors","powerOffPrepare","rejoin"):
             raise PermissionError()
         return await super().command(req)
 
@@ -421,10 +421,15 @@ async def serve(folder,seconds,width,height,freeze,static,public_broker,generate
         if generated and static and not public_broker and os.environ.get("PRO_STARTUP_TEST")=="1":
             if wanted=="index.html" and req.query.get("serial")=="1":
                 import re
+                # Use the same app and stylesheet as separate blocking files
+                # for the control group. The production entry is a single page.
                 html = (path/"index.html").read_text(encoding="utf8")
-                html = re.sub(r'  <script type="module" async>.*?</script>', '',html,flags=re.S)
-                html = re.sub(r'^ +<link rel="modulepreload" [^>]*?/(input|panels|transfers|tools|graphics)\.js">$',
-                              '',html,flags=re.M)
+                prefix = "./assets/pro-"+json.loads((path/"version.json").read_text())["asset"]+"/"
+                html = re.sub(r'<script id="directory-start">.*?</script>', '',html,flags=re.S)
+                html = re.sub(r'<style data-studio>.*?</style>',
+                              '<link rel="stylesheet" href="'+prefix+'studio.css">',html,flags=re.S)
+                html = re.sub(r'<script type="module" data-entry="[^"]+">.*?</script>',
+                              '<script type="module" src="'+prefix+'main.js"></script>',html,flags=re.S)
                 return web.Response(text=html,content_type="text/html",headers={"Cache-Control":"no-store"})
             if wanted.startswith("assets/") or wanted=="wifi/host-directory.json":
                 await asyncio.sleep(.26)
@@ -543,6 +548,7 @@ async def serve(folder,seconds,width,height,freeze,static,public_broker,generate
         if network:
             network.cancel()
             await asyncio.gather(network,return_exceptions=True)
+        await host.reserve.close()
         await host.exchange.close()
         await asyncio.gather(*(s.close() for s in list(host.sessions.values())),return_exceptions=True)
         await runner.cleanup()

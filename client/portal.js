@@ -84,38 +84,31 @@ async function stored(name, value) {
   }
 }
 
-// The shell and first connection share a single, short-lived GET. A later
-// reconnect must observe the current directory, even in the same document.
-let firstLookup = null, started = false
-export function prepareDirectory() {
-  if (started || firstLookup || !isSecureContext || !subtle ||
-      typeof window.RTCPeerConnection?.prototype?.addTransceiver !== 'function' ||
-      typeof window.WebSocket !== 'function') return
-  const job = readDirectory()
-  job.catch(() => {}) // the main module may still be loading or fail to load
-  firstLookup = { job, at: performance.now() }
-}
-
-export function directory() {
-  started = true
-  const early = firstLookup
-  firstLookup = null
-  return early && performance.now()-early.at < 8500 ? early.job : readDirectory()
-}
-
-async function readDirectory() {
+// A fresh, non-redirected directory is required on every reconnect. The
+// parser may already have started the first GET, even on a slow mobile link.
+export async function directory() {
   if (!isSecureContext || !subtle) throw new Error('请在浏览器中用 HTTPS 打开原网址')
-  const abort = new AbortController()
-  const timer = setTimeout(() => abort.abort(), 8500)
+  const head = document.getElementById('directory-start')
+  let lookup = head?.lookup
+  if (head) delete head.lookup
+  if (lookup && performance.now()-lookup.at>=8500) {
+    lookup.controller.abort()
+    lookup = null
+  }
+  const controller = lookup?.controller || new AbortController()
+  const timer = lookup ? null : setTimeout(()=>controller.abort(),8500)
   let d
   try {
-    const response = await fetch('./wifi/host-directory.json', {
-      cache: 'no-store', credentials: 'omit', redirect: 'error', signal: abort.signal
-    })
-    if (!response.ok) throw new Error('暂时读不到电脑信息')
-    d = await response.json()
+    if (lookup) d = await lookup.request
+    else {
+      const response = await fetch('./wifi/host-directory.json',{
+        cache:'no-store', credentials:'omit', redirect:'error', signal:controller.signal
+      })
+      if (!response.ok) throw new Error('暂时读不到电脑信息')
+      d = await response.json()
+    }
   } catch (error) {
-    if (abort.signal.aborted) throw new Error('暂时无法读取电脑信息')
+    if (controller.signal.aborted) throw new Error('暂时无法读取电脑信息')
     throw error
   } finally {
     clearTimeout(timer)
@@ -205,17 +198,37 @@ export class Portal {
     signal.addEventListener('abort', this.bound, {once:true})
   }
 
-  async identity(force) {
-    const saved = await stored('access')
-    const {host,authEpoch} = this.record
+  async identity(force, directory = this.record) {
+    const [record,saved] = await Promise.all([directory,force ? null : stored('access')])
+    if (this.signal.aborted || this.closed) throw new DOMException('已取消','AbortError')
+    this.record = record
+    this.host = record.host
+    const {host,authEpoch} = record
     this.account = !force && saved?.host === host && saved?.authEpoch === authEpoch
       && /^d-[a-f0-9]{32}$/.test(saved.handle) && saved.key ? saved : await provisional(this.record)
   }
 
-  async open() {
+  dial() {
     const url = new URL('wss://0.peerjs.com/peerjs')
-    url.search = new URLSearchParams({ key: 'peerjs', id:this.id, token: identifier(), version:'1.5.5' })
-    const socket = this.socket = new WebSocket(url)
+    url.search = new URLSearchParams({key:'peerjs',id:this.id,token:identifier(),version:'1.5.5'})
+    return new WebSocket(url)
+  }
+
+  async open(previous) {
+    // Same document only. A fresh offer, peer and challenge are mandatory,
+    // regardless of which route delivers the offer.
+    const existing = previous?.take()
+    const early = !existing && globalThis.document?.getElementById('directory-start')?.takeSocket?.()
+    if (existing) {
+      this.id = existing.id
+      this.direct = previous.ask
+      this.finishPrevious = previous.finish
+    } else {
+      previous?.close()
+      if (early) this.id = early.id
+    }
+    const socket = this.socket = existing?.socket || early?.socket || this.dial()
+    if (existing || early?.ready) this.ready.resolve()
     socket.onmessage = e => {
       let packet
       try { packet = JSON.parse(e.data) } catch { return }
@@ -236,8 +249,10 @@ export class Portal {
     await deadline(this.ready.promise, 8500, '连接服务暂时没有响应')
     if (this.closed) throw new Error('信令连接已断开')
     this.timer = setInterval(() => {
-      if (socket.readyState === WebSocket.OPEN) socket.send('{"type":"HEARTBEAT"}')
-    }, 5000)
+      if (socket.readyState === WebSocket.OPEN) {
+        try { socket.send('{"type":"HEARTBEAT"}') } catch { this.close() }
+      }
+    }, 6500)
   }
 
   async offer(page, sdp, resent) {
@@ -250,7 +265,8 @@ export class Portal {
     this.expected = 'mc_' + rid
     const payload = {connectionId:this.expected,type:'media',
                      sdp:{type:'offer',sdp:brief},metadata}
-    const envelope = JSON.stringify({type:'OFFER',dst:this.host,payload})
+    const request = {type:'OFFER',dst:this.host,payload}
+    const envelope = JSON.stringify(request)
     const response = this.pending = defer()
     this.accept = packet => {
       const sdp = packet.sdp.sdp
@@ -265,7 +281,21 @@ export class Portal {
         if (count) resent?.(count)
       } catch { response.reject(new Error('协商请求未发出')) }
     }
-    send()
+    let backup, sent = false
+    const relay = () => {
+      if (sent || this.pending !== response) return
+      sent = true
+      send()
+    }
+    if (this.direct && identity.handle.startsWith('d-')) {
+      backup = setTimeout(relay,420)
+      Promise.resolve().then(()=>this.direct(request)).then(packet=>{
+        if (this.pending !== response) return
+        if (packet?.type==='media' && packet.connectionId===this.expected && packet.sdp?.type==='answer') {
+          this.accept(packet)
+        } else relay()
+      }).catch(relay)
+    } else relay()
     // A retry is byte-for-byte the same authenticated request. While a host
     // is starting it coalesces duplicates. Once ready it reuses the answer.
     const retries = [1550,3450,6100,9900,14100].map((ms,i) => setTimeout(()=>send(i+1),ms))
@@ -275,7 +305,9 @@ export class Portal {
       return answer
     } finally {
       retries.forEach(clearTimeout)
+      clearTimeout(backup)
       this.pending = this.accept = null
+      this.releasePrevious()
     }
   }
 
@@ -322,10 +354,37 @@ export class Portal {
     throw new DOMException('已取消','AbortError')
   }
 
+  handoff() {
+    const {socket,id} = this
+    if (this.closed || this.pending || !this.answerDigest || socket?.readyState !== WebSocket.OPEN) return
+    this.socket = null
+    socket.onclose = socket.onerror = socket.onmessage = null
+    this.close()
+    let available = true
+    const close = () => {
+      if (available) socket.close()
+      available = false
+      clearTimeout(timer)
+    }
+    const timer = setTimeout(close,2500)
+    return { close, take() {
+      if (!available || socket.readyState!==WebSocket.OPEN) { close(); return }
+      available = false
+      clearTimeout(timer)
+      return {socket,id}
+    } }
+  }
+
+  releasePrevious() {
+    this.finishPrevious?.()
+    this.finishPrevious = this.direct = null
+  }
+
   close(reason='连接已结束') {
     if (this.closed) return
     this.closed = true
     clearInterval(this.timer)
+    this.releasePrevious()
     this.ready.reject(new Error(reason))
     this.pending?.reject(new Error(reason))
     this.signal.removeEventListener('abort', this.bound)

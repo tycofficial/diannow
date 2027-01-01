@@ -11,7 +11,10 @@ const version = JSON.parse(await readFile('docs/version.json','utf8'))
 const prefix = '/assets/pro-'+version.asset+'/'
 const index = await readFile('docs/index.html','utf8')
 const media = {css:'text/css',js:'text/javascript',svg:'image/svg+xml'}
-const html = index.replace('src=".'+prefix+'main.js"','src=".'+prefix+'touch-fixture.js"')
+const inline = /<script type="module" data-entry="[^"]+">[\s\S]*?<\/script>/
+assert(inline.test(index))
+const html = index.replace(inline,'<script type="module" src=".'+prefix+'touch-fixture.js"></script>')
+const incomplete = index.replace(inline,'<script type="module" src=".'+prefix+'main.js"></script>')
 const fixture = String.raw`
 import { draggable, Keyboard } from './input.js'
 import { Drawer } from './panels.js'
@@ -71,7 +74,7 @@ try {
     const url = new URL(route.request().url())
     if (url.origin!=='https://diannow.test') return route.abort()
     const path=url.pathname
-    if(path==='/') return route.fulfill({body:missing?index:html,contentType:'text/html; charset=utf-8'})
+    if(path==='/') return route.fulfill({body:broken?incomplete:missing?index:html,contentType:'text/html; charset=utf-8'})
     if (broken && path===prefix+'main.js') return route.fulfill({status:503,body:'',contentType:'text/javascript'})
     if(path===prefix+'touch-fixture.js') return route.fulfill({body:fixture,contentType:'text/javascript; charset=utf-8'})
     const name=path.slice(prefix.length)

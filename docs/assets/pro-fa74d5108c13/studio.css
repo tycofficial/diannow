@@ -94,6 +94,8 @@ body[data-state="error"] #health i { background: #f08885 }
 #right { grid-area: right; border-left: 1px solid #2a2c31 }
 .rail button { width: 100%; gap: 5px; flex-flow: column; min-height: 50px; padding: 6px 0; background: none; color: #c8ccd3; font-size: 11px; font-weight: 450; white-space: nowrap; border-radius: 8px; position: relative }
 .rail button svg { height: 21px; width: 21px }
+#right [data-tool=immersive] { min-height: 60px; gap: 3px; line-height: 1.15; color: #e7ebee }
+#right [data-tool=immersive] span { text-align: center; white-space: nowrap }
 .rail button.on { background-color: #303338; color: #fff }
 .rail button.live { background-color: #21352d; color: #90ebba }
 .rail button.live::after { content:''; position:absolute; top:7px; right:7px; width:5px; height:5px; border-radius:50%; background:var(--green) }

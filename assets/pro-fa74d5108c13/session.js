@@ -199,20 +199,24 @@ export class Link {
       performance.now() - this.stageSince > 6500
   }
 
-  async connect(force = false) {
+  async connect(force = false, previous) {
     this.phase(4, '读取电脑信息')
-    const record = await directory()
-    if (!this.active) return
-    this.phase(13, '联系电脑')
-    const portal = new Portal(record, this.abort.signal)
-    this.portal = portal
+    const record = directory()
+    const portal = this.portal = new Portal({}, this.abort.signal)
     try {
-      const offer = this.establish()
-      offer.catch(() => {})
-      await deadline(Promise.all([portal.open(), portal.identity(force)]),12500,'联系电脑超时')
-      if (!this.active) return
-      this.phase(29, '准备直连')
-      const description = await deadline(offer,5500,'准备直连超时')
+      // No offer is sent until both the fresh record and the matching
+      // credential are ready. The transport work has no such dependency.
+      const identity = portal.identity(force,record)
+      const signal = portal.open(previous)
+      const local = deadline(this.establish(),5500,'准备直连超时')
+      const progress = (stage,label) => {
+        if (stage>this.stage && !portal.closed) this.phase(stage,label)
+      }
+      const [, , description] = await deadline(Promise.all([
+        identity.then(()=>progress(13,'联系电脑')),
+        signal.then(()=>progress(29,'准备直连')),
+        local
+      ]),12500,'联系电脑超时')
       if (!this.active) return
       this.phase(43, '等待电脑应答')
       const answer = await deadline(
@@ -221,7 +225,10 @@ export class Link {
       if (!this.active) return
       this.phase(62, '建立直连')
       await deadline(this.peer.setRemoteDescription(answer),5500,'应用电脑应答超时')
-    } finally { portal.close() }
+    } catch (err) {
+      portal.close()
+      throw err
+    }
     await deadline(this.ctl.ready.promise,12500,'直连未建立，请检查两端网络')
     if (!this.active) return
     this.phase(74, '验证设备')
@@ -236,7 +243,8 @@ export class Link {
     this.phase(83, '确认控制通道')
     this.timer = setInterval(() => this.pulse().catch(() => {}), 1180)
     const label=this.localLabel
-    const state = await this.call('state',{form:deviceForm(),deviceLabel:label})
+    const initialProfile = this.options.profile()
+    const state = await this.call('state',{form:deviceForm(),deviceLabel:label,initialProfile})
     if (!label) defaultModel().then(model=>{
       if (!model || !this.ready || this.named || this.localLabel) return
       this.model=model
@@ -249,13 +257,11 @@ export class Link {
     if (state.pending || state.access === 'locked' || state.power.mode === 'deep') return
     this.phase(90, '请求画面')
     try {
-      await this.setQuality(this.options.profile())
+      if (state.profileAccepted) this.quality = initialProfile
+      else await this.setQuality(initialProfile)
       if (!this.active || this.stopped || this.permission!==state.access) return
-      const video = this.view({ mode: state.access === 'control' ? 'desktop' : 'isolated' }, true)
-      // The control lane is ordered. Put capture first so slow audio device
-      // enumeration cannot hold up the first image.
-      if (state.access === 'control') this.enableDevices()
-      await video
+      await this.view({ mode: state.access === 'control' ? 'desktop' : 'isolated' }, true)
+      if (this.ready && !this.stopped && this.permission==='control') this.enableDevices()
     } catch (error) {
       if (!this.active || this.stopped || error?.name==='MediaPaused') return
       if (state.access === 'view') { this.emit('unavailable', error.message); return }
@@ -306,7 +312,7 @@ export class Link {
     pc.onicecandidate = e => {
       if (!e.candidate) enough.resolve()
       else if (e.candidate.type === 'srflx' || e.candidate.candidate.includes(' typ srflx ')) {
-        timer ||= setTimeout(enough.resolve, 145)
+        timer ||= setTimeout(enough.resolve, 45)
       }
     }
     await pc.setLocalDescription(await pc.createOffer())
@@ -746,20 +752,38 @@ export class Link {
     this.emit('error', new Error(message))
   }
 
-  close() {
+  close(preserveSignal = false, carry = false) {
     if (!this.active) return
-    this.ctl?.send({ op: 'bye' })
+    const transport = preserveSignal && this.authorized ? this.portal?.handoff() : undefined
+    let done = false, expiry
+    const finish = () => {
+      if (done) return
+      done = true
+      clearTimeout(expiry)
+      this.ctl?.send({ op: 'bye' })
+      this.ctl?.dispose()
+      this.peer?.close()
+    }
+    // Only the replacement offer can use this channel, and only on a live
+    // same-page reconnect. Immediately detach the UI, mic and user input.
+    if (carry && transport && this.ready && this.permission === 'control' &&
+        this.peer?.connectionState === 'connected') {
+      const drop = transport.close
+      transport.close = () => { finish(); drop() }
+      transport.finish = finish
+      transport.ask = offer => done ? null : this.ctl.call('rejoin',{offer},1050)
+      expiry = setTimeout(finish,3100)
+    } else finish()
     this.abort.abort()
     this.guard.clear()
     clearInterval(this.timer)
     this.releaseMic()
-    this.ctl?.dispose()
     this.files?.dispose()
     this.motion?.dispose()
-    this.peer?.close()
     if (this.videoCallback) this.screen.cancelVideoFrameCallback?.(this.videoCallback)
     if (this.raf) cancelAnimationFrame(this.raf)
     this.screen.srcObject = null
     this.audio.srcObject = null
+    return transport
   }
 }

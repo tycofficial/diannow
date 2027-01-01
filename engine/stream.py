@@ -5,11 +5,9 @@ import asyncio
 import contextlib
 import json
 import os
-import subprocess
 import sys
 import time
 from fractions import Fraction
-from pathlib import Path
 
 import av
 from aiortc import MediaStreamTrack
@@ -18,10 +16,10 @@ from aiortc.mediastreams import MediaStreamError
 from .access import compact
 from .frames import Burst, Profile, Rate
 from .playout import Marks
+from .reserve import launch
 from .link import NoFirstFrame, receive
 
 BASE = Fraction(1,90000)
-PROJECT = Path(__file__).resolve().parents[1]
 
 
 def is_idr(data):
@@ -65,6 +63,8 @@ class Stream(MediaStreamTrack):
         self.confirm_surface = None
         self.on_layers = None
         self.last_layers = self.sending_layers = None
+        self.reserve = None
+        self.prepared = False
         self.output = Profile()
         self.marks = Marks(.055,64)
         self.process = self.consumer = None
@@ -173,10 +173,10 @@ class Stream(MediaStreamTrack):
     def metrics(self):
         return dict(self.data,burstCuts=self.bursts,localWarnings=self.pressure_signals,
                     pipeMs=round(self.pipe_ms,1),captureFailure=self.closed_reason,
-                    startupMs=dict(self.timings),startupStalls=self.startup_stalls,
+                    startupMs=dict(self.timings),preparedWorker=self.prepared,startupStalls=self.startup_stalls,
                     stalledStage=self.last_stall,selectMs=dict(self.select_times),
                     deliveryFps=self.sent.hz(),queueDrops=self.dropped,
-                    workerRestarts=self.restarts,videoActive=self.active and self.idle_job is None,
+                    workerRestarts=self.restarts,videoActive=self.active and bool(self.accepted) and self.idle_job is None,
                     workerIdle=self.active and self.idle_job is not None,idr=self.idr,keyRequests=self.key_requests,
                     keyframes=self.keyframes,keyGapMs=round(self.current_key_gap,1))
 
@@ -232,22 +232,13 @@ class Stream(MediaStreamTrack):
             self.events.get_nowait()
 
     async def _spawn(self):
-        python = Path(sys.executable).with_name("python.exe")
-        if not python.is_file():
-            python = Path(sys.executable)
-        pipe = asyncio.subprocess.PIPE
-        # Interpreter/DLL loading happens before the worker can set its own
-        # active priority. Give this authorized start a chance under load.
-        flags = (subprocess.CREATE_NO_WINDOW | subprocess.ABOVE_NORMAL_PRIORITY_CLASS
-                 if os.name=="nt" else 0)
-        binary = sys._base_executable if os.name=='nt' else str(python)
         self.timings = {}
         self.launched = time.perf_counter()
         self.phase,self.phase_at,self.phase_ticket = "spawn",time.monotonic(),0
-        process = await asyncio.create_subprocess_exec(binary,"-B","-u","-m",self.worker_module,
-                     cwd=PROJECT,creationflags=flags,stdin=pipe,stdout=pipe,stderr=None if os.getenv('DIANNOW_DIAG') else asyncio.subprocess.DEVNULL,
-                     env=dict(os.environ,__PYVENV_LAUNCHER__=str(python),OPENBLAS_NUM_THREADS="1",OMP_NUM_THREADS="1",
-                              PYTHONUTF8="1",PYTHONNOUSERSITE="1",OPENCV_LOG_LEVEL="ERROR"))
+        process = self.reserve.take(self.worker_module) if self.reserve else None
+        self.prepared = process is not None
+        if not process:
+            process = await launch(self.worker_module)
         self.timings["spawn"] = round((time.perf_counter()-self.launched)*1000)
         self.pipe_closed = False
         self.process = process

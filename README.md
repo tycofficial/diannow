@@ -6,6 +6,7 @@
 
 登录后，进度条依次反映配对、建立直连、控制通道可用以及浏览器收到画面。确认收到首帧后才显示已连接。服务器只协助双方交换连接信息，音视频和控制走 WebRTC 直连。如果网络策略不允许两端建立直连，页面会提示重试。没有内置媒体中继。
 
+- 右侧顶部的 **全屏无干扰** 会同时请求全屏并收起工具栏。先开无干扰时也能用浮动全屏键。浏览器限制全屏时，页面仍会收起工具栏并提示。组合进入时，点浮动关闭键可退出两种状态。
 - 左侧的 **窗口** 可以挑选正在运行的应用。选择全屏应用窗口后，页面将按屏幕可用区域调整所选窗口。返回桌面或断开时，主机会尝试恢复原来的窗口位置。窄屏下，兼容的浏览器和桌面客户端会尝试竖屏排版。如果应用内控件被挤在一起，可在 **画质** 里关闭 **窄屏排版**。其他应用的最小尺寸仍可能限制适配。
 - 在 **窗口** 模式下，关联的图片预览、聊天窗口、文件对话框会随主窗口显示。可直接操作弹窗，也可通过 **窗口 → 关闭当前弹窗** 关闭最上层弹窗。最多同时显示三个关联窗口和一条微信输入法候选栏。Windows 禁止采集的窗口无法显示。
 - **直接触控** 下，单指滑动滚动页面，按住约 0.34 秒后移动可拖动，双指轻点触发一次右键。开启右侧的 **触控板** 后，单指移动指针，双指滑动滚动页面。
@@ -55,12 +56,15 @@ Windows x64，Python 3.12，依赖见 [requirements.txt](requirements.txt)。使
 | `tests/` | 单元测试、一次性配对、浏览器与实际 Windows 测试 |
 | `docs/`、根目录的 `assets/` 与 `wifi/` | 可发布的静态文件，由构建脚本生成 |
 
-浏览器依赖 Playwright 运行的测试需要 Node.js 与 Chromium。已安装 Playwright 时可用 `PLAYWRIGHT_MODULE` 指向其模块 URL，`CHROME_PATH` 指向浏览器，`PRO_PYTHON` 指向已安装依赖的解释器。以下命令在项目根目录执行。
+生成静态网页前请安装锁定版本的 esbuild，主机运行时不需要 Node.js。首页将启动脚本和样式放在同一次响应中。浏览器依赖 Playwright 运行的测试需要 Node.js 与 Chromium。已安装 Playwright 时可用 `PLAYWRIGHT_MODULE` 指向其模块 URL，`CHROME_PATH` 指向浏览器，`PRO_PYTHON` 指向已安装依赖的解释器。以下命令在项目根目录执行。
 
 ```powershell
+npm ci --ignore-scripts
 python -B scripts/assemble.py
 python -B scripts/assemble.py --check
 python -B -m unittest discover -s tests
+node tests/presentation.mjs
+node tests/fast-open.mjs
 node tests/lifecycle.mjs
 node tests/ui.mjs
 node tests/session-rates.mjs

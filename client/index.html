@@ -9,20 +9,70 @@
   <meta name="robots" content="noindex,nofollow">
   <meta name="apple-mobile-web-app-capable" content="yes">
   <title>Diannow Pro</title>
+  <script id="directory-start">
+    // Start the one fresh public lookup as soon as this part of the HTML arrives.
+    // No account data, persistent cache or media permissions are needed here.
+    (() => {
+      if (!window.isSecureContext || !window.crypto?.subtle || !window.RTCPeerConnection?.prototype?.addTransceiver ||
+          typeof WebSocket!=='function' || !window.AbortController) return
+      const controller = new AbortController()
+      const timer = setTimeout(()=>controller.abort(),8500)
+      const request = fetch('./wifi/host-directory.json',{
+        cache:'no-store',credentials:'omit',redirect:'error',signal:controller.signal
+      }).then(r=>{
+        if (!r.ok) throw Error('暂时读不到电脑信息')
+        return r.json()
+      }).finally(()=>clearTimeout(timer))
+      request.catch(()=>{})
+      const head = document.currentScript
+      head.lookup = { request, at:performance.now(), controller }
+      // Start anonymous registration while the rest of the HTML downloads.
+      // The full app must still load and validate the host before any offer.
+      try {
+        const random = () => Array.from(crypto.getRandomValues(new Uint8Array(16)),
+          n=>n.toString(16).padStart(2,'0')).join('')
+        const id = 'pro-'+random()
+        const url = new URL('wss://0.peerjs.com/peerjs')
+        url.search = new URLSearchParams({key:'peerjs',id,token:random(),version:'1.5.5'})
+        const socket = new WebSocket(url)
+        let ready = false
+        const release = () => {
+          clearTimeout(expire)
+          delete head.takeSocket
+          window.removeEventListener('pagehide',close)
+          socket.onmessage = socket.onerror = socket.onclose = null
+        }
+        const close = () => { release(); socket.close() }
+        const expire = setTimeout(close,8500)
+        window.addEventListener('pagehide',close,{once:true})
+        socket.onerror = close
+        socket.onclose = release
+        socket.onmessage = event => {
+          try {
+            const type = JSON.parse(event.data).type
+            if (type==='OPEN') ready = true
+            else if (['ID-TAKEN','ERROR','INVALID-KEY'].includes(type)) close()
+          } catch {}
+        }
+        head.takeSocket = () => {
+          release()
+          if (socket.readyState < 2) return {id,socket,ready}
+        }
+      } catch { /* The normal registration path reports any error. */ }
+    })()
+  </script>
   <link rel="icon" href="__ASSET__/emblem.svg" type="image/svg+xml">
   <link rel="stylesheet" href="__ASSET__/studio.css">
   <link rel="modulepreload" href="__ASSET__/portal.js">
   <link rel="modulepreload" href="__ASSET__/session.js">
+  <link rel="modulepreload" href="__ASSET__/display.js">
+  <link rel="modulepreload" href="__ASSET__/playout.js">
   <link rel="modulepreload" href="__ASSET__/graphics.js">
   <link rel="modulepreload" href="__ASSET__/input.js">
   <link rel="modulepreload" href="__ASSET__/tools.js">
   <link rel="modulepreload" href="__ASSET__/panels.js">
   <link rel="modulepreload" href="__ASSET__/transfers.js">
   <script type="module" src="__ASSET__/main.js"></script>
-  <script type="module" async>
-    import { prepareDirectory } from '__ASSET__/portal.js'
-    prepareDirectory()
-  </script>
 </head>
 <body>
   <main id="studio">

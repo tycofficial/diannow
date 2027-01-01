@@ -4,6 +4,7 @@ import hashlib
 import json
 import re
 import sys
+import subprocess
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -15,6 +16,30 @@ PUBLISHED = ("index.html","studio.css","emblem.svg","graphics.js","input.js","ma
              "panels.js","portal.js","session.js","playout.js","display.js","tools.js","transfers.js")
 
 
+def startup(content):
+    """Ship the app in the first response. Do not wait for a chain of imports."""
+    compiler = ROOT/"node_modules"/"esbuild"/"package.json"
+    if not compiler.is_file():
+        raise RuntimeError("Run npm ci --ignore-scripts before building the static app")
+    script = """const esbuild = require('esbuild')
+const out = esbuild.buildSync({entryPoints:['client/main.js'],bundle:true,
+  platform:'browser',target:'es2020',format:'iife',charset:'utf8',minify:true,
+  legalComments:'inline',write:false,logLevel:'error'})
+process.stdout.write(out.outputFiles[0].contents)
+"""
+    bundle = subprocess.check_output(["node","-e",script],cwd=ROOT,timeout=75,
+                                    creationflags=getattr(subprocess,"CREATE_NO_WINDOW",0))
+    css = content["studio.css"]
+    if b"</script" in bundle.lower() or b"</style" in css.lower() or b"<!--" in bundle:
+        raise ValueError("Unsafe inline source in the web build")
+    html = content["index.html"]
+    begin = html.index(b'  <link rel="stylesheet"')
+    end = html.index(b'</head>',begin)
+    content["index.html"] = (html[:begin]+b'  <style data-studio>'+css+b'</style>\n'
+        b'  <script type="module" data-entry="__ASSET__/main.js">'+bundle+b'</script>\n'+html[end:])
+    content["main.js"] = bundle
+
+
 def build():
     record = json.loads((ROOT/"public-directory.json").read_text(encoding="utf8"))
     assert set(record)=={"host","publicKey","authEpoch","captchaRequired"} and record["captchaRequired"] is True
@@ -22,6 +47,7 @@ def build():
     assert re.fullmatch(r"[\w-]{87}",record["publicKey"])
     assert re.fullmatch(r"[0-9a-f]{32}",record["authEpoch"])
     content = {key:(CLIENT/key).read_bytes().replace(b"\r\n",b"\n") for key in PUBLISHED}
+    startup(content)
     digest = hashlib.sha256(b"".join(content.values())).hexdigest()[:12]
     prefix = "pro-"+digest
     files = {"assets/"+prefix+"/"+name:value for name,value in content.items() if name!="index.html"}

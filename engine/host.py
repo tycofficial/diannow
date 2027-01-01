@@ -15,6 +15,7 @@ from .output import Speakers
 from .guard import Guard
 from .layout import Layout
 from .power import Power
+from .reserve import Reserve
 from .signal import Broker,Exchange
 from .windows import InteractivePriority,MediaTimer,enable_dpi,memory_sample
 
@@ -32,6 +33,7 @@ class Host:
         self.exchange = Exchange(self.store,self.open,self.note)
         self.broker = Broker(self.exchange)
         self.halt = asyncio.Event()
+        self.reserve = Reserve(self)
         self.boot = time.monotonic()
         self.offers = self.answers = self.failures = 0
         self.last = {}
@@ -78,6 +80,8 @@ class Host:
 
     def access(self, mode):
         self.note("access",mode)
+        if mode!='control':
+            self.reserve.discard()
         for s in list(self.sessions.values()):
             if not s.ended and s.authenticated:
                 s.access_changed()
@@ -94,6 +98,8 @@ class Host:
                     and time.monotonic()-self.last_power_change<3 and not self.power.active):
                 return self.power.info()
             info = await asyncio.to_thread(self.power.set,mode)
+            if mode!='normal' and getattr(self,'reserve',None):
+                self.reserve.discard()
             self.last_power_change = time.monotonic()
             self.power_generation += 1
             generation = self.power_generation
@@ -273,6 +279,7 @@ class Host:
             for task in tasks:
                 task.cancel()
             await asyncio.gather(*tasks,return_exceptions=True)
+            await self.reserve.close()
             await self.exchange.close()
             await asyncio.gather(*(s.close() for s in list(self.sessions.values())),return_exceptions=True)
             self.media_timer.update(False)

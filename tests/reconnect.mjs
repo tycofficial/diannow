@@ -71,4 +71,11 @@ await lab(['--static','--generated','--width','804','--height','476','--seconds'
   assert.deepEqual(errors,[])
   await ready()
   mark('still delivering on original grant')
+  // Trigger pagehide before terminating Chromium so the session and the
+  // WebSocket can close normally. Verify that no spare session survives.
+  await page.goto('about:blank')
+  const until = Date.now()+9000
+  while ((await status()).clients && Date.now()<until) await delay(125)
+  assert.equal((await status()).clients,0)
+  mark('viewer released')
 })

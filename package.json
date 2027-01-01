@@ -5,5 +5,8 @@
   "type": "module",
   "scripts": {
     "check": "node tests/direct.mjs"
+  },
+  "devDependencies": {
+    "esbuild": "0.28.2"
   }
 }

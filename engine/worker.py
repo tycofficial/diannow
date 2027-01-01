@@ -377,6 +377,12 @@ class Pump:
                 self.wanted = self.current
 
     async def main(self):
+        # A never-used import reserve waits here in a blocking read. No clock,
+        # capture, input device or command loop runs before the one-shot handoff.
+        if os.environ.get("DIANNOW_WAIT_FOR_SESSION")=="1":
+            if os.read(sys.stdin.fileno(),1)!=b"Y":
+                return
+            win.InteractivePriority().update(True)
         emit(b'S',0,b'ready')
         tasks = [asyncio.create_task(r()) for r in (self.images,self.counters,self.commands)]
         try:
@@ -395,9 +401,8 @@ class Pump:
 
 
 if __name__=="__main__":
-    # This process is created only for an authorized remote viewer and
-    # exits on pause. Never change the priority of the selected application.
-    win.InteractivePriority().update(True)
+    if os.environ.get("DIANNOW_WAIT_FOR_SESSION")!="1":
+        win.InteractivePriority().update(True)
     win.enable_dpi()
     # Report actual import boundaries before capture has been requested. A
     # slow machine can spend several seconds loading the codec and GPU DLLs.

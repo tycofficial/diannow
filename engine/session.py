@@ -52,6 +52,7 @@ class Session:
         self.changing = False
         self.sizing = None
         self.video = Stream(self.can_send,self.broken)
+        self.video.reserve = getattr(host,"reserve",None)
         self.video.confirm_surface = self.confirm_surface
         self.video.on_layers = self.present_layers
         self.layer_number = 0
@@ -110,7 +111,32 @@ class Session:
         task.add_done_callback(completed)
         return task
 
+    def preparing_login(self):
+        # Only the signed offer from an existing pairing can enter this path.
+        # It may import the codec, but cannot choose a source or send media.
+        return (not self.ended and not self.transport_lost and not self.hidden
+                and self.device.startswith("d-") and self.epoch==self.host.guard.epoch
+                and self.host.guard.mode=="control" and not self.host.power.parked
+                and self.pending_park is None and self.pc.connectionState not in ("failed","closed"))
+
+    async def prime_login(self):
+        if not self.preparing_login() or not await asyncio.to_thread(self.host.store.valid,self.device,self.key):
+            return
+        if not self.preparing_login() or self.authenticated:
+            return
+        previous = getattr(self.host,"preparing",None)
+        if previous and previous is not self and not previous.ended and not previous.authenticated:
+            return
+        self.host.preparing = self
+        try:
+            await self.video.preload(self.preparing_login,lifetime=7.)
+        finally:
+            if getattr(self.host,"preparing",None) is self:
+                self.host.preparing = None
+
     async def negotiate(self, sdp):
+        if self.device.startswith("d-"):
+            self.run(self.prime_login())
         result = await answer(self.pc,sdp,getattr(self.host,"servers",DOMAINS),paired=self.device.startswith("d-"))
         self.answer_digest = digest(result)
         return result
@@ -140,7 +166,7 @@ class Session:
                 self.epoch = self.host.guard.epoch
                 self.activity = self.verified = time.monotonic()
                 identify(self,None)
-                self.host.note("authorized")
+                self.host.note("authorized",ms=round((self.activity-self.created)*1000))
                 self.host.schedule_media()
                 if self.control():
                     self.run(self.video.preload(self.control))
@@ -154,7 +180,7 @@ class Session:
         status = self.pc.connectionState
         if status=="connected" and self.joined is None:
             self.joined = self.activity = time.monotonic()
-            self.host.note("connected")
+            self.host.note("connected",ms=round((self.joined-self.created)*1000))
         if status in ("closed","failed") or self.pc.iceConnectionState in ("closed","failed"):
             self.terminal("ice")
 
@@ -410,7 +436,12 @@ class Session:
             # No titles, arguments, file names or keyboard data in diagnostics.
             kind = msg.get("op")
             scope = kind if kind in ("view","quality","fit","windowAction","windows","monitors","audio") else "other"
-            self.host.note("rpc-error",type(exc).__name__,operation=scope)
+            detail = {}
+            if scope=="audio" and msg.get("role") in ("mic","desktop","speaker"):
+                detail = dict(role=msg["role"],enabled=msg.get("enabled") is True)
+                if type(getattr(exc,"errno",None)) is int:
+                    detail["code"] = exc.errno
+            self.host.note("rpc-error",type(exc).__name__,operation=scope,**detail)
         finally:
             self.control_pending -= 1
 
@@ -420,10 +451,42 @@ class Session:
                      selected=bool(self.target and self.target.app and self.target.app.hwnd==app.hwnd))
                 for ref,app in self.window_choices.items()]
 
+    async def rejoin(self, packet):
+        """Accept one ordinary replacement offer from this paired tab only."""
+        if (not self.can_input() or not self.device.startswith("d-") or not isinstance(packet,dict)
+                or packet.get("type")!="OFFER" or packet.get("dst")!=self.host.store.host
+                or "src" in packet):
+            raise PermissionError()
+        payload = packet["payload"]
+        meta = payload["metadata"]
+        cid = payload["connectionId"]
+        if (meta.get("handle")!=self.device or not isinstance(cid,str)
+                or not cid.startswith("mc_") or not TICKET.fullmatch(cid[3:])):
+            raise PermissionError()
+        msg = decrypt(self.key,meta["box"],"ask",self.peer_id,self.host.store.host,self.device,cid[3:])
+        if msg.get("action")!="negotiate" or msg.get("page")!=self.page:
+            raise PermissionError()
+        # The regular exchange validates the device again, applies quotas and
+        # coalesces a matching retry. It never forwards a page-supplied route.
+        reply = await self.host.exchange.incoming(dict(type="OFFER",src=self.peer_id,payload=payload))
+        if (not self.control() or self.hidden or not reply or reply.get("type")!="ANSWER"
+                or reply.get("dst")!=self.peer_id or reply["payload"].get("connectionId")!=cid):
+            return None
+        self.host.note("direct-rejoin")
+        return reply["payload"]
+
     async def command(self, req):
         op = req["op"]
         if op=="state":
             identify(self,req.get("form"),req.get("deviceLabel"))
+            profile = req.get("initialProfile")
+            # No source exists on first contact, so applying the negotiated
+            # limits here cannot resize a monitor or begin capture.
+            if (isinstance(profile,dict) and self.current() and not self.hidden
+                    and self.target is None and not self.want_video and not self.changing
+                    and self.host.guard.mode in ("view","control") and not self.host.power.parked):
+                await self.quality(profile)
+                return dict(self.state(),profileAccepted=True)
             return self.state()
         if op=="hide":
             self.hidden = True
@@ -441,6 +504,8 @@ class Session:
             return await self.quality(req)
         if not self.control():
             raise PermissionError()
+        if op=="rejoin":
+            return await self.rejoin(req.get("offer"))
         if op=="windows":
             return self.catalogue(await asyncio.to_thread(win.windows))
         if op=="apps":
@@ -595,6 +660,8 @@ class Session:
             self.recovery_receipt = None
             self.silent_interval = 9.
             self.host.note("first-frame",ms=self.last_frame,mode=mode,request="resume" if resume else "view")
+            if (not old and self.control() and mode=="desktop" and getattr(self.video,"reserve",None)):
+                self.video.reserve.start(self.video.worker_module)
             if old and old is not chosen and old.app:
                 await asyncio.to_thread(self.layout.release,self.owner,old,
                                         minimize_if=self.control if old is minimize else None)

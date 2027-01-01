@@ -12,6 +12,7 @@ const paths = {
   settings: 'M4 6h6M15 6h5M4 12h10M19 12h1M4 18h2M11 18h9 M15 6a2.4 2.4 0 1 1-4.8 0 2.4 2.4 0 1 1 4.8 0 M19 12a2.4 2.4 0 1 1-4.8 0 2.4 2.4 0 1 1 4.8 0 M11 18a2.4 2.4 0 1 1-4.8 0 2.4 2.4 0 1 1 4.8 0',
   exit: 'M5 5l14 14M5 19 19 5',
   focus: 'M4 9V4h5 M15 4h5v5M20 15v5h-5M9 20H4v-5 M9 12h6',
+  immersive: 'M3 9V4h5m8 0h5v5M3 15v5h5m8 0h5v-5M7 8.5h10v7H7z',
   expand: 'M5 3h5M3 3v7M3 3l7 7 M19 21h-5M21 21v-7M21 21l-7-7',
   collapse: 'M10 3v7H3M10 10 3 3M14 21v-7h7M14 14l7 7',
   pointer: 'M4 3l16 10-7 1-3 7z',

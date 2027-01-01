@@ -57,10 +57,12 @@ async def addresses(gatherer, servers, budget=.96):
     await gatherer.gather()
     conn = gatherer._connection
     tasks = set()
+    interfaces = set()
     endpoints = {(c.host,c.port) for c in conn.local_candidates}
     for proto in tuple(conn._protocols):
         host = proto.local_candidate.host
         if ipaddress.ip_address(host).version==4:
+            interfaces.add(host)
             for name in servers:
                 tasks.add(asyncio.create_task(server_reflexive_candidate(proto,(name,3478))))
     if not tasks:
@@ -81,7 +83,9 @@ async def addresses(gatherer, servers, budget=.96):
                     endpoints.add(address)
                     conn._local_candidates.append(public)
                     if not first_result:
-                        deadline = min(deadline,time.monotonic()+.14)
+                        # Keep the full discovery budget without a response.
+                        # A single adapter needs only a short tail for another mapping.
+                        deadline = min(deadline,time.monotonic()+(.045 if len(interfaces)==1 else .14))
                         first_result = True
     finally:
         for task in tasks:

@@ -36,6 +36,7 @@ class Studio {
     this.attempt = 0
     this.fails = 0
     this.focused = false
+    this.combined = false
     this.paused = false
     this.right = false
     this.micActive = false
@@ -97,6 +98,8 @@ class Studio {
     make(left,'power','电源','power')
     make(left,'settings','设置','settings')
 
+    make(right,'immersive','全屏无干扰','immersive')
+    this.buttons.immersive[0].querySelector('span').replaceChildren('全屏',document.createElement('br'),'无干扰')
     make(right,'movie','视频模式','movie')
     right.append(node('div','line'))
     make(right,'pad','触控板','trackpad')
@@ -119,6 +122,7 @@ class Studio {
     drag('peers','在线设备','peers',[1,0])
     drag('movie','视频模式','movie',[1,1])
     drag('keys','网页键盘','keyboard',[0,1])
+    drag('full','网页全屏','expand',[.08,0])
   }
 
   events() {
@@ -133,8 +137,15 @@ class Studio {
     window.addEventListener('resize',update)
     window.visualViewport?.addEventListener('resize',update)
     window.visualViewport?.addEventListener('scroll',visualBounds)
-    document.addEventListener('fullscreenchange',() => { update(); this.reflect() })
-    document.addEventListener('webkitfullscreenchange',() => { update(); this.reflect() })
+    const fullscreenChanged = () => {
+      update()
+      if (this.combined && !this.inFullscreen()) {
+        this.combined = false
+        this.focus(false)
+      } else this.reflect()
+    }
+    document.addEventListener('fullscreenchange',fullscreenChanged)
+    document.addEventListener('webkitfullscreenchange',fullscreenChanged)
     document.addEventListener('visibilitychange',() => {
       if (document.hidden) {
         this.pointer.reset()
@@ -142,6 +153,7 @@ class Studio {
         this.parkTimer = setTimeout(() => {
           if (document.hidden && this.link?.ready && this.online) {
             this.paused = true
+            this.link.portal?.close()
             this.tools.stopSpeaker(false).catch(() => {})
             this.link.park().catch(() => {})
           }
@@ -250,7 +262,7 @@ class Studio {
       movie:this.options.movie, camera:this.mode === 'camera',power:state.power?.mode && state.power.mode !== 'normal'
     }
     for (const [id,buttons] of Object.entries(this.buttons)) {
-      const always = ['settings','focus','full','peers'].includes(id)
+      const always = ['settings','focus','full','immersive','peers'].includes(id)
       const viewOnly = ['power','quality','movie'].includes(id)
       for (const el of buttons) {
         const enabled = always || Boolean(viewOnly ? canView : canOperate)
@@ -262,10 +274,15 @@ class Studio {
     }
     for (const [id,icon] of [['mic',this.micActive ? 'mic':'micOff'],['sound',active.sound ? 'sound':'mute'],
       ['full',document.fullscreenElement || document.webkitFullscreenElement ? 'collapse':'expand']]) {
-      const el = this.buttons[id][0]
-      if (el.dataset.icon !== icon) {
-        el.querySelector('svg')?.replaceWith(glyph(icon))
-        el.dataset.icon = icon
+      for (const el of this.buttons[id]) {
+        if (el.dataset.icon !== icon) {
+          el.querySelector('svg')?.replaceWith(glyph(icon))
+          el.dataset.icon = icon
+        }
+        if (id === 'full') {
+          el.title = icon === 'expand' ? '网页全屏' : '退出网页全屏'
+          el.setAttribute('aria-label',el.title)
+        }
       }
     }
   }
@@ -397,8 +414,21 @@ class Studio {
       case 'files':
         this.panel.open('files','文件互传')
         return this.files.display(this.panel)
-      case 'focus': return this.focus(!this.focused)
-      case 'full': return this.fullscreen()
+      case 'focus': {
+        const both = this.focused && this.combined
+        this.combined = false
+        this.focus(!this.focused)
+        if (both && this.inFullscreen()) return this.fullscreen()
+        return
+      }
+      case 'immersive':
+        this.focus(true)
+        if (this.inFullscreen()) return
+        this.combined = true
+        return this.fullscreen()
+      case 'full':
+        this.combined = false
+        return this.fullscreen()
       case 'pad':
         this.pointer.setPad(!this.pointer.pad)
         this.toast(this.pointer.pad ? '触控板 · 单指移动，双指滚动' : '直接触控 · 单指滚动，长按拖动，双指轻点右键')
@@ -445,8 +475,12 @@ class Studio {
     this.reflect()
   }
 
+  inFullscreen() {
+    return Boolean(document.fullscreenElement || document.webkitFullscreenElement)
+  }
+
   async fullscreen() {
-    if (document.fullscreenElement || document.webkitFullscreenElement) {
+    if (this.inFullscreen()) {
       if (document.exitFullscreen) await document.exitFullscreen()
       else document.webkitExitFullscreen()
       return
@@ -456,6 +490,7 @@ class Studio {
       else if (root.webkitRequestFullscreen) root.webkitRequestFullscreen()
       else throw new Error()
     } catch {
+      this.combined = false
       this.focus(true)
       this.toast('浏览器限制了系统全屏，已铺满网页可用区域')
     }
@@ -706,10 +741,9 @@ class Studio {
       await this.prepareWindow(owner,viewport)
       if (!alive() || this.accessRevision !== revision || this.parked) return
       owner.stopped = false
-      const video = owner.view({mode:'resume',viewport})
-      if (state.access === 'control') owner.enableDevices()
-      await video
+      await owner.view({mode:'resume',viewport})
       if (!alive() || owner.stopped || this.accessRevision !== revision) return
+      if (state.access === 'control') owner.enableDevices()
       this.render('ready',state.access === 'view' ? '仅查看' : '已连接')
       this.progress.hide()
     } catch (e) {
@@ -811,16 +845,18 @@ class Studio {
     }
   }
 
-  dispose() {
+  dispose(preserveSignal = false, carry = false) {
     clearTimeout(this.timer)
     clearTimeout(this.fitTimer)
     clearTimeout(this.repairEnd)
     clearTimeout(this.parkTimer)
     clearTimeout(this.resumeTimer)
-    this.clearMedia()
     const current = this.link
+    const canCarry = carry && current?.ready && !current.stopped
+    this.clearMedia()
     this.link = null
-    current?.close()
+    this.handoff?.close()
+    this.handoff = current?.close(preserveSignal && !document.hidden && navigator.onLine!==false,canCarry)
     this.sample = this.host = this.sourceError = null
     if (this.panel.current==='peers') this.panel.close()
     this.sourceRetries = 0
@@ -851,9 +887,11 @@ class Studio {
     if (error?.needsPairing) return this.reconnect(true)
     if (error?.cancelledByUser) return this.stop('已取消连接','点击下方按钮重新配对。')
     this.fails++
-    this.dispose()
+    const established = this.link.authorized
+    this.dispose(true)
     this.render('error','重连中')
-    const ms = Math.min(5200, 650 * 1.75 ** Math.min(this.fails - 1,4))
+    // Retry the loss of a live channel immediately. Repeated failures back off.
+    const ms = established && this.fails===1 ? 0 : Math.min(5200,650 * 1.75 ** Math.min(this.fails - 1,4))
     this.progress.pause('正在等待重连', error?.message || '电脑暂时未响应',[
       button('立即重试',() => this.reconnect(),'refresh','primary'),
       button('重新配对',() => this.reconnect(true))
@@ -862,7 +900,7 @@ class Studio {
   }
 
   reconnect(force = false) {
-    this.dispose()
+    this.dispose(!force,!force)
     this.fails = 0
     this.manual = false
     this.connect(force)
@@ -886,7 +924,9 @@ class Studio {
     const emit = (name, detail) => { if (this.attempt === attempt) this.handle(name,detail) }
     const login = (...args) => this.popups.login(...args)
     const current = this.link = new Link(this.screen,$('#sound'),emit,login,this.options)
-    try { await current.connect(force) } catch (error) {
+    const previous = this.handoff
+    this.handoff = null
+    try { await current.connect(force,previous) } catch (error) {
       if (attempt === this.attempt && current === this.link) this.retry(error)
     }
   }

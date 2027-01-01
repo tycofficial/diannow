@@ -87,7 +87,7 @@ await lab(['--static','--generated','--width','720','--height','404','--seconds'
       assert.equal(isolatedLookups,1)
       assert((await doc.body()).equals(await readFile('docs/index.html')),'published entry differs')
       const build = JSON.parse(await readFile('docs/version.json','utf8'))
-      const script = await page.locator('script[type=module]').first().getAttribute('src')
+      const script = await page.locator('script[type=module]').first().getAttribute('data-entry')
       assert.equal(new URL(script,entry).href,entry+'assets/pro-'+build.asset+'/main.js')
       assert.equal((await status()).clients,1,'no disposable challenge')
     }

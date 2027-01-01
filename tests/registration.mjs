@@ -49,6 +49,38 @@ try {
   assert.equal(new Set(sent).size,1)
   assert.equal(waiting.size,0)
   assert(!portal.pending)
+  portal.account.handle='d-'+'a'.repeat(32)
+  let releases = 0
+  for (const mode of ['direct','failed','slow','unrelated']) {
+    const old = sent.length
+    const called = defer(), late = defer()
+    const answerFor = offer => ({type:'media',connectionId:offer.payload.connectionId,
+      sdp:{type:'answer',sdp:'v=0\r\na=fingerprint:test\r\n'}})
+    portal.finishPrevious = ()=>releases++
+    portal.direct = async offer => {
+      called.resolve(offer)
+      if (mode==='failed') throw Error('old channel closed')
+      if (mode==='slow') return late.promise
+      if (mode==='unrelated') return {...answerFor(offer),connectionId:'wrong'}
+      return answerFor(offer)
+    }
+    const operation=portal.offer('page','v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\n')
+    const delivered=await called.promise
+    if (mode!=='direct') {
+      if (mode==='slow') waiting.get(420)()
+      await new Promise(resolve=>setImmediate(resolve))
+      assert.equal(sent.length,old+1)
+      assert.equal(sent.at(-1),JSON.stringify(delivered))
+      reply(delivered.payload.connectionId)
+    }
+    assert.equal((await operation).type,'answer')
+    late.resolve(answerFor(delivered))
+    await new Promise(resolve=>setImmediate(resolve))
+    assert.equal(sent.length,old+(mode==='direct' ? 0 : 1))
+    assert.equal(waiting.size,0)
+    assert(!portal.pending && !portal.direct)
+  }
+  assert.equal(releases,4)
   peer.phase(43,'waiting')
   peer.stageSince -= 7000
   peer.phase(43,'still waiting')
@@ -64,7 +96,7 @@ try {
   assert(!peer.staleNegotiation)
   peer.authorized = true
   assert(!peer.staleNegotiation)
-  console.log('PASS: delayed registration, duplicate replies, bounded retries, preserved login and live control')
+  console.log('PASS: direct rejoin, channel loss, late replies, fallback, delayed registration, duplicate replies, bounded retries, preserved login and live control')
 } finally {
   Object.assign(globalThis,native)
   controller.abort()

@@ -2,6 +2,7 @@
 import assert from 'node:assert/strict'
 import { readFile } from 'node:fs/promises'
 import { chromium } from './driver.mjs'
+import { milestones, duration } from './milestones.mjs'
 
 const origin = 'https://tycofficial.github.io/diannow/'
 const local = JSON.parse(await readFile('version.json','utf8'))
@@ -10,6 +11,7 @@ const browser = await chromium.launch({headless:true,executablePath:process.env.
 try {
   const context = await browser.newContext({viewport:{width:390,height:724},hasTouch:true,permissions:[]})
   const page = await context.newPage()
+  await milestones(page)
   const errors = []
   const modules = new Set()
   page.on('pageerror',problem=>errors.push(problem.name))
@@ -26,7 +28,10 @@ try {
   assert.equal(await page.title(),'Diannow Pro')
   await page.locator('#modal[open] input[type=password]').waitFor()
   await page.waitForFunction(()=>document.querySelector('.captcha img')?.naturalWidth>20)
+  await page.locator('.captcha img').evaluate(img=>img.decode())
+  await page.evaluate(()=>new Promise(done=>requestAnimationFrame(()=>requestAnimationFrame(done))))
   const challengeMs = Date.now()-start
+  console.log(await duration(page))
   const check = await page.evaluate(()=>{
     const button = document.querySelector('#modal button[type=submit]').getBoundingClientRect()
     return {
@@ -37,9 +42,12 @@ try {
     }
   })
   assert.deepEqual(check,{waiting:true,visible:true,frames:0,audioPlaying:false})
-  for (const m of ['main.js','portal.js','session.js','studio.css','transfers.js','input.js','tools.js','panels.js','graphics.js']) {
-    assert(modules.has(m),'fingerprinted module missing')
-  }
+  const script = page.locator('script[type=module][data-entry]')
+  assert.equal(await script.getAttribute('data-entry'),'./assets/pro-'+local.asset+'/main.js')
+  const prefix = 'docs/assets/pro-'+local.asset+'/'
+  assert((await script.textContent())===(await readFile(prefix+'main.js','utf8')).replaceAll('\r\n','\n'))
+  assert((await page.locator('style[data-studio]').textContent())===(await readFile(prefix+'studio.css','utf8')).replaceAll('\r\n','\n'))
+  assert(![...modules].some(m=>/\.(js|css)$/.test(m)),'unexpected blocking module')
   await page.keyboard.press('Escape')
   await page.waitForFunction(()=>document.querySelector('h1').textContent==='已取消连接')
   await page.waitForTimeout(900)
