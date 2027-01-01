@@ -100,6 +100,10 @@ class Session:
         self.watch = self.run(self.monitor())
         self.watch.add_done_callback(self.monitor_ended)
 
+    @property
+    def flow(self):
+        return getattr(getattr(self,"connection",None),"flow",0)
+
     def monitor_ended(self, job):
         if not self.ended:
             self.run(self.close())
@@ -363,11 +367,13 @@ class Session:
                         value = msg.get(key)
                         if type(value) is int and -900<=value<=900:
                             clean[key] = value
-                if clean.get("seq",0)>self.rx.get("seq",0):
-                    self.feedback_at = self.activity
-                    self.feedback_ticket = getattr(self.video,"accepted",0)
-                    if getattr(self,"connection",None):
-                        self.connection.received(self,clean,legacy=True)
+                seq = clean.get("seq")
+                if type(seq) is not int or seq<=self.rx.get("seq",0):
+                    return
+                self.feedback_at = self.activity
+                self.feedback_ticket = getattr(self.video,"accepted",0)
+                if getattr(self,"connection",None):
+                    self.connection.received(self,clean,legacy=True)
                 self.rx = clean
                 self.confirm_recovery(clean,self.activity)
                 if self.viewer_check:
@@ -889,10 +895,24 @@ class Session:
         # A refresh sent during a blocked event loop may already be obsolete.
         # The keyframe has been requested. Give the next receiver report one
         # opportunity to confirm actual presentation, without blocking input.
+        report = getattr(self,"rx",{})
+        current = (getattr(self,"feedback_ticket",0)==self.video.accepted and
+                   now-getattr(self,"feedback_at",0)<2.5)
+        # A blocked route can release a burst of old "restart" commands
+        # while capture and the RTP sender are still advancing. Allow one
+        # report after the requested keyframe, never extend the deadline.
+        route = (current and now-self.video.last_image<.95 and now-self.video.delivered<.95
+                 and not self.video.waiting_key and
+                 (report.get("ice",0)>=1000 or report.get("latency",0)>=1000 or
+                  (report.get("age",0)>=1500 and report.get("received",1)==0)))
         if (self.video.active and self.video.accepted
-                and (now-self.last_watch>1.1 or now-self.late_watch<1.5 or now-self.video.last_overload<5)):
+                and (route or now-self.last_watch>1.1 or now-self.late_watch<1.5 or
+                     now-self.video.last_overload<5)):
             if not self.viewer_check or self.viewer_check[0]!=self.video.generation:
                 self.viewer_check = (self.video.generation,now)
+                if route:
+                    self.host.note("viewer-probe",flow=self.flow,ice=round(report.get("ice",0)),
+                                   control=round(report.get("latency",0)))
             return
         self.broken("viewer")
 
@@ -918,7 +938,7 @@ class Session:
         if (age is not None and report.get("fps",0)>0 and age<1000*(now-finished)
                 and self.video.delivered>finished and not self.video.waiting_key):
             self.recovery_receipt = None
-            self.host.note("recover-shown",why,serial=serial,ms=round((now-started)*1000),
+            self.host.note("recover-shown",why,flow=self.flow,serial=serial,ms=round((now-started)*1000),
                            displayedMs=round((now-started)*1000-age))
 
     def check_return_path(self, now):
@@ -1017,7 +1037,7 @@ class Session:
                 self.recovery_receipt = None
                 serial = self.recovery_number
                 proof = self.video.evidence() if isinstance(self.video,Stream) else {}
-                self.host.note("recover",why,serial=serial,mode=self.target.mode,**proof)
+                self.host.note("recover",why,flow=self.flow,serial=serial,mode=self.target.mode,**proof)
                 previous = self.video.data.get("backend","")
                 target = self.target
                 if not target.permitted(self.host.guard.mode):
@@ -1026,7 +1046,7 @@ class Session:
                 if target.app:
                     available = target.app.available()
                     if not available or win.minimized(target.app.hwnd):
-                        self.host.note("source-unavailable","minimized" if available else "closed",serial=serial)
+                        self.host.note("source-unavailable","minimized" if available else "closed",flow=self.flow,serial=serial)
                         await self.lost_source("应用窗口已关闭或最小化，可另选窗口或返回电脑桌面。")
                         return
                 if target.mode=="camera":
@@ -1067,7 +1087,7 @@ class Session:
                 if why=="silent":
                     self.silent_interval = min(36.,getattr(self,"silent_interval",9.)*2)
                 self.recovery_receipt = (serial,why,started,finish,self.video.accepted)
-                self.host.note("recover-ready",why,serial=serial,ms=round((finish-started)*1000),
+                self.host.note("recover-ready",why,flow=self.flow,serial=serial,ms=round((finish-started)*1000),
                                action="refresh" if renewed else "select")
                 link = getattr(self,"connection",None)
                 if link and not link.shown:
@@ -1075,7 +1095,7 @@ class Session:
                 if why!="silent":
                     self.send(dict(event="resumed",mode=target.mode,frameTicket=self.video.accepted))
         except Exception as exc:
-            self.host.note("recover-error",type(exc).__name__,operation=why,
+            self.host.note("recover-error",type(exc).__name__,flow=self.flow,operation=why,
                            serial=getattr(self,"recovery_number",0),
                            stage=getattr(self.video,"last_stall",""))
             if why!="silent" and self.can_send():

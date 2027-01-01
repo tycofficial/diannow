@@ -84,6 +84,39 @@ class Feedback(TestCase):
                                  37,3,60,20,20))
         self.assertEqual(p.scale,.5)
 
+    def test_static_screen_queue_and_frozen_frame_with_an_old_pong(self):
+        # One direct route saw ICE latency jump from 11 ms to 5 seconds
+        # while the control report was still repeating its 11 ms pong.
+        p=Pressure()
+        def report(t,ice,control,freeze=0,age=80):
+            return p.update(t,dict(seq=t,ice=ice,latency=control,freeze=freeze,loss=0,
+                                   age=age,received=2),13,5,60,2,2)
+        self.assertFalse(report(1,11,11))
+        self.assertFalse(report(2,5054,11))
+        self.assertLess(p.drain_until,2)
+        self.assertFalse(report(3,5054,11,1))
+        self.assertGreater(p.drain_until,5)
+        self.assertEqual(p.scale,1.)
+        self.assertTrue(report(4,6012,5168))
+        self.assertFalse(report(5,5341,10042))
+        self.assertEqual(p.scale,.5)
+        for t in range(6,32):
+            report(t,12,15)
+        self.assertEqual(p.scale,1.)
+        self.assertLess(p.drain_until,12)
+        # Even a first confirmation on a still screen can be actionable.
+        self.assertTrue(report(32,2100,1700))
+        self.assertGreater(p.drain_until,34)
+
+    def test_stable_high_route_or_freeze_alone_do_not_trigger_pacing(self):
+        p=Pressure()
+        for t in range(1,12):
+            ice=1800 if t<=5 else 18
+            p.update(t,dict(seq=t,ice=ice,latency=ice+4,age=1600,freeze=1,received=0),
+                     ice,5,60,2,2)
+        self.assertEqual(p.scale,1.)
+        self.assertLess(p.drain_until,0)
+
     def test_no_jitter_samples_when_the_decoder_has_stopped(self):
         p = Pressure()
         stalled = dict(seq=11,age=1410,received=0.,ice=115,loss=142,buffer=0.,nack=68)

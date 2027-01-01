@@ -238,6 +238,79 @@ class Recovery(IsolatedAsyncioTestCase):
         s.broken.assert_not_called()
         self.assertFalse(s.catch_up)
 
+    def test_duplicate_stats_cannot_cancel_repair_or_replace_newer_feedback(self):
+        s,now=self.peer,self.now
+        s.ended=s.transport_lost=s.adopted=False
+        s.authenticated=s.adopted=True
+        s.connection=None
+        s.video.feedback=Mock()
+        s.stats={}
+        s.rx=dict(seq=18,age=3300,received=0)
+        s.confirm_recovery=Mock()
+        s.viewer_check=(4,now)
+        s.confirm_viewer=Mock()
+        s.notice=Mock()
+        s.feedback_at=now-4
+        for seq in ("18","3","19.2","true","null"):
+            s.message('{"op":"stats","seq":'+seq+',"fps":22,"age":1}',"control")
+        self.assertEqual(s.rx["age"],3300)
+        self.assertEqual(s.feedback_at,now-4)
+        s.video.feedback.assert_not_called()
+        s.confirm_recovery.assert_not_called()
+        s.confirm_viewer.assert_not_called()
+        s.message('{"op":"stats","seq":19,"fps":3,"age":42}',"control")
+        s.notice.assert_not_called()
+        self.assertEqual(s.rx["seq"],19)
+        s.confirm_viewer.assert_called_once()
+        s.video.feedback.assert_called_once()
+
+    def test_slow_viewer_on_a_healthy_capture_gets_one_receipt_window(self):
+        s,now=self.peer,self.now
+        s.broken=Mock()
+        s.connection=State(flow=3)
+        s.last_watch=s.feedback_at=now-.1
+        s.video.last_image=s.video.delivered=now-.08
+        s.feedback_ticket=4
+        s.rx=dict(seq=77,age=3300,received=0,ice=5054,latency=11)
+        s.viewer_stalled(now)
+        s.viewer_stalled(now+.25)
+        s.broken.assert_not_called()
+        self.assertEqual(s.viewer_check,(4,now))
+        s.host.note.assert_called_once_with("viewer-probe",flow=3,ice=5054,control=11)
+        s.video.last_image=s.video.delivered=now+.4
+        s.confirm_viewer(dict(age=860,fps=3),now+.6)
+        self.assertIsNotNone(s.viewer_check)
+        s.confirm_viewer(dict(age=70,fps=2),now+1.3)
+        s.check_video(now+1.8)
+        s.broken.assert_not_called()
+        self.assertIsNone(s.viewer_check)
+
+    def test_slow_viewer_gets_repair_if_no_picture_returns(self):
+        s,now=self.peer,self.now
+        s.broken=Mock()
+        s.last_watch=s.feedback_at=now-.1
+        s.video.last_image=s.video.delivered=now-.2
+        s.feedback_ticket=4
+        s.rx=dict(seq=15,age=3350,received=0,ice=9,latency=11)
+        s.viewer_stalled(now)
+        for offset in (.3,.6,.9,1.2,1.5):
+            s.video.last_image=s.video.delivered=now+offset
+            s.check_video(now+offset)
+        s.broken.assert_not_called()
+        s.check_video(now+1.75)
+        s.broken.assert_called_once_with("viewer")
+
+    def test_old_slow_report_does_not_delay_a_new_selection(self):
+        s,now=self.peer,self.now
+        s.broken=Mock()
+        s.last_watch=s.feedback_at=now-.1
+        s.video.last_image=s.video.delivered=now-.08
+        s.feedback_ticket=3
+        s.rx=dict(seq=9,age=3400,received=0,ice=5000,latency=10)
+        s.viewer_stalled(now)
+        s.broken.assert_called_once_with("viewer")
+        self.assertIsNone(s.viewer_check)
+
     def test_viewer_failure_with_a_healthy_host_is_not_delayed(self):
         s,now = self.peer,self.now
         s.broken = Mock()

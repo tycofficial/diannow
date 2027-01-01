@@ -476,7 +476,7 @@ class RecoverySignals(IsolatedAsyncioTestCase):
         s.confirm_recovery(dict(age=150,fps=0),14.)
         s.host.note.assert_not_called()
         s.confirm_recovery(dict(age=120,fps=5),14.)
-        s.host.note.assert_called_once_with("recover-shown","stalled",serial=4,ms=4000,displayedMs=3880)
+        s.host.note.assert_called_once_with("recover-shown","stalled",flow=0,serial=4,ms=4000,displayedMs=3880)
         self.assertIsNone(s.recovery_receipt)
 
 

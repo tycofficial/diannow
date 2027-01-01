@@ -339,8 +339,21 @@ class Pressure:
             self.route_floor = min(self.route_floor or ice,ice)
         baseline = self.route_floor or 0.
         threshold = max(260,baseline+175,baseline*1.8)
-        queue = ((sent>=5 or now<self.drain_until) and self.number(ice,60000) and self.number(control,60000)
-                 and min(ice,control)>threshold)
+        # The last pong can still show the old 10 ms value during a
+        # several-second outage. A freeze plus a large jump over this
+        # route's baseline is enough for temporary pacing, not a new
+        # resolution, a keyframe burst or a capture restart.
+        route_jump = self.number(ice,60000) and baseline>0 and ice>max(1200,baseline*4)
+        freeze = report.get("freeze")
+        stalled = (self.number(freeze,10000) and freeze>0 or
+                   self.number(age,60000) and age>=1500)
+        if route_jump and stalled:
+            self.drain_until = max(self.drain_until,now+2.6)
+            self.local_until = max(self.local_until,now+3.)
+            self.good = 0
+        queue = (self.number(ice,60000) and self.number(control,60000)
+                 and min(ice,control)>threshold and
+                 (sent>=5 or now<self.drain_until or min(ice,control)>max(1000,baseline*3)))
         self.queued_reports = self.queued_reports+1 if queue else 0
         if queue and (self.queued_reports>=2 or min(ice,control)>max(750,baseline*3)):
             # Resolution alone did not unblock multi-second queues. Cut
@@ -373,7 +386,7 @@ class Pressure:
         # Smoothed RTCP RTT can remain high after the control channel is
         # responsive again. Require real decoder progress before stepping up.
         clear = not queued or responsive
-        self.good = self.good+1 if not hurt and clear and not lossy and not starving else 0
+        self.good = self.good+1 if not hurt and clear and not lossy and not starving and not (route_jump and stalled) else 0
         if now-self.assembly_at>3.5:
             self.assembly.clear()
         if (not lossy and not starving and self.number(cost,4) and self.number(rate,1e5)
