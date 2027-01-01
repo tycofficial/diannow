@@ -86,7 +86,7 @@ async function stored(name, value) {
 
 // A fresh, non-redirected directory is required on every reconnect. The
 // parser may already have started the first GET, even on a slow mobile link.
-export async function directory() {
+export async function directory(signal) {
   if (!isSecureContext || !subtle) throw new Error('请在浏览器中用 HTTPS 打开原网址')
   const head = document.getElementById('directory-start')
   let lookup = head?.lookup
@@ -96,7 +96,10 @@ export async function directory() {
     lookup = null
   }
   const controller = lookup?.controller || new AbortController()
-  const timer = lookup ? null : setTimeout(()=>controller.abort(),8500)
+  const abort = () => controller.abort()
+  if (signal?.aborted) abort()
+  else signal?.addEventListener('abort',abort,{once:true})
+  const timer = lookup ? null : setTimeout(abort,8500)
   let d
   try {
     if (lookup) d = await lookup.request
@@ -111,6 +114,7 @@ export async function directory() {
     if (controller.signal.aborted) throw new Error('暂时无法读取电脑信息')
     throw error
   } finally {
+    signal?.removeEventListener('abort',abort)
     clearTimeout(timer)
   }
   if (!/^dn24-[a-f0-9]{32}$/.test(d.host) || !/^[\w-]{87}$/.test(d.publicKey)
@@ -326,6 +330,7 @@ export class Portal {
     let warning = ''
     while (!this.signal.aborted) {
       let q = await ask({action:'hello'})
+      if (this.signal.aborted) throw new DOMException('已取消','AbortError')
       if (q.error || !q.nonce) throw new Error(q.error || '未收到验证请求')
       if (account.handle.startsWith('d-')) {
         const result = await ask({action:'connect',nonce:q.nonce})
@@ -342,6 +347,7 @@ export class Portal {
         q = next
         return next
       })
+      if (this.signal.aborted) throw new DOMException('已取消','AbortError')
       const proof = await verify(form,q,[host,this.id,account.handle])
       const identity = await ask(proof)
       if (identity.error) { warning = identity.error; continue }

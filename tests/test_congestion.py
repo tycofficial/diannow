@@ -19,6 +19,35 @@ class Feedback(TestCase):
         for n in range(36):
             self.assertFalse(window.record(n,12+.04*n))
 
+    def test_control_and_route_queue_even_if_no_packet_was_lost(self):
+        p=Pressure()
+        def sample(i,ice,control):
+            return p.update(i,dict(seq=i,ice=ice,latency=control,loss=0,received=20,age=22,
+                                   movie=True,buffer=85,assembly=.08,bitrate=1.7),
+                            70,8,60,20,20)
+        self.assertFalse(sample(1,12,19))
+        self.assertFalse(sample(2,48,87))
+        self.assertTrue(sample(3,1682,2291))
+        self.assertEqual(p.scale,.5)
+        self.assertGreater(p.local_until,5)
+        self.assertFalse(sample(4,4414,5790))
+        for n in range(5,11):
+            self.assertFalse(sample(n,15,21))
+        self.assertTrue(sample(11,15,21))
+        self.assertEqual(p.scale,1.)
+
+    def test_queue_needs_two_signals_and_a_rise_over_route_baseline(self):
+        p=Pressure()
+        for n in range(1,12):
+            p.update(n,dict(seq=n,ice=845,latency=1002,age=30,received=20),835,3,60,20,20)
+        for n,ice,latency in ((12,21,1234),(13,3100,22),(14,441,390),(15,22,21),(16,354,342)):
+            self.assertFalse(p.update(n,dict(seq=n,ice=ice,latency=latency,age=30,
+                             received=20),29,3,60,20,20))
+        self.assertEqual(p.scale,1.)
+        self.assertTrue(p.update(17,dict(seq=17,ice=318,latency=355,age=40,received=20),
+                                 37,3,60,20,20))
+        self.assertEqual(p.scale,.5)
+
     def test_no_jitter_samples_when_the_decoder_has_stopped(self):
         p = Pressure()
         stalled = dict(seq=11,age=1410,received=0.,ice=115,loss=142,buffer=0.,nack=68)

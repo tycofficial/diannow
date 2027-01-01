@@ -305,16 +305,25 @@ class LabHost(Host):
         if event=='registered':
             self.registrations = getattr(self,"registrations",0)+1
         if hasattr(self,"audit"):
-            self.audit.append([round(time.time()*1000),event,reason,extra.get("ms")])
+            row = [round(time.time()*1000),event,reason,extra.get("ms")]
+            if event=="join":
+                row.extend((extra["flow"],extra["origin"],extra.get("browserMs")))
+            self.audit.append(row)
             self.audit = self.audit[-130:]
         if event!="first-frame":
             print(event,reason or "",extra.get('code',""),file=sys.stderr,flush=True)
 
     async def open(self,device,key,page,sdp,client):
+        from engine.connection import Connection
+        progress = Connection(self,device.startswith("d-"))
         s = LabSession(self,device,key,page,client)
+        s.connection = progress
         self.sessions[s.owner] = s
         try:
-            return await s.negotiate(sdp)
+            reply = await s.negotiate(sdp)
+            if progress.stage=="request":
+                progress.step("answer")
+            return reply
         except BaseException:
             await s.close()
             raise

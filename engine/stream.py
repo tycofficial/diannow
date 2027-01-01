@@ -81,7 +81,7 @@ class Stream(MediaStreamTrack):
         self.closed_ticket = 0
         self.last_worker = 0.
         self.pipe_ms = 0.
-        self.generation = self.accepted = 0
+        self.generation = self.accepted = self.handed_ticket = 0
         self.last_image = 0.
         self.requested = 0.
         self.stamp = -1
@@ -671,6 +671,7 @@ class Stream(MediaStreamTrack):
             packet.pts,packet.dts,packet.time_base = self.stamp,self.stamp,BASE
             self.delivered = time.monotonic()
             self.sent.add()
+            self.handed_ticket = ticket
             self.marks.next = item[3] if len(item)>3 else None
             mark = item[4] if len(item)>4 else 0
             if self.last_layers!=(ticket,mark):
@@ -691,7 +692,7 @@ class Stream(MediaStreamTrack):
         self.bounds = None
         self.bounds_changed.set()
         self.recovery_clock = None
-        self.accepted = 0
+        self.accepted = self.handed_ticket = 0
         self.clear()
         for p in tuple(self.pending.values()):
             if not p.done():
@@ -703,20 +704,49 @@ class Stream(MediaStreamTrack):
         proc,task = self.process,self.consumer
         self.process = self.consumer = None
         self.data = {}
-        if proc:
-            if proc.returncode is None and proc.stdin:
-                with contextlib.suppress(OSError,RuntimeError):
-                    proc.stdin.close()
+        if not proc and not task:
+            return
+        if proc and proc.returncode is None and proc.stdin:
+            with contextlib.suppress(OSError,RuntimeError):
+                proc.stdin.close()
+        # The worker may be halfway through writing an IDR larger than the
+        # pipe buffer. Leave exactly one reader until EOF. Never decode, queue
+        # or forward any bytes from a retired process.
+        async def drain():
+            if task:
+                task.cancel()
+                await asyncio.gather(task,return_exceptions=True)
+            if proc and getattr(proc,"stdout",None):
+                with contextlib.suppress(OSError,RuntimeError,ValueError):
+                    while await proc.stdout.read(65536):
+                        pass
+
+        async def reap():
+            reader = asyncio.create_task(drain())
             try:
-                await asyncio.wait_for(proc.wait(),.18 if stuck else 1.3)
-            except TimeoutError:
-                with contextlib.suppress(OSError,ProcessLookupError):
-                    proc.kill()
-                with contextlib.suppress(Exception):
-                    await asyncio.wait_for(proc.wait(),1)
-        if task:
-            task.cancel()
-            await asyncio.gather(task,return_exceptions=True)
+                if proc:
+                    try:
+                        await asyncio.wait_for(proc.wait(),.18 if stuck else 1.3)
+                    except TimeoutError:
+                        with contextlib.suppress(OSError,ProcessLookupError):
+                            proc.kill()
+                        with contextlib.suppress(Exception):
+                            await asyncio.wait_for(proc.wait(),1)
+            finally:
+                if task and not task.done():
+                    task.cancel()
+                    await asyncio.gather(task,return_exceptions=True)
+                reader.cancel()
+                await asyncio.gather(reader,return_exceptions=True)
+
+        cleanup = asyncio.create_task(reap())
+        try:
+            await asyncio.shield(cleanup)
+        except asyncio.CancelledError:
+            # A cancelled view must not orphan a worker or unlock roll
+            # while that worker is still writing its old selection.
+            await cleanup
+            raise
 
     async def pause(self):
         self.invalidate()

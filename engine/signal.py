@@ -157,8 +157,9 @@ class Broker:
 
     async def write(self, data):
         ws = self.pipe
-        if self.live and ws and not ws.closed:
-            await asyncio.wait_for(ws.send_str(data),4)
+        if not self.live or not ws or ws.closed:
+            raise ConnectionError("连接服务已断开")
+        await asyncio.wait_for(ws.send_str(data),4)
 
     async def listen(self, ws):
         async def heartbeat():

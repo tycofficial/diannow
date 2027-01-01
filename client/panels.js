@@ -23,6 +23,7 @@ export class Popups {
   }
 
   async show(title, nodes, initial, signal) {
+    if (signal?.aborted) throw new DOMException('已取消','AbortError')
     if (this.job) this.finish(null)
     const job = this.job = defer()
     const cancel = () => { if (this.job === job) this.finish(null) }
@@ -164,7 +165,7 @@ export class Progress {
     this.target = value
     const start = this.value
     const at = performance.now()
-    const duration = this.reduced ? 0 : Math.min(value === 100 ? 215 : 570, 145 + (value - start) * 10)
+    const duration = this.reduced || value===100 ? 0 : Math.min(570, 145 + (value - start) * 10)
     this.state.textContent = text
     const step = now => {
       // A callback can share its timestamp with a frame that began before this phase.
@@ -175,7 +176,7 @@ export class Progress {
     step(at)
     if (value === 100) {
       this.title.textContent = '已连接'
-      this.dismiss = setTimeout(() => this.hide(), duration + 45)
+      this.hide()
     }
   }
 

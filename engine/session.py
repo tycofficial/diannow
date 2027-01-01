@@ -11,6 +11,7 @@ import time
 from . import RELEASE, windows as win
 from .access import TICKET,decrypt,encrypt,raw
 from .channels import Files,deliver,human,read
+from .connection import stage
 from .controls import InputDesk
 from .frames import Profile,Pressure
 from .ice import answer,peer,route_stats
@@ -27,6 +28,7 @@ from .window_group import WindowGroup
 class Session:
     def __init__(self, host, device, key, page, client):
         self.peer_id = client
+        self.connection = None
         self.answer_digest = None
         self.authenticated = False
         self.slot,self.form,self.display_name = 0,"",""
@@ -62,7 +64,7 @@ class Session:
         self.pc.on("connectionstatechange",self.ice_update)
         self.pc.on("iceconnectionstatechange",self.ice_update)
         self.video.on("ended",lambda:self.terminal("video"))
-        self.audio.on("ended",lambda:self.terminal("audio"))
+        self.audio.on("ended",self.audio_ended)
         self.pc.on("datachannel",self.attach)
         self.files = Files(self)
         self.emergency = Emergency()
@@ -78,6 +80,9 @@ class Session:
         self.last_error = self.last_repair = self.last_notice = 0.
         self.stats = {}
         self.rx = {}
+        self.feedback_at = self.feedback_ticket = 0
+        self.return_late = False
+        self.throttled_at = -1e9
         self.issues = 0
         self.retry_at = 0.
         self.pending_repair = False
@@ -135,10 +140,16 @@ class Session:
                 self.host.preparing = None
 
     async def negotiate(self, sdp):
-        if self.device.startswith("d-"):
+        paired = self.device.startswith("d-")
+        warm = bool(getattr(getattr(self.host,"reserve",None),"entry",None))
+        if paired and warm:
             self.run(self.prime_login())
-        result = await answer(self.pc,sdp,getattr(self.host,"servers",DOMAINS),paired=self.device.startswith("d-"))
+        result = await answer(self.pc,sdp,getattr(self.host,"servers",DOMAINS),paired=paired)
         self.answer_digest = digest(result)
+        # Do not contend with ICE for a cold CreateProcess on a busy PC.
+        # Still overlap codec import with the network round trip and login.
+        if paired and not warm:
+            self.run(self.prime_login())
         return result
 
     async def authenticate(self, msg):
@@ -159,6 +170,8 @@ class Session:
             payload = encrypt(secret,result,"reply",*route)
             if not deliver(self.channels.get("control"),dict(id=rid,ok=True,data=dict(box=payload))):
                 raise ConnectionError()
+            if request.get("action")=="hello" and "image" in result:
+                stage(self,"pairing")
             if result.get("accepted") is True or ("secret" in result and "handle" in result):
                 if "secret" in result:
                     self.device,self.key = result["handle"],raw(result["secret"],32)
@@ -167,6 +180,9 @@ class Session:
                 self.activity = self.verified = time.monotonic()
                 identify(self,None)
                 self.host.note("authorized",ms=round((self.activity-self.created)*1000))
+                stage(self,"authorized")
+                if self.host.guard.mode=="locked" or self.host.power.parked:
+                    stage(self,"paused")
                 self.host.schedule_media()
                 if self.control():
                     self.run(self.video.preload(self.control))
@@ -181,17 +197,34 @@ class Session:
         if status=="connected" and self.joined is None:
             self.joined = self.activity = time.monotonic()
             self.host.note("connected",ms=round((self.joined-self.created)*1000))
+            if not self.authenticated:
+                stage(self,"channel")
         if status in ("closed","failed") or self.pc.iceConnectionState in ("closed","failed"):
             self.terminal("ice")
 
+    def audio_ended(self):
+        if self.ended or self.transport_lost:
+            return
+        ctl = self.channels.get("control")
+        if (not self.authenticated or not ctl or ctl.readyState!="open" or
+                self.video.readyState!="live" or self.pc.connectionState in ("closed","failed") or
+                self.pc.iceConnectionState in ("closed","failed")):
+            self.terminal("audio")
+            return
+        # An audio sender can stop before an ICE state event. An isolated
+        # sound failure must never be allowed to tear down a working desktop.
+        self.host.note("audio-ended","isolated",flow=getattr(getattr(self,"connection",None),"flow",0),
+                       controlAgeMs=round((time.monotonic()-self.activity)*1000))
+        self.send(dict(event="audioEnded"))
+        self.run(self.audio.set("desktop",False))
+
     def terminal(self, reason):
-        # An RTP sender can close its permanent track before the aggregate
-        # connection state changes. Reopening capture on that track cannot
-        # work. Release this viewer only and let it negotiate a fresh peer.
+        # A released video sender cannot be repaired by restarting capture.
         if self.ended or self.transport_lost:
             return
         self.transport_lost = True
-        self.host.note("transport-ended",reason)
+        self.host.note("transport-ended",reason,flow=getattr(getattr(self,"connection",None),"flow",0),
+                       controlAgeMs=round((time.monotonic()-getattr(self,"activity",time.monotonic()))*1000))
         self.run(self.close())
 
     def current(self):
@@ -291,7 +324,7 @@ class Session:
             self.files.attach(channel)
             return
         if label=="control":
-            channel.on("close",lambda:None if self.ended else self.run(self.close()))
+            channel.on("close",lambda:self.terminal("control"))
         channel.on("message",lambda buf:self.message(buf,label))
 
     def message(self, data, label):
@@ -316,6 +349,9 @@ class Session:
                 self.adopted = True
             if op=="ping":
                 self.send(dict(event="pong",stamp=msg.get("stamp")))
+            elif op=="visible":
+                if self.connection:
+                    self.connection.received(self,msg)
             elif op=="stats":
                 clean = {k:v for k,v in msg.items() if k in ("seq","ice","decode","fps","buffer","age","loss",
                          "dropped","received","bitrate","freeze","width","height","latency","pli","fir","nack","keys",
@@ -327,6 +363,11 @@ class Session:
                         value = msg.get(key)
                         if type(value) is int and -900<=value<=900:
                             clean[key] = value
+                if clean.get("seq",0)>self.rx.get("seq",0):
+                    self.feedback_at = self.activity
+                    self.feedback_ticket = getattr(self.video,"accepted",0)
+                    if getattr(self,"connection",None):
+                        self.connection.received(self,clean,legacy=True)
                 self.rx = clean
                 self.confirm_recovery(clean,self.activity)
                 if self.viewer_check:
@@ -351,6 +392,8 @@ class Session:
                     elif msg.get("restart") is True:
                         self.viewer_stalled(self.activity)
             elif op=="bye":
+                self.host.note("viewer-left",flow=getattr(getattr(self,"connection",None),"flow",0))
+                stage(self,"leaving")
                 self.run(self.close())
             else:
                 rid = msg.get("id")
@@ -480,6 +523,8 @@ class Session:
         if op=="state":
             identify(self,req.get("form"),req.get("deviceLabel"))
             profile = req.get("initialProfile")
+            if getattr(self,"connection",None):
+                self.connection.classify(req)
             # No source exists on first contact, so applying the negotiated
             # limits here cannot resize a monitor or begin capture.
             if (isinstance(profile,dict) and self.current() and not self.hidden
@@ -489,6 +534,11 @@ class Session:
                 return dict(self.state(),profileAccepted=True)
             return self.state()
         if op=="hide":
+            stage(self,"paused")
+            if getattr(self,"connection",None):
+                reason = req.get("reason")
+                self.host.note("viewer-paused",reason if reason in ("background","stalled") else "unknown",
+                               flow=self.connection.flow)
             self.hidden = True
             await self.suspend(restore=False)
             return self.state()
@@ -561,6 +611,8 @@ class Session:
         if op=="audio":
             role = req["role"]
             enabled = req.get("enabled") is True
+            if role=="desktop" and enabled and getattr(self.audio,"readyState","live")!="live":
+                raise RuntimeError("声音通道已断开，画面仍可操作。重新连接可恢复声音。")
             if role=="speaker" and enabled:
                 self.require("speaker")
                 if self.host.power.active:
@@ -622,6 +674,8 @@ class Session:
         self.host.schedule_media()
         chosen = None
         started = time.monotonic()
+        if getattr(self,"connection",None):
+            self.connection.preparing(req.get("confirmDisplay") is True)
         self.send(dict(event="switch",step="source",mode=mode))
         try:
             if mode=="camera":
@@ -659,15 +713,21 @@ class Session:
             self.last_frame = round((self.last_progress-started)*1000,1)
             self.recovery_receipt = None
             self.silent_interval = 9.
-            self.host.note("first-frame",ms=self.last_frame,mode=mode,request="resume" if resume else "view")
-            if (not old and self.control() and mode=="desktop" and getattr(self.video,"reserve",None)):
+            self.host.note("first-frame",ms=self.last_frame,mode=mode,request="resume" if resume else "view",
+                           flow=getattr(getattr(self,"connection",None),"flow",0),
+                           prepared=bool(getattr(self.video,"prepared",False)))
+            if getattr(self,"connection",None):
+                self.connection.sent(self)
+            if ((not old or resume) and self.control() and mode in ("desktop","window")
+                    and getattr(self.video,"reserve",None)):
                 self.video.reserve.start(self.video.worker_module)
             if old and old is not chosen and old.app:
                 await asyncio.to_thread(self.layout.release,self.owner,old,
                                         minimize_if=self.control if old is minimize else None)
             if mode!="desktop" and self.explicit_high:
                 await asyncio.to_thread(self.layout.release_resolution,self.owner)
-            return dict(mode=mode,video=info,tip=chosen.help,independent=chosen.detached,elapsed=self.last_frame)
+            return dict(mode=mode,video=info,tip=chosen.help,independent=chosen.detached,elapsed=self.last_frame,
+                        frameTicket=getattr(self.video,"accepted",0))
         except Exception:
             if chosen and chosen.app and chosen is not old:
                 await asyncio.to_thread(self.layout.release,self.owner,chosen)
@@ -806,6 +866,7 @@ class Session:
     def access_changed(self):
         if self.epoch==self.host.guard.epoch:
             return
+        stage(self,"paused")
         self.want_video = False
         self.video.invalidate()
         self.input.release()
@@ -859,6 +920,25 @@ class Session:
             self.recovery_receipt = None
             self.host.note("recover-shown",why,serial=serial,ms=round((now-started)*1000),
                            displayedMs=round((now-started)*1000-age))
+
+    def check_return_path(self, now):
+        # Viewers send heartbeats even with a stationary mouse. If every
+        # inbound message goes quiet, avoid piling more video on that route.
+        # No input, authentication, display selection or other viewer changes.
+        gap = now-self.activity
+        if gap<2:
+            self.return_late = False
+            return
+        if (gap<3.7 or self.return_late or now-self.throttled_at<10
+                or not self.feedback_at or self.feedback_ticket!=self.video.accepted
+                or not self.video.active or self.changing or not self.can_send()
+                or self.selected not in ("window","desktop","isolated")):
+            return
+        self.return_late = True
+        self.throttled_at = now
+        self.video.push(dict(op="backpressure"))
+        self.video.push(dict(op="burst"))
+        self.host.note("feedback-gap",flow=getattr(self.connection,"flow",0),ms=round(gap*1000))
 
     def check_video(self, now):
         delayed = now-self.last_watch>1.1
@@ -989,8 +1069,11 @@ class Session:
                 self.recovery_receipt = (serial,why,started,finish,self.video.accepted)
                 self.host.note("recover-ready",why,serial=serial,ms=round((finish-started)*1000),
                                action="refresh" if renewed else "select")
+                link = getattr(self,"connection",None)
+                if link and not link.shown:
+                    link.sent(self)
                 if why!="silent":
-                    self.send(dict(event="resumed",mode=target.mode))
+                    self.send(dict(event="resumed",mode=target.mode,frameTicket=self.video.accepted))
         except Exception as exc:
             self.host.note("recover-error",type(exc).__name__,operation=why,
                            serial=getattr(self,"recovery_number",0),
@@ -1031,6 +1114,8 @@ class Session:
             busy = group and (group.layers or time.monotonic()<group.recent)
             await asyncio.sleep((.075 if busy else .25) if self.can_send() else 1)
             now = time.monotonic()
+            if self.connection:
+                self.connection.check(self,now)
             if not self.authenticated:
                 if now-self.created>(166 if self.joined and self.device.startswith('r-') else 26):
                     self.run(self.close())
@@ -1054,6 +1139,7 @@ class Session:
                 if self.target and self.target.app:
                     await self.follow_windows(now)
                 self.cursor()
+                self.check_return_path(time.monotonic())
                 self.check_video(time.monotonic())
                 if self.target and now-checked>2.5:
                     checked = now
@@ -1090,16 +1176,20 @@ class Session:
             await self.closed.wait()
             return
         self.ended = True
+        stage(self,"closed")
         self.input.release()
         self.video.invalidate()
         self.key = b""
         self.permissions.clear()
-        try:
-            await asyncio.gather(self.files.close(),self.audio.close(),self.video.pause(),return_exceptions=True)
-            self.video.stop()
-            self.run_close_handlers()
+        async def end_transport():
+            # Send closure before slow Windows audio and encoder shutdown.
             with contextlib.suppress(Exception):
                 await asyncio.wait_for(self.pc.close(),3)
+        try:
+            await asyncio.gather(end_transport(),self.files.close(),self.audio.close(),self.video.pause(),
+                                 return_exceptions=True)
+            self.video.stop()
+            self.run_close_handlers()
             await asyncio.to_thread(self.layout.release,self.owner)
             if self.video.shutdown:
                 await asyncio.gather(self.video.shutdown,return_exceptions=True)

@@ -68,7 +68,7 @@ class Reserve:
         # A prepared worker measured 48 MB. Leave space for the active
         # viewer, the system and another startup even before the first claim.
         self.recovered_at = None
-        if memory_sample().get("freeMB",0)<704:
+        if memory_sample().get("freeMB",0)<640:
             self.deferred = module
             return
         self.deferred = None
@@ -84,7 +84,7 @@ class Reserve:
                      and s.selected in ("desktop","window") for s in tuple(self.host.sessions.values()))
         if not self.allowed() or not active:
             self.deferred = self.recovered_at = None
-        elif memory_sample().get("freeMB",0)<928:
+        elif memory_sample().get("freeMB",0)<768:
             self.recovered_at = None
         elif self.recovered_at is None:
             self.recovered_at = now
@@ -107,14 +107,14 @@ class Reserve:
             offered = True
             self.idle = None
             while self.entry and self.allowed() and self.barrier==epoch and process.returncode is None:
-                if memory_sample().get("freeMB",0)<560:
+                if memory_sample().get("freeMB",0)<480:
                     self.deferred,self.recovered_at = module,None
                     break
                 if any(s.can_send() for s in tuple(self.host.sessions.values())):
                     self.idle = None
                 elif self.idle is None:
                     self.idle = time.monotonic()
-                elif time.monotonic()-self.idle>=12:
+                elif time.monotonic()-self.idle>=18:
                     break
                 try:
                     await asyncio.wait_for(self.changed.wait(),3.)
@@ -146,6 +146,9 @@ class Reserve:
             self.discard()
             return None
         self.entry = None
+        # Resuming or recovering the same selection can use the spare too.
+        # Only replenish it for a real viewer after RAM has recovered.
+        self.deferred,self.recovered_at = module,None
         self.changed.set()
         return process
 

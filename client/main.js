@@ -162,7 +162,7 @@ class Studio {
         clearTimeout(this.parkTimer)
         if (this.link) this.link.lastControl = performance.now()
         if (this.paused && this.link?.ready) this.run(() => this.resume())
-        else if (this.shouldRestart()) this.reconnect()
+        else if (this.shouldRestart()) this.reconnect(false,'resume')
         else if (this.online) {
           this.screen.play().catch(() => this.cue('video'))
           this.link?.ctl?.send({op:'refresh'})
@@ -170,10 +170,10 @@ class Studio {
       }
     })
     window.addEventListener('online',() => {
-      if (this.shouldRestart()) this.reconnect()
+      if (this.shouldRestart()) this.reconnect(false,'resume')
     })
     window.addEventListener('pagehide',() => this.dispose())
-    window.addEventListener('pageshow',e => { if (e.persisted && this.shouldRestart()) this.reconnect() })
+    window.addEventListener('pageshow',e => { if (e.persisted && this.shouldRestart()) this.reconnect(false,'resume') })
     const refit = () => {
       clearTimeout(this.fitTimer)
       this.fitTimer = setTimeout(() => {
@@ -714,7 +714,7 @@ class Studio {
   }
 
   async resume() {
-    if (!this.link?.ready) return this.reconnect()
+    if (!this.link?.ready) return this.reconnect(false,'resume')
     if (this.resuming) { this.resumeAgain = true; return }
     const owner = this.resuming = this.link
     const alive = () => this.link === owner && owner.active
@@ -796,7 +796,14 @@ class Studio {
           this.pointer.reset()
           this.progress.switch('正在重新获取画面')
           clearTimeout(this.repairEnd)
-          this.repairEnd = setTimeout(() => { if (this.online && !this.switching) this.progress.hide() },6000)
+          const owner = this.link
+          const seen = owner.latestAppearance
+          this.repairEnd = setTimeout(() => {
+            if (owner!==this.link || !this.online || this.switching || document.hidden ||
+                owner.hold || owner.stopped || !owner.ready) return
+            if (owner.latestAppearance>seen && performance.now()-owner.latestAppearance<1350) this.progress.hide()
+            else this.run(()=>owner.videoIssue(new Error('画面仍未恢复，正在重试')))
+          },18500)
         }
         break
       case 'selected':
@@ -812,11 +819,15 @@ class Studio {
       case 'settled':
         if (view.dataset.state === 'ready' || this.progress.container.classList.contains('transition')) this.progress.hide()
         break
-      case 'resumed':
+      case 'repairShown':
         clearTimeout(this.repairEnd)
         if (this.online) this.progress.hide()
         break
       case 'frame':
+        if (this.disruption) {
+          this.disruption = null
+          this.toast('连接曾中断，画面已自动恢复')
+        }
         this.sourceRetries = 0
         this.sourceError = null
         this.fails = 0
@@ -888,7 +899,13 @@ class Studio {
     if (error?.cancelledByUser) return this.stop('已取消连接','点击下方按钮重新配对。')
     this.fails++
     const established = this.link.authorized
-    this.dispose(true)
+    if (established && (this.link.streaming || this.link.everShown)) {
+      this.disruption = error?.connectionCause || 'media'
+    }
+    this.nextConnection = this.disruption ? 'automatic' : 'retry'
+    // A dead mobile route can still look OPEN to the socket for minutes.
+    // Never send the retries for an unexpected loss down that same route.
+    this.dispose()
     this.render('error','重连中')
     // Retry the loss of a live channel immediately. Repeated failures back off.
     const ms = established && this.fails===1 ? 0 : Math.min(5200,650 * 1.75 ** Math.min(this.fails - 1,4))
@@ -899,8 +916,12 @@ class Studio {
     if (!document.hidden) this.timer = setTimeout(() => this.connect(),ms)
   }
 
-  reconnect(force = false) {
-    this.dispose(!force,!force)
+  reconnect(force = false, kind = 'manual') {
+    if (force || kind==='manual') this.disruption = null
+    this.nextConnection = force ? 'pair' : (this.disruption ? 'automatic' : kind)
+    const carry = !force && kind==='manual' && this.link?.ready && !this.link.stopped &&
+      this.link.peer?.connectionState==='connected' && performance.now()-this.link.lastControl<3300
+    this.dispose(!!carry,!!carry)
     this.fails = 0
     this.manual = false
     this.connect(force)
@@ -924,6 +945,9 @@ class Studio {
     const emit = (name, detail) => { if (this.attempt === attempt) this.handle(name,detail) }
     const login = (...args) => this.popups.login(...args)
     const current = this.link = new Link(this.screen,$('#sound'),emit,login,this.options)
+    current.connectionKind = this.nextConnection || (performance.getEntriesByType('navigation')[0]?.type==='reload' ? 'reload' : 'open')
+    current.connectionCause = this.disruption || (this.fails ? 'handshake' : undefined)
+    this.nextConnection = null
     const previous = this.handoff
     this.handoff = null
     try { await current.connect(force,previous) } catch (error) {

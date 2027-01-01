@@ -110,7 +110,7 @@ async def roundtrip(host, handle, key, public):
         await peer.close()
 
 
-async def main(path, public):
+async def main(path, public, cycles=2):
     handle,key = temporary_identity(path)
     host = Host(path)
     host.servers = ()
@@ -120,7 +120,7 @@ async def main(path, public):
             async with asyncio.timeout(17):
                 while not host.broker.live:
                     await asyncio.sleep(.1)
-        for i in range(2):
+        for i in range(cycles):
             print(dict(attempt=i+1,**await roundtrip(host,handle,key,public)),flush=True)
             await asyncio.sleep(.5)
     finally:
@@ -134,7 +134,10 @@ async def main(path, public):
 if __name__=="__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument('--public',action='store_true')
+    parser.add_argument('--cycles',type=int,default=2,choices=range(1,21))
     opts = parser.parse_args()
+    if opts.public and opts.cycles>2:
+        parser.error('use local signaling for repeated connections')
     with tempfile.TemporaryDirectory(prefix='pro-join-') as path:
         with patch('aioice.ice.get_host_addresses',return_value=['127.0.0.1']):
-            asyncio.run(main(Path(path),opts.public))
+            asyncio.run(main(Path(path),opts.public,opts.cycles))

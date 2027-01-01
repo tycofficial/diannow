@@ -54,6 +54,9 @@ await lab(['--static','--generated','--width','804','--height','476','--seconds'
     prev=n
   }
   const after=await status()
+  const receipt=after.audit.filter(row=>row[1]==='join' && row[2]==='visible').at(-1)
+  assert.equal(receipt?.[5],'automatic','an unexpected loss must not be counted as a new visit')
+  assert(receipt[6]>0)
   const lost=after.audit.filter(row=>row[1]==='test-lost-reply')
   mark('restored',{lost:lost.length,attempts:attempts.map(a=>[a[0],a.at(-1),a.length]),joins:after.joins})
   assert(lost.length===misses && after.losses===0)

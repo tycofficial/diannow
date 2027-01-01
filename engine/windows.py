@@ -67,6 +67,14 @@ class _ProcessMemory(c.Structure):
 _MB = 1024*1024
 
 
+def system_ticks():
+    """Cumulative idle and total CPU time. No process enumeration."""
+    idle,kernel_time,user_time = c.c_uint64(),c.c_uint64(),c.c_uint64()
+    if entry(kernel,"GetSystemTimes",B,P,P,P)(c.byref(idle),c.byref(kernel_time),c.byref(user_time)):
+        return idle.value,kernel_time.value+user_time.value
+    return None
+
+
 def memory_sample():
     """Only aggregate memory state and counters for this process."""
     result = {}

@@ -82,6 +82,26 @@ class Passive(IsolatedAsyncioTestCase):
         self.process.stdin.write.assert_called_once_with(b"Y")
         self.process.stdin.close.assert_not_called()
 
+    async def test_claim_during_recovery_rearms_exactly_one_slot(self):
+        self.host.sessions[1] = NS(can_send=lambda:True,selected="window",
+                                    video=NS(accepted=41,worker_module="engine.worker"))
+        self.spare.start("engine.worker")
+        await asyncio.sleep(0)
+        job = self.spare.job
+        self.assertIs(self.spare.take("engine.worker"),self.process)
+        await job
+        self.assertIsNone(self.spare.entry)
+        self.assertEqual(self.spare.deferred,"engine.worker")
+        other=NS(stdin=Mock(),returncode=None,wait=AsyncMock())
+        self.start.return_value=other
+        self.spare.recover(2)
+        self.spare.recover(11)
+        self.spare.recover(14)
+        await asyncio.sleep(0)
+        self.assertEqual(self.start.await_count,2)
+        self.assertIs(self.spare.entry[1],other)
+        other.stdin.write.assert_not_called()
+
     async def test_cancel_while_starting(self):
         launched = asyncio.Event()
         async def slow(*_):

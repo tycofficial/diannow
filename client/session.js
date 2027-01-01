@@ -200,8 +200,9 @@ export class Link {
   }
 
   async connect(force = false, previous) {
+    this.beganAt = sample()
     this.phase(4, '读取电脑信息')
-    const record = directory()
+    const record = directory(this.abort.signal)
     const portal = this.portal = new Portal({}, this.abort.signal)
     try {
       // No offer is sent until both the fresh record and the matching
@@ -234,17 +235,18 @@ export class Link {
     this.phase(74, '验证设备')
     const remembered = await portal.authenticate(this.ctl, this.login)
     if (!this.active) return
-    if (this.picture.receiver.track.readyState === 'ended' || this.voice.receiver.track.readyState === 'ended') {
+    if (this.picture.receiver.track.readyState === 'ended') {
       throw new Error('媒体通道已关闭')
     }
     if (remembered === false) this.emit('notice',{text:'浏览器未保存授权，刷新后可能需要重新配对'})
     this.authorized = true
-    this.lastControl = sample()
+    this.lastPulse = this.lastControl = sample()
     this.phase(83, '确认控制通道')
     this.timer = setInterval(() => this.pulse().catch(() => {}), 1180)
     const label=this.localLabel
     const initialProfile = this.options.profile()
-    const state = await this.call('state',{form:deviceForm(),deviceLabel:label,initialProfile})
+    const state = await this.call('state',{form:deviceForm(),deviceLabel:label,initialProfile,
+      connectionKind:this.connectionKind,connectionCause:this.connectionCause})
     if (!label) defaultModel().then(model=>{
       if (!model || !this.ready || this.named || this.localLabel) return
       this.model=model
@@ -285,12 +287,14 @@ export class Link {
     this.ctl = new Lane(pc.createDataChannel('control'), value => this.control(value))
     this.motion = new Lane(pc.createDataChannel('motion', { ordered: false, maxRetransmits: 0 }), () => {})
     this.files = new Lane(pc.createDataChannel('files'), data => this.emit('file', data))
-    this.ctl.channel.addEventListener('close', () => this.fail('控制通道已断开'))
+    this.ctl.channel.addEventListener('close', () => this.fail('控制通道已断开','channel'))
     pc.ontrack = ({ track }) => {
       if (!this.active) return
       const screen = track.kind === 'video'
       track.addEventListener('ended', () => {
-        if (this.active) this.fail('媒体通道已关闭')
+        if (!this.active) return
+        if (screen) this.fail('画面通道已关闭','video')
+        else this.audioEnded()
       }, {once:true})
       const el = screen ? this.screen : this.audio
       el.srcObject = new MediaStream([track])
@@ -302,10 +306,10 @@ export class Link {
       this.movie(this.options.movie)
     }
     pc.onconnectionstatechange = () => {
-      if (pc.connectionState === 'failed') this.fail('网络连接已中断')
+      if (pc.connectionState === 'failed') this.fail('网络连接已中断','network')
     }
     pc.oniceconnectionstatechange = () => {
-      if (pc.iceConnectionState === 'failed') this.fail('两端无法直连')
+      if (pc.iceConnectionState === 'failed') this.fail('两端无法直连','network')
     }
     const enough = defer()
     let timer
@@ -347,12 +351,13 @@ export class Link {
       if (!this.active) return
       // Older WebViews can advance currentTime even while the decoder is
       // frozen. Prefer the number of actual, non-dropped video pictures.
-      let changed = !!meta
+      let changed = !!meta, verified = !!meta
       if (!meta) {
         const q = el.getVideoPlaybackQuality?.()
         const count = Number.isFinite(q?.totalVideoFrames)
           ? q.totalVideoFrames-(q.droppedVideoFrames||0) : el.webkitDecodedFrameCount
         changed = Number.isFinite(count) ? count>0 && count!==this.lastCount : el.currentTime!==this.lastShown
+        verified = Number.isFinite(count)
         this.lastCount = count
       }
       if (el.readyState >= 2 && el.videoWidth && changed && !this.stopped &&
@@ -365,21 +370,42 @@ export class Link {
         this.telemetry.composited = composed || 0
         this.lastShown = el.currentTime
         this.latestAppearance = sample()
+        this.frameVerified = verified
+        if (this.awaitRepairFrame && this.latestAppearance>this.awaitRepairFrame) {
+          this.awaitRepairFrame = 0
+          this.emit('repairShown')
+        }
         this.shownRtp = meta?.rtpTimestamp
         this.presentLayers(true)
         this.telemetry.presented = this.latestAppearance
         this.telemetry.displayed += count
         this.fix = 0
-        if (!this.streaming && !this.stopped) {
-          this.streaming = true
-          this.emit('frame', { width: el.videoWidth, height: el.videoHeight })
-        }
+        if (!this.hold) this.frameReady()
       }
       if (el.requestVideoFrameCallback) this.videoCallback = el.requestVideoFrameCallback(onFrame)
       else this.raf = requestAnimationFrame(t => onFrame(t, null))
     }
     if (el.requestVideoFrameCallback) this.videoCallback = el.requestVideoFrameCallback(onFrame)
     else onFrame(0, null)
+  }
+
+  frameReady() {
+    if (!this.streaming && !this.stopped) {
+      this.everShown = this.streaming = true
+      this.emit('frame', { width:this.screen.videoWidth,height:this.screen.videoHeight })
+    }
+    const ticket = this.receipt
+    if (!ticket || this.reported || this.reporting || !this.frameVerified) return
+    this.reporting = true
+    requestAnimationFrame(()=>{
+      this.reporting = false
+      if (!this.ready || this.receipt!==ticket || this.hold || document.hidden || this.stopped ||
+          this.permission==='locked' || this.guard.blocked || !this.frameVerified ||
+          this.screen.readyState<2 || this.screen.paused || !this.screen.videoWidth ||
+          this.screen.getClientRects().length===0 || !document.getElementById('connect')?.hidden) return
+      const browserMs = Math.min(3600000, Math.max(0, Math.round(sample()-this.beganAt)))
+      if(this.ctl.send({op:'visible',ticket,browserMs})) this.reported = true
+    })
   }
 
   presentLayers(newFrame) {
@@ -403,7 +429,13 @@ export class Link {
       this.presentLayers(false)
       return
     }
+    if (packet.event==='audioEnded') return this.audioEnded()
     if (packet.event==='decoderCheck') return this.guard.confirm(packet.probe,packet.green)
+    if (packet.event==='resumed') {
+      this.awaitRepairFrame = sample()
+      if (!this.reported && packet.frameTicket && !this.stopped && !this.hold)
+        this.receipt = packet.frameTicket
+    }
     if (packet.event==='switch' && packet.step==='repair' || packet.event==='fitting' && packet.active) {
       this.mediaRepair(true)
     } else if (packet.event==='resumed' || packet.event==='repairFailed' || packet.event==='fitting') {
@@ -490,16 +522,38 @@ export class Link {
   }
 
   async pulse() {
-    if (!this.ready || this.probing) return
+    if (!this.ready) return
+    const now = sample()
+    const late = now-this.lastPulse>3250
+    this.lastPulse = now
     const detached = this.peer.iceConnectionState === 'disconnected' || this.peer.connectionState === 'disconnected'
-    if (sample() - this.lastControl > (detached ? 4300 : 11500) && !document.hidden) {
-      return this.fail(detached ? '网络直连已中断' : '电脑未回应')
+    const silent = this.streaming && !this.stopped && !this.hold && now-this.telemetry.presented>3500
+    const maximum = detached ? 4300 : (silent && !this.pendingMedia ? 5600 : 11500)
+    const overdue = now-this.lastControl>maximum
+    if (!overdue) this.probeDeadline = 0
+    if (overdue && !document.hidden) {
+      // On a delayed JS turn a pong and a picture may both be queued.
+      // Give them a single heartbeat to run. No rolling grace period.
+      if (late && !this.probeDeadline && !detached) this.probeDeadline = now+1050
+      if (!this.probeDeadline || now>=this.probeDeadline || detached)
+        return this.fail(detached ? '网络直连已中断' : '电脑未回应',detached?'network':'timeout')
     }
-    this.ctl.send({ op: 'ping', stamp: sample() })
+    this.ctl.send({ op: 'ping', stamp: now })
+    if (overdue && this.probeDeadline) return
     if (this.stopped || document.hidden || this.hold) return
+    // The stats service can be stalled while control pings continue to work.
+    // Always use the most recent compositor time, including after an await.
+    const localCheck = () => {
+      if (this.ready) return this.recoverVideo({age:sample()-this.telemetry.presented})
+    }
+    if (this.probing) return localCheck()
     this.probing = true
     try {
-      const data = await deadline(this.telemetry.report(this.peer, this.options.movie), 1600, '统计暂不可用')
+      let data
+      try { data = await deadline(this.telemetry.report(this.peer, this.options.movie),1600,'统计暂不可用') }
+      catch { return await localCheck() }
+      if (!this.ready || this.stopped || this.hold || document.hidden) return
+      data.age = Math.max(0,sample()-this.telemetry.presented)
       if (data.movie && this.options.sound && this.permission==='control') {
         data.syncLead = this.appliedLead
         const estimate = this.playout.estimate(sample())
@@ -555,7 +609,8 @@ export class Link {
     const before = this.latestAppearance
     if (!initial) this.emit('transition', spec)
     try {
-      const result = await this.call('view', spec, 15500)
+      this.awaitRepairFrame = 0
+      const result = await this.call('view',{...spec,confirmDisplay:true},15500)
       const ack = sample()
       this.guard.begin(result.video,ack,!initial)
       if (initial) this.phase(97, '等待首帧')
@@ -579,7 +634,9 @@ export class Link {
       if (!this.active) throw new DOMException('已断开','AbortError')
       if (this.stopped || this.permission === 'locked') throw new DOMException('画面已暂停','MediaPaused')
       this.changeSourceTiming(sample())
+      this.receipt = result.frameTicket
       this.emit('selected', { ...result, spec })
+      this.frameReady()
       return result
     } finally {
       this.hold = false
@@ -593,7 +650,7 @@ export class Link {
     try {
       // Keep a working authenticated data channel alive while restarting media.
       // 'hide' releases the worker and audio but retains the chosen target.
-      const state = await this.park()
+      const state = await this.park('stalled')
       if (!this.ready || this.permission !== access || state.pending || state.power.mode === 'deep') return
       const text = error?.message || '画面暂时不可用'
       if (access === 'view') this.emit('unavailable',text)
@@ -603,14 +660,16 @@ export class Link {
     }
   }
 
-  async park() {
+  async park(reason='background') {
     this.input('key', { do: 'clear' })
     this.stopped = true
+    this.frameVerified = false
+    this.receipt = this.awaitRepairFrame = 0
     this.guard.clear()
     this.streaming = false
     this.releaseMic()
     this.audio.pause()
-    return this.call('hide')
+    return this.call('hide',{reason})
   }
 
   alignment() {
@@ -672,7 +731,15 @@ export class Link {
     }
   }
 
+  audioEnded() {
+    if (this.lostSound || !this.active) return
+    this.lostSound = true
+    this.audio.pause()
+    if (this.options.sound) this.emit('audioError',new Error('声音通道已断开，画面仍可操作。重新连接可恢复声音。'))
+  }
+
   async sound(active) {
+    if (active && this.lostSound) throw new Error('重新连接可恢复电脑声音')
     const element = this.audio
     if (!active) element.pause()
     const play = active ? element.play().then(() => true, () => false) : null
@@ -747,9 +814,9 @@ export class Link {
     }
   }
 
-  fail(message) {
+  fail(message, cause='media') {
     if (!this.active) return
-    this.emit('error', new Error(message))
+    this.emit('error', Object.assign(new Error(message),{connectionCause:cause}))
   }
 
   close(preserveSignal = false, carry = false) {

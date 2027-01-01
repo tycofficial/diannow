@@ -37,6 +37,26 @@ await lab(['--static','--generated','--width','960','--height','540','--seconds'
     },{target:entry+directory,temp})
   }
   const html=await readFile('docs/index.html')
+  let previousFlow=0
+  async function visible(expected) {
+    const end=Date.now()+4500
+    do {
+      const s=await status()
+      const rows=s.audit.filter(e=>e[1]==='join')
+      const last=rows.filter(e=>e[2]==='request').at(-1)?.[4]
+      const receipts=rows.filter(e=>e[4]===last && e[2]==='visible')
+      if (last>previousFlow && receipts.length && s.clients===1) {
+        assert.equal(receipts.length,1)
+        assert(expected.includes(receipts[0][5]),'wrong connection reason: '+receipts[0][5])
+        assert(receipts[0][6]>0)
+        assert.equal(s.authorized,1)
+        previousFlow=last
+        return s
+      }
+      await delay(80)
+    } while(Date.now()<end)
+    throw Error('browser display unconfirmed or previous session not released')
+  }
   const limit=Date.now()+22000
   if(remote) while (!(await status()).registered && Date.now()<limit) await delay(120)
   for(let n=0;n<=times;n++){
@@ -60,7 +80,7 @@ await lab(['--static','--generated','--width','960','--height','540','--seconds'
       document.getElementById('connect').hidden && document.getElementById('screen').videoWidth>0)
     const t=await duration(page)
     assert(t.picture>=t.control && t.control>=t.offer)
-    const verified=await status()
+    const verified=await visible(['open','reload'])
     assert(verified.authorized>=1 && verified.pairs===1)
     assert.equal(await page.locator('#modal[open] input[type=password]').count(),0)
     assert.equal(await page.evaluate(()=>performance.getEntriesByType('resource')
@@ -93,7 +113,7 @@ await lab(['--static','--generated','--width','960','--height','540','--seconds'
       return begin
     })
     await page.waitForFunction(()=>window.inPage?.ms>0)
-    const current=await status()
+    const current=await visible(['manual'])
     assert.equal(current.joins,last.joins+1)
     assert.equal(current.pairs,1)
     const t=await page.evaluate(start=>({

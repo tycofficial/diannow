@@ -238,6 +238,8 @@ class Pressure:
     def __init__(self):
         self.scale = 1.
         self.base_rtt = None
+        self.route_floor = None
+        self.queued_reports = 0
         self.last_sample = -1
         self.last_update = -1e9
         self.last_change = -1e9
@@ -294,7 +296,8 @@ class Pressure:
         self.last_sample = seq
         if now-self.last_update > 8:
             self.assembly.clear()
-            self.base_rtt = None
+            self.base_rtt = self.route_floor = None
+            self.queued_reports = 0
             self.bad = self.good = 0
         self.last_update = now
         rtt = media_rtt if self.number(media_rtt, 60000) and media_rtt else report.get("ice")
@@ -313,6 +316,22 @@ class Pressure:
         starving = (self.number(age,60000) and age>(1100 if quiet else 460)
                     or self.number(received,500) and received<.32*sent)
         if lossy and loss>=24 and starving:
+            return self.congested(now)
+        # A full send queue can add seconds without losing a single packet.
+        # Do not let smoothed RTCP or intentional movie buffering mask a
+        # simultaneous rise in the ICE and control round trips. A single
+        # slow click, stale RTT or inherently long path is insufficient.
+        ice,control = report.get("ice"),report.get("latency")
+        if self.number(ice,60000) and ice>0:
+            self.route_floor = min(self.route_floor or ice,ice)
+        baseline = self.route_floor or 0.
+        threshold = max(260,baseline+175,baseline*1.8)
+        queue = (sent>=5 and self.number(ice,60000) and self.number(control,60000)
+                 and min(ice,control)>threshold)
+        self.queued_reports = self.queued_reports+1 if queue else 0
+        if queue and (self.queued_reports>=2 or min(ice,control)>max(750,baseline*3)):
+            self.local_until = max(self.local_until,now+4.)
+            self.cooldown = max(self.cooldown,now+7.)
             return self.congested(now)
         # A 10–12 Hz closed-lid compositor never reaches 60% of a 60 Hz
         # request. Slow encoding is still costly even at that source rate.

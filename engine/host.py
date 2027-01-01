@@ -10,6 +10,7 @@ from pathlib import Path
 
 from . import NAME,RELEASE
 from .access import Vault,atom,pack
+from .connection import Connection
 from .endpoints import Router
 from .output import Speakers
 from .guard import Guard
@@ -17,7 +18,7 @@ from .layout import Layout
 from .power import Power
 from .reserve import Reserve
 from .signal import Broker,Exchange
-from .windows import InteractivePriority,MediaTimer,enable_dpi,memory_sample
+from .windows import InteractivePriority,MediaTimer,enable_dpi,memory_sample,system_ticks
 
 
 class Host:
@@ -39,10 +40,14 @@ class Host:
         self.last = {}
         self.samples = {}
         self.peak = 0.
+        self.cpu_sample = self.hot_since = None
+        self.cpu_busy = None
+        self.paced_at = -1e9
         self.minimum_mb = 0
         self.last_power_change = None
         self.notes = []
         self.changed_at = 0.
+        self.state_event = asyncio.Event()
         self.stopfile = self.path / "pro-stop.request"
         self.loaded = None
         self.launch = asyncio.Lock()
@@ -65,11 +70,18 @@ class Host:
         self.notes.append(dict(t=self.last["at"],pid=os.getpid(),ev=event,reason=reason,**extra))
         self.notes = self.notes[-128:]
         self.changed_at = time.monotonic()
+        if event in ("offer","join","signal-closed","registered","recover","recover-shown","recover-error"):
+            self.state_event.set()
 
     def sample(self, session):
+        lag = time.monotonic()-getattr(session,"feedback_at",0)
+        fresh = lag<4.5 and getattr(session,"feedback_ticket",0)==session.video.accepted
         stats = dict(t=int(time.time()),pid=os.getpid(),ev="performance",**session.video.metrics(),
-                     client=session.rx,firstFrameMs=session.last_frame,link=session.stats,
-                     loopPeakMs=round(self.peak,1),**session.audio.report())
+                     client=session.rx if fresh else {},firstFrameMs=session.last_frame,link=session.stats,
+                     loopPeakMs=round(self.peak,1),frameTicket=session.video.accepted,
+                     cpuBusy=self.cpu_busy,**session.audio.report())
+        if getattr(session,"connection",None):
+            stats["flow"] = session.connection.flow
         self.samples[session.owner] = stats
         self.notes.append(stats)
         self.peak = 0.
@@ -122,11 +134,25 @@ class Host:
             return info
 
     async def open(self, device, key, page, sdp, client):
+        # Exchange calls this only after authenticating an offer and applying
+        # its per-device limit. Use a local serial, never a device or page ID.
+        connection = Connection(self,device.startswith("d-"))
+        try:
+            return await self._accept(device,key,page,sdp,client,connection)
+        except BaseException:
+            connection.step("closed")
+            raise
+
+    async def _accept(self, device, key, page, sdp, client, connection):
         async with self.launch:
             waiting = [s for s in self.sessions.values() if not s.authenticated and
                        not s.ended and s.device==device and s.page==page]
             for old in waiting:
-                await old.close()
+                # Retire only a superseded, unauthenticated attempt. Its
+                # audio/worker cleanup must not hold the global admission lock.
+                old.run(old.close())
+            if waiting:
+                await asyncio.sleep(0)
             live = [s for s in self.sessions.values() if not s.ended]
             matching = any(s.device==device and s.page==page for s in live)
             pending = sum(not s.authenticated and s.device.startswith("r-") for s in live)
@@ -135,11 +161,16 @@ class Host:
             if self.loaded is None:
                 self.loaded = await asyncio.to_thread(importlib.import_module,"engine.session")
             session = self.loaded.Session(self,device,key,page,client)
+            session.connection = connection
             self.sessions[session.owner] = session
         try:
             answer = await session.negotiate(sdp)
             if device.startswith("d-") and not await asyncio.to_thread(self.store.valid,device,key):
                 raise PermissionError()
+            if session.ended or session.transport_lost:
+                raise ConnectionError("本次连接已结束")
+            if connection.stage=="request":
+                connection.step("answer")
             return answer
         except BaseException:
             await session.close()
@@ -165,10 +196,25 @@ class Host:
         self.sessions.pop(session.owner,None)
         self.samples.pop(session.owner,None)
         self.schedule_media()
-        self.note("departed")
+        self.note("departed",flow=getattr(getattr(session,"connection",None),"flow",0))
 
     def snapshot(self):
         clients = [s for s in self.sessions.values() if s.joined and s.authenticated and not s.ended]
+        streams,connections = [],[]
+        now = int(time.time())
+        for s in tuple(self.sessions.values()):
+            if s.ended:
+                continue
+            flow = getattr(s,"connection",None)
+            running = s.can_send() and s.video.active and bool(s.video.accepted)
+            sample = self.samples.get(s.owner)
+            if (running and sample and 0<=now-sample["t"]<=10 and sample.get("videoActive")
+                    and sample.get("frameTicket")==s.video.accepted):
+                streams.append(sample)
+            if flow:
+                paused = s.hidden or self.power.parked or self.guard.mode=="locked"
+                connections.append(dict(flow=flow.flow,stage="paused" if paused else flow.stage,origin=flow.origin,
+                    authorized=s.current(),paused=paused,video=running,shown=bool(flow.shown and running)))
         return dict(name=NAME,build=RELEASE,mediaBuild=RELEASE,pid=os.getpid(),
                     highPriority=self.high_priority(),mediaTimerMs=self.media_timer.interval,
                     minimumMB=self.minimum_mb,registered=self.broker.live,updated=int(time.time()),offers=self.offers,answers=self.answers,
@@ -178,7 +224,7 @@ class Host:
                     unpackRejected=self.exchange.invalid,lidOpen=self.guard.opened,lidAccess=self.guard.mode,
                     quietPower=self.power.info(),accessoryProtection=self.store.secondary.exists(),
                     passwordLogin=True,videoWorkers=sum(s.video.active for s in clients),
-                    streams=list(self.samples.values()),idle=not clients)
+                    streams=streams,connections=connections,spareReady=bool(self.reserve.entry),idle=not clients)
 
     def write(self, status, records):
         log = self.path/"pro-video.log"
@@ -195,6 +241,35 @@ class Host:
         with contextlib.suppress(OSError):
             await asyncio.to_thread(self.write,status,records)
 
+    def protect_control(self, now, lag):
+        # Share the observer's existing tick. A short CPU spike, a hidden
+        # viewer or a pending login alone is not a reason to slow playback.
+        active = [s for s in self.sessions.values() if s.can_send() and not s.changing
+                  and s.video.active and s.video.accepted]
+        if not active:
+            self.cpu_sample = self.cpu_busy = self.hot_since = None
+            return
+        before,self.cpu_sample = self.cpu_sample,system_ticks()
+        if not before or not self.cpu_sample or self.cpu_sample[1]<=before[1]:
+            return
+        idle,total = (a-b for a,b in zip(self.cpu_sample,before))
+        self.cpu_busy = max(0,min(100,round(100-100*idle/total,1)))
+        if self.cpu_busy<94 or (self.cpu_busy<97 and lag<85):
+            self.hot_since = None
+            return
+        if self.hot_since is None:
+            self.hot_since = now
+            return
+        if now-self.hot_since<1.45 or now-self.paced_at<3.6:
+            return
+        # The first warning limits sampling temporarily. Only continued
+        # pressure permits the worker to reduce encoded dimensions.
+        if now-self.paced_at>8:
+            self.note("cpu-pacing",busy=self.cpu_busy,workers=len(active),lagMs=lag)
+        self.paced_at = now
+        for s in active:
+            s.video.ease()
+
     async def observe(self):
         # Independent of status writes. Record long scheduling gaps even if
         # there was no active video session to generate a performance sample.
@@ -206,6 +281,7 @@ class Host:
             now = time.monotonic()
             lag = max(0,round((now-expected)*1000,1))
             self.peak = max(self.peak,lag)
+            self.protect_control(now,lag)
             if lag>=750 or now-recorded>=120:
                 self.note("host-delay" if lag>=750 else "host-memory",
                           ms=lag,registered=self.broker.live,sessions=len(self.sessions),
@@ -222,7 +298,14 @@ class Host:
         while not self.halt.is_set():
             active = bool(self.sessions)
             self.schedule_media()
-            await asyncio.sleep(.5 if active else 2.)
+            # Wake the single status writer on a new attempt. There is no
+            # extra polling while idle, and a burst shares the same write.
+            try:
+                await asyncio.wait_for(self.state_event.wait(),.5 if active else 2.)
+                await asyncio.sleep(.045)
+            except TimeoutError:
+                pass
+            self.state_event.clear()
             now = time.monotonic()
             if await asyncio.to_thread(self.stop_requested):
                 self.halt.set()

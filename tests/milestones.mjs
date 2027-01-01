@@ -53,8 +53,14 @@ export async function milestones(page) {
     },true)
     const observer = new MutationObserver(()=>{
       if (document.body?.dataset.state==='ready' && document.getElementById('screen')?.videoWidth>0) {
-        requestAnimationFrame(()=>mark('picture'))
-        observer.disconnect()
+        mark('decoded')
+        if (!document.getElementById('connect')?.hidden) return
+        requestAnimationFrame(()=>{
+          if (document.body?.dataset.state==='ready' && document.getElementById('connect')?.hidden) {
+            mark('picture')
+            observer.disconnect()
+          }
+        })
       }
     })
     observer.observe(document,{attributes:true,childList:true,subtree:true})
