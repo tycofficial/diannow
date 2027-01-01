@@ -1,5 +1,6 @@
 import { spawn } from 'node:child_process'
 import { readFileSync } from 'node:fs'
+import { freemem } from 'node:os'
 import { once } from 'node:events'
 import { createInterface } from 'node:readline'
 import { chromium as fallback } from './driver.mjs'
@@ -11,8 +12,11 @@ export async function lab(options, run) {
   // pairing or contact the installed host. Release the disposable browser
   // and its worker when a real viewer arrives, even before authorization.
   const quietOnly = process.env.PRO_IDLE_LAB === '1'
+  const memoryFloor = Math.max(0, Number(process.env.PRO_MIN_FREE_MB)||0)
   let baseline
   const check = () => {
+    if (memoryFloor && freemem() < memoryFloor * 1024 * 1024)
+      throw new Error('Low memory, closing the disposable viewer')
     if (!quietOnly) return
     const status = JSON.parse(readFileSync(process.env.PRO_LIVE_STATUS,'utf8').replace(/^\uFEFF/, ''))
     baseline ??= [status.pid,status.offers]
@@ -104,11 +108,11 @@ export async function lab(options, run) {
     })
     check()
     const work = run({ page, context, browser, base, status, newViewer })
-    if (!quietOnly) await work
+    if (!quietOnly && !memoryFloor) await work
     else await Promise.race([work, new Promise((_,reject)=>{
       guard = setInterval(()=>{
         try { check() } catch (error) { reject(error) }
-      }, 900)
+      }, memoryFloor ? 450 : 900)
     })])
   } finally {
     clearInterval(guard)

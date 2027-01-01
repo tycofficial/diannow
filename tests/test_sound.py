@@ -1,5 +1,6 @@
 """No endpoints are enumerated. Exercise routing and callback gates in memory."""
 import asyncio
+import threading
 import time
 import unittest
 from fractions import Fraction
@@ -60,6 +61,30 @@ class Sound(unittest.IsolatedAsyncioTestCase):
 
     async def asyncTearDown(self):
         await self.sound.close()
+        self.assertFalse(self.route.active)
+
+    async def test_windows_devices_share_one_non_loop_thread(self):
+        calls = []
+        loop_thread = threading.get_ident()
+        class Tracked(Port):
+            def open(self):
+                calls.append((self.role,"open",threading.get_ident()))
+                super().open()
+            def close(self):
+                calls.append((self.role,"close",threading.get_ident()))
+                super().close()
+        second = Audio(self.route,"other",lambda:self.permission,Tracked)
+        self.sound.factory = Tracked
+        try:
+            await asyncio.gather(self.sound.set("desktop",True),second.set("mic",True))
+            await asyncio.gather(self.sound.set("desktop",False),second.set("mic",False))
+            await self.sound.set("mic",True)
+            await self.sound.set("mic",False)
+        finally:
+            await second.close()
+        self.assertEqual(len(calls),6)
+        self.assertEqual(len({worker for _,_,worker in calls}),1)
+        self.assertNotEqual(calls[0][2],loop_thread)
         self.assertFalse(self.route.active)
 
     async def test_other_desktop_survives_device_busy(self):

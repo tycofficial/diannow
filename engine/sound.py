@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from fractions import Fraction
 
 import av
@@ -103,6 +104,17 @@ class Cushion:
                 self.priming = False
             self.tail = frame[-STRIDE:]
             return frame
+
+
+# PortAudio initializes Windows COM on the thread of its first PyAudio
+# instance. Other simultaneous instances share that initialization. Run only
+# open/close here so streams live and terminate on their owning thread. Audio
+# callbacks, transport, video and device routing do not wait on this queue.
+_DEVICE_THREAD = ThreadPoolExecutor(max_workers=1,thread_name_prefix="DiannowAudio")
+
+
+async def device_call(operation):
+    return await asyncio.get_running_loop().run_in_executor(_DEVICE_THREAD,operation)
 
 
 class Port:
@@ -226,7 +238,7 @@ class Audio(MediaStreamTrack):
                     self.ready.clear()
                 else:
                     self.input = None
-                await asyncio.to_thread(now.close)
+                await device_call(now.close)
                 if now.role!="speaker":
                     await asyncio.to_thread(self.router.release,self.owner,int(not output))
             if not active:
@@ -239,25 +251,25 @@ class Audio(MediaStreamTrack):
                 if role!="speaker":
                     await asyncio.to_thread(self.router.request,self.owner,flow)
                 try:
-                    await asyncio.to_thread(device.open)
+                    await device_call(device.open)
                 except OSError as exc:
                     # Only a fresh desktop capture may retry. Keep this viewer's
                     # cable lease while the first device instance is disposed.
                     if not output or restart or isinstance(exc,PermissionError) or not allowed():
                         raise
-                    await asyncio.to_thread(device.close)
+                    await device_call(device.close)
                     device = None
                     await asyncio.sleep(.16)
                     if not allowed():
                         raise PermissionError()
                     device = self.factory(role,allowed)
-                    await asyncio.to_thread(device.open)
+                    await device_call(device.open)
                 if not allowed():
                     raise PermissionError()
             except BaseException:
                 try:
                     if device is not None:
-                        await asyncio.to_thread(device.close)
+                        await device_call(device.close)
                 finally:
                     if role!="speaker":
                         await asyncio.to_thread(self.router.release,self.owner,flow)
