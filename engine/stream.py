@@ -63,6 +63,8 @@ class Stream(MediaStreamTrack):
         super().__init__()
         self.allowed,self.fault = allowed,fault
         self.confirm_surface = None
+        self.on_layers = None
+        self.last_layers = self.sending_layers = None
         self.output = Profile()
         self.marks = Marks(.055,64)
         self.process = self.consumer = None
@@ -273,6 +275,7 @@ class Stream(MediaStreamTrack):
             self.select_times[self.phase] = round((self.phase_at-self.selection_started)*1000)
 
     async def _consume(self, proc):
+        layer_ticket,layer_mark = 0,0
         try:
             while self.process is proc:
                 kind,ticket,seq,clock,body = await receive(proc.stdout)
@@ -291,6 +294,9 @@ class Stream(MediaStreamTrack):
                     continue
                 opening = self.pending.get(ticket)
                 if ticket!=self.accepted and not opening:
+                    continue
+                if kind==b"L":
+                    layer_ticket,layer_mark = ticket,seq
                     continue
                 if kind==b"E":
                     if opening and not opening.done():
@@ -393,7 +399,7 @@ class Stream(MediaStreamTrack):
                 if self.decodable(clock,body):
                     age = (seq & 0x7fffffff)/1e6 if seq & 0x80000000 else None
                     captured = clock/90000-age if age is not None else None
-                    self.events.put_nowait((ticket,clock,body,captured))
+                    self.events.put_nowait((ticket,clock,body,captured,layer_mark if layer_ticket==ticket else 0))
         except (ValueError,OSError,asyncio.IncompleteReadError,RuntimeError):
             pass
         finally:
@@ -642,6 +648,14 @@ class Stream(MediaStreamTrack):
 
     async def recv(self):
         self.marks.sent()
+        # The previous packet has now been sent. Tag its hit map with the
+        # sender's actual timestamp, including the random RTP clock origin.
+        pending,self.sending_layers = self.sending_layers,None
+        if pending and pending[0]==self.accepted and self.on_layers and self.allowed():
+            stamp = getattr(self.marks.sender,"_RTCRtpSender__rtp_timestamp",None)
+            if type(stamp) is not int or not 0<=stamp<=0xffffffff:
+                stamp = None
+            self.on_layers(*pending,stamp)
         while self.readyState=="live":
             item = await self.events.get()
             if item is None:
@@ -666,6 +680,9 @@ class Stream(MediaStreamTrack):
             self.delivered = time.monotonic()
             self.sent.add()
             self.marks.next = item[3] if len(item)>3 else None
+            mark = item[4] if len(item)>4 else 0
+            if self.last_layers!=(ticket,mark):
+                self.last_layers = self.sending_layers = ticket,mark
             return packet
         raise MediaStreamError
 
@@ -676,6 +693,7 @@ class Stream(MediaStreamTrack):
     def _discard(self):
         self.clear_history()
         self.marks.reset()
+        self.last_layers = self.sending_layers = None
         self._cancel_renew()
         self.closed_ticket = 0
         self.bounds = None

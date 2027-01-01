@@ -163,6 +163,8 @@ export class Link {
     this.lastControl = sample()
     this.sequence = 0
     this.latestAppearance = 0
+    this.layerMark = 0
+    this.popupOpen = false
     this.stopped = false
     this.permission = 'locked'
     this.mediaGeneration = 0
@@ -357,6 +359,8 @@ export class Link {
         this.telemetry.composited = composed || 0
         this.lastShown = el.currentTime
         this.latestAppearance = sample()
+        this.shownRtp = meta?.rtpTimestamp
+        this.presentLayers(true)
         this.telemetry.presented = this.latestAppearance
         this.telemetry.displayed += count
         this.fix = 0
@@ -372,9 +376,27 @@ export class Link {
     else onFrame(0, null)
   }
 
+  presentLayers(newFrame) {
+    const pending = this.nextLayers
+    if (!pending) return
+    if (Number.isInteger(pending.rtp) && Number.isInteger(this.shownRtp)) {
+      // A reliable control message can beat the video by many frames in
+      // movie mode. Compare unsigned RTP ticks, including clock rollover.
+      if (((this.shownRtp - pending.rtp) >>> 0) >= 0x80000000) return
+    } else if (!newFrame) return
+    this.layerMark = pending.mark
+    this.popupOpen = pending.popup
+    this.nextLayers = null
+  }
+
   control(packet) {
     if (!this.active) return
     this.lastControl = sample()
+    if (packet.event==='layers' && Number.isInteger(packet.mark)) {
+      this.nextLayers = { mark:packet.mark, popup:packet.popup === true, rtp:packet.rtp }
+      this.presentLayers(false)
+      return
+    }
     if (packet.event==='decoderCheck') return this.guard.confirm(packet.probe,packet.green)
     if (packet.event==='switch' && packet.step==='repair' || packet.event==='fitting' && packet.active) {
       this.mediaRepair(true)
@@ -499,7 +521,7 @@ export class Link {
       this.inFlight.set(seq, sample())
       if (this.inFlight.size > 48) this.inFlight.delete(this.inFlight.keys().next().value)
     }
-    lane.send({ ...data, op, seq, ack })
+    lane.send({ ...data, op, seq, ack, ...(op==='pointer' ? {mark:this.layerMark} : {}) })
   }
 
   async nameDevice(value) {

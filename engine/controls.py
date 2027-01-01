@@ -169,15 +169,17 @@ class InputDesk:
     def _focus(self, target):
         if not target.app:
             return
-        app = target.app
-        if not app.available():
+        group = getattr(target,"group",None)
+        app = group.key_app() if group else target.app
+        if not app.available() or win.minimized(app.hwnd):
             raise RuntimeError("窗口已关闭")
-        top = win.foreground()
-        if win.ancestor(top,3)==app.hwnd or top==app.hwnd:
-            return
-        win.activate(app.hwnd)
+        if not win.enabled(app.hwnd):
+            raise RuntimeError("请先操作上层弹窗")
         if win.foreground()!=app.hwnd:
+            win.activate(app.hwnd)
+        if win.foreground()!=app.hwnd or not app.available():
             raise RuntimeError("请先点选要输入的窗口")
+        return app.hwnd
 
     def keyboard(self, target, msg):
         action = msg["do"]
@@ -190,7 +192,7 @@ class InputDesk:
                 del self.held[code]
             self.external.pop(code,None)
             return
-        self._focus(target)
+        focused = self._focus(target)
         if action=="text":
             text = msg["text"]
             if not isinstance(text,str) or not 1<=len(text)<=4096:
@@ -204,10 +206,12 @@ class InputDesk:
                 else:
                     events.extend(Input(kind=1,key=Key(0,char,flags)) for flags in (4,6))
                 if len(events)>=128:
-                    if not self.allowed():
+                    if not self.allowed() or (focused and win.foreground()!=focused):
                         raise PermissionError()
                     dispatch(events)
                     events = []
+            if not self.allowed() or (focused and win.foreground()!=focused):
+                raise PermissionError()
             dispatch(events)
             return
         if action=="combo":
@@ -271,7 +275,8 @@ class InputDesk:
         # move only a leased window, never the monitor or a different app.
         if (msg["op"]!="pointer" or msg.get("do") not in ("tap","press","double","wheel")
                 or not target or target.mode!="window" or not target.app or not target.panel
-                or not target.view or self.buttons or not self.allowed()):
+                or not target.view or self.buttons or not self.allowed()
+                or getattr(getattr(target,"group",None),"layers",())):
             return None
         area = target.rect()
         work = target.panel.work
@@ -334,20 +339,43 @@ class InputDesk:
         delta = round(number(msg.get("delta",0),-2400,2400))
         if action not in ("press","release","tap","double","move","wheel"):
             return
-        move = coordinate(x,y)
-        if target.app:
-            if not target.app.available() or win.minimized(target.app.hwnd):
-                raise RuntimeError("请先恢复所选应用")
-            top = win.front_at(x,y) if move else None
-            active = top==target.app.hwnd or (top and win.ancestor(top,3)==target.app.hwnd)
-            # WindowFromPoint can still return this window outside the
-            # physical monitor. Only SendInput needs a real cursor position.
-            if move is not None and not active and action not in ("release","move") and not self.buttons:
-                win.activate(target.app.hwnd)
-                active = win.front_at(x,y)==target.app.hwnd
-            if (not active and not self.buttons) or (self.buttons and any(h for h,_ in self.buttons.values())):
-                self._direct(target.app,x,y,button,action,delta,msg.get("horizontal") is True)
+        app,ime = target.app,False
+        group = getattr(target,"group",None)
+        if app and group:
+            try:
+                app,x,y,ime = group.route(area,x,y,msg.get("mark"))
+            except (RuntimeError,PermissionError):
+                if self.buttons:
+                    self.release(pointer_only=True)
+                if action not in ("release","relative","move"):
+                    raise
                 return
+        move = coordinate(x,y)
+        if app:
+            if not app.available() or win.minimized(app.hwnd) or not win.enabled(app.hwnd):
+                self.release(pointer_only=True)
+                raise RuntimeError("请先恢复当前窗口")
+            if move is None or any(h for h,_ in self.buttons.values()):
+                if not self.buttons or all(h for h,_ in self.buttons.values()):
+                    self._direct(app,x,y,button,action,delta,msg.get("horizontal") is True)
+                    return
+            else:
+                top = win.front_at(x,y)
+                # A candidate strip must not steal keyboard focus from its edit.
+                decorated = (ime and top and top==win.related(app.hwnd,4)
+                             and win.pid(top)==app.owner and win.class_name(top).casefold().startswith(
+                                 "wetype.nativecandidate.decoration."))
+                if top!=app.hwnd and not decorated:
+                    if (not ime and not self.buttons and action not in ("release","move")
+                            and not (top and win.ancestor(top,3)==app.hwnd)
+                            and not (group and group.layers)):
+                        win.activate(app.hwnd)
+                    if win.front_at(x,y)!=app.hwnd:
+                        if self.buttons:
+                            self.release(pointer_only=True)
+                        return
+                if ime and (not group or not group.ime_focused()):
+                    return
         if not move:
             if self.buttons:
                 self.release()

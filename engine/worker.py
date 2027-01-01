@@ -84,6 +84,7 @@ class Pump:
         self.size_seen = self.selection = None
         self.renew_task = self.check_task = None
         self.renewed = 0
+        self.last_layers = None
         self.media_timer = win.MediaTimer()
 
     def background(self, fn):
@@ -183,6 +184,10 @@ class Pump:
             # V records use the optional sequence field to carry the time
             # between capture and packet availability. No extra pipe writes.
             marker = idx if born is None else 0x80000000 | max(0,min(0x7fffffff,round((now-born)*1e6)))
+            mark = self.video.rescue_mark if self.video.on_rescue else self.video.primary_mark
+            if self.last_layers!=(self.current,mark):
+                self.last_layers = self.current,mark
+                emit(b"L",self.current,b"",mark)
             emit(b"V",self.current,encoded,marker,tick)
             self.size_report()
 
@@ -233,6 +238,9 @@ class Pump:
                 if not current() or sid!=self.wanted or fresh.box.closed or not fresh.box.latest:
                     return
                 previous, self.input = self.input, fresh
+                stack = getattr(previous.box,"layers",None) if previous else None
+                if stack and stack.plan and target.app:
+                    self.layers(stack.plan)
                 self.target = target
                 self.broken = False
                 self.size_seen = None
@@ -306,6 +314,16 @@ class Pump:
                 await asyncio.gather(*tuple(self.jobs),return_exceptions=True)
             emit(b"I",ticket,b"",serial)
 
+    def layers(self, cmd):
+        if (self.input is None or self.current!=cmd.get("ticket") or self.current!=self.wanted
+                or not self.selection or self.selection["mode"]!="window"):
+            return
+        from .layers import LayerStack
+        box = self.input.box
+        if not getattr(box,"layers",None):
+            box.layers = LayerStack(self.input)
+        box.layers.update(cmd)
+
     async def commands(self):
         async for line in command_lines(sys.stdin.fileno()):
             if not self.active or not line:
@@ -320,6 +338,8 @@ class Pump:
                     if task:
                         task.cancel()
                 self.next_job = self.background(self.prepare(cmd))
+            elif action=="layers":
+                self.layers(cmd)
             elif action=="releaseWindow":
                 await self.release_window(cmd["ticket"],cmd["serial"])
             elif action=="confirm" and cmd["ticket"]==self.current:

@@ -11,7 +11,7 @@ from .link import NoFirstFrame
 
 
 class Capture:
-    def __init__(self, target, hz, permitted, backend):
+    def __init__(self, target, hz, permitted, backend, *, floating=False):
         self.target,self.allowed,self.backend = target,permitted,backend
         self.box = Latest(hz)
         self.stopper = threading.Event()
@@ -19,6 +19,7 @@ class Capture:
         self.started = time.monotonic()
         self.disposed = False
         self.lock = threading.Lock()
+        self.floating = floating
         self.direct = False
         self.target_size = None
         self.reference = self.edges = self.client = None
@@ -50,8 +51,10 @@ class Capture:
         from .surface import equal_pixels,run_window,sample,window_edges
         target = self.target
         selector = dict(window_hwnd=target.app.hwnd) if target.app else dict(monitor_index=target.panel.number)
-        stream = WindowsCapture(cursor_capture=True,minimum_update_interval=0,
-                                secondary_window=bool(target.app),**selector)
+        # Owned windows have their own verified source and hit map. Letting
+        # Windows flatten secondary surfaces here leaves a duplicate ghost.
+        stream = WindowsCapture(cursor_capture=not self.floating,minimum_update_interval=0,
+                                secondary_window=False,**selector)
 
         @stream.event
         def on_frame_arrived(frame, capture_control):
@@ -60,7 +63,7 @@ class Capture:
                 self.box.close()
                 return
             try:
-                if target.app:
+                if target.app and not self.floating:
                     size = (frame.width,frame.height)
                     t = time.monotonic()
                     if self.target_size!=size:
@@ -143,6 +146,9 @@ class Capture:
                 time.sleep(max(.001, 1/hz-(time.perf_counter()-when)))
 
     def stop(self):
+        layers = getattr(self.box,"layers",None)
+        if layers:
+            layers.close()
         self.stopper.set()
         self.box.close()
         with self.lock:

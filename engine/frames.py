@@ -93,6 +93,16 @@ class Latest:
     def cadence(self, now):
         return min(self.fps,15) if now<self.limit_until else self.fps
 
+    def touch(self):
+        """An overlay changed. Reuse the immutable base without a screen read."""
+        with self.ready:
+            source = self.newest
+            if self.closed or source is None:
+                return
+            now = self.clock()
+            self._present(Picture(self.serial+1,now,source.pixels,source.series),now)
+            self.ready.notify_all()
+
     def unchanged(self):
         """A real successful read without a pixel change is not a new image."""
         with self.ready:

@@ -29,6 +29,19 @@ def scheduled(at):
     return 5 if overnight else 25
 
 
+def full_speed_until(state, now):
+    """A one-off local deadline, bounded to today and tomorrow."""
+    try:
+        stamp = (state/"cpu-full-until.local").read_text(encoding="ascii").strip()
+        until = dt.datetime.fromisoformat(stamp)
+        if (until.tzinfo is None and until.time()==dt.time() and
+                now<until<=now+dt.timedelta(days=2)):
+            return until
+    except (ValueError,OSError,OverflowError):
+        pass
+    return None
+
+
 def processor(goal=None):
     slot = P()
     if active(None,c.byref(slot)):
@@ -85,6 +98,7 @@ class Power:
         self.parked = False
         self.limit = None
         self.cpu = (state/"cpu-hours.enabled").is_file()
+        self.full_until = full_speed_until(state,dt.datetime.now()) if self.cpu else None
         self.file = state/"pro-quiet"
         self.error = None
         self.sleep_off = (state/"no-sleep.enabled").is_file()
@@ -92,12 +106,22 @@ class Power:
     def info(self):
         return dict(cpuMaxPercent=self.limit,mode="deep" if self.parked else "quiet" if self.active else "normal",
                     sleepDisabled=self.sleep_off,scheduled=self.cpu,error=self.error,
+                    fullUntil=self.full_until.isoformat() if self.full_until else None,
                     mutedSpeakers=self.speakers.count if self.speakers else 0,
                     audioWarning=self.speakers.warning if self.speakers else None)
 
+    def restore_due(self):
+        return self.full_until is not None and dt.datetime.now()>=self.full_until
+
     def cycle(self):
         try:
-            goal = scheduled(dt.datetime.now()) if self.cpu else None
+            now = dt.datetime.now()
+            goal = scheduled(now) if self.cpu else None
+            if self.full_until is not None:
+                if now<self.full_until:
+                    goal = 100
+                else:
+                    self.full_until = None
             a,b = processor(goal)
             self.limit = a if a==b else None
             self.error = None

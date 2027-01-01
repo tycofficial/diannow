@@ -89,6 +89,7 @@ class Target:
     view: Viewport | None = None
     detached: bool = False
     help: str = ""
+    group: object | None = None
 
     def rect(self):
         if self.app:

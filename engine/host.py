@@ -221,7 +221,7 @@ class Host:
             if await asyncio.to_thread(self.stop_requested):
                 self.halt.set()
                 return
-            if now-checked>=23:
+            if now-checked>=23 or self.power.restore_due():
                 checked = now
                 await asyncio.to_thread(self.power.cycle)
                 if not await asyncio.to_thread(self.store.unchanged):

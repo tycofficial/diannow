@@ -226,7 +226,7 @@ const special = {
   ArrowLeft: '←', ArrowDown: '↓', ArrowUp: '↑', ArrowRight: '→',
   Backquote: '`', Equal: '=', Minus: '-', BracketLeft: '[', BracketRight: ']', Backslash: '\\',
   Quote: "'", Semicolon: ';', Comma: ',', Period: '.', Slash: '/',
-  Text: '中文', Dismiss: '收起', More: '符号', Keys: '字母',
+  Language: '中英', Text: '文字', Dismiss: '收起', More: '符号', Keys: '字母',
   PageUp: 'PgUp', PageDown: 'PgDn', Insert: 'Ins'
 }
 const modifiers = ['ShiftLeft', 'AltLeft', 'MetaLeft', 'ControlLeft']
@@ -309,8 +309,8 @@ export class Keyboard {
     if (!slim) this.symbols=false
     const functionRow = slim
       ? ['Escape','Tab','Delete','Home','End','F5','F8','F11','Text','Dismiss']
-      : ['Escape',...fkeys,'Home','End','PageUp','PageDown','Text','Dismiss']
-    const specials = ['ControlLeft', 'MetaLeft', 'AltLeft', 'Space', ...arrows]
+      : ['Escape',...fkeys,'Home','End','PageUp','PageDown','Language','Text','Dismiss']
+    const specials = ['ControlLeft', 'MetaLeft', 'AltLeft', ...(slim ? ['Language'] : []), 'Space', ...arrows]
     let rows = [
       functionRow, ['Backquote',...numbers,'Minus','Equal','Backspace'],
       ['Tab', ...letters('QWERTYUIOP'), 'BracketLeft','BracketRight','Backslash'],
@@ -335,7 +335,11 @@ export class Keyboard {
         el.dataset.code = code
         if (shifted[code]) el.dataset.normal = title
         if (short) el.setAttribute('aria-label',short+' '+code)
-        if (['Text','Dismiss','More','Keys'].includes(code)) el.classList.add('action')
+        if (['Language','Text','Dismiss','More','Keys'].includes(code)) el.classList.add('action')
+        if (code === 'Language') {
+          el.title = '切换电脑输入法（Win + 空格）'
+          el.setAttribute('aria-label','中英切换')
+        }
         el.style.flexGrow = code === 'Space' ? '5' : ['Backspace','Enter','ShiftLeft','CapsLock','Tab'].includes(code) ? '1.6' : '1'
         const press = () => {
           if (code === 'Dismiss') return this.hide()
@@ -349,7 +353,8 @@ export class Keyboard {
             this.legend()
             return
           }
-          this.send('key', { do: 'combo', codes: [...this.sticky, code] })
+          const codes = code === 'Language' ? ['MetaLeft','Space'] : [...this.sticky, code]
+          this.send('key', { do:'combo', codes })
           this.sticky.clear()
           this.legend()
           this.root.querySelectorAll('.sticky').forEach(k => k.classList.remove('sticky'))

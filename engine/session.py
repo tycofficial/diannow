@@ -21,6 +21,7 @@ from .signal import DOMAINS
 from .sound import Audio
 from .stream import Stream
 from .presence import devices, identify
+from .window_group import WindowGroup
 
 
 class Session:
@@ -52,6 +53,8 @@ class Session:
         self.sizing = None
         self.video = Stream(self.can_send,self.broken)
         self.video.confirm_surface = self.confirm_surface
+        self.video.on_layers = self.present_layers
+        self.layer_number = 0
         self.audio = Audio(host.router,self.owner,lambda: self.control() and not self.hidden and not self.needs_selection,
                            speaker_allowed=lambda: not self.host.power.active)
         self.pc = peer(self.video,self.audio)
@@ -207,6 +210,43 @@ class Session:
         if self.can_send() and not self.changing:
             self.send(dict(event="decoderCheck",probe=probe,green=green))
 
+    def present_layers(self,ticket,mark,stamp=None):
+        if not self.control() or not self.want_video or self.hidden or ticket!=self.video.accepted:
+            return
+        group = getattr(self.target,"group",None)
+        if mark and (not group or not group.present(ticket,mark)):
+            return
+        popup = bool(mark and any(not r.ime and group.shown(i) for i,r in enumerate(group.layers)))
+        self.send(dict(event="layers",mark=mark,popup=popup,rtp=stamp))
+
+    async def follow_windows(self, now):
+        target = self.target
+        if not target or not target.app or self.changing or not self.can_input():
+            return
+        ticket = self.video.accepted
+        group = getattr(target,"group",None)
+        if group is None:
+            group = target.group = WindowGroup(target.app)
+        if now-group.checked<.055:
+            return
+        group.checked = now
+        try:
+            sample = await asyncio.to_thread(group.inspect)
+        except (OSError,RuntimeError,ValueError):
+            return
+        if (self.target is not target or self.changing or not self.can_input()
+                or ticket!=self.video.accepted or target.group is not group):
+            return
+        version = self.layer_number%(2**27-1)+1
+        plan = group.revise(sample,ticket,version)
+        if plan:
+            self.layer_number = version
+            self.last_cursor = None
+            if self.input.buttons or self.queued_inputs:
+                self.input.release(pointer_only=True)
+                self.queued_inputs.clear()
+            self.video.push(plan)
+
     def status(self):
         self.send(dict(event="state",data=self.state()))
 
@@ -300,6 +340,9 @@ class Session:
                 self.notice(human(exc))
 
     def deliver_input(self,target,msg,start):
+        group = getattr(target,"group",None)
+        if group:
+            group.note(msg)
         self.input.handle(target,msg)
         if msg.get("ack"):
             self.send(dict(event="input",seq=msg.get("seq"),cost=round((time.perf_counter()-start)*1000,2)))
@@ -422,8 +465,18 @@ class Session:
                 raise RuntimeError("请先选择应用窗口")
             hwnd = target.app.hwnd
             action = req.get("action")
-            if action=="focus":
-                win.activate(hwnd)
+            group = getattr(target,"group",None)
+            if action=="closePopup":
+                popup = group.foremost_popup() if group else None
+                if (not popup or not self.can_input() or self.changing or group.ticket!=self.video.accepted
+                        or type(req.get("mark")) is not int or req["mark"]!=group.painted
+                        or not group.shown(group.layers.index(popup)) or not popup.live()
+                        or popup.app.hwnd==hwnd or not win.enabled(popup.app.hwnd)):
+                    raise RuntimeError("当前弹窗已发生变化，请重试")
+                if not win.post(popup.app.hwnd,0x10,0,0):
+                    raise RuntimeError("窗口没有接受关闭请求")
+            elif action=="focus":
+                win.activate(group.key_app().hwnd if group else hwnd)
             elif action in ("maximize","restore"):
                 win.show_async(hwnd,3 if action=="maximize" else 9)
             elif action=="minimize":
@@ -530,6 +583,8 @@ class Session:
             if not self.can_send():
                 raise PermissionError()
             self.target = chosen
+            if chosen.app:
+                chosen.group = WindowGroup(chosen.app)
             if not resume:
                 self.needs_selection = False
             self.pending_repair = False
@@ -892,6 +947,9 @@ class Session:
         self.last_cursor = x,y
         try:
             b = self.target.rect()
+            group = getattr(self.target,"group",None)
+            if group:
+                x,y = group.cursor(b,x,y)
             u,v = (x-b.x)/max(1,b.width-1),(y-b.y)/max(1,b.height-1)
             if 0<=u<=1 and 0<=v<=1:
                 self.input.hover = (u,v)
@@ -902,7 +960,9 @@ class Session:
     async def monitor(self):
         mark = stats = checked = time.monotonic()
         while not self.ended:
-            await asyncio.sleep(.25 if self.can_send() else 1)
+            group = getattr(self.target,"group",None)
+            busy = group and (group.layers or time.monotonic()<group.recent)
+            await asyncio.sleep((.075 if busy else .25) if self.can_send() else 1)
             now = time.monotonic()
             if not self.authenticated:
                 if now-self.created>(166 if self.joined and self.device.startswith('r-') else 26):
@@ -924,8 +984,10 @@ class Session:
                 self.catch_up = 0.
                 self.viewer_check = None
             else:
+                if self.target and self.target.app:
+                    await self.follow_windows(now)
                 self.cursor()
-                self.check_video(now)
+                self.check_video(time.monotonic())
                 if self.target and now-checked>2.5:
                     checked = now
                     if self.target.panel and not self.target.app:

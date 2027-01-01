@@ -168,6 +168,7 @@ class Video:
         self.primary_born = self.rescue_born = None
         self.last_wait = 0.
         self.submitted = {}
+        self.primary_mark = self.rescue_mark = 0
         self.last_sent = self.base
         self.mode = "off"
         self.region = None
@@ -265,7 +266,7 @@ class Video:
                 self.submitted.clear()
             if self.codec.pending:
                 packet = self.codec.pending.popleft()
-                captured = self.submitted.pop(packet.pts,None)
+                captured,self.primary_mark = self.submitted.pop(packet.pts,(None,0))
                 if self._resume_idr:
                     # AMF may first return a queued picture from before the
                     # refresh. Start at an independent frame from this source.
@@ -312,7 +313,9 @@ class Video:
             stamp = round((now-self.base)*90000)
             if len(self.submitted)>=16:
                 self.submitted.pop(next(iter(self.submitted)))
-            self.submitted[stamp] = frame.born
+            layers = getattr(src,"layers",None)
+            frame,mark = layers.mix(frame) if layers else (frame,0)
+            self.submitted[stamp] = (frame.born,mark)
             previous_key = self.codec.key_at
             self.codec.encode(frame,size,hz,stamp,key)
             if self.codec.key_at!=previous_key or (not self.codec.pending and not self.sent.times):
@@ -335,6 +338,10 @@ class Video:
         size = config.fit(w,h,self.pressure.scale)
         if size[0]*size[1]>2560*1440:
             size = Profile("1080",15).fit(w,h)
+        layers = getattr(self.source,"layers",None)
+        if era!=self.era:
+            return None
+        item,self.rescue_mark = layers.mix(item) if layers else (item,0)
         self.rescue.encode(item,size,15,stamp,force)
         return self.rescue.pending.popleft() if self.rescue.pending else None
 

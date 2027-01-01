@@ -57,6 +57,13 @@ export class Tools {
             panel.close()
           }))))
         panel.add(adjust)
+        if (app.link?.popupOpen) {
+          const mark = app.link.layerMark
+          panel.add(button('关闭当前弹窗',() => app.run(async () => {
+            await app.link.call('windowAction',{action:'closePopup',mark})
+            panel.close()
+          })))
+        }
       }
     }
     panel.add(search,items)
@@ -356,7 +363,7 @@ export class Tools {
     const shortcuts = [['复制',['ControlLeft','KeyC']],['粘贴',['ControlLeft','KeyV']],
       ['剪切',['ControlLeft','KeyX']],['全选',['ControlLeft','KeyA']],['撤销',['ControlLeft','KeyZ']],
       ['切换窗口',['AltLeft','Tab']],['显示桌面',['MetaLeft','KeyD']],['任务管理器',['ControlLeft','ShiftLeft','Escape']],
-      ['按下 Esc',['Escape']],['按下 F11',['F11']]]
+      ['切换输入法',['MetaLeft','Space']],['按下 Esc',['Escape']],['按下 F11',['F11']]]
     for (let n=0;n<shortcuts.length;n+=2) {
       const row = node('div','button-row')
       for (const [label,codes] of shortcuts.slice(n,n+2)) row.append(button(label,() => {

@@ -237,6 +237,8 @@ set_place = entry(user,"SetWindowPlacement",B,H,P)
 place = entry(user,"SetWindowPos",B,H,H,I,I,I,I,U)
 activate = entry(user,"SetForegroundWindow",B,H)
 foreground = entry(user,"GetForegroundWindow",H)
+related = entry(user,"GetWindow",H,H,U)
+enabled = entry(user,"IsWindowEnabled",B,H)
 show_async = entry(user,"ShowWindowAsync",B,H,I)
 minimized = entry(user,"IsIconic",B,H)
 maximized = entry(user,"IsZoomed",B,H)
@@ -326,16 +328,25 @@ def class_name(hwnd):
     return name.value
 
 
-def process(pid_number):
+def process_path(pid_number):
     h = open_process(0x1000,0,pid_number)
     if not h:
         return ""
     try:
         buffer = c.create_unicode_buffer(1024)
         size = U(len(buffer))
-        return Path(buffer.value).stem if image_path(h,0,buffer,c.byref(size)) else ""
+        return buffer.value if image_path(h,0,buffer,c.byref(size)) else ""
     finally:
         close_handle(h)
+
+
+def process(pid_number):
+    return Path(process_path(pid_number)).stem
+
+
+def cloaked(hwnd):
+    value = U()
+    return not attr(hwnd,14,c.byref(value),4) and bool(value.value)
 
 
 def window_box(hwnd, inside=True):
