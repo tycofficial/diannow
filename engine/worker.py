@@ -8,17 +8,23 @@ from __future__ import annotations
 import sys
 from .link import NoFirstFrame, command_lines, payload
 
-if __name__=="__main__":
-    # Let the parent distinguish interpreter startup from imports.
-    sys.stdout.buffer.write(payload(b'S',0,b'bootstrap'))
-    sys.stdout.buffer.flush()
+def loading(stage):
+    if __name__=="__main__":
+        sys.stdout.buffer.write(payload(b'S',0,stage))
+        sys.stdout.buffer.flush()
+
+
+# Give progress only for completed imports, never for elapsed time.
+loading(b'bootstrap')
 
 import asyncio
 import json
 import os
 import time
+loading(b'event-loop')
 
 from . import windows as win
+loading(b'win-api')
 from .avc import configured_idr
 from .camera import Camera
 from .capture import open_capture

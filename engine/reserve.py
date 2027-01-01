@@ -55,6 +55,7 @@ class Reserve:
         self.job = self.idle = self.entry = None
         self.closed = False
         self.barrier = 0
+        self.deferred = self.recovered_at = None
         self.changed = asyncio.Event()
 
     def allowed(self):
@@ -66,12 +67,32 @@ class Reserve:
             return
         # A prepared worker measured 48 MB. Leave space for the active
         # viewer, the system and another startup even before the first claim.
+        self.recovered_at = None
         if memory_sample().get("freeMB",0)<704:
+            self.deferred = module
             return
+        self.deferred = None
         self.changed.clear()
         self.job = asyncio.create_task(self.keep(module,self.barrier))
 
+    def recover(self, now):
+        # A low-memory first frame used to disable the spare until the next
+        # login. Require a sustained recovery, and a still-authorized viewer.
+        if self.deferred is None or self.job is not None:
+            return
+        active = any(s.can_send() and s.video.accepted and s.video.worker_module==self.deferred
+                     and s.selected in ("desktop","window") for s in tuple(self.host.sessions.values()))
+        if not self.allowed() or not active:
+            self.deferred = self.recovered_at = None
+        elif memory_sample().get("freeMB",0)<928:
+            self.recovered_at = None
+        elif self.recovered_at is None:
+            self.recovered_at = now
+        elif now-self.recovered_at>=8:
+            self.start(self.deferred)
+
     def discard(self):
+        self.deferred = self.recovered_at = None
         self.barrier += 1
         self.changed.set()
 
@@ -87,6 +108,7 @@ class Reserve:
             self.idle = None
             while self.entry and self.allowed() and self.barrier==epoch and process.returncode is None:
                 if memory_sample().get("freeMB",0)<560:
+                    self.deferred,self.recovered_at = module,None
                     break
                 if any(s.can_send() for s in tuple(self.host.sessions.values())):
                     self.idle = None

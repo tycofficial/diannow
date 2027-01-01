@@ -49,7 +49,7 @@ class WorkerExited(NoFirstFrame):
     """The pipe closed before a replacement picture was delivered."""
 
 
-STARTUP = (b'spawn',b'bootstrap',b'codec',b'native',b'capture-api',b'ready')
+STARTUP = (b'spawn',b'bootstrap',b'event-loop',b'win-api',b'codec',b'native',b'capture-api',b'ready')
 SELECTION = (b'prepare',b'target',b'capture')
 
 
@@ -482,7 +482,8 @@ class Stream(MediaStreamTrack):
             return await asyncio.wait_for(wait,max(.01,last-time.monotonic()))
         # Both startup and handoff can stall. Give the desktop backends room
         # to fall back without giving the same long timeout to a blocked encoder.
-        budget = {"spawn":4.8,"bootstrap":4.8,"codec":4.8,"native":4.8,"capture-api":4.8,
+        budget = {"spawn":4.8,"bootstrap":4.8,"event-loop":4.8,"win-api":4.8,
+                  "codec":4.8,"native":4.8,"capture-api":4.8,
                   "ready":1.65,"dispatch":1.55,"prepare":1.8,
                   "target":3.5 if window and self.accepted else 5.9,"capture":1.65}
         sent = time.monotonic()

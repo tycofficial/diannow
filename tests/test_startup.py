@@ -39,6 +39,34 @@ class Passive(IsolatedAsyncioTestCase):
         await asyncio.sleep(0)
         self.start.assert_not_called()
 
+    async def test_memory_must_recover_for_an_active_authenticated_viewer(self):
+        self.host.sessions[1] = NS(can_send=lambda:True,selected="desktop",
+                                    video=NS(accepted=3,worker_module="engine.worker"))
+        self.memory.return_value = {"freeMB":590}
+        self.spare.start("engine.worker")
+        self.assertIsNone(self.spare.job)
+        for clock,free in ((3,960),(7,991),(10,710),(13,1100),(19,1160)):
+            self.memory.return_value = {"freeMB":free}
+            self.spare.recover(clock)
+            self.assertIsNone(self.spare.job)
+        self.spare.recover(22)
+        await asyncio.sleep(0)
+        self.start.assert_awaited_once_with("engine.worker",True)
+        self.process.stdin.write.assert_not_called()
+
+    async def test_no_recovery_after_last_viewer_or_permission_loss(self):
+        self.memory.return_value = {"freeMB":530}
+        self.spare.start("engine.worker")
+        self.memory.return_value = {"freeMB":1120}
+        self.spare.recover(2)
+        self.spare.recover(25)
+        self.assertIsNone(self.spare.deferred)
+        self.start.assert_not_called()
+        self.memory.return_value = {"freeMB":590}
+        self.spare.start("engine.worker")
+        self.spare.discard()
+        self.assertIsNone(self.spare.deferred)
+
     async def test_single_untouched_slot(self):
         self.spare.start("engine.worker")
         task = self.spare.job

@@ -235,6 +235,7 @@ class Host:
                     self.halt.set()
                     return
             if now-saved>(3 if active else 20) or self.changed_at>saved:
+                self.reserve.recover(now)
                 await self.statistics()
                 saved = now
 
