@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import json
 import random
@@ -143,11 +144,16 @@ class Exchange:
 
 
 class Broker:
+    handshake_limit = 9.
+    open_limit = 6.
+    close_limit = 1.
+
     def __init__(self, exchange, url=BROKER):
         self.exchange,self.url = exchange,url
         self.note = exchange.note
         self.live = False
         self.pipe = None
+        self.registered_at = None
 
     async def write(self, data):
         ws = self.pipe
@@ -165,9 +171,18 @@ class Broker:
                     break
         keep = asyncio.create_task(heartbeat())
         self.pipe = ws
+        # Only OPEN completes registration. Unrelated frames must not renew it.
+        until = time.monotonic()+self.open_limit
         try:
             while True:
-                msg = await ws.receive(timeout=None if self.live else 9)
+                if self.live:
+                    msg = await ws.receive()
+                else:
+                    left = until-time.monotonic()
+                    if left<=0:
+                        raise TimeoutError()
+                    async with asyncio.timeout(left):
+                        msg = await ws.receive()
                 if msg.type!=aiohttp.WSMsgType.TEXT:
                     code = int(ws.close_code or 0)
                     error = type(ws.exception()).__name__ if ws.exception() else None
@@ -181,7 +196,8 @@ class Broker:
                     event = obj.get("type")
                 except (ValueError,AttributeError):
                     continue
-                if event=="OPEN":
+                if event=="OPEN" and not self.live:
+                    self.registered_at = time.monotonic()
                     self.live = True
                     self.note("registered")
                 elif event in ("ID-TAKEN","ERROR","INVALID-KEY"):
@@ -200,14 +216,32 @@ class Broker:
         failures = 0
         while True:
             at = time.monotonic()
+            self.registered_at = None
+            phase = "handshake"
             try:
-                timeout = aiohttp.ClientTimeout(total=None,connect=9,sock_connect=7)
+                timeout = aiohttp.ClientTimeout(total=None,connect=8,sock_connect=6)
                 async with aiohttp.ClientSession(trust_env=False,timeout=timeout) as client:
-                    async with client.ws_connect(self.url,params=args,heartbeat=17,autoping=True,
-                                                 max_msg_size=98304,compress=0) as ws:
+                    # TCP can succeed without an HTTP upgrade. Bound the whole
+                    # handshake, never the lifetime of an established socket.
+                    async with asyncio.timeout(self.handshake_limit):
+                        ws = await client.ws_connect(self.url,params=args,heartbeat=12,autoping=True,
+                            timeout=aiohttp.ClientWSTimeout(ws_close=self.close_limit),
+                            max_msg_size=98304,compress=0)
+                    phase = "registration"
+                    try:
                         await self.listen(ws)
+                    finally:
+                        if not ws.closed:
+                            with contextlib.suppress(Exception):
+                                async with asyncio.timeout(self.close_limit):
+                                    await ws.close()
             except Exception as exc:
-                self.note("signal-error",type(exc).__name__)
+                self.note("signal-error",type(exc).__name__,
+                          phase="online" if self.registered_at is not None else phase,
+                          ms=round((time.monotonic()-at)*1000))
             self.note("unregistered")
-            failures = 0 if time.monotonic()-at > 12 else min(failures+1,5)
-            await asyncio.sleep(min(12.,.52*2**failures)+random.uniform(0,.42))
+            if self.registered_at is not None and time.monotonic()-self.registered_at>=12:
+                failures = 0
+            delay = min(5.,.5*2**failures)+random.uniform(.05,.35)
+            failures = min(failures+1,4)
+            await asyncio.sleep(delay)

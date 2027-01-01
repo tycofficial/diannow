@@ -94,7 +94,11 @@ export class Popups {
     }
     try {
       const result = await this.show('连接 Diannow Pro', [hint,form],password,signal)
-      if (!result) throw new DOMException('已取消配对', 'AbortError')
+      if (!result) {
+        const error = new DOMException('已取消配对', 'AbortError')
+        if (!signal.aborted) error.cancelledByUser = true
+        throw error
+      }
       return result
     } finally { password.value = ''; URL.revokeObjectURL(url) }
   }

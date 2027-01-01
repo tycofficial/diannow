@@ -223,8 +223,10 @@ export class Portal {
       else if (packet?.type==='ANSWER' && packet.src===this.host && packet.payload?.type==='media' &&
                packet.payload.connectionId===this.expected && packet.payload.sdp?.type==='answer') {
         this.accept?.(packet.payload)
-      } else if (packet?.type==='EXPIRE' && packet.src===this.host) {
-        this.close('电脑暂时没有接收请求')
+      } else if (packet?.type==='EXPIRE' && packet.src===this.host && this.pending) {
+        // A single delivery may expire while the host is re-registering.
+        // Keep the same authenticated offer until its bounded retry window ends.
+        return
       } else if (['ID-TAKEN','ERROR','INVALID-KEY'].includes(packet?.type)) {
         this.close('连接服务暂时无法登记设备')
       }
@@ -266,7 +268,7 @@ export class Portal {
     send()
     // A retry is byte-for-byte the same authenticated request. While a host
     // is starting it coalesces duplicates. Once ready it reuses the answer.
-    const retries = [1550,3450,6100,9900].map((ms,i) => setTimeout(()=>send(i+1),ms))
+    const retries = [1550,3450,6100,9900,14100].map((ms,i) => setTimeout(()=>send(i+1),ms))
     try {
       const answer = await deadline(response.promise,17800,'未收到电脑应答，请检查远控主机')
       this.answerDigest = await digest(answer.sdp)

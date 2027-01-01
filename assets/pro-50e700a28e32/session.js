@@ -185,7 +185,17 @@ export class Link {
     try { return localStorage.getItem(this.labelKey)?.trim() || '' } catch { return '' }
   }
   get ready() { return this.active && this.authorized && this.ctl?.open }
-  phase(value, text) { if (this.active) this.emit('progress', { value, text }) }
+  phase(value, text) {
+    if (!this.active) return
+    if (this.stage !== value) this.stageSince = performance.now()
+    this.stage = value
+    this.emit('progress', { value, text })
+  }
+
+  get staleNegotiation() {
+    return this.active && !this.authorized && !this.ctl?.open && this.stage <= 62 &&
+      performance.now() - this.stageSince > 6500
+  }
 
   async connect(force = false) {
     this.phase(4, '读取电脑信息')
@@ -197,16 +207,18 @@ export class Link {
     try {
       const offer = this.establish()
       offer.catch(() => {})
-      await Promise.all([portal.open(), portal.identity(force)])
+      await deadline(Promise.all([portal.open(), portal.identity(force)]),12500,'联系电脑超时')
       if (!this.active) return
       this.phase(29, '准备直连')
-      const description = await offer
+      const description = await deadline(offer,5500,'准备直连超时')
       if (!this.active) return
       this.phase(43, '等待电脑应答')
-      const answer = await portal.offer(page,description,n=>this.phase(43,'等待应答 · 已补发 '+n+' 次'))
+      const answer = await deadline(
+        portal.offer(page,description,n=>this.phase(43,'等待应答 · 已补发 '+n+' 次')),
+        19800,'电脑协商超时')
       if (!this.active) return
       this.phase(62, '建立直连')
-      await this.peer.setRemoteDescription(answer)
+      await deadline(this.peer.setRemoteDescription(answer),5500,'应用电脑应答超时')
     } finally { portal.close() }
     await deadline(this.ctl.ready.promise,12500,'直连未建立，请检查两端网络')
     if (!this.active) return

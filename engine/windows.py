@@ -55,6 +55,36 @@ class MediaTimer:
             self.denied = True
 
 
+class _Memory(c.Structure):
+    _fields_ = [("length",U),("load",U),("total",c.c_uint64),("free",c.c_uint64),
+                ("remaining",c.c_uint64*5)]
+
+
+class _ProcessMemory(c.Structure):
+    _fields_ = [("length",U),("faults",U),("peak",W),("resident",W),("remaining",W*6)]
+
+
+_MB = 1024*1024
+
+
+def memory_sample():
+    """Only aggregate memory state and counters for this process."""
+    result = {}
+    try:
+        m = _Memory()
+        m.length = c.sizeof(m)
+        if entry(kernel,"GlobalMemoryStatusEx",B,P)(c.byref(m)):
+            result.update(freeMB=m.free//_MB,loadPercent=m.load)
+        p = _ProcessMemory()
+        p.length = c.sizeof(p)
+        handle = entry(kernel,"GetCurrentProcess",H)()
+        if entry(kernel,"K32GetProcessMemoryInfo",B,H,P,U)(handle,c.byref(p),p.length):
+            result.update(residentMB=p.resident//_MB,pageFaults=p.faults)
+    except (AttributeError,OSError):
+        pass
+    return result
+
+
 class InteractivePriority:
     """Windows High during an authorized session. Restore the launcher's class."""
     HIGH = 0x80
@@ -64,6 +94,29 @@ class InteractivePriority:
         self.write = entry(kernel,"SetPriorityClass",B,H,U)
         self.saved = None
         self.live = False
+
+    def prepare(self):
+        """Protect the small rendezvous process, never the capture workers."""
+        if self.read(self.handle)==0x4000:
+            self.write(self.handle,0x20)
+        try:
+            get = entry(kernel,"GetProcessWorkingSetSizeEx",B,H,P,P,P)
+            set_size = entry(kernel,"SetProcessWorkingSetSizeEx",B,H,W,W,U)
+            low,high,flags = W(),W(),U()
+            def query():
+                return get(self.handle,c.byref(low),c.byref(high),c.byref(flags))
+            if not query():
+                return 0
+            if flags.value & 1:
+                return low.value//_MB
+            if flags.value & 4 or low.value>32*_MB:
+                return 0  # Respect explicit limits already set by the OS.
+            if (set_size(self.handle,32*_MB,max(high.value,96*_MB),(flags.value & 12)|1)
+                    and query() and flags.value & 1):
+                return low.value//_MB
+        except (AttributeError,OSError):
+            pass
+        return 0
 
     def update(self, live):
         if self.live==live:

@@ -16,7 +16,7 @@ from .guard import Guard
 from .layout import Layout
 from .power import Power
 from .signal import Broker,Exchange
-from .windows import InteractivePriority,MediaTimer,enable_dpi
+from .windows import InteractivePriority,MediaTimer,enable_dpi,memory_sample
 
 
 class Host:
@@ -37,6 +37,8 @@ class Host:
         self.last = {}
         self.samples = {}
         self.peak = 0.
+        self.minimum_mb = 0
+        self.last_power_change = None
         self.notes = []
         self.changed_at = 0.
         self.stopfile = self.path / "pro-stop.request"
@@ -86,7 +88,13 @@ class Host:
         async with self.energy:
             if not origin.current() or self.guard.mode!='control':
                 raise PermissionError()
+            # A burst of identical requests after a stall should not repeat
+            # audio device changes or synchronous settings writes.
+            if (mode=="normal" and self.last_power_change is not None
+                    and time.monotonic()-self.last_power_change<3 and not self.power.active):
+                return self.power.info()
             info = await asyncio.to_thread(self.power.set,mode)
+            self.last_power_change = time.monotonic()
             self.power_generation += 1
             generation = self.power_generation
             sessions = [s for s in self.sessions.values() if not s.ended and s.authenticated]
@@ -157,7 +165,7 @@ class Host:
         clients = [s for s in self.sessions.values() if s.joined and s.authenticated and not s.ended]
         return dict(name=NAME,build=RELEASE,mediaBuild=RELEASE,pid=os.getpid(),
                     highPriority=self.high_priority(),mediaTimerMs=self.media_timer.interval,
-                    registered=self.broker.live,updated=int(time.time()),offers=self.offers,answers=self.answers,
+                    minimumMB=self.minimum_mb,registered=self.broker.live,updated=int(time.time()),offers=self.offers,answers=self.answers,
                     lastBrokerRoute="direct",lastSignal=self.last,desktopSessions=len(clients),
                     pendingRequests=len(self.exchange.requests),nativeErrors=self.failures,
                     pendingLogin=sum(not s.authenticated and not s.ended for s in self.sessions.values()),
@@ -181,26 +189,42 @@ class Host:
         with contextlib.suppress(OSError):
             await asyncio.to_thread(self.write,status,records)
 
+    async def observe(self):
+        # Independent of status writes. Record long scheduling gaps even if
+        # there was no active video session to generate a performance sample.
+        recorded = time.monotonic()
+        while not self.halt.is_set():
+            step = .5 if self.sessions else 2.
+            expected = time.monotonic()+step
+            await asyncio.sleep(step)
+            now = time.monotonic()
+            lag = max(0,round((now-expected)*1000,1))
+            self.peak = max(self.peak,lag)
+            if lag>=750 or now-recorded>=120:
+                self.note("host-delay" if lag>=750 else "host-memory",
+                          ms=lag,registered=self.broker.live,sessions=len(self.sessions),
+                          **memory_sample())
+                recorded = now
+
+    def stop_requested(self):
+        with contextlib.suppress(OSError):
+            return self.stopfile.is_file() and self.stopfile.read_bytes().strip()==str(os.getpid()).encode()
+        return False
+
     async def clocks(self):
-        last = time.monotonic()
         saved = checked = 0
         while not self.halt.is_set():
             active = bool(self.sessions)
             self.schedule_media()
-            step = .5 if active else 2.
-            last = time.monotonic()
-            await asyncio.sleep(step)
+            await asyncio.sleep(.5 if active else 2.)
             now = time.monotonic()
-            self.peak = max(self.peak,(now-last-step)*1000)
-            if self.stopfile.is_file():
-                with contextlib.suppress(OSError):
-                    if self.stopfile.read_bytes().strip()==str(os.getpid()).encode():
-                        self.halt.set()
-                        return
+            if await asyncio.to_thread(self.stop_requested):
+                self.halt.set()
+                return
             if now-checked>=23:
                 checked = now
                 await asyncio.to_thread(self.power.cycle)
-                if not self.store.unchanged():
+                if not await asyncio.to_thread(self.store.unchanged):
                     self.note("configuration-changed")
                     self.halt.set()
                     return
@@ -234,14 +258,15 @@ class Host:
                 delay = min(8.,delay*2)
 
     async def serve(self):
+        self.minimum_mb = self.priority.prepare()
         self.guard.start()
         try:
             await asyncio.to_thread(self.power.initialize)
         except Exception as exc:
             self.note("power-error",type(exc).__name__)
-        self.note("start")
+        self.note("start",minimumMB=self.minimum_mb,**memory_sample())
         tasks = [asyncio.create_task(self.maintain(role,job))
-                 for role,job in (("status",self.clocks),("broker",self.broker.run))]
+                 for role,job in (("status",self.clocks),("broker",self.broker.run),("monitor",self.observe))]
         try:
             await self.halt.wait()
         finally:

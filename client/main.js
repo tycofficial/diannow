@@ -150,7 +150,7 @@ class Studio {
         clearTimeout(this.parkTimer)
         if (this.link) this.link.lastControl = performance.now()
         if (this.paused && this.link?.ready) this.run(() => this.resume())
-        else if (!this.link?.active && !this.manual) this.reconnect()
+        else if (this.shouldRestart()) this.reconnect()
         else if (this.online) {
           this.screen.play().catch(() => this.cue('video'))
           this.link?.ctl?.send({op:'refresh'})
@@ -158,11 +158,10 @@ class Studio {
       }
     })
     window.addEventListener('online',() => {
-      if (this.manual || this.link?.active) return
-      this.reconnect()
+      if (this.shouldRestart()) this.reconnect()
     })
     window.addEventListener('pagehide',() => this.dispose())
-    window.addEventListener('pageshow',e => { if (e.persisted) this.reconnect() })
+    window.addEventListener('pageshow',e => { if (e.persisted && this.shouldRestart()) this.reconnect() })
     const refit = () => {
       clearTimeout(this.fitTimer)
       this.fitTimer = setTimeout(() => {
@@ -842,15 +841,19 @@ class Studio {
     this.progress.pause(title,message,[button('连接电脑',() => this.reconnect(),'refresh','primary')])
   }
 
+  shouldRestart() {
+    return !this.manual && !$('#modal').open && (!this.link?.active || this.link.staleNegotiation)
+  }
+
   retry(error) {
     if (this.manual || !this.link) return
     if (error?.name === 'MediaPaused') return
     if (error?.needsPairing) return this.reconnect(true)
-    if (error?.name === 'AbortError') return this.stop('已取消连接','点击下方按钮重新配对。')
+    if (error?.cancelledByUser) return this.stop('已取消连接','点击下方按钮重新配对。')
     this.fails++
     this.dispose()
     this.render('error','重连中')
-    const ms = Math.min(15000, 1000 * 1.75 ** Math.min(this.fails - 1,6))
+    const ms = Math.min(5200, 650 * 1.75 ** Math.min(this.fails - 1,4))
     this.progress.pause('正在等待重连', error?.message || '电脑暂时未响应',[
       button('立即重试',() => this.reconnect(),'refresh','primary'),
       button('重新配对',() => this.reconnect(true))
