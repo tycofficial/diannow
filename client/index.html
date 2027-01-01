@@ -26,39 +26,6 @@
       request.catch(()=>{})
       const head = document.currentScript
       head.lookup = { request, at:performance.now(), controller }
-      // Start anonymous registration while the rest of the HTML downloads.
-      // The full app must still load and validate the host before any offer.
-      try {
-        const random = () => Array.from(crypto.getRandomValues(new Uint8Array(16)),
-          n=>n.toString(16).padStart(2,'0')).join('')
-        const id = 'pro-'+random()
-        const url = new URL('wss://0.peerjs.com/peerjs')
-        url.search = new URLSearchParams({key:'peerjs',id,token:random(),version:'1.5.5'})
-        const socket = new WebSocket(url)
-        let ready = false
-        const release = () => {
-          clearTimeout(expire)
-          delete head.takeSocket
-          window.removeEventListener('pagehide',close)
-          socket.onmessage = socket.onerror = socket.onclose = null
-        }
-        const close = () => { release(); socket.close() }
-        const expire = setTimeout(close,8500)
-        window.addEventListener('pagehide',close,{once:true})
-        socket.onerror = close
-        socket.onclose = release
-        socket.onmessage = event => {
-          try {
-            const type = JSON.parse(event.data).type
-            if (type==='OPEN') ready = true
-            else if (['ID-TAKEN','ERROR','INVALID-KEY'].includes(type)) close()
-          } catch {}
-        }
-        head.takeSocket = () => {
-          release()
-          if (socket.readyState < 2) return {id,socket,ready}
-        }
-      } catch { /* The normal registration path reports any error. */ }
     })()
   </script>
   <link rel="icon" href="__ASSET__/emblem.svg" type="image/svg+xml">

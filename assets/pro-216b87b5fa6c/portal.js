@@ -43,8 +43,10 @@ function database() {
   if (!dbPromise) {
     const opening = new Promise((resolve, reject) => {
       const req = indexedDB.open('diannow-trusted-browser', 1)
-      req.onupgradeneeded = () => req.result.createObjectStore('credentials')
-      req.onerror = () => reject(req.error)
+      req.onupgradeneeded = () => {
+        if (!req.result.objectStoreNames?.contains?.('credentials')) req.result.createObjectStore('credentials')
+      }
+      req.onerror = () => reject(req.error || new Error('浏览器授权记录不可读'))
       req.onsuccess = () => {
         const db = req.result
         delayedUntil = 0
@@ -74,11 +76,13 @@ async function stored(name, value) {
       const tx = db.transaction('credentials', write ? 'readwrite' : 'readonly')
       const store = tx.objectStore('credentials')
       const op = write ? store.put(value,name) : store.get(name)
+      const fail = () => reject(new Error('授权未能保存在浏览器'))
       tx.oncomplete = () => resolve(write ? true : op.result)
-      tx.onerror = tx.onabort = () => reject(new Error('授权未能保存在浏览器'))
+      tx.onerror = tx.onabort = op.onerror = fail
     })
     return await deadline(job,4500,'授权记录处理超时')
   } catch {
+    dbPromise = null
     delayedUntil = Date.now()+3500
     return write ? false : memory.get(name)
   }
@@ -137,19 +141,34 @@ async function provisional(d) {
   return { handle, point, key }
 }
 
+export function hasPairing(saved, record) {
+  return Boolean(
+    saved && typeof saved === 'object' && record
+    && saved.host === record.host && saved.authEpoch === record.authEpoch
+    && /^d-[a-f0-9]{32}$/.test(saved.handle) && saved.key
+  )
+}
+
 async function verify(form, question, route) {
-  if (question.rounds !== 600000 || unbinary(question.salt).length !== 24) throw new Error('电脑验证参数异常')
-  const material = await subtle.importKey('raw', text(form.password), 'PBKDF2', false, ['deriveBits'])
+  const rawPassword = text(form.password)
   form.password = ''
-  const derived = await subtle.deriveBits({ name: 'PBKDF2', salt: unbinary(question.salt),
-    iterations: question.rounds, hash: 'SHA-256' }, material, 256)
-  const client = new Uint8Array(await sign(await signKey(derived), 'Client Key'))
-  const hash = await subtle.digest('SHA-256', client)
-  const code = form.code.trim().toUpperCase()
-  const mask = new Uint8Array(await sign(await signKey(hash), [scope, 'login', ...route, question.nonce, code].join('|')))
-  const proof = binary(client.map((v, i) => v ^ mask[i]))
-  client.fill(0)
-  return { action: 'login', nonce: question.nonce, proof, code }
+  try {
+    if (question.rounds !== 600000 || unbinary(question.salt).length !== 24) throw new Error('电脑验证参数异常')
+    const material = await subtle.importKey('raw', rawPassword, 'PBKDF2', false, ['deriveBits'])
+    rawPassword.fill(0)
+    const derived = await subtle.deriveBits({ name: 'PBKDF2', salt: unbinary(question.salt),
+      iterations: question.rounds, hash: 'SHA-256' }, material, 256)
+    const client = new Uint8Array(await sign(await signKey(derived), 'Client Key'))
+    const hash = await subtle.digest('SHA-256', client)
+    const code = form.code.trim().toUpperCase()
+    const mask = new Uint8Array(await sign(await signKey(hash), [scope, 'login', ...route, question.nonce, code].join('|')))
+    const proof = binary(client.map((v, i) => v ^ mask[i]))
+    client.fill(0)
+    return { action: 'login', nonce: question.nonce, proof, code }
+  } finally {
+    form.password = ''
+    rawPassword.fill(0)
+  }
 }
 
 async function aes(key, phase, route, bytes) {
@@ -202,14 +221,27 @@ export class Portal {
     signal.addEventListener('abort', this.bound, {once:true})
   }
 
-  async identity(force, directory = this.record) {
-    const [record,saved] = await Promise.all([directory,force ? null : stored('access')])
+  async inspect(force = false, recordSource = this.record) {
+    const [record, saved] = await Promise.all([recordSource, force ? null : stored('access')])
     if (this.signal.aborted || this.closed) throw new DOMException('已取消','AbortError')
     this.record = record
     this.host = record.host
-    const {host,authEpoch} = record
-    this.account = !force && saved?.host === host && saved?.authEpoch === authEpoch
-      && /^d-[a-f0-9]{32}$/.test(saved.handle) && saved.key ? saved : await provisional(this.record)
+    if (!force && hasPairing(saved, record)) {
+      this.account = saved
+      return true
+    }
+    this.account = null
+    return false
+  }
+
+  async provisional() {
+    this.account = await provisional(this.record)
+    if (this.signal.aborted || this.closed) throw new DOMException('已取消','AbortError')
+  }
+
+  async identity(force = false, recordSource = this.record) {
+    const paired = await this.inspect(force, recordSource)
+    if (!paired) await this.provisional()
   }
 
   dial() {
@@ -222,17 +254,13 @@ export class Portal {
     // Same document only. A fresh offer, peer and challenge are mandatory,
     // regardless of which route delivers the offer.
     const existing = previous?.take()
-    const early = !existing && globalThis.document?.getElementById('directory-start')?.takeSocket?.()
     if (existing) {
       this.id = existing.id
       this.direct = previous.ask
       this.finishPrevious = previous.finish
-    } else {
-      previous?.close()
-      if (early) this.id = early.id
-    }
-    const socket = this.socket = existing?.socket || early?.socket || this.dial()
-    if (existing || early?.ready) this.ready.resolve()
+    } else previous?.close()
+    const socket = this.socket = existing?.socket || this.dial()
+    if (existing) this.ready.resolve()
     socket.onmessage = e => {
       let packet
       try { packet = JSON.parse(e.data) } catch { return }
@@ -315,7 +343,7 @@ export class Portal {
     }
   }
 
-  async authenticate(lane, prompt) {
+  async authenticate(lane, prompt, secret) {
     const {host,authEpoch} = this.record
     const account = this.account
     const ask = async data => {
@@ -327,37 +355,55 @@ export class Portal {
       if (!this.answerDigest || reply.answer !== this.answerDigest) throw new Error('无法验证远端身份')
       return reply
     }
+    const clearSecret = () => secret?.clear?.()
     let warning = ''
-    while (!this.signal.aborted) {
-      let q = await ask({action:'hello'})
-      if (this.signal.aborted) throw new DOMException('已取消','AbortError')
-      if (q.error || !q.nonce) throw new Error(q.error || '未收到验证请求')
-      if (account.handle.startsWith('d-')) {
-        const result = await ask({action:'connect',nonce:q.nonce})
-        if (!result.accepted) {
-          const error = new Error(result.error || '设备授权未通过')
-          if (result.retry !== 'challenge') error.needsPairing = true
-          throw error
+    try {
+      while (!this.signal.aborted) {
+        let q = await ask({action:'hello'})
+        if (this.signal.aborted) throw new DOMException('已取消','AbortError')
+        if (q.error || !q.nonce) throw new Error(q.error || '未收到验证请求')
+        if (account.handle.startsWith('d-')) {
+          const result = await ask({action:'connect',nonce:q.nonce})
+          if (!result.accepted) {
+            const error = new Error(result.error || '设备授权未通过')
+            if (result.retry !== 'challenge') error.needsPairing = true
+            throw error
+          }
+          return
         }
-        return
+        const form = await prompt(q,warning,this.signal,async () => {
+          const next = await ask({action:'hello'})
+          if (next.error || !next.nonce || !next.image) throw new Error(next.error || '验证码暂不可用')
+          q = next
+          return next
+        },{ hasPassword: Boolean(secret?.present), clearPassword: clearSecret })
+        if (this.signal.aborted) throw new DOMException('已取消','AbortError')
+        const supplied = typeof form?.password === 'string' && form.password.length > 0
+        const password = supplied ? form.password : (secret?.take?.() || '')
+        if (form && typeof form === 'object' && 'password' in form) form.password = ''
+        clearSecret()
+        if (!password.trim()) {
+          warning = '请输入远控密码'
+          continue
+        }
+        const credentials = { password, code: String(form?.code || '') }
+        const proof = await verify(credentials,q,[host,this.id,account.handle])
+        const identity = await ask(proof)
+        if (identity.error) {
+          clearSecret()
+          warning = identity.error
+          continue
+        }
+        const {handle,secret:deviceSecret} = identity
+        const key = await signKey(unbinary(deviceSecret))
+        const computed = 'd-' + hex(await sign(key,'DIANNOW/2/d')).slice(0,32)
+        if (computed !== handle) throw new Error('设备验证没有完成')
+        return stored('access',{host,authEpoch,handle,key})
       }
-      const form = await prompt(q,warning,this.signal,async () => {
-        const next = await ask({action:'hello'})
-        if (next.error || !next.nonce || !next.image) throw new Error(next.error || '验证码暂不可用')
-        q = next
-        return next
-      })
-      if (this.signal.aborted) throw new DOMException('已取消','AbortError')
-      const proof = await verify(form,q,[host,this.id,account.handle])
-      const identity = await ask(proof)
-      if (identity.error) { warning = identity.error; continue }
-      const {handle,secret} = identity
-      const key = await signKey(unbinary(secret))
-      const computed = 'd-' + hex(await sign(key,'DIANNOW/2/d')).slice(0,32)
-      if (computed !== handle) throw new Error('设备验证没有完成')
-      return stored('access',{host,authEpoch,handle,key})
+      throw new DOMException('已取消','AbortError')
+    } finally {
+      clearSecret()
     }
-    throw new DOMException('已取消','AbortError')
   }
 
   handoff() {

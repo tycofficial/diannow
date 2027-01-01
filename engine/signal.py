@@ -24,11 +24,16 @@ class Exchange:
         self.vault,self.connect,self.note = vault,on_offer,note
         self.gate = Gate(vault)
         self.new_devices = Quota(18,6)
+        self.unpaired_pre = Quota(24,6)
         self.known = Quota(80,24)
         self.requests = set()
         self.cache = OrderedDict()
         self.jobs = set()
+        self.unpaired_jobs = set()
+        self.max_jobs = 32
+        self.max_unpaired_jobs = 8
         self.limit = asyncio.Semaphore(4)
+        self.unpaired_limit = asyncio.Semaphore(2)
         self.invalid = 0
 
     async def dispatch(self, client, handle, secret, message):
@@ -56,7 +61,18 @@ class Exchange:
         return dict(accepted=True)
 
     async def negotiate(self, src, rid, handle, metadata, public):
-        async with self.limit:
+        paired = handle.startswith("d-")
+        if not paired:
+            # Bound unpaired traffic before expensive ECDH / AEAD work while
+            # keeping the paired semaphore and job slots reserved for trusted browsers.
+            if not self.unpaired_pre.take(src):
+                self.note("unpaired-limited")
+                return None
+            point = metadata.get("point")
+            if not isinstance(point,str) or not 1<=len(point)<=128:
+                return None
+        gate = self.limit if paired else self.unpaired_limit
+        async with gate:
             key = await asyncio.to_thread(self.vault.key,handle,metadata.get("point"))
             path = src,self.vault.host,handle,rid
             incoming = decrypt(key,metadata["box"],"ask",*path)
@@ -64,7 +80,7 @@ class Exchange:
             if incoming.get("action")!="negotiate" or not isinstance(page,str) or not TICKET.fullmatch(page):
                 return None
             sdp = combine(public,incoming)
-            rate = self.known if handle.startswith("d-") else self.new_devices
+            rate = self.known if paired else self.new_devices
             if not rate.take(handle):
                 self.note("offer-limited")
                 return None
@@ -128,18 +144,39 @@ class Exchange:
             except Exception as exc:
                 self.note("signal-write",type(exc).__name__)
 
+    @staticmethod
+    def _is_paired_offer(packet):
+        if not isinstance(packet,dict) or packet.get("type")!="OFFER":
+            return False
+        payload = packet.get("payload")
+        if not isinstance(payload,dict):
+            return False
+        meta = payload.get("metadata")
+        handle = meta.get("handle") if isinstance(meta,dict) else None
+        return isinstance(handle,str) and handle.startswith("d-") and bool(DEVICE.fullmatch(handle))
+
     def receive(self, packet, write):
-        if len(self.jobs)>=32:
+        paired = self._is_paired_offer(packet)
+        if len(self.jobs)>=self.max_jobs:
+            return
+        if not paired and len(self.unpaired_jobs)>=self.max_unpaired_jobs:
+            self.note("unpaired-limited")
             return
         task = asyncio.create_task(self.deliver(packet,write))
         self.jobs.add(task)
-        task.add_done_callback(self.jobs.discard)
+        if not paired:
+            self.unpaired_jobs.add(task)
+        def finished(job):
+            self.jobs.discard(job)
+            self.unpaired_jobs.discard(job)
+        task.add_done_callback(finished)
 
     async def close(self):
         jobs = tuple(self.jobs)
         for task in jobs:
             task.cancel()
         await asyncio.gather(*jobs,return_exceptions=True)
+        self.unpaired_jobs.clear()
         self.cache.clear()
 
 

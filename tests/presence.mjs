@@ -26,11 +26,16 @@ await lab(['--generated','--static','--width','320','--height','180','--seconds'
   const errors=[]
   const login=async p=>{
     p.on('pageerror', e=>errors.push(e.name))
+    const before=await status()
     await p.goto(base+'/')
     await p.waitForSelector('input[name=password]')
     assert(!(await p.locator(top).isVisible()),'presence before authorization')
+    const init=await status()
+    assert.equal(init.clients,before.clients)
+    await p.fill('input[name=password]',init.password)
+    await p.click('button[type=submit]')
+    await p.waitForSelector('input[name=code]')
     const auth=await status()
-    await p.fill('input[name=password]',auth.password)
     await p.fill('input[name=code]',auth.code)
     await p.click('button[type=submit]')
     await p.locator('body[data-state=ready] #connect[hidden]').waitFor({state:'attached',timeout:40000})

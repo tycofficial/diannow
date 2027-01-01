@@ -19,7 +19,9 @@ class Progress(unittest.TestCase):
         self.host = NS(note=lambda event,reason=None,**k:self.notes.append((event,reason,k)))
         self.flow = Connection(self.host,True)
         self.s = NS(video=NS(accepted=17,handed_ticket=0,request_key=Mock()),
-                    changing=False,can_send=Mock(return_value=True))
+                    changing=False,can_send=Mock(return_value=True),
+                    authenticated=True,current=Mock(return_value=True),
+                    target=NS(mode="desktop"),broken=Mock())
         self.receipt = dict(ticket=17,browserMs=1700)
 
     def test_fresh_ticket_given_to_sender_and_visible_after_permission(self):
@@ -191,6 +193,114 @@ class Progress(unittest.TestCase):
         self.assertFalse(snap["connections"][0]["shown"])
         self.assertEqual(snap["connections"][0]["stage"],"paused")
 
+    def test_legacy_same_ticket_stats_and_camera_keep_keyframe_without_first_frame_drop(self):
+        # 1. Legacy browser (confirmDisplay=False): keeps keyframe poke, never triggers broken("first-frame")
+        legacy_s = NS(video=NS(accepted=17,handed_ticket=17,request_key=Mock()),
+                      changing=False,can_send=Mock(return_value=True),
+                      authenticated=True,current=Mock(return_value=True),
+                      target=NS(mode="desktop"),broken=Mock())
+        legacy_f = Connection(self.host,True)
+        legacy_f.preparing(False)
+        legacy_f.sent(legacy_s)
+        self.now += 2.2
+        legacy_f.check(legacy_s,self.now)
+        self.now += 2.0
+        legacy_f.check(legacy_s,self.now)
+        legacy_s.video.request_key.assert_called_once()
+        legacy_s.broken.assert_not_called()
+
+        # 2. Modern browser with healthy same-ticket presentation stats: keeps keyframe, never drops stream
+        stats_s = NS(video=NS(accepted=21,handed_ticket=21,request_key=Mock()),
+                     changing=False,can_send=Mock(return_value=True),
+                     authenticated=True,current=Mock(return_value=True),
+                     target=NS(mode="desktop"),broken=Mock(),
+                     feedback_ticket=21,feedback_at=self.now+1.0,
+                     rx=dict(fps=30,age=120,presented=12))
+        stats_f = Connection(self.host,True)
+        stats_f.preparing(True)
+        stats_f.sent(stats_s)
+        self.now += 2.2
+        stats_f.check(stats_s,self.now)
+        self.now += 2.0
+        stats_f.check(stats_s,self.now)
+        stats_s.video.request_key.assert_called_once()
+        stats_s.broken.assert_not_called()
+
+        # Stale/wrong-ticket stats do NOT suppress first-frame recovery
+        stale_s = NS(video=NS(accepted=22,handed_ticket=22,request_key=Mock()),
+                     changing=False,can_send=Mock(return_value=True),
+                     authenticated=True,current=Mock(return_value=True),
+                     target=NS(mode="desktop"),broken=Mock(),
+                     feedback_ticket=21,feedback_at=self.now+1.0,
+                     rx=dict(fps=30,age=120,presented=12))
+        stale_f = Connection(self.host,True)
+        stale_f.preparing(True)
+        stale_f.sent(stale_s)
+        self.now += 2.2
+        stale_f.check(stale_s,self.now)
+        self.now += 2.0
+        stale_f.check(stale_s,self.now)
+        stale_s.video.request_key.assert_called_once()
+        stale_s.broken.assert_called_once_with("first-frame")
+
+        # 3. Camera capture: keeps keyframe poke, never triggers broken("first-frame")
+        cam_s = NS(video=NS(accepted=25,handed_ticket=25,request_key=Mock()),
+                   changing=False,can_send=Mock(return_value=True),
+                   authenticated=True,current=Mock(return_value=True),
+                   target=NS(mode="camera"),broken=Mock())
+        cam_f = Connection(self.host,True)
+        cam_f.preparing(True)
+        cam_f.sent(cam_s)
+        self.now += 2.2
+        cam_f.check(cam_s,self.now)
+        self.now += 2.0
+        cam_f.check(cam_s,self.now)
+        cam_s.video.request_key.assert_called_once()
+        cam_s.broken.assert_not_called()
+
+    def test_authorized_paused_or_hidden_and_advisor_submit_errors_are_isolated(self):
+        submitted = []
+        class ExplodingAdvisor:
+            def submit(self, *a, **kw):
+                submitted.append((a,kw))
+                raise RuntimeError("advisor failure")
+
+        host = NS(note=lambda event,reason=None,**k:self.notes.append((event,reason,k)),
+                  advisor=ExplodingAdvisor(),
+                  power=NS(parked=False),
+                  guard=NS(mode="control"))
+        conn = Connection(host,True)
+        conn.admit()
+        conn.authorize()
+        conn.step("authorized")
+
+        sess = NS(video=NS(accepted=31,handed_ticket=31,request_key=Mock()),
+                  changing=False,can_send=Mock(return_value=True),
+                  authenticated=True,current=Mock(return_value=True),
+                  target=NS(mode="desktop"),broken=Mock(),
+                  hidden=True,pending_park=None)
+        # Hidden/parked/locked authorized session must not submit slow/deadline
+        self.now += 20.0
+        conn.check(sess,self.now)
+        sess.hidden = False
+        host.power.parked = True
+        conn.check(sess,self.now+5.0)
+        host.power.parked = False
+        host.guard.mode = "locked"
+        conn.check(sess,self.now+10.0)
+        host.guard.mode = "control"
+        self.assertEqual(len(submitted),0)
+
+        # Even if advisor.submit raises, connection/host path must not crash and must not re-submit
+        conn.preparing(True)
+        conn.sent(sess)
+        conn.received(sess,dict(ticket=31,browserMs=50))
+        self.assertTrue(conn.shown)
+        self.assertEqual(len(submitted),1)
+        conn.step("paused")
+        conn.step("closed")
+        self.assertEqual(len(submitted),1)
+
 
 class Retirement(unittest.IsolatedAsyncioTestCase):
     async def test_capacity_does_no_work_until_requested_and_skips_retired_tickets(self):
@@ -308,3 +418,95 @@ class Retirement(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(v.handed_ticket,0)
         p.kill.assert_not_called()
         p.stdin.close.assert_called_once()
+
+    async def test_session_repair_rechecks_first_frame_shown_generation_stats_and_camera_after_lock(self):
+        def make_session(mode="desktop", *, ticket=40, generation=1):
+            host = NS(note=Mock(),guard=NS(mode="control",epoch=1),power=NS(parked=False))
+            conn = Connection(host,True)
+            target = NS(mode=mode,app=None,permitted=lambda _m:True,panel=NS(primary=True,number=0))
+            video = NS(accepted=ticket,handed_ticket=ticket,generation=generation,active=True,
+                       data={},last_worker=time.monotonic(),
+                       renew=AsyncMock(return_value=True),select=AsyncMock(),pause=AsyncMock(),
+                       stalled=Mock(return_value=False),ease=Mock(),request_key=Mock())
+            s = NS(
+                host=host,
+                connection=conn,
+                operation=asyncio.Lock(),
+                target=target,
+                video=video,
+                changing=False,
+                pending_repair=True,
+                queued_inputs=[],
+                input=NS(release=Mock()),
+                issues=0,
+                recovery_number=0,
+                recovery_receipt=None,
+                last_progress=0.,
+                retry_at=0.,
+                viewer_check=None,
+                last_seen_source=0,
+                silent_interval=9.,
+                tier=None,
+                layout=NS(desktop=Mock()),
+                owner="o1",
+                explicit_high=False,
+                flow=conn.flow,
+                can_send=Mock(return_value=True),
+                send=Mock(),
+                status=Mock(),
+                notice=Mock(),
+                lost_source=AsyncMock(),
+                feedback_ticket=0,
+                feedback_at=0.,
+                rx={},
+            )
+            conn.preparing(True)
+            conn.sent(s)
+            return s, target, conn
+
+        # 1. Late visible receipt arrives while repair waits for operation lock -> aborts without interrupting
+        s1, t1, c1 = make_session("desktop", ticket=40, generation=1)
+        async with s1.operation:
+            task1 = asyncio.create_task(Session.repair(s1,"first-frame",t1,1))
+            await asyncio.sleep(0)
+            c1.received(s1,dict(ticket=40,browserMs=90))
+            self.assertTrue(c1.shown)
+        await task1
+        s1.video.renew.assert_not_awaited()
+        s1.video.select.assert_not_awaited()
+        s1.lost_source.assert_not_awaited()
+        s1.send.assert_not_called()
+        self.assertIs(s1.target,t1)
+        self.assertFalse(s1.pending_repair)
+
+        # 2. Generation changes before lock acquired -> aborts cleanly
+        s2, t2, _ = make_session("desktop", ticket=41, generation=2)
+        async with s2.operation:
+            task2 = asyncio.create_task(Session.repair(s2,"first-frame",t2,2))
+            await asyncio.sleep(0)
+            s2.video.generation = 3
+        await task2
+        s2.video.renew.assert_not_awaited()
+        s2.video.select.assert_not_awaited()
+        s2.send.assert_not_called()
+
+        # 3. Healthy same-ticket stats arrive before lock acquired -> aborts cleanly
+        s3, t3, c3 = make_session("desktop", ticket=42, generation=1)
+        async with s3.operation:
+            task3 = asyncio.create_task(Session.repair(s3,"first-frame",t3,1))
+            await asyncio.sleep(0)
+            c3.since -= 1.0
+            s3.feedback_ticket = 42
+            s3.feedback_at = time.monotonic()
+            s3.rx = dict(fps=30,age=100,presented=5)
+        await task3
+        s3.video.renew.assert_not_awaited()
+        s3.video.select.assert_not_awaited()
+        s3.send.assert_not_called()
+
+        # 4. Camera source must never be dropped or cleared by first-frame repair
+        s4, t4, _ = make_session("camera", ticket=43, generation=1)
+        await Session.repair(s4,"first-frame",t4,1)
+        s4.lost_source.assert_not_awaited()
+        s4.video.pause.assert_not_awaited()
+        self.assertIs(s4.target,t4)

@@ -32,6 +32,19 @@ const delay = ms => new Promise(resolve => setTimeout(resolve, ms))
 const rate = (a, b, dt) => Math.max(0, (a - b) * 1000 / Math.max(dt, 1))
 const clamp = (number, fallback = 0) => Number.isFinite(number) ? Math.max(0, number) : fallback
 
+function transientSecret(initial = '') {
+  let value = typeof initial === 'string' ? initial : ''
+  return {
+    get present() { return value.trim().length > 0 },
+    take() {
+      const current = value
+      value = ''
+      return current
+    },
+    clear() { value = '' }
+  }
+}
+
 export class Lane {
   constructor(channel, event) {
     this.channel = channel
@@ -199,42 +212,90 @@ export class Link {
       performance.now() - this.stageSince > 6500
   }
 
-  async connect(force = false, previous) {
+  async askPassword(warning = '') {
+    const ask = typeof this.login?.password === 'function'
+      ? () => this.login.password(warning, this.abort.signal)
+      : typeof this.login === 'function'
+        ? () => this.login(null, warning, this.abort.signal)
+        : null
+    if (!ask) throw new Error('请先输入远控密码')
+    const response = await ask()
+    if (!this.active) throw new DOMException('已取消', 'AbortError')
+    const value = typeof response === 'string' ? response : response?.password
+    if (response && typeof response === 'object' && 'password' in response) response.password = ''
+    if (typeof value !== 'string' || !value.trim()) {
+      const error = new DOMException('已取消配对', 'AbortError')
+      error.cancelledByUser = true
+      throw error
+    }
+    return transientSecret(value)
+  }
+
+  async connect(force = false, previous, preWarning = '') {
     this.beganAt = sample()
     this.phase(4, '读取电脑信息')
     const record = directory(this.abort.signal)
     const portal = this.portal = new Portal({}, this.abort.signal)
+    let secret = null
+    const clearSecret = () => { secret?.clear(); secret = null }
+    this.clearSecret = clearSecret
+    const prompt = typeof this.login?.captcha === 'function'
+      ? (...args) => this.login.captcha(...args)
+      : typeof this.login === 'function'
+        ? (...args) => this.login(...args)
+        : null
+    let remembered
     try {
-      // No offer is sent until both the fresh record and the matching
-      // credential are ready. The transport work has no such dependency.
-      const identity = portal.identity(force,record)
-      const signal = portal.open(previous)
-      const local = deadline(this.establish(),5500,'准备直连超时')
-      const progress = (stage,label) => {
-        if (stage>this.stage && !portal.closed) this.phase(stage,label)
+      // Check pairing eligibility against the fresh directory before any
+      // signaling socket, peer connection or device access begins.
+      const paired = await deadline(portal.inspect(force, record), 11000, '读取电脑信息超时')
+      if (!this.active) return
+      if (!paired) {
+        previous?.close()
+        previous = undefined
+        this.phase(8, '等待输入远控密码')
+        this.askedPassword = true
+        secret = await this.askPassword(preWarning)
+        if (!this.active) return
+        this.phase(10, '联系电脑')
+      }
+      const identity = paired ? Promise.resolve() : portal.provisional()
+      const handoff = previous
+      previous = undefined
+      const signal = portal.open(handoff)
+      const local = deadline(this.establish(), 5500, '准备直连超时')
+      const progress = (stage, label) => {
+        if (stage > this.stage && !portal.closed) this.phase(stage, label)
       }
       const [, , description] = await deadline(Promise.all([
-        identity.then(()=>progress(13,'联系电脑')),
-        signal.then(()=>progress(29,'准备直连')),
+        identity.then(() => progress(13, '联系电脑')),
+        signal.then(() => progress(29, '准备直连')),
         local
-      ]),12500,'联系电脑超时')
+      ]), 12500, '联系电脑超时')
       if (!this.active) return
       this.phase(43, '等待电脑应答')
       const answer = await deadline(
-        portal.offer(page,description,n=>this.phase(43,'等待应答 · 已补发 '+n+' 次')),
-        19800,'电脑协商超时')
+        portal.offer(page, description, n => this.phase(43, '等待应答 · 已补发 ' + n + ' 次')),
+        19800, '电脑协商超时')
       if (!this.active) return
       this.phase(62, '建立直连')
-      await deadline(this.peer.setRemoteDescription(answer),5500,'应用电脑应答超时')
+      await deadline(this.peer.setRemoteDescription(answer), 5500, '应用电脑应答超时')
+      await deadline(this.ctl.ready.promise, 12500, '直连未建立，请检查两端网络')
+      if (!this.active) return
+      this.phase(74, '验证设备')
+      remembered = await portal.authenticate(this.ctl, prompt, secret)
     } catch (err) {
+      previous?.close()
+      clearSecret()
       portal.close()
       throw err
+    } finally {
+      clearSecret()
+      if (this.clearSecret === clearSecret) this.clearSecret = null
     }
-    await deadline(this.ctl.ready.promise,12500,'直连未建立，请检查两端网络')
     if (!this.active) return
-    this.phase(74, '验证设备')
-    const remembered = await portal.authenticate(this.ctl, this.login)
-    if (!this.active) return
+    this.authenticated = true
+    this.emit('authenticated')
     if (this.picture.receiver.track.readyState === 'ended') {
       throw new Error('媒体通道已关闭')
     }
@@ -821,6 +882,8 @@ export class Link {
 
   close(preserveSignal = false, carry = false) {
     if (!this.active) return
+    this.clearSecret?.()
+    this.clearSecret = null
     const transport = preserveSignal && this.authorized ? this.portal?.handoff() : undefined
     let done = false, expiry
     const finish = () => {

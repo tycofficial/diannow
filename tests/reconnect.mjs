@@ -20,8 +20,12 @@ await lab(['--static','--generated','--width','804','--height','476','--seconds'
   }
   await page.goto(base+'/')
   await page.waitForSelector('input[name=password]')
+  const init=await status()
+  assert.equal(init.clients,0)
+  await page.fill('input[name=password]',init.password)
+  await page.click('button[type=submit]')
+  await page.waitForSelector('input[name=code]')
   const auth=await status()
-  await page.fill('input[name=password]',auth.password)
   await page.fill('input[name=code]',auth.code)
   await page.click('button[type=submit]')
   await ready()

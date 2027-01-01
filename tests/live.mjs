@@ -27,21 +27,22 @@ try {
   assert.equal(page.url(),origin)
   assert.equal(await page.title(),'Diannow Pro')
   await page.locator('#modal[open] input[type=password]').waitFor()
-  await page.waitForFunction(()=>document.querySelector('.captcha img')?.naturalWidth>20)
-  await page.locator('.captcha img').evaluate(img=>img.decode())
   await page.evaluate(()=>new Promise(done=>requestAnimationFrame(()=>requestAnimationFrame(done))))
-  const challengeMs = Date.now()-start
-  console.log(await duration(page))
+  const promptMs = Date.now()-start
+  const timing = await duration(page)
+  console.log(timing)
   const check = await page.evaluate(()=>{
     const button = document.querySelector('#modal button[type=submit]').getBoundingClientRect()
     return {
       waiting:document.querySelector('input[name=password]').value.length===0,
+      captcha:Boolean(document.querySelector('.captcha img')),
       visible:button.y>=0 && button.bottom<=innerHeight && button.right<=innerWidth,
       frames:document.querySelector('#screen').getVideoPlaybackQuality().totalVideoFrames,
       audioPlaying:document.querySelector('#sound').currentTime>0
     }
   })
-  assert.deepEqual(check,{waiting:true,visible:true,frames:0,audioPlaying:false})
+  assert.deepEqual(check,{waiting:true,captcha:false,visible:true,frames:0,audioPlaying:false})
+  assert(!timing.dial && !timing.peer,'no signaling or peer before password')
   const script = page.locator('script[type=module][data-entry]')
   assert.equal(await script.getAttribute('data-entry'),'./assets/pro-'+local.asset+'/main.js')
   const prefix = 'docs/assets/pro-'+local.asset+'/'
@@ -52,7 +53,7 @@ try {
   await page.waitForFunction(()=>document.querySelector('h1').textContent==='已取消连接')
   await page.waitForTimeout(900)
   assert.equal(errors.length,0)
-  console.log(JSON.stringify({origin,asset:local.asset,resources:modules.size,challengeMs,preLogin:check,cancelled:true}))
+  console.log(JSON.stringify({origin,asset:local.asset,resources:modules.size,promptMs,preLogin:check,cancelled:true}))
 } finally {
   await browser.close()
 }

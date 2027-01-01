@@ -47,9 +47,49 @@ export class Popups {
     return this.show(title, [node('p','',detail),row], row.firstChild)
   }
 
-  async login(question, warning, signal, refresh) {
+  async preLogin(warning, signal) {
     const form = node('form')
-    const hint = node('p', warning ? 'warning' : '', warning || '使用电脑的远控密码配对此浏览器。')
+    form.noValidate = true
+    const hint = node('p', warning ? 'warning' : '', warning || '请先输入电脑的远控密码，再联系电脑获取验证码。')
+    const password = node('input')
+    Object.assign(password, { type: 'password', name: 'password', placeholder: '远控密码', required: true, autocomplete: 'current-password' })
+    password.setAttribute('aria-label', '远控密码')
+    const row = node('div', 'button-row')
+    const cancel = button('取消', () => this.finish(null))
+    const okay = button('下一步', () => {}, null, 'primary')
+    okay.type = 'submit'
+    row.append(cancel, okay)
+    form.append(password, row)
+    form.onsubmit = e => {
+      e.preventDefault()
+      if (okay.disabled) return
+      if (!password.value || !password.value.trim()) {
+        hint.textContent = '请输入远控密码'
+        hint.className = 'warning'
+        password.focus({ preventScroll: true })
+        return
+      }
+      const value = password.value
+      password.value = ''
+      this.finish(value)
+    }
+    try {
+      const result = await this.show('连接 Diannow Pro', [hint, form], password, signal)
+      if (!result) {
+        const error = new DOMException('已取消配对', 'AbortError')
+        if (!signal?.aborted) error.cancelledByUser = true
+        throw error
+      }
+      return result
+    } finally { password.value = '' }
+  }
+
+  async login(question, warning, signal, refresh, options = {}) {
+    let useStored = Boolean(options?.hasPassword)
+    const form = node('form')
+    form.noValidate = true
+    const hint = node('p', warning ? 'warning' : '',
+      warning || (useStored ? '已输入远控密码，请输入电脑验证码完成配对。' : '使用电脑的远控密码配对此浏览器。'))
     const password = node('input')
     Object.assign(password, { type: 'password', name: 'password', placeholder: '远控密码', required: true, autocomplete: 'current-password' })
     password.setAttribute('aria-label', '远控密码')
@@ -70,7 +110,7 @@ export class Popups {
       captcha.disabled = okay.disabled = true
       try {
         const next = await refresh()
-        if (!form.isConnected || signal.aborted) return
+        if (!form.isConnected || signal?.aborted) return
         replacement(next)
         code.value = ''
         code.focus({preventScroll:true})
@@ -85,23 +125,58 @@ export class Popups {
     row.append(code,captcha)
     const okay = button('连接电脑', () => {}, null, 'primary')
     okay.type = 'submit'
-    form.append(password,row,okay)
+    const cancel = button('取消', () => {
+      options?.clearPassword?.()
+      this.finish(null)
+    })
+    const actions = node('div', 'button-row')
+    const reenter = button('重新输入密码', () => {
+      if (!useStored) return
+      useStored = false
+      options?.clearPassword?.()
+      password.value = ''
+      form.insertBefore(password, row)
+      actions.replaceChildren(cancel, okay)
+      hint.textContent = '已清除原密码，请重新输入远控密码和验证码。'
+      hint.className = ''
+      password.focus({ preventScroll: true })
+    })
+    if (useStored) {
+      actions.append(cancel, reenter)
+      form.append(row, okay, actions)
+    } else {
+      actions.append(cancel, okay)
+      form.append(password, row, actions)
+    }
     form.onsubmit = e => {
       e.preventDefault()
       if (okay.disabled) return
-      if (!/^[a-zA-Z]{4}$/.test(code.value)) { hint.textContent = '请输入图中的四个字母'; return }
-      this.finish({ password: password.value, code: code.value })
+      if (!useStored && (!password.value || !password.value.trim())) {
+        hint.textContent = '请输入远控密码'
+        hint.className = 'warning'
+        password.focus({ preventScroll: true })
+        return
+      }
+      if (!/^[a-zA-Z]{4}$/.test(code.value)) {
+        hint.textContent = '请输入图中的四个字母'
+        hint.className = 'warning'
+        code.focus({ preventScroll: true })
+        return
+      }
+      const result = useStored ? { code: code.value } : { password: password.value, code: code.value }
       password.value = ''
+      this.finish(result)
     }
     try {
-      const result = await this.show('连接 Diannow Pro', [hint,form],password,signal)
+      const result = await this.show('连接 Diannow Pro', [hint,form],useStored ? code : password,signal)
       if (!result) {
+        options?.clearPassword?.()
         const error = new DOMException('已取消配对', 'AbortError')
-        if (!signal.aborted) error.cancelledByUser = true
+        if (!signal?.aborted) error.cancelledByUser = true
         throw error
       }
       return result
-    } finally { password.value = ''; URL.revokeObjectURL(url) }
+    } finally { password.value = ''; if (url) URL.revokeObjectURL(url) }
   }
 
   async password(reason) {

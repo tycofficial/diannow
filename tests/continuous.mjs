@@ -21,8 +21,12 @@ await lab(['--static','--generated','--width','682','--height','384','--seconds'
     try {
       await page.goto(base+'/')
       await page.locator('input[name=password]').waitFor()
+      const init=await status()
+      assert.equal(init.clients,0)
+      await page.fill('input[name=password]',init.password)
+      await page.click('button[type=submit]')
+      await page.locator('input[name=code]').waitFor()
       const q=await status()
-      await page.fill('input[name=password]',q.password)
       await page.fill('input[name=code]',q.code)
       await page.click('button[type=submit]')
       await page.locator('body[data-state=ready] #connect[hidden]').waitFor({state:'attached'})

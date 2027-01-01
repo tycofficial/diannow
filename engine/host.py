@@ -10,6 +10,7 @@ from pathlib import Path
 
 from . import NAME,RELEASE
 from .access import Vault,atom,pack
+from .advisor import Advisor,make_pairing_verifier,round_token,verify_and_stamp_pairing
 from .capacity import Capacity
 from .connection import Connection
 from .endpoints import Router
@@ -59,6 +60,7 @@ class Host:
         self.power_generation = 0
         self.priority = InteractivePriority()
         self.media_timer = MediaTimer()
+        self.advisor = Advisor(self)
 
     def note(self, event, reason=None, **extra):
         self.last = dict(at=int(time.time()),event=event)
@@ -148,15 +150,43 @@ class Host:
             raise
 
     async def _accept(self, device, key, page, sdp, client, connection):
+        token = round_token(device,page)
+        paired = isinstance(device,str) and device.startswith("d-")
+        pair_stamp = None
+        if paired:
+            try:
+                valid, pair_stamp = await asyncio.to_thread(verify_and_stamp_pairing,self.store,device,key)
+            except BaseException:
+                connection.disqualify()
+                raise
+            if not valid:
+                connection.disqualify()
+                raise PermissionError()
+        already_reported = False
+        advisor = getattr(self,"advisor",None)
         async with self.launch:
             waiting = [s for s in self.sessions.values() if not s.authenticated and
                        not s.ended and s.device==device and s.page==page]
             for old in waiting:
                 # Retire only a superseded, unauthenticated attempt. Its
                 # audio/worker cleanup must not hold the global admission lock.
+                old_link = getattr(old,"connection",None)
+                if old_link:
+                    reclaimed = False
+                    if old_link.reported and advisor is not None and hasattr(advisor,"reclaim_queued"):
+                        with contextlib.suppress(Exception):
+                            reclaimed = bool(advisor.reclaim_queued(old_link.flow,round_key=token))
+                    if old_link.reported and not reclaimed:
+                        already_reported = True
+                    old_link.supersede()
                 old.run(old.close())
             if waiting:
                 await asyncio.sleep(0)
+            if paired:
+                verify_paired = make_pairing_verifier(self.store,device,connection.guard,pair_stamp)
+                connection.admit(round_key=token,verify_fn=verify_paired)
+                if already_reported:
+                    connection.reported = True
             live = [s for s in self.sessions.values() if not s.ended]
             matching = any(s.device==device and s.page==page for s in live)
             pending = sum(not s.authenticated and s.device.startswith("r-") for s in live)
@@ -166,24 +196,42 @@ class Host:
                 self.loaded = await asyncio.to_thread(importlib.import_module,"engine.session")
             session = self.loaded.Session(self,device,key,page,client)
             session.connection = connection
+            if not paired:
+                if already_reported:
+                    connection.reported = True
+                connection.admit(round_key=token)
             self.sessions[session.owner] = session
         try:
             answer = await session.negotiate(sdp)
-            if device.startswith("d-") and not await asyncio.to_thread(self.store.valid,device,key):
+            if paired and not await asyncio.to_thread(self.store.valid,device,key):
+                connection.disqualify()
                 raise PermissionError()
             if session.ended or session.transport_lost:
                 raise ConnectionError("本次连接已结束")
             if connection.stage=="request":
                 connection.step("answer")
             return answer
+        except PermissionError:
+            connection.disqualify()
+            await session.close()
+            raise
         except BaseException:
             await session.close()
             raise
 
     def adopt(self, session):
+        advisor = getattr(self,"advisor",None)
+        new_link = getattr(session,"connection",None)
         for old in tuple(self.sessions.values()):
             if (old is not session and old.page==session.page and old.device==session.device
                     and not old.ended and old.created<session.created):
+                old_link = getattr(old,"connection",None)
+                if old_link:
+                    if (old_link.reported and new_link and not new_link.reported
+                            and advisor is not None and hasattr(advisor,"reclaim_queued")):
+                        with contextlib.suppress(Exception):
+                            advisor.reclaim_queued(old_link.flow,round_key=old_link.round_key)
+                    old_link.supersede()
                 old.run(old.close())
 
     def high_priority(self):
@@ -381,6 +429,7 @@ class Host:
 
     async def serve(self):
         self.minimum_mb = self.priority.prepare()
+        self.advisor.activate()
         self.guard.start()
         try:
             await asyncio.to_thread(self.power.initialize)
@@ -399,6 +448,7 @@ class Host:
             await self.reserve.close()
             await self.exchange.close()
             await asyncio.gather(*(s.close() for s in list(self.sessions.values())),return_exceptions=True)
+            await self.advisor.close()
             self.media_timer.update(False)
             self.priority.update(False)
             self.guard.stop()

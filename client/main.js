@@ -20,7 +20,7 @@ function visualBounds() {
       ['dx',size?.offsetLeft || 0],['dy',size?.offsetTop || 0]]) root.style.setProperty('--'+key, pixels + 'px')
 }
 
-class Studio {
+export class Studio {
   constructor() {
     this.screen = $('#screen')
     this.stage = $('#stage')
@@ -162,7 +162,7 @@ class Studio {
         clearTimeout(this.parkTimer)
         if (this.link) this.link.lastControl = performance.now()
         if (this.paused && this.link?.ready) this.run(() => this.resume())
-        else if (this.shouldRestart()) this.reconnect(false,'resume')
+        else if (this.shouldRestart()) this.reconnect(!!this.forcing,'resume')
         else if (this.online) {
           this.screen.play().catch(() => this.cue('video'))
           this.link?.ctl?.send({op:'refresh'})
@@ -170,10 +170,10 @@ class Studio {
       }
     })
     window.addEventListener('online',() => {
-      if (this.shouldRestart()) this.reconnect(false,'resume')
+      if (this.shouldRestart()) this.reconnect(!!this.forcing,'resume')
     })
     window.addEventListener('pagehide',() => this.dispose())
-    window.addEventListener('pageshow',e => { if (e.persisted && this.shouldRestart()) this.reconnect(false,'resume') })
+    window.addEventListener('pageshow',e => { if (e.persisted && this.shouldRestart()) this.reconnect(!!this.forcing,'resume') })
     const refit = () => {
       clearTimeout(this.fitTimer)
       this.fitTimer = setTimeout(() => {
@@ -763,7 +763,14 @@ class Studio {
   handle(name, detail) {
     switch (name) {
       case 'progress': this.progress.advance(detail); break
+      case 'authenticated':
+        if (!this.link?.active) break
+        this.forcing = false
+        this.preWarning = ''
+        break
       case 'state': {
+        this.forcing = false
+        this.preWarning = ''
         if (detail.revision < this.accessRevision) break
         const initial = !this.host
         const prior = this.host?.devices || []
@@ -883,6 +890,8 @@ class Studio {
 
   stop(title, message) {
     this.manual = true
+    this.forcing = false
+    this.preWarning = ''
     this.dispose()
     this.render('idle','未连接')
     this.progress.pause(title,message,[button('连接电脑',() => this.reconnect(),'refresh','primary')])
@@ -899,6 +908,9 @@ class Studio {
     if (error?.cancelledByUser) return this.stop('已取消连接','点击下方按钮重新配对。')
     this.fails++
     const established = this.link.authorized
+    const authenticated = Boolean(this.link.authenticated || established)
+    const askedPassword = this.link.askedPassword
+    const forced = Boolean(this.forcing)
     if (established && (this.link.streaming || this.link.everShown)) {
       this.disruption = error?.connectionCause || 'media'
     }
@@ -906,14 +918,15 @@ class Studio {
     // A dead mobile route can still look OPEN to the socket for minutes.
     // Never send the retries for an unexpected loss down that same route.
     this.dispose()
+    this.preWarning = !authenticated && askedPassword ? (error?.message || '') : ''
     this.render('error','重连中')
     // Retry the loss of a live channel immediately. Repeated failures back off.
     const ms = established && this.fails===1 ? 0 : Math.min(5200,650 * 1.75 ** Math.min(this.fails - 1,4))
     this.progress.pause('正在等待重连', error?.message || '电脑暂时未响应',[
-      button('立即重试',() => this.reconnect(),'refresh','primary'),
+      button('立即重试',() => this.reconnect(forced),'refresh','primary'),
       button('重新配对',() => this.reconnect(true))
     ],true)
-    if (!document.hidden) this.timer = setTimeout(() => this.connect(),ms)
+    if (!document.hidden) this.timer = setTimeout(() => this.connect(forced),ms)
   }
 
   reconnect(force = false, kind = 'manual') {
@@ -924,6 +937,8 @@ class Studio {
     this.dispose(!!carry,!!carry)
     this.fails = 0
     this.manual = false
+    this.forcing = Boolean(force)
+    this.preWarning = ''
     this.connect(force)
   }
 
@@ -939,21 +954,28 @@ class Studio {
       ])
       return
     }
+    this.forcing = Boolean(force)
+    const preWarning = this.preWarning || ''
+    this.preWarning = ''
     this.render('connecting','连接中')
     this.progress.begin(this.fails + 1)
     const attempt = ++this.attempt
-    const emit = (name, detail) => { if (this.attempt === attempt) this.handle(name,detail) }
-    const login = (...args) => this.popups.login(...args)
-    const current = this.link = new Link(this.screen,$('#sound'),emit,login,this.options)
+    let current
+    const emit = (name, detail) => { if (this.attempt === attempt && current === this.link) this.handle(name,detail) }
+    const login = {
+      password: (warning, signal) => this.popups.preLogin(warning, signal),
+      captcha: (...args) => this.popups.login(...args)
+    }
+    current = this.link = new Link(this.screen,$('#sound'),emit,login,this.options)
     current.connectionKind = this.nextConnection || (performance.getEntriesByType('navigation')[0]?.type==='reload' ? 'reload' : 'open')
     current.connectionCause = this.disruption || (this.fails ? 'handshake' : undefined)
     this.nextConnection = null
     const previous = this.handoff
     this.handoff = null
-    try { await current.connect(force,previous) } catch (error) {
+    try { await current.connect(force,previous,preWarning) } catch (error) {
       if (attempt === this.attempt && current === this.link) this.retry(error)
     }
   }
 }
 
-new Studio()
+if (document.querySelector('#screen')) new Studio()

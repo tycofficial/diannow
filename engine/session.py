@@ -10,6 +10,7 @@ import time
 
 from . import RELEASE, windows as win
 from .access import TICKET,decrypt,encrypt,raw
+from .advisor import make_pairing_verifier,round_token,verify_and_stamp_pairing
 from .channels import Files,deliver,human,read
 from .connection import stage
 from .controls import InputDesk
@@ -171,11 +172,29 @@ class Session:
             result["answer"] = self.answer_digest
             if self.ended:
                 return
+            new_verify = None
+            link = getattr(self,"connection",None)
+            if link is not None and (result.get("accepted") is True or ("secret" in result and "handle" in result)):
+                auth_handle = result["handle"] if "secret" in result else self.device
+                auth_key = raw(result["secret"],32) if "secret" in result else self.key
+                if (("secret" in result or link.verify_fn is None)
+                        and isinstance(auth_handle,str) and auth_handle.startswith("d-")):
+                    store = getattr(self.host,"store",None)
+                    if store is not None:
+                        ok, stamp = await asyncio.to_thread(verify_and_stamp_pairing,store,auth_handle,auth_key)
+                        if ok:
+                            new_verify = make_pairing_verifier(store,auth_handle,link.guard,stamp)
+                        else:
+                            link.disqualify()
+            if self.ended:
+                return
             payload = encrypt(secret,result,"reply",*route)
             if not deliver(self.channels.get("control"),dict(id=rid,ok=True,data=dict(box=payload))):
                 raise ConnectionError()
             if request.get("action")=="hello" and "image" in result:
                 stage(self,"pairing")
+            if "error" in result and self.device.startswith("d-") and getattr(self,"connection",None):
+                self.connection.disqualify()
             if result.get("accepted") is True or ("secret" in result and "handle" in result):
                 if "secret" in result:
                     self.device,self.key = result["handle"],raw(result["secret"],32)
@@ -184,6 +203,8 @@ class Session:
                 self.activity = self.verified = time.monotonic()
                 identify(self,None)
                 self.host.note("authorized",ms=round((self.activity-self.created)*1000))
+                if getattr(self,"connection",None):
+                    self.connection.authorize(round_key=round_token(self.device,self.page),verify_fn=new_verify)
                 stage(self,"authorized")
                 if self.host.guard.mode=="locked" or self.host.power.parked:
                     stage(self,"paused")
@@ -191,6 +212,8 @@ class Session:
                 if self.control():
                     self.run(self.video.preload(self.control))
         except Exception as exc:
+            if getattr(self,"connection",None):
+                self.connection.disqualify()
             self.host.note("login-error",type(exc).__name__)
             self.run(self.close())
         finally:
@@ -681,7 +704,7 @@ class Session:
         chosen = None
         started = time.monotonic()
         if getattr(self,"connection",None):
-            self.connection.preparing(req.get("confirmDisplay") is True)
+            self.connection.preparing(req.get("confirmDisplay") is True,switching=bool(old is not None and not resume))
         self.send(dict(event="switch",step="source",mode=mode))
         try:
             if mode=="camera":
@@ -834,6 +857,8 @@ class Session:
 
     def begin_park(self, generation):
         self.pending_park = generation
+        if self.authenticated:
+            stage(self,"paused")
         self.permissions.clear()
         self.want_video = False
         self.video.invalidate()
@@ -1020,6 +1045,14 @@ class Session:
                     return
                 if why=="stalled" and not self.video.stalled(time.monotonic()):
                     return
+                if why=="first-frame":
+                    link = getattr(self,"connection",None)
+                    if (self.target.mode=="camera" or not link or link.shown
+                            or not link.expect
+                            or link.stage!="await-screen" or not link.ticket
+                            or link.ticket!=self.video.accepted or link.target is not failed
+                            or link.healthy_presentation(self,time.monotonic())):
+                        return
                 # Windows can stop callbacks on a *healthy* static app. A
                 # same-source check leaves the old stream in place until an
                 # IDR arrives, so it must never interrupt an active drag or
@@ -1056,7 +1089,7 @@ class Session:
                 # capture pool, retaining the sender, audio, and input channel.
                 responsive = self.video.active and self.video.accepted and started-getattr(self.video,"last_worker",0)<1.65
                 renewed = False
-                if responsive and not self.issues and why in ("source","silent","stalled","viewer"):
+                if responsive and not self.issues and why in ("source","silent","stalled","viewer","first-frame"):
                     if why=="stalled" and self.video.stalled(started):
                         self.video.ease()
                     renewed = await self.video.renew(1.35 if why=="stalled" else 2.1)
@@ -1074,7 +1107,7 @@ class Session:
                     target = await asyncio.to_thread(self.layout.desktop,self.owner,view_only=target.mode=="isolated",
                               high=self.explicit_high,index=0 if target.panel.primary else target.panel.number)
                 if not renewed:
-                    await self.video.select(target,self.tier,avoid=previous if why in ("source","viewer") else "")
+                    await self.video.select(target,self.tier,avoid=previous if why in ("source","viewer","first-frame") else "")
                 if not self.can_send():
                     await self.video.pause()
                     return
@@ -1147,6 +1180,8 @@ class Session:
             if now-self.verified>12:
                 valid = await asyncio.to_thread(self.host.store.valid,self.device,self.key)
                 if not valid:
+                    if getattr(self,"connection",None):
+                        self.connection.disqualify()
                     self.run(self.close())
                     return
                 self.verified = now
