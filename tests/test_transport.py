@@ -101,6 +101,27 @@ class Preload(IsolatedAsyncioTestCase):
 
 
 class FirstImage(IsolatedAsyncioTestCase):
+    async def test_first_frame_deadline_requires_real_progress(self):
+        stream = Stream(lambda:True,lambda _:None)
+        stream.advance(0,b'bootstrap')
+        stream.advance(0,b'native')
+        stream.phase_at = 113.
+        for word in (b'native',b'codec',b'unknown',b'capture'):
+            stream.advance(0,word)
+        self.assertEqual((stream.phase,stream.phase_at),('native',113.))
+        stream.advance(0,b'capture-api')
+        self.assertEqual(stream.phase,'capture-api')
+        stream.generation = 4
+        stream.pending[4] = asyncio.get_running_loop().create_future()
+        stream.advance(4,b'target')
+        stream.phase_at = 114.
+        for ticket,word in ((4,b'target'),(4,b'prepare'),(0,b'ready'),(3,b'capture'),(4,b'native')):
+            stream.advance(ticket,word)
+        self.assertEqual((stream.phase,stream.phase_at),('target',114.))
+        stream.advance(4,b'capture')
+        self.assertEqual(stream.phase,'capture')
+        stream.pending.pop(4).cancel()
+
     async def test_delayed_preload_does_not_exhaust_selection_budget(self):
         stream = Stream(lambda:True,lambda _:None)
         stream.phase = 'ready'

@@ -5,10 +5,17 @@ input, audio, access checks or the rendezvous service down with it.
 """
 from __future__ import annotations
 
+import sys
+from .link import NoFirstFrame, command_lines, payload
+
+if __name__=="__main__":
+    # Let the parent distinguish interpreter startup from imports.
+    sys.stdout.buffer.write(payload(b'S',0,b'bootstrap'))
+    sys.stdout.buffer.flush()
+
 import asyncio
 import json
 import os
-import sys
 import time
 
 from . import windows as win
@@ -17,7 +24,6 @@ from .camera import Camera
 from .capture import open_capture
 from .frames import Profile
 from .layout import Target
-from .link import NoFirstFrame, command_lines, payload
 
 
 def unpack(request):
@@ -381,6 +387,7 @@ if __name__=="__main__":
     # Some Windows numeric DLLs consult CRT stream state on first load.
     # Initialize before the first blocking pipe read in the command thread.
     import numpy
+    emit(b'S',0,b'capture-api')
     import windows_capture
     try:
         asyncio.run(pump.main())

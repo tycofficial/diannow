@@ -51,6 +51,10 @@ class WorkerExited(NoFirstFrame):
     """The pipe closed before a replacement picture was delivered."""
 
 
+STARTUP = (b'spawn',b'bootstrap',b'codec',b'native',b'capture-api',b'ready')
+SELECTION = (b'prepare',b'target',b'capture')
+
+
 class Stream(MediaStreamTrack):
     kind = "video"
     worker_module = 'engine.worker'
@@ -99,6 +103,7 @@ class Stream(MediaStreamTrack):
         self.launched = 0.
         self.phase = "spawn"
         self.phase_at = 0.
+        self.phase_ticket = 0
         self.select_times = {}
         self.selection_started = 0.
         self.startup_stalls = 0
@@ -229,11 +234,14 @@ class Stream(MediaStreamTrack):
         if not python.is_file():
             python = Path(sys.executable)
         pipe = asyncio.subprocess.PIPE
-        flags = subprocess.CREATE_NO_WINDOW if os.name=="nt" else 0
+        # Interpreter/DLL loading happens before the worker can set its own
+        # active priority. Give this authorized start a chance under load.
+        flags = (subprocess.CREATE_NO_WINDOW | subprocess.ABOVE_NORMAL_PRIORITY_CLASS
+                 if os.name=="nt" else 0)
         binary = sys._base_executable if os.name=='nt' else str(python)
         self.timings = {}
         self.launched = time.perf_counter()
-        self.phase,self.phase_at = "spawn",time.monotonic()
+        self.phase,self.phase_at,self.phase_ticket = "spawn",time.monotonic(),0
         process = await asyncio.create_subprocess_exec(binary,"-B","-u","-m",self.worker_module,
                      cwd=PROJECT,creationflags=flags,stdin=pipe,stdout=pipe,stderr=None if os.getenv('DIANNOW_DIAG') else asyncio.subprocess.DEVNULL,
                      env=dict(os.environ,__PYVENV_LAUNCHER__=str(python),OPENBLAS_NUM_THREADS="1",OMP_NUM_THREADS="1",
@@ -245,6 +253,25 @@ class Stream(MediaStreamTrack):
         if time.monotonic()-self.last_overload<7 and self.allowed():
             self.push(dict(op="backpressure"))
 
+    def advance(self, ticket, body):
+        # Only a new milestone for the current worker/selection buys time.
+        stages = SELECTION if ticket else STARTUP
+        if body not in stages:
+            return
+        if ticket:
+            if ticket!=self.generation or ticket not in self.pending:
+                return
+        elif self.phase_ticket or self.phase=="dispatch" or self.accepted:
+            return
+        previous = self.phase.encode("ascii")
+        if self.phase_ticket==ticket and previous in stages and stages.index(body)<=stages.index(previous):
+            return
+        self.phase,self.phase_at,self.phase_ticket = body.decode('ascii'),time.monotonic(),ticket
+        if 'frame' not in self.timings:
+            self.timings[self.phase] = round((time.perf_counter()-self.launched)*1000)
+        if ticket:
+            self.select_times[self.phase] = round((self.phase_at-self.selection_started)*1000)
+
     async def _consume(self, proc):
         try:
             while self.process is proc:
@@ -255,12 +282,7 @@ class Stream(MediaStreamTrack):
                     break
                 self.last_worker = time.monotonic()
                 if kind==b'S':
-                    if ticket in (0,self.generation) and body in (b'codec',b'native',b'ready',b'prepare',b'target',b'capture'):
-                        self.phase,self.phase_at = body.decode('ascii'),time.monotonic()
-                        if 'frame' not in self.timings:
-                            self.timings[self.phase] = round((time.perf_counter()-self.launched)*1000)
-                        if ticket and ticket in self.pending:
-                            self.select_times[self.phase] = round((self.phase_at-self.selection_started)*1000)
+                    self.advance(ticket,body)
                     continue
                 if kind==b"I":
                     pending = self.release_wait
@@ -463,7 +485,8 @@ class Stream(MediaStreamTrack):
             return await asyncio.wait_for(wait,max(.01,last-time.monotonic()))
         # Both startup and handoff can stall. Give the desktop backends room
         # to fall back without giving the same long timeout to a blocked encoder.
-        budget = {"spawn":4.8,"codec":4.8,"native":4.8,"ready":1.65,"dispatch":1.55,"prepare":1.8,
+        budget = {"spawn":4.8,"bootstrap":4.8,"codec":4.8,"native":4.8,"capture-api":4.8,
+                  "ready":1.65,"dispatch":1.55,"prepare":1.8,
                   "target":3.5 if window and self.accepted else 5.9,"capture":1.65}
         sent = time.monotonic()
         if sent-self.last_overload<12:
@@ -583,7 +606,10 @@ class Stream(MediaStreamTrack):
                 # Retry the same target once on worker loss. Never re-open
                 # a camera or silently substitute the desktop for an app.
                 rescue = not attempt and target.mode!="camera"
-                limit = deadline if attempt else start + (8.5 if cold else 6.5)
+                # Keep one progressing cold worker. Restarting it at 8.5 s
+                # throws away all loaded DLLs and leaves only 4.2 s to repeat
+                # that work. Phase deadlines still reject a stuck worker.
+                limit = deadline if attempt or (cold and rescue) else start + (8.5 if cold else 6.5)
                 try:
                     result = await self._first(wait,limit,rescue,window=target.mode=="window")
                     if not permitted():

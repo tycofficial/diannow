@@ -10,13 +10,14 @@ from engine.link import payload
 
 def delayed():
     phase = os.environ['PRO_FIRST_PHASE']
-    if phase=='progress':
+    if phase in ('progress','slow-progress'):
         # Combined import time exceeds the old spawn budget, but each library
-        # makes progress and the original first-attempt deadline still holds.
-        for phase_name in (b'codec',b'native'):
+        # makes progress. The extra milestones also cross the former 8.5 s cut.
+        milestones = (b'bootstrap',b'codec',b'native',b'capture-api') if phase=='slow-progress' else (b'codec',b'native')
+        for phase_name in milestones:
             sys.stdout.buffer.write(payload(b'S',0,phase_name))
             sys.stdout.buffer.flush()
-            time.sleep(2.55)
+            time.sleep(2.27 if phase=='slow-progress' else 2.55)
         sys.stdout.buffer.write(payload(b'S',0,b'ready'))
         sys.stdout.buffer.flush()
         job = json.loads(sys.stdin.buffer.readline())
@@ -97,12 +98,13 @@ async def check(phase, revoke=False):
             else:
                 raise AssertionError('restarted after permission loss')
             assert not stream.accepted and stream.calls==1
-        elif phase=='progress':
+        elif phase in ('progress','slow-progress'):
             await job
             picture = await asyncio.wait_for(stream.recv(),1)
             assert is_idr(bytes(picture)) and stream.generation==stream.accepted==stream.calls==1
             assert stream.timings['codec']<stream.timings['native']<stream.timings['ready']
-            assert stream.timings['ready']>=5000 and not stream.restarts and not faults
+            assert stream.timings['ready']>=(9000 if phase=='slow-progress' else 5000)
+            assert not stream.restarts and not faults
         else:
             await job
             picture = await asyncio.wait_for(stream.recv(),1)
@@ -110,7 +112,7 @@ async def check(phase, revoke=False):
             assert stream.generation==stream.accepted==2 and stream.calls==2
             expected = 'target' if phase in ('fault','empty') else phase
             assert stream.restarts==1 and not faults and stream.last_stall==expected, (stream.last_stall,faults)
-        print(phase, "revoked" if revoke else "retained" if phase=="progress" else "recovered",stream.calls,
+        print(phase, "revoked" if revoke else "retained" if phase.endswith("progress") else "recovered",stream.calls,
               round((time.monotonic()-before)*1000),"ms",flush=True)
     finally:
         stream.stop()
@@ -120,7 +122,7 @@ async def check(phase, revoke=False):
 
 async def main():
     await check('capture',True)
-    for phase in ('progress','capture','ready','spawn','empty','fault'):
+    for phase in ('progress','slow-progress','capture','ready','spawn','empty','fault'):
         await asyncio.wait_for(check(phase),16)
 
 
