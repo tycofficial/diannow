@@ -16,6 +16,7 @@ from datetime import datetime
 import hashlib
 import hmac
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -29,6 +30,8 @@ PROGRESS_WINDOW_TITLE = "反重力 · 任务进度"
 MARKER_NAME = "advisor.enabled"
 PWSH_CONFIG_NAME = "advisor.pwsh"
 DEFAULT_PATHEXT = ".COM;.EXE;.BAT;.CMD;.VBS;.VBE;.JS;.JSE;.WSF;.WSH;.MSC"
+DEFAULT_TIMEOUT = 90.0
+DEFAULT_TOTAL_TIMEOUT = 180.0
 DEFAULT_PROGRESS_WAIT_TIMEOUT = 5.0
 DEFAULT_PROGRESS_POLL_INTERVAL = 0.1
 MAX_OUTPUT_CAPTURE = 65536
@@ -345,7 +348,8 @@ def render_prompt(snapshot: dict) -> str:
         f"- 主机首帧耗时(ms)：{first_frame_text}\n"
         f"- 浏览器显示耗时(ms)：{browser_text}\n"
         f"- 首帧是否真正显示：{shown_text}\n"
-        "【判断要求】请分别给出以下六项的简短判断（正常/异常/未到达/待确认），最后只给简短中文结论和针对性建议：\n"
+        "【判断要求】请按以下六项给出简短判断（正常/异常/未到达/待确认），六项合计尽量不超过160字；"
+        "若快照中首帧未确认，可能仅因采样较早，不得虚报失败或成功；最后只给简短中文结论和针对性建议：\n"
         "1. 已接通\n"
         "2. 信令\n"
         "3. 验证\n"
@@ -1529,6 +1533,16 @@ def make_pairing_verifier(store, handle: str, guard, stamp: tuple | None):
     return _verify
 
 
+def _bounded_timeout(value: float, fallback: float) -> float:
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        return fallback
+    if not math.isfinite(parsed):
+        return fallback
+    return max(0.05, parsed)
+
+
 class Advisor:
     """Single-concurrency, bounded-queue, zero-wait read-only diagnostic branch."""
 
@@ -1538,7 +1552,8 @@ class Advisor:
         *,
         runner=None,
         max_queue: int = 4,
-        timeout: float = 90.0,
+        timeout: float | None = None,
+        total_timeout: float | None = None,
         round_window: float = 25.0,
         cooldown_failed: float = 60.0,
         cooldown_timeout: float = 90.0,
@@ -1556,7 +1571,19 @@ class Advisor:
         self.host = host
         self._runner = runner
         self.max_queue = max(1, int(max_queue))
-        self.timeout = max(0.05, float(timeout))
+        if timeout is None and total_timeout is None:
+            self.timeout = DEFAULT_TIMEOUT
+            self.total_timeout = DEFAULT_TOTAL_TIMEOUT
+        elif timeout is not None and total_timeout is None:
+            self.timeout = _bounded_timeout(timeout, DEFAULT_TOTAL_TIMEOUT)
+            self.total_timeout = self.timeout
+        elif timeout is None and total_timeout is not None:
+            self.total_timeout = _bounded_timeout(total_timeout, DEFAULT_TOTAL_TIMEOUT)
+            self.timeout = min(DEFAULT_TIMEOUT, self.total_timeout)
+        else:
+            self.timeout = _bounded_timeout(timeout, DEFAULT_TIMEOUT)
+            self.total_timeout = _bounded_timeout(total_timeout, DEFAULT_TOTAL_TIMEOUT)
+        self._initial_timeout = self.timeout
         self.round_window = max(0.0, float(round_window))
         self._cooldowns = {
             "failed": max(0.0, float(cooldown_failed)),
@@ -1591,6 +1618,8 @@ class Advisor:
         self._active_proc: asyncio.subprocess.Process | None = None
         self._active_job: _WinJob | None = None
         self._active_dir: Path | None = None
+        self._active_flow: int | None = None
+        self._active_round: bytes | None = None
 
     @property
     def active(self) -> bool:
@@ -1621,6 +1650,34 @@ class Advisor:
             extra["ms"] = ms
         with contextlib.suppress(Exception):
             self.host.note("advisor", clean_status, **extra)
+
+    def _effective_timeout(self) -> float:
+        if self.timeout != self._initial_timeout:
+            return _bounded_timeout(self.timeout, DEFAULT_TOTAL_TIMEOUT)
+        return _bounded_timeout(self.total_timeout, DEFAULT_TOTAL_TIMEOUT)
+
+    def _record_start(self, *, flow: int = 0, stage: str | None = None, trigger: str | None = None):
+        extra: dict[str, object] = {}
+        if type(flow) is int and flow > 0:
+            extra["flow"] = flow
+        if isinstance(stage, str) and stage in ALLOWED_STAGES:
+            extra["stage"] = stage
+        if isinstance(trigger, str) and trigger in ALLOWED_TRIGGERS:
+            extra["trigger"] = trigger
+        with contextlib.suppress(Exception):
+            self.host.note("advisor-start", "started", **extra)
+
+    def _is_flow_inflight(self, flow: int) -> bool:
+        if self._active_flow == flow:
+            return True
+        return any(item[0].get("flow") == flow for item in self._queue)
+
+    def _is_round_inflight(self, round_key: bytes | None) -> bool:
+        if round_key is None:
+            return False
+        if self._active_round == round_key:
+            return True
+        return any(item[2] == round_key for item in self._queue)
 
     def _prune_seen(self, now: float):
         while self._seen_flows and len(self._seen_flows) > 256:
@@ -1671,9 +1728,11 @@ class Advisor:
                 return "invalid"
 
             flow = clean["flow"]
-            if flow in self._seen_flows:
+            if self._is_flow_inflight(flow) or flow in self._seen_flows:
                 return "duplicate"
-            if round_key is not None and round_key in self._seen_rounds:
+            if round_key is not None and (
+                self._is_round_inflight(round_key) or round_key in self._seen_rounds
+            ):
                 self._seen_flows[flow] = now
                 return "duplicate"
 
@@ -1714,8 +1773,17 @@ class Advisor:
     async def _drain(self):
         try:
             while self._queue and not self._closed:
-                snapshot, verify, _ = self._queue.popleft()
-                await self._execute_one(snapshot, verify)
+                snapshot, verify, round_key = self._queue.popleft()
+                flow = snapshot["flow"]
+                self._active_flow = flow
+                self._active_round = round_key
+                try:
+                    await self._execute_one(snapshot, verify)
+                finally:
+                    if self._active_flow == flow:
+                        self._active_flow = None
+                    if self._active_round == round_key:
+                        self._active_round = None
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -1824,7 +1892,7 @@ class Advisor:
                 self._progress_waited = True
             return "launched" if waited_ok else "launched-timeout"
 
-    async def _run_external(self, request: RunRequest, *, verify=None) -> RunResult:
+    async def _run_external(self, request: RunRequest, *, verify=None, on_start=None) -> RunResult:
         if os.name != "nt" or not self._serving or self._closed:
             return RunResult(code=None, status="refused")
 
@@ -1913,6 +1981,8 @@ class Advisor:
                         await asyncio.wait_for(proc.wait(), timeout=2.0)
                 return RunResult(code=None, status="failed")
             self._active_job = job
+            if callable(on_start):
+                on_start()
 
             async def collect():
                 out, err = await asyncio.gather(
@@ -1922,7 +1992,7 @@ class Advisor:
                 code = await proc.wait()
                 return code, out + b"\n" + err
 
-            code, sample = await asyncio.wait_for(collect(), timeout=self.timeout)
+            code, sample = await asyncio.wait_for(collect(), timeout=self._effective_timeout())
             finished_wall = time.time()
             panel_root = self._panel_root
             if panel_root is None:
@@ -1939,7 +2009,7 @@ class Advisor:
                 int(code),
                 sample[:MAX_OUTPUT_CAPTURE],
             )
-        except TimeoutError:
+        except (TimeoutError, asyncio.TimeoutError):
             self._kill_active()
             if proc is not None and proc.returncode is None:
                 with contextlib.suppress(Exception):
@@ -1970,6 +2040,7 @@ class Advisor:
     async def _execute_one(self, snapshot: dict, verify):
         flow = snapshot["flow"]
         stage = snapshot["stage"]
+        trigger = snapshot["trigger"]
         if self._closed or not self._serving:
             return
         if self._runner is None and not await asyncio.to_thread(marker_enabled, self.host.path):
@@ -1999,17 +2070,25 @@ class Advisor:
                 cwd=isolated,
             )
             if self._runner is not None:
-                result = await asyncio.wait_for(self._runner(request), timeout=self.timeout)
+                self._record_start(flow=flow, stage=stage, trigger=trigger)
+                result = await asyncio.wait_for(
+                    self._runner(request),
+                    timeout=self._effective_timeout(),
+                )
                 if not isinstance(result, RunResult):
                     result = RunResult(code=0 if result is None else int(result))
             else:
-                result = await self._run_external(request, verify=verify)
+                result = await self._run_external(
+                    request,
+                    verify=verify,
+                    on_start=lambda: self._record_start(flow=flow, stage=stage, trigger=trigger),
+                )
             elapsed = max(0, round((self._clock() - started) * 1000))
             status = classify_result(result.code, result.status, result.output)
             if status not in ("ok", "revoked"):
                 self._enter_cooldown(status)
             self._record(status, flow=flow, stage=stage, code=result.code, ms=elapsed)
-        except TimeoutError:
+        except (TimeoutError, asyncio.TimeoutError):
             elapsed = max(0, round((self._clock() - started) * 1000))
             self._enter_cooldown("timeout")
             self._record("timeout", flow=flow, stage=stage, ms=elapsed)
@@ -2036,4 +2115,6 @@ class Advisor:
             worker.cancel()
             await asyncio.gather(worker, return_exceptions=True)
         self._worker = None
+        self._active_flow = None
+        self._active_round = None
         self._cleanup_dir(self._active_dir)
