@@ -89,19 +89,58 @@ def route(flow):
 
 
 class Router:
-    def __init__(self):
+    class BusyError(RuntimeError):
+        pass
+
+    def __init__(self, mic_limit=2):
         self.lock = threading.RLock()
         self.owners = [set(),set()]
         self.previous = [None,None]
         self.selected = [None,None]
+        self.mic_limit = mic_limit
+        self._groups = {}
+        self._active_users = {}
+        self._active_groups = {}
 
-    def request(self, user, flow):
+    def bind(self, user, group):
+        if not user or not group:
+            return
+        with self.lock:
+            self._groups.pop(user,None)
+            self._groups[user] = group
+            if len(self._groups)>128:
+                active = self.owners[0]|self.owners[1]
+                for key in list(self._groups):
+                    if len(self._groups)<=128:
+                        break
+                    if key not in active:
+                        del self._groups[key]
+
+    def _restore(self, flow):
+        previous = self.previous[flow]
+        if self.owners[flow] or not previous:
+            return
+        try:
+            current = defaults(flow)
+            selected = self.selected[flow].casefold()
+            for role,(before,after) in enumerate(zip(previous,current)):
+                if after.casefold()==selected and before.casefold()!=selected:
+                    select(before,role)
+        finally:
+            self.previous[flow] = self.selected[flow] = None
+
+    def request(self, user, flow, *, device=None):
         with self.lock:
             owners = self.owners[flow]
             if user in owners:
                 return
-            if flow==1 and owners:
-                raise RuntimeError("另一台设备正在使用麦克风")
+            group = None
+            if flow==1:
+                group = device or self._groups.get(user,user)
+                if group in self._active_groups:
+                    raise self.BusyError("当前设备已在其他页面使用麦克风")
+                if len(owners)>=self.mic_limit:
+                    raise self.BusyError("已有两台设备正在使用麦克风")
             if not owners:
                 chosen = route(flow)
                 original = defaults(flow)
@@ -111,19 +150,20 @@ class Router:
                         if chosen.casefold()!=value.casefold():
                             select(chosen,role)
                 except Exception:
-                    self.release(user,flow)
+                    self._restore(flow)
                     raise
             owners.add(user)
+            if flow==1:
+                self._active_users[user] = group
+                self._active_groups[group] = user
 
     def release(self, user, flow):
         with self.lock:
-            self.owners[flow].discard(user)
-            previous = self.previous[flow]
-            if self.owners[flow] or not previous:
+            if user not in self.owners[flow]:
                 return
-            current = defaults(flow)
-            selected = self.selected[flow].casefold()
-            for role,(before,after) in enumerate(zip(previous,current)):
-                if after.casefold()==selected and before.casefold()!=selected:
-                    select(before,role)
-            self.previous[flow] = self.selected[flow] = None
+            self.owners[flow].discard(user)
+            if flow==1:
+                group = self._active_users.pop(user,None)
+                if group is not None and self._active_groups.get(group)==user:
+                    del self._active_groups[group]
+            self._restore(flow)

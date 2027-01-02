@@ -8,14 +8,14 @@ import os
 import secrets
 import time
 
-from . import RELEASE, windows as win
+from . import RELEASE, mic_policy, window_exit, windows as win
 from .access import TICKET,decrypt,encrypt,raw
 from .advisor import make_pairing_verifier,round_token,verify_and_stamp_pairing
 from .channels import Files,deliver,human,read
 from .connection import stage
 from .controls import InputDesk
 from .frames import Profile,Pressure
-from .ice import answer,peer,route_stats
+from .ice import answer,observe_handshake,peer,record_negotiation,route_stats
 from .layout import Target,Viewport
 from .negotiation import digest
 from .power import Emergency,shutdown
@@ -167,6 +167,7 @@ class Session:
             self.run(self.prime_login())
         result = await answer(self.pc,sdp,getattr(self.host,"servers",DOMAINS),paired=paired)
         self.answer_digest = digest(result)
+        record_negotiation(self,sdp,result,paired=paired)
         # Do not contend with ICE for a cold CreateProcess on a busy PC.
         # Still overlap codec import with the network round trip and login.
         if paired and not warm:
@@ -236,6 +237,7 @@ class Session:
             self.signing_in = False
 
     def ice_update(self):
+        observe_handshake(self)
         status = self.pc.connectionState
         if status=="connected" and self.joined is None:
             self.joined = self.activity = time.monotonic()
@@ -299,7 +301,7 @@ class Session:
                       revision=self.host.guard.epoch,pending=self.epoch!=self.host.guard.epoch,
                       switching=self.changing,hidden=self.hidden,tier=self.tier.tier,hz=self.tier.hz,
                       independent=bool(target and target.detached),video=self.video.metrics(),
-                      link=self.stats,**self.audio.report())
+                      link=self.stats,micBlocked=mic_policy.is_blocked(self),**self.audio.report())
         if self.control() and self.can_send() and self.audio.output and self.rx.get("movie"):
             status["timing"] = self.video.marks.relative_to(self.audio.marks)
         if self.control() and target and target.app:
@@ -520,19 +522,39 @@ class Session:
     async def rpc(self, msg, epoch):
         rid = msg["id"]
         try:
-            async with self.operation:
-                if self.ended:
+            if msg.get("op")=="aiUsage":
+                def check_usage():
+                    if self.ended or getattr(self,"transport_lost",False):
+                        return False
+                    if (epoch!=self.host.guard.epoch or self.pending_park is not None
+                            or not getattr(self,"authenticated",True)
+                            or getattr(getattr(self.host,"power",None),"parked",False)
+                            or not self.control()):
+                        raise PermissionError()
+                    return True
+                if not check_usage():
                     return
-                if epoch!=self.host.guard.epoch:
-                    raise PermissionError()
-                if self.pending_park is not None:
-                    await self.finish_park()
-                data = await self.command(msg)
-                if epoch!=self.host.guard.epoch:
-                    raise PermissionError()
+                from . import usage as ai_usage
+                data = await ai_usage.dispatch(self,msg)
+                if not check_usage():
+                    return
+            else:
+                async with self.operation:
+                    if self.ended:
+                        return
+                    if epoch!=self.host.guard.epoch:
+                        raise PermissionError()
+                    if self.pending_park is not None:
+                        await self.finish_park()
+                    data = await self.command(msg)
+                    if epoch!=self.host.guard.epoch:
+                        raise PermissionError()
             self.send(dict(id=rid,ok=True,data=data if data is not None else {}))
         except Exception as exc:
-            self.send(dict(id=rid,ok=False,error=human(exc)))
+            if self.ended or getattr(self,"transport_lost",False):
+                return
+            if getattr(self,"authenticated",True):
+                self.send(dict(id=rid,ok=False,error=human(exc)))
             # No titles, arguments, file names or keyboard data in diagnostics.
             kind = msg.get("op")
             scope = kind if kind in ("view","quality","fit","windowAction","windows","monitors","audio") else "other"
@@ -545,11 +567,13 @@ class Session:
         finally:
             self.control_pending -= 1
 
-    def catalogue(self, items):
-        self.window_choices = {secrets.token_hex(10):app for app in items}
-        return [dict(ref=ref,title=app.title,app=app.name,minimized=bool(win.minimized(app.hwnd)),
-                     selected=bool(self.target and self.target.app and self.target.app.hwnd==app.hwnd))
-                for ref,app in self.window_choices.items()]
+    def catalogue(self, items, snapshots=None):
+        entries = window_exit.register_catalogue(self,items,snapshots)
+        return [dict(ref=entry.ref,title=entry.app.title,app=entry.app.name,
+                     minimized=bool(win.minimized(entry.app.hwnd)),
+                     selected=bool(self.target and self.target.app and self.target.app.hwnd==entry.app.hwnd),
+                     **entry.describe())
+                for entry in entries]
 
     async def rejoin(self, packet):
         """Accept one ordinary replacement offer from this paired tab only."""
@@ -579,6 +603,7 @@ class Session:
         op = req["op"]
         if op=="state":
             identify(self,req.get("form"),req.get("deviceLabel"))
+            await mic_policy.on_identified(self)
             profile = req.get("initialProfile")
             if (isinstance(profile,dict) and self.current() and self.target is None
                     and not self.want_video and not self.changing):
@@ -617,7 +642,22 @@ class Session:
         if op=="rejoin":
             return await self.rejoin(req.get("offer"))
         if op=="windows":
-            return self.catalogue(await asyncio.to_thread(win.windows))
+            items = await asyncio.to_thread(win.windows)
+            if not self.control():
+                raise PermissionError()
+            related = window_exit.related_self_pids(self)
+            snapshots = await asyncio.to_thread(window_exit.snapshot_items,items,related)
+            if not self.control():
+                raise PermissionError()
+            return self.catalogue(items,snapshots)
+        if op=="windowClose":
+            return await window_exit.close_window(self,req)
+        if op=="windowEndPrepare":
+            return await window_exit.prepare_end(self,req)
+        if op=="windowEndConfirm":
+            return await window_exit.confirm_end(self,req)
+        if op=="windowEndCancel":
+            return window_exit.cancel_end(self,req)
         if op=="apps":
             if not self.launchers or req.get("refresh"):
                 items = await asyncio.to_thread(win.start_items)
@@ -629,6 +669,9 @@ class Session:
                 raise ValueError("应用列表已变化，请刷新")
             await asyncio.to_thread(os.startfile,str(item[1]))
             return dict(title=item[0])
+        if op in ("aiUsage","aiWorkspace"):
+            from . import usage as ai_usage
+            return await ai_usage.dispatch(self,req)
         if op=="monitors":
             panels = await asyncio.to_thread(win.screens)
             return [p.describe() for p in panels if p.name!=self.layout.created]
@@ -677,6 +720,8 @@ class Session:
                 self.require("speaker")
                 if self.host.power.active:
                     raise RuntimeError("静音模式下不能向电脑扬声器发送声音")
+            if role=="mic":
+                return await mic_policy.handle_audio(self,enabled)
             await self.audio.set(role,enabled)
             return self.audio.report()
         if op=="enhance" and self.target and self.target.mode=="camera":

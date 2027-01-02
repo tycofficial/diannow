@@ -242,6 +242,7 @@ class Pressure:
         self.base_rtt = None
         self.route_floor = None
         self.queued_reports = 0
+        self.route_clear = 0
         self.last_sample = -1
         self.last_update = -1e9
         self.last_change = -1e9
@@ -251,8 +252,33 @@ class Pressure:
         self.assembly_at = -1e9
         self.last_probe = -1e9
         self.cooldown = -1e9
-        self.local_until = self.drain_until = -1e9
+        self.host_local_until = self.host_drain_until = -1e9
+        self.route_local_until = self.route_drain_until = -1e9
         self.last_warning = -1e9
+
+    @property
+    def local_until(self):
+        return max(self.host_local_until, self.route_local_until)
+
+    @local_until.setter
+    def local_until(self, value):
+        if value > self.local_until:
+            self.host_local_until = value
+        elif value < self.local_until:
+            self.host_local_until = min(self.host_local_until, value)
+            self.route_local_until = min(self.route_local_until, value)
+
+    @property
+    def drain_until(self):
+        return max(self.host_drain_until, self.route_drain_until)
+
+    @drain_until.setter
+    def drain_until(self, value):
+        if value > self.drain_until:
+            self.host_drain_until = value
+        elif value < self.drain_until:
+            self.host_drain_until = min(self.host_drain_until, value)
+            self.route_drain_until = min(self.route_drain_until, value)
 
     def capacity(self, now, performance, busy):
         # A ~400 MHz episode on a 2.1 GHz laptop can begin before any
@@ -260,8 +286,8 @@ class Pressure:
         if (not self.number(performance,500) or not self.number(busy,100)
                 or performance<=0 or performance>=38 or busy<89):
             return False
-        self.local_until = max(self.local_until,now+4.)
-        self.drain_until = max(self.drain_until,now+2.6)
+        self.host_local_until = max(self.host_local_until,now+4.)
+        self.host_drain_until = max(self.host_drain_until,now+2.6)
         self.good = 0
         return True
 
@@ -274,7 +300,7 @@ class Pressure:
         self.last_warning = now
         # One late callback should not turn into eight seconds of slow
         # interaction. Never shorten a congestion or low-frequency guard.
-        self.local_until = max(self.local_until,now+(4.5 if sustained else 1.8))
+        self.host_local_until = max(self.host_local_until,now+(4.5 if sustained else 1.8))
         if not sustained:
             return False
         self.cooldown = max(self.cooldown,now+10)
@@ -295,14 +321,37 @@ class Pressure:
         # Wait for neither the next receiver-report window nor a completed
         # decode. Severe loss can leave *zero* jitter-buffer samples.
         if self.scale>.5 and now-self.last_probe<4:
-            self.cooldown = now+17
+            self.cooldown = max(self.cooldown,now+17)
         self.assembly.clear()
-        self.bad = self.good = 0
+        self.bad = self.good = self.route_clear = 0
         self.last_change = now
         self.reason = "网络拥塞"
         changed = self.scale > .5
         self.scale = .5
         return changed
+
+    def _route_recovered(self, now, report, ice, control, baseline, received, age,
+                         loss, freeze, quiet, sent, buffered, busy, decoding, slow_encode):
+        if slow_encode or buffered or busy or decoding:
+            return False
+        if not (self.number(ice,60000) and ice>0 and self.number(control,60000) and control>0):
+            return False
+        ice_limit = min(200.,max(95.,baseline+45.,baseline*1.35))
+        control_limit = min(240.,max(120.,baseline+65.,baseline*1.45))
+        if ice>ice_limit or control>control_limit:
+            return False
+        if not (self.number(loss,1e6) and loss==0):
+            return False
+        if "freeze" in report and not (self.number(freeze,10000) and freeze==0):
+            return False
+        if "fps" in report and not (self.number(report["fps"],500) and report["fps"]>0):
+            return False
+        draining = now<max(self.drain_until,self.route_drain_until+1.5)
+        age_limit = 650 if quiet or draining else 460
+        if not (self.number(age,60000) and age<=age_limit):
+            return False
+        expected_sent = min(max(0.,sent),5. if draining else 15.)
+        return self.number(received,500) and received>=max(.5,.32*expected_sent)
 
     def update(self, now, report, media_rtt, encode_ms, fps, fresh, sent, pixels=1920*1080):
         seq = report.get("seq")
@@ -313,7 +362,7 @@ class Pressure:
             self.assembly.clear()
             self.base_rtt = self.route_floor = None
             self.queued_reports = 0
-            self.bad = self.good = 0
+            self.bad = self.good = self.route_clear = 0
         self.last_update = now
         rtt = media_rtt if self.number(media_rtt, 60000) and media_rtt else report.get("ice")
         delay = report.get("buffer")
@@ -349,10 +398,12 @@ class Pressure:
         freeze = report.get("freeze")
         stalled = (self.number(freeze,10000) and freeze>0 or
                    self.number(age,60000) and age>=1500)
+        route_paced = False
         if route_jump and stalled:
-            self.drain_until = max(self.drain_until,now+2.6)
-            self.local_until = max(self.local_until,now+3.)
-            self.good = 0
+            self.route_drain_until = max(self.route_drain_until,now+2.6)
+            self.route_local_until = max(self.route_local_until,now+3.)
+            self.good = self.route_clear = 0
+            route_paced = True
         queue = (self.number(ice,60000) and self.number(control,60000)
                  and min(ice,control)>threshold and
                  (sent>=5 or now<self.drain_until or min(ice,control)>max(1000,baseline*3)))
@@ -362,18 +413,42 @@ class Pressure:
             # production for that viewer before encoding, never discard
             # packets from an already-encoded reference chain.
             if min(ice,control)>max(700,baseline*2.5):
-                self.drain_until = now+3.5
-            self.local_until = max(self.local_until,now+4.)
+                self.route_drain_until = max(self.route_drain_until,now+3.5)
+            self.route_local_until = max(self.route_local_until,now+4.)
             self.cooldown = max(self.cooldown,now+7.)
             return self.congested(now)
+        paced_sent = min(max(0.,sent),5. if now<self.drain_until else 15. if now<self.local_until else max(0.,sent))
+        stuck = (stalled
+                 or (self.number(age,60000) and age>(1100 if quiet else 460))
+                 or (self.number(received,500) and received<.32*paced_sent))
+        if queue and stuck:
+            # Moderate congestion with both channels elevated and stall
+            # evidence trims cadence early without reopening the encoder.
+            self.route_local_until = max(self.route_local_until,now+3.)
+            self.good = self.route_clear = 0
+            route_paced = True
         # A 10–12 Hz closed-lid compositor never reaches 60% of a 60 Hz
         # request. Slow encoding is still costly even at that source rate.
-        if encode_ms>=max(72.,1100/fps) and (fresh>=2 or sent>=5):
+        slow_encode = encode_ms>=max(72.,1100/fps) and (fresh>=2 or sent>=5)
+        if slow_encode:
+            self.route_clear = 0
             if self.backpressure(now):
                 return True
         buffered = self.number(delay, 60000) and delay > 125 and not report.get("movie")
         busy = fresh >= .6*fps and sent < .75*fresh and encode_ms > 950/fps
         decoding = self.number(decoded, 10000) and decoded > 1300/fps and sent > .7*fps
+        route_active = now<max(self.route_local_until,self.route_drain_until)
+        if route_active and not route_paced:
+            if self._route_recovered(now,report,ice,control,baseline,received,age,
+                                     loss,freeze,quiet,sent,buffered,busy,decoding,slow_encode):
+                self.route_clear += 1
+                if self.route_clear>=2:
+                    self.route_drain_until = self.route_local_until = -1e9
+                    self.route_clear = 0
+            else:
+                self.route_clear = 0
+        else:
+            self.route_clear = 0
         cost = report.get("assembly")
         rate = report.get("bitrate")
         # Smoothed media RTT and jitter buffers drain slowly. A series of
@@ -388,10 +463,10 @@ class Pressure:
         # Smoothed RTCP RTT can remain high after the control channel is
         # responsive again. Require real decoder progress before stepping up.
         clear = not queued or responsive
-        self.good = self.good+1 if not hurt and clear and not lossy and not starving and not (route_jump and stalled) else 0
+        self.good = self.good+1 if not hurt and clear and not lossy and not starving and not route_paced else 0
         if now-self.assembly_at>3.5:
             self.assembly.clear()
-        if (not lossy and not starving and self.number(cost,4) and self.number(rate,1e5)
+        if (not lossy and not starving and not route_paced and self.number(cost,4) and self.number(rate,1e5)
                 and rate>.3 and now-self.last_change>1.3):
             self.assembly.append(min(cost,1.))
             self.assembly_at = now
