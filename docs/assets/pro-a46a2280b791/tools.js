@@ -1,5 +1,6 @@
 import { node, button, glyph } from './graphics.js'
 import { $ } from './panels.js'
+import { mountPinnedWorkspace } from './usage.js'
 
 const tiers = [['auto','自动'],['480','480p'],['576','1K'],['1080','1080p'],['1440','2K'],['2160','4K']]
 export const qualityName = tier => tiers.find(pair => pair[0] === tier)?.[1] || tier + 'p'
@@ -20,6 +21,212 @@ function videoValues(app) {
     ...(input.localLimit ? [['主机降载', '临时目标 15 帧']] : []),
     ['自适应', input.sourceState === 'still' && stats.age < 1350 ? '静止节能' : input.adaptive || '准备中']
   ]
+}
+
+export const APP_USAGE_KEY = 'pro.frequentApps'
+const APP_USAGE_LIMIT = 48
+const APP_NAME_MAX_LEN = 80
+const APP_SUFFIX_RE = /(?:\.(?:exe|lnk|app|msi|bat|cmd|com|appref-ms|url))+$/i
+const APP_NOISE_RE = /(?:\s*[-–—]\s*(?:shortcut|快捷方式)|\s*\((?:64|32)-?bit\)|\s+(?:x64|x86|arm64))$/i
+const APP_URL_RE = /\b[a-z][a-z0-9+.-]*:\/\/[^\s)\]]+/gi
+const APP_EMAIL_RE = /\b[^\s@]+@[^\s@]+\.[^\s@]+\b/g
+const APP_HANDLE_RE = /(?:^|\s)@[\w.-]+/g
+const PRIORITY_APP_RE = /(?:^|[^a-z])(?:chat[\s_-]*gpt|codex)(?=$|[^a-z])/i
+
+let memoryAppUsage = null
+let memoryUsageStorage = null
+let memoryUsageRaw = undefined
+
+export function normalizeAppName(raw) {
+  if (typeof raw !== 'string') return ''
+  let text = raw.normalize('NFKC').replace(/[\u0000-\u001f\u007f]+/g, ' ').trim()
+  if (!text || /^[a-z][a-z0-9+.-]*:\/\//i.test(text)) return ''
+  text = text.replace(APP_URL_RE, ' ').replace(APP_EMAIL_RE, ' ').replace(APP_HANDLE_RE, ' ').trim()
+  if (!text) return ''
+  if (/[\\/]/.test(text)) {
+    if (/[\\/]+$/.test(text) && !/\.app[\\/]+$/i.test(text)) return ''
+    const parts = text.split(/[\\/]+/).filter(Boolean)
+    text = parts.at(-1) || ''
+  }
+  let prev
+  do {
+    prev = text
+    text = text.trim()
+      .replace(APP_SUFFIX_RE, '')
+      .replace(APP_NOISE_RE, '')
+      .replace(/\(\s*\)|\[\s*\]/g, '')
+      .replace(/^[\s\-–—|:·•]+|[\s\-–—|:·•]+$/g, '')
+  } while (text && text !== prev)
+  text = text.replace(/\s+/g, ' ').trim().toLowerCase()
+  if (!text || /^[a-z]:$/.test(text)) return ''
+  text = text.replace(/(^|[^a-z])chat[\s_-]+gpt(?=$|[^a-z])/g, '$1chatgpt')
+  if (/^(?:openai[\s_-]+)?chatgpt(?:[\s_-]+(?:desktop|app))?$/.test(text)) return 'chatgpt'
+  if (/^(?:openai[\s_-]+)?codex(?:[\s_-]+(?:desktop|app))?$/.test(text)) return 'codex'
+  return text.slice(0, APP_NAME_MAX_LEN).trim()
+}
+
+export function itemAppKey(item, windows = false) {
+  if (!item || typeof item !== 'object') return ''
+  return normalizeAppName(windows ? item.app : (item.app || item.title))
+}
+
+function isPriorityKey(key) {
+  return Boolean(key && PRIORITY_APP_RE.test(key))
+}
+
+function pruneUsageMap(map, preferName = '') {
+  const entries = [...map.entries()]
+    .sort((a, b) =>
+      (b[1].count - a[1].count)
+      || (b[1].lastUsed - a[1].lastUsed)
+      || (preferName ? ((a[0] === preferName ? -1 : 0) - (b[0] === preferName ? -1 : 0)) : 0)
+    )
+    .slice(0, APP_USAGE_LIMIT)
+  return new Map(entries)
+}
+
+function parseAppUsage(raw) {
+  const map = new Map()
+  if (typeof raw !== 'string' || !raw.trim()) return map
+  let parsed
+  try { parsed = JSON.parse(raw) } catch { return map }
+  if (!Array.isArray(parsed)) return map
+  for (const entry of parsed) {
+    if (!entry || typeof entry !== 'object') continue
+    const name = normalizeAppName(entry.name)
+    if (!name) continue
+    const count = typeof entry.count === 'number' && Number.isFinite(entry.count)
+      ? Math.floor(entry.count) : 0
+    const lastUsed = typeof entry.lastUsed === 'number' && Number.isFinite(entry.lastUsed)
+      ? Math.floor(entry.lastUsed) : -1
+    if (count < 1 || lastUsed < 0) continue
+    const prev = map.get(name)
+    if (prev) {
+      map.set(name, {
+        count: Math.min(Number.MAX_SAFE_INTEGER, prev.count + count),
+        lastUsed: Math.max(prev.lastUsed, lastUsed)
+      })
+    } else {
+      map.set(name, { count: Math.min(Number.MAX_SAFE_INTEGER, count), lastUsed })
+    }
+  }
+  return pruneUsageMap(map)
+}
+
+function serializeAppUsage(map, preferName = '') {
+  const list = []
+  for (const [name, stat] of pruneUsageMap(map, preferName)) {
+    list.push({ name, count: stat.count, lastUsed: stat.lastUsed })
+  }
+  return JSON.stringify(list)
+}
+
+function cloneUsageMap(map) {
+  const copy = new Map()
+  if (!map) return copy
+  for (const [name, stat] of map) copy.set(name, { count: stat.count, lastUsed: stat.lastUsed })
+  return copy
+}
+
+function getLocalStorageSafe() {
+  try { return globalThis.localStorage || null } catch { return null }
+}
+
+export function readAppUsage() {
+  const storage = getLocalStorageSafe()
+  if (!storage) return cloneUsageMap(memoryAppUsage)
+  try {
+    const raw = storage.getItem(APP_USAGE_KEY)
+    if (memoryAppUsage && memoryUsageStorage === storage && memoryUsageRaw === raw) {
+      return cloneUsageMap(memoryAppUsage)
+    }
+    memoryAppUsage = null
+    memoryUsageStorage = null
+    memoryUsageRaw = undefined
+    return parseAppUsage(raw)
+  } catch {
+    return cloneUsageMap(memoryAppUsage)
+  }
+}
+
+export function clearAppUsage() {
+  memoryAppUsage = null
+  memoryUsageStorage = null
+  memoryUsageRaw = undefined
+  const storage = getLocalStorageSafe()
+  if (!storage) return
+  try { storage.removeItem(APP_USAGE_KEY) } catch {}
+}
+
+export function recordAppUsage(item, windows = false, now = Date.now()) {
+  const name = typeof item === 'string' ? normalizeAppName(item) : itemAppKey(item, windows)
+  if (!name) return null
+  const stamp = typeof now === 'number' && Number.isFinite(now) && now >= 0 ? Math.floor(now) : Date.now()
+  const usage = readAppUsage()
+  const prev = usage.get(name)
+  const next = {
+    count: Math.min(Number.MAX_SAFE_INTEGER, (prev?.count || 0) + 1),
+    lastUsed: stamp
+  }
+  usage.set(name, next)
+  const pruned = pruneUsageMap(usage, name)
+  const payload = serializeAppUsage(pruned, name)
+  const storage = getLocalStorageSafe()
+  if (storage) {
+    let rawBefore = undefined
+    try { rawBefore = storage.getItem(APP_USAGE_KEY) } catch {}
+    try {
+      storage.setItem(APP_USAGE_KEY, payload)
+      memoryAppUsage = null
+      memoryUsageStorage = null
+      memoryUsageRaw = undefined
+      return pruned.get(name) || null
+    } catch {
+      memoryAppUsage = pruned
+      memoryUsageStorage = storage
+      memoryUsageRaw = rawBefore
+      return pruned.get(name) || null
+    }
+  }
+  memoryAppUsage = pruned
+  memoryUsageStorage = null
+  memoryUsageRaw = undefined
+  return pruned.get(name) || null
+}
+
+export function matchAppItem(item, query, windows = false) {
+  const needle = typeof query === 'string' ? query.normalize('NFKC').trim().toLocaleLowerCase() : ''
+  if (!needle) return true
+  const haystack = ((item?.title || '') + ' ' + (item?.app || '')).normalize('NFKC').toLocaleLowerCase()
+  if (haystack.includes(needle)) return true
+  const normNeedle = normalizeAppName(needle)
+  if (!normNeedle) return false
+  const key = itemAppKey(item, windows)
+  if (key && key.includes(normNeedle)) return true
+  if ((normNeedle === 'chatgpt' || normNeedle === 'codex') && isPriorityKey(key)) return true
+  return false
+}
+
+export function sortFrequentItems(list, windows = false, usage = readAppUsage()) {
+  return list
+    .map((item, index) => {
+      const key = itemAppKey(item, windows)
+      const stat = key ? usage.get(key) : null
+      return {
+        item,
+        index,
+        count: stat?.count || 0,
+        lastUsed: stat?.lastUsed || 0,
+        priority: isPriorityKey(key) ? 1 : 0
+      }
+    })
+    .sort((a, b) =>
+      (b.count - a.count)
+      || (b.lastUsed - a.lastUsed)
+      || (b.priority - a.priority)
+      || (a.index - b.index)
+    )
+    .map(entry => entry.item)
 }
 
 export class Tools {
@@ -67,28 +274,217 @@ export class Tools {
       }
     }
     panel.add(search,items)
+    const explain = windows ? node('small','','选择窗口后自动适配。点击右侧箭头，直接进入无干扰全屏。') : null
+    if (explain) {
+      explain.hidden = true
+      panel.add(explain)
+    }
     let choices = []
+    let openRef = null
+    let activeMenu = null
+    let busy = false
+    const supportsExit = item => typeof item?.canClose === 'boolean' || typeof item?.canTerminate === 'boolean'
+    const friendlyError = err => err?.message === '不支持的操作'
+      ? '当前电脑端版本暂不支持快捷关闭，请更新电脑端'
+      : (err?.message || '操作没有完成，请重试')
+    const closeMenu = (restoreFocus = false) => {
+      if (!activeMenu) { openRef = null; return }
+      const { entry, toggle, menu } = activeMenu
+      menu.hidden = true
+      entry.classList.remove('open')
+      toggle.setAttribute('aria-expanded','false')
+      activeMenu = null
+      openRef = null
+      if (restoreFocus && toggle.isConnected) toggle.focus({ preventScroll:true })
+    }
+    const toggleMenu = (ref, entry, toggle, menu) => {
+      if (activeMenu?.ref === ref) { closeMenu(false); return }
+      closeMenu(false)
+      menu.hidden = false
+      entry.classList.add('open')
+      toggle.setAttribute('aria-expanded','true')
+      activeMenu = { ref, entry, toggle, menu }
+      openRef = ref
+      entry.scrollIntoView?.({ block:'nearest' })
+    }
+    const setBusy = flag => {
+      busy = flag
+      for (const el of items.querySelectorAll('.window-exit-action')) {
+        el.disabled = flag || el.dataset.allowed !== '1'
+      }
+    }
+    const activeOwner = () => app.link?.ready && app.access === 'control' ? app.link : null
+    const closeOne = async item => {
+      if (busy || !item.canClose) return
+      const owner = activeOwner()
+      if (!owner) { app.toast('当前仅能查看，无法关闭窗口'); return }
+      setBusy(true)
+      try {
+        const result = await owner.call('windowClose',{ ref:item.ref })
+        if (owner !== app.link) return
+        const label = item.title || item.app
+        app.toast(result?.message || (result?.closed ? '已关闭窗口 ' + label : '已发送关闭请求，如有保存提示请先确认'))
+        closeMenu(false)
+        if (items.isConnected) await load(true)
+      } catch (err) {
+        app.toast(friendlyError(err))
+        if (items.isConnected && owner === app.link) await load(true)
+      } finally {
+        if (items.isConnected) setBusy(false)
+        else busy = false
+      }
+    }
+    const endApp = async item => {
+      if (busy || !item.canTerminate) return
+      const owner = activeOwner()
+      if (!owner) { app.toast('当前仅能查看，无法结束应用'); return }
+      setBusy(true)
+      let prep = null
+      let confirming = false
+      try {
+        prep = await owner.call('windowEndPrepare',{ ref:item.ref })
+        if (owner !== app.link || !items.isConnected) {
+          if (prep?.token && owner.ready) owner.call('windowEndCancel',{ token:prep.token }).catch(() => {})
+          return
+        }
+        const appName = prep.app || item.app || '此应用'
+        const title = prep.title || item.title || appName
+        const count = Number.isInteger(prep.affectedCount) && prep.affectedCount > 0 ? prep.affectedCount : 1
+        const titles = Array.isArray(prep.affectedTitles) ? prep.affectedTitles.filter(Boolean) : []
+        const summary = node('p','',`即将强制结束「${appName}」（当前所选：${title}）。`)
+        const impact = node('div','window-exit-impact')
+        impact.append(node('strong','',count > 1
+          ? `同进程影响：共 ${count} 个窗口会同时关闭`
+          : '同进程影响：仅结束该应用的这 1 个精确进程'))
+        if (titles.length) {
+          const ul = node('ul','window-exit-affected')
+          for (const text of titles) ul.append(node('li','',text))
+          if (count > titles.length) ul.append(node('li','more',`另有 ${count - titles.length} 个同进程窗口`))
+          impact.append(ul)
+        }
+        const risk = node('p','warning',prep.warning ||
+          `未保存风险：强制结束会立即终止该进程，未保存的内容都会丢失且不会弹出保存提示。请在 ${prep.expires || 18} 秒内确认。`)
+        const row = app.popups.pair('确认结束应用', () => app.popups.finish(true), 'danger')
+        const confirmed = await app.popups.show('确定结束后台应用？', [summary, impact, risk, row], row.firstChild)
+        if (!confirmed) {
+          if (prep.token && owner.ready) owner.call('windowEndCancel',{ token:prep.token }).catch(() => {})
+          if (items.isConnected && owner === app.link) app.toast('已取消结束应用')
+          return
+        }
+        if (owner !== app.link || !owner.ready || app.access !== 'control') {
+          app.toast('控制权限已变化，操作已取消')
+          return
+        }
+        confirming = true
+        const result = await owner.call('windowEndConfirm',{ ref:item.ref, token:prep.token })
+        if (owner !== app.link) return
+        app.toast(result?.message || ('已结束应用 ' + appName))
+        closeMenu(false)
+        if (items.isConnected) await load(true)
+      } catch (err) {
+        if (prep?.token && !confirming && owner === app.link && owner.ready) {
+          owner.call('windowEndCancel',{ token:prep.token }).catch(() => {})
+        }
+        app.toast(friendlyError(err))
+        if (items.isConnected && owner === app.link) await load(true)
+      } finally {
+        if (items.isConnected) setBusy(false)
+        else busy = false
+      }
+    }
+    if (windows) {
+      const onPanelClick = e => {
+        if (activeMenu && !activeMenu.entry.contains(e.target)) closeMenu(false)
+      }
+      const onPanelKey = e => {
+        if (e.key === 'Escape' && activeMenu && !$('#modal').open) {
+          e.preventDefault()
+          e.stopPropagation()
+          closeMenu(true)
+        }
+      }
+      panel.root.addEventListener('click',onPanelClick)
+      panel.root.addEventListener('keydown',onPanelKey)
+      panel.teardown = () => {
+        panel.root.removeEventListener('click',onPanelClick)
+        panel.root.removeEventListener('keydown',onPanelKey)
+        activeMenu = null
+        openRef = null
+      }
+    }
     const show = () => {
+      activeMenu = null
       items.replaceChildren()
-      const needle = search.value.trim().toLocaleLowerCase()
-      const matches = choices.filter(item => (item.title + ' ' + (item.app || '')).toLocaleLowerCase().includes(needle))
+      const needle = search.value.trim()
+      const matches = sortFrequentItems(choices.filter(item => matchAppItem(item, needle, windows)), windows)
       if (!matches.length) {
         items.append(node('div','empty',needle ? '没有匹配的结果' : windows ? '当前没有可选窗口' : '暂未找到应用'))
         return
       }
       for (const item of matches) {
         if (windows) {
-          const line = node('div','button-row')
-          const pick = focus => app.switch({ mode:'window', ref:item.ref, viewport:app.viewport() },focus)
+          const entry = node('div','window-entry')
+          const line = node('div','button-row window-row')
+          const pick = async focus => {
+            const owner = app.link
+            if (app.switching || !owner || owner.ready === false) return
+            const result = await app.switch({ mode:'window', ref:item.ref, viewport:app.viewport() },focus)
+            if (result !== false && app.link === owner && owner.ready !== false && owner.active !== false && !app.sourceError) {
+              recordAppUsage(item, true)
+            }
+            return result
+          }
           const name = item.title || item.app
           const info = item.app + (item.minimized ? ' · 已最小化' : '') + (item.selected ? ' · 当前窗口' : '')
           const normal = panel.row(name,'windows',info,() => pick(false),item.selected)
           const full = button('全屏打开 '+name, () => app.run(() => pick(true)), 'expand', 'icon-only fixed')
           line.append(normal,full)
-          items.append(line)
+          if (supportsExit(item)) {
+            const blocked = !item.canClose && !item.canTerminate
+            const menuId = 'wmenu-' + String(item.ref || '').slice(0,12)
+            const menu = node('div','window-menu')
+            menu.id = menuId
+            menu.setAttribute('role','menu')
+            menu.setAttribute('aria-label','关闭选项 ' + name)
+            menu.hidden = openRef !== item.ref
+            const toggle = button('关闭菜单 '+name, e => {
+              e.stopPropagation()
+              toggleMenu(item.ref, entry, toggle, menu)
+            }, 'exit', 'icon-only fixed window-exit-toggle' + (blocked ? ' protected' : ''))
+            toggle.setAttribute('aria-haspopup','menu')
+            toggle.setAttribute('aria-controls',menuId)
+            toggle.setAttribute('aria-expanded',String(openRef === item.ref))
+            const actions = node('div','window-menu-actions')
+            const closeBtn = button('关闭窗口', () => closeOne(item), 'exit', 'window-exit-action')
+            closeBtn.setAttribute('role','menuitem')
+            closeBtn.dataset.allowed = item.canClose ? '1' : '0'
+            closeBtn.disabled = busy || !item.canClose
+            const endBtn = button('结束应用', () => endApp(item), 'power', 'danger window-exit-action')
+            endBtn.setAttribute('role','menuitem')
+            endBtn.dataset.allowed = item.canTerminate ? '1' : '0'
+            endBtn.disabled = busy || !item.canTerminate
+            actions.append(closeBtn,endBtn)
+            menu.append(actions)
+            const sameCount = Number.isInteger(item.sameProcessCount) ? item.sameProcessCount : 1
+            menu.append(node('small','window-menu-note',blocked
+              ? (item.exitReason || '受保护的系统、外壳或远控窗口，不支持快捷关闭')
+              : sameCount > 1
+                ? `关闭窗口保留保存提示；结束应用会同时关闭同进程 ${sameCount} 个窗口`
+                : '关闭窗口保留保存提示；结束应用需确认且会丢失未保存内容'))
+            if (openRef === item.ref) {
+              entry.classList.add('open')
+              activeMenu = { ref:item.ref, entry, toggle, menu }
+            }
+            line.append(toggle)
+            entry.append(line,menu)
+          } else {
+            entry.append(line)
+          }
+          items.append(entry)
         } else {
           items.append(panel.row(item.title,'apps','',async () => {
             await app.link.call('open',{ ref:item.ref })
+            recordAppUsage(item, false)
             app.toast('已请求打开 ' + item.title)
             setTimeout(() => {
               if (panel.current === kind) app.run(() => this.list('windows'))
@@ -102,6 +498,13 @@ export class Tools {
         const data = await app.link.call(kind,{ refresh })
         if (!items.isConnected) return
         choices = data
+        if (openRef && !choices.some(item => item.ref === openRef)) openRef = null
+        if (explain) {
+          explain.hidden = false
+          explain.textContent = choices.some(supportsExit)
+            ? '选择窗口后自动适配。点击全屏图标无干扰打开，点击关闭图标可关闭窗口或结束应用。'
+            : '选择窗口后自动适配。点击右侧箭头，直接进入无干扰全屏。'
+        }
         show()
       } catch (e) {
         items.replaceChildren(node('small','warning',e.message),button('重新读取', () => load(true), 'refresh'))
@@ -109,10 +512,8 @@ export class Tools {
     }
     search.oninput = show
     panel.tool('刷新列表','refresh',() => load(true))
+    mountPinnedWorkspace(app,kind)
     await load(false)
-    if (windows && items.isConnected) {
-      panel.explain('选择窗口后自动适配。点击右侧箭头，直接进入无干扰全屏。')
-    }
   }
 
   async display() {

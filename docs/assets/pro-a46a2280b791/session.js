@@ -32,6 +32,117 @@ const delay = ms => new Promise(resolve => setTimeout(resolve, ms))
 const rate = (a, b, dt) => Math.max(0, (a - b) * 1000 / Math.max(dt, 1))
 const clamp = (number, fallback = 0) => Number.isFinite(number) ? Math.max(0, number) : fallback
 
+const FAST_ICE_BUDGET_MS = 1180
+const FAST_ICE_TAIL_MS = 45
+const RETRY_ICE_BUDGET_MS = 3200
+const RETRY_ICE_TAIL_MS = 800
+const DIRECT_RETRY_KEY = 'pro.directRetry'
+const DIRECT_RETRY_TTL_MS = 90000
+const SAFE_ANSWER_ERRORS = new Set([
+  '未收到电脑应答，请检查远控主机',
+  '连接服务已断开',
+  '协商请求未发出',
+  '信令连接已断开',
+  '连接服务暂时无法登记设备',
+  '连接服务未接受协商',
+  '无法联系连接服务',
+  '连接服务暂时没有响应',
+  '连接已结束'
+])
+
+let memoryDirectRetryAt = 0
+
+function readStoredRetryAt() {
+  try {
+    const storage = globalThis.sessionStorage
+    if (!storage) return { available: false, value: memoryDirectRetryAt }
+    const raw = storage.getItem(DIRECT_RETRY_KEY)
+    if (raw == null) return { available: true, value: 0 }
+    return { available: true, value: Number(raw) }
+  } catch {
+    return { available: false, value: memoryDirectRetryAt }
+  }
+}
+
+export function clearDirectRetry() {
+  memoryDirectRetryAt = 0
+  try { globalThis.sessionStorage?.removeItem(DIRECT_RETRY_KEY) } catch {}
+}
+
+export function markDirectRetry(now = Date.now()) {
+  const stamp = Math.trunc(now)
+  if (!Number.isFinite(stamp) || stamp <= 0) return
+  try {
+    const storage = globalThis.sessionStorage
+    if (storage) {
+      storage.setItem(DIRECT_RETRY_KEY, String(stamp))
+      memoryDirectRetryAt = 0
+      return
+    }
+  } catch {}
+  memoryDirectRetryAt = stamp
+}
+
+export function hasDirectRetry(now = Date.now()) {
+  const { available, value } = readStoredRetryAt()
+  if (!Number.isFinite(value) || value <= 0) {
+    if (available) clearDirectRetry()
+    else memoryDirectRetryAt = 0
+    return false
+  }
+  const age = now - value
+  if (age < 0 || age > DIRECT_RETRY_TTL_MS) {
+    clearDirectRetry()
+    return false
+  }
+  return true
+}
+
+function candidateInfo(candidate) {
+  if (!candidate) return null
+  const raw = typeof candidate === 'string' ? candidate : (candidate.candidate || '')
+  const trimmed = raw.trim().replace(/^a=/, '')
+  if (!trimmed && !candidate.type) return null
+  const fields = trimmed ? trimmed.split(/\s+/) : []
+  const rawComp = candidate.component
+  const component = rawComp === 'rtp' || String(rawComp) === '1'
+    ? '1'
+    : rawComp != null && rawComp !== '' ? String(rawComp) : (fields[1] || '1')
+  const protocol = String(candidate.protocol || fields[2] || '').toLowerCase()
+  const address = String(candidate.address || fields[4] || '').toLowerCase()
+  const typIndex = fields.indexOf('typ')
+  const type = String(candidate.type || (typIndex >= 0 ? fields[typIndex + 1] : '') || '').toLowerCase()
+  return { component, protocol, address, type }
+}
+
+function isPublicIpv4(address) {
+  const match = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(address)
+  if (!match) return false
+  const a = Number(match[1]), b = Number(match[2]), c = Number(match[3]), d = Number(match[4])
+  if (a > 255 || b > 255 || c > 255 || d > 255) return false
+  if (a === 0 || a === 10 || a === 127 || a >= 224) return false
+  if (a === 100 && b >= 64 && b <= 127) return false
+  if (a === 169 && b === 254) return false
+  if (a === 172 && b >= 16 && b <= 31) return false
+  if (a === 192 && b === 168) return false
+  return true
+}
+
+function isUdpSrflx(candidate, requirePublicIpv4 = false) {
+  const info = candidateInfo(candidate)
+  if (!info || info.type !== 'srflx' || info.protocol !== 'udp' || info.component !== '1') return false
+  if (requirePublicIpv4) return isPublicIpv4(info.address)
+  return true
+}
+
+function makeDirectError(message, directStage, connectionCause) {
+  return Object.assign(new Error(message), { directStage, connectionCause })
+}
+
+function safeAnswerError(err) {
+  return SAFE_ANSWER_ERRORS.has(err?.message) ? err.message : '未收到电脑应答，请检查远控主机'
+}
+
 function transientSecret(initial = '') {
   let value = typeof initial === 'string' ? initial : ''
   return {
@@ -150,6 +261,15 @@ class Telemetry {
   }
 }
 
+const MIC_BLOCKED_ERROR = '这台设备已被主机停用麦克风'
+
+function readMicBlocked(packet) {
+  for (const value of [packet?.micBlocked, packet?.blocked, packet?.value, packet?.data?.micBlocked, packet?.data?.blocked, packet?.data]) {
+    if (typeof value === 'boolean') return value
+  }
+  return undefined
+}
+
 export class Link {
   constructor(screen, audio, emit, login, options) {
     this.screen = screen
@@ -184,6 +304,7 @@ export class Link {
     this.popupOpen = false
     this.stopped = false
     this.permission = 'locked'
+    this.micBlocked = false
     this.mediaGeneration = 0
     this.streaming = false
     this.hold = true
@@ -193,9 +314,16 @@ export class Link {
     this.fix = 0
     this.nextRetry = 0
     this.quality = null
+    this.connecting = false
+    this.closing = false
+    this.failed = false
+    this.answerReceived = false
+    this.iceConnected = false
+    this.controlOpened = false
+    this.retryIce = false
   }
 
-  get active() { return !this.abort.signal.aborted }
+  get active() { return !this.closing && !this.abort.signal.aborted }
   get labelKey() {
     const {host,authEpoch}=this.portal.record
     return 'pro.deviceLabel.'+host+'.'+authEpoch
@@ -212,7 +340,7 @@ export class Link {
   }
 
   get staleNegotiation() {
-    return this.active && !this.authorized && !this.ctl?.open && this.stage <= 62 &&
+    return this.active && !this.authorized && !this.ctl?.open && this.stage < 74 &&
       performance.now() - this.stageSince > 6500
   }
 
@@ -236,6 +364,8 @@ export class Link {
   }
 
   async connect(force = false, previous, preWarning = '') {
+    if (this.connecting || !this.active) return
+    this.connecting = true
     this.beganAt = sample()
     this.phase(4, '读取电脑信息')
     const record = directory(this.abort.signal)
@@ -263,35 +393,73 @@ export class Link {
         if (!this.active) return
         this.phase(10, '联系电脑')
       }
+      const retryIce = !previous && (Boolean(this.forceRetryIce) || hasDirectRetry())
+      this.retryIce = retryIce
       const identity = paired ? Promise.resolve() : portal.provisional()
       const handoff = previous
       previous = undefined
       const signal = portal.open(handoff)
-      const local = deadline(this.establish(), 5500, '准备直连超时')
+      const local = deadline(this.establish(retryIce), retryIce ? 6500 : 5500, '准备直连超时')
       const progress = (stage, label) => {
         if (stage > this.stage && !portal.closed) this.phase(stage, label)
       }
       const [, , description] = await deadline(Promise.all([
         identity.then(() => progress(13, '联系电脑')),
-        signal.then(() => progress(29, '准备直连')),
+        signal.then(() => progress(29, retryIce ? '重新准备直连' : '准备直连')),
         local
       ]), 12500, '联系电脑超时')
       if (!this.active) return
       this.phase(43, '等待电脑应答')
-      const answer = await deadline(
-        portal.offer(page, description, n => this.phase(43, '等待应答 · 已补发 ' + n + ' 次')),
-        19800, '电脑协商超时')
+      let answer
+      try {
+        answer = await deadline(
+          portal.offer(page, description, n => this.phase(43, '等待应答 · 已补发 ' + n + ' 次')),
+          19800, '未收到电脑应答，请检查远控主机')
+      } catch (err) {
+        if (!this.active || err?.name === 'AbortError') throw err
+        throw makeDirectError(safeAnswerError(err), 'answer', 'handshake')
+      }
       if (!this.active) return
+      this.answerReceived = true
       this.phase(62, '建立直连')
-      await deadline(this.peer.setRemoteDescription(answer), 5500, '应用电脑应答超时')
-      await deadline(this.ctl.ready.promise, 12500, '直连未建立，请检查两端网络')
+      try {
+        await deadline(this.peer.setRemoteDescription(answer), 5500, '应用电脑应答超时')
+      } catch (err) {
+        if (!this.active || err?.name === 'AbortError') throw err
+        const message = err?.message === '应用电脑应答超时'
+          ? '已收到电脑应答，但应用应答超时'
+          : '已收到电脑应答，但 ICE 直连未打通'
+        throw makeDirectError(message, 'ice', 'network')
+      }
       if (!this.active) return
+      await this.waitForControlChannel(12500)
+      if (!this.active) return
+      this.controlOpened = true
+      clearDirectRetry()
+      this.emit('directReady')
       this.phase(74, '验证设备')
       remembered = await portal.authenticate(this.ctl, prompt, secret)
     } catch (err) {
       previous?.close()
       clearSecret()
       portal.close()
+      if (this.answerReceived && !this.controlOpened && this.active &&
+          err?.name !== 'AbortError' && !err?.cancelledByUser &&
+          err?.connectionCause !== 'video' && err?.connectionCause !== 'media') {
+        markDirectRetry()
+      }
+      if (!this.controlOpened) {
+        if (this.peer) {
+          this.peer.onconnectionstatechange = null
+          this.peer.oniceconnectionstatechange = null
+          this.peer.onicecandidate = null
+          this.peer.onicegatheringstatechange = null
+        }
+        this.ctl?.dispose()
+        this.files?.dispose()
+        this.motion?.dispose()
+        this.peer?.close()
+      }
       throw err
     } finally {
       clearSecret()
@@ -323,6 +491,7 @@ export class Link {
     }).catch(()=>{})
     if (!this.active) return
     this.permission = state.access
+    this.setMicBlocked(state?.micBlocked)
     this.emit('state', state)
     this.emit('channel', state)
     if (state.pending || state.access === 'locked' || state.power.mode === 'deep') return
@@ -343,7 +512,92 @@ export class Link {
     this.phase(100, '已连接')
   }
 
-  async establish() {
+  waitForControlChannel(ms = 12500) {
+    const pc = this.peer
+    const ctl = this.ctl
+    const updateIce = () => {
+      const ice = pc?.iceConnectionState
+      const conn = pc?.connectionState
+      if (ice === 'connected' || ice === 'completed' || conn === 'connected') {
+        this.iceConnected = true
+        if (!ctl?.open && this.active) this.phase(68, '打开控制通道')
+      }
+      return { ice, conn }
+    }
+    if (ctl?.open) {
+      this.iceConnected = true
+      return Promise.resolve()
+    }
+    return new Promise((resolve, reject) => {
+      let settled = false
+      let timer = 0
+      const cleanup = () => {
+        clearTimeout(timer)
+        timer = 0
+        if (this.onDirectState === check) this.onDirectState = null
+        this.abort.signal.removeEventListener('abort', onAbort)
+      }
+      const finish = (ok, err) => {
+        if (settled) return
+        settled = true
+        cleanup()
+        if (ok) resolve()
+        else reject(err)
+      }
+      const failForState = (preferIce = false) => {
+        if (!this.active) {
+          finish(false, new DOMException('已取消', 'AbortError'))
+          return
+        }
+        updateIce()
+        if (preferIce || !this.iceConnected) {
+          finish(false, makeDirectError('已收到电脑应答，但 ICE 直连未打通', 'ice', 'network'))
+        } else {
+          finish(false, makeDirectError('直连已连通，但控制通道未打开', 'channel', 'channel'))
+        }
+      }
+      const onAbort = () => finish(false, new DOMException('已取消', 'AbortError'))
+      const check = () => {
+        if (settled) return
+        if (!this.active) return onAbort()
+        if (ctl?.open) {
+          this.iceConnected = true
+          finish(true)
+          return
+        }
+        const { ice, conn } = updateIce()
+        if (ice === 'failed' || ice === 'closed') {
+          failForState(true)
+          return
+        }
+        if (conn === 'failed' || conn === 'closed') {
+          failForState(!this.iceConnected)
+          return
+        }
+        const readyState = ctl?.channel?.readyState
+        if (readyState === 'closing' || readyState === 'closed') {
+          failForState(false)
+        }
+      }
+      this.onDirectState = check
+      this.abort.signal.addEventListener('abort', onAbort, { once: true })
+      ctl.ready.promise.then(
+        () => {
+          if (ctl.open) {
+            this.iceConnected = true
+            finish(true)
+          } else {
+            failForState(false)
+          }
+        },
+        () => failForState(false)
+      )
+      check()
+      if (!settled) timer = setTimeout(() => failForState(false), ms)
+    })
+  }
+
+  async establish(retryIce = false) {
     const pc = this.peer = new RTCPeerConnection({ iceServers: servers, bundlePolicy: 'max-bundle',
       rtcpMuxPolicy: 'require', iceCandidatePoolSize: 0 })
     this.picture = pc.addTransceiver('video', { direction: 'recvonly' })
@@ -358,14 +612,23 @@ export class Link {
     this.motion.channel.bufferedAmountLowThreshold = 192
     this.motion.channel.onbufferedamountlow = () => this.flushMotion()
     this.files = new Lane(pc.createDataChannel('files'), data => this.emit('file', data))
-    this.ctl.channel.addEventListener('close', () => this.fail('控制通道已断开','channel'))
+    this.ctl.channel.addEventListener('close', () => {
+      if (!this.active) return
+      if (!this.controlOpened) {
+        this.onDirectState?.()
+        return
+      }
+      this.fail('控制通道已断开','channel')
+    })
     pc.ontrack = ({ track }) => {
       if (!this.active) return
       const screen = track.kind === 'video'
       track.addEventListener('ended', () => {
         if (!this.active) return
-        if (screen) this.fail('画面通道已关闭','video')
-        else this.audioEnded()
+        if (screen) {
+          if (!this.controlOpened) return
+          this.fail('画面通道已关闭','video')
+        } else this.audioEnded()
       }, {once:true})
       const el = screen ? this.screen : this.audio
       el.srcObject = new MediaStream([track])
@@ -376,24 +639,76 @@ export class Link {
       }
       this.movie(this.options.movie)
     }
-    pc.onconnectionstatechange = () => {
-      if (pc.connectionState === 'failed') this.fail('网络连接已中断','network')
+    const onTransportState = () => {
+      if (!this.active) return
+      const ice = pc.iceConnectionState
+      const conn = pc.connectionState
+      if (ice === 'connected' || ice === 'completed' || conn === 'connected') {
+        this.iceConnected = true
+        if (this.answerReceived && !this.controlOpened && !this.ctl?.open) {
+          this.phase(68, '打开控制通道')
+        }
+      }
+      if (!this.controlOpened) {
+        this.onDirectState?.()
+        return
+      }
+      if (conn === 'failed') this.fail('网络连接已中断','network')
+      else if (ice === 'failed') this.fail('两端无法直连','network')
     }
-    pc.oniceconnectionstatechange = () => {
-      if (pc.iceConnectionState === 'failed') this.fail('两端无法直连','network')
-    }
+    pc.onconnectionstatechange = onTransportState
+    pc.oniceconnectionstatechange = onTransportState
+
+    const iceBudget = retryIce ? RETRY_ICE_BUDGET_MS : FAST_ICE_BUDGET_MS
+    const iceTail = retryIce ? RETRY_ICE_TAIL_MS : FAST_ICE_TAIL_MS
     const enough = defer()
-    let timer
+    let tailTimer = 0
+    let budgetTimer = 0
+    let settled = false
+    const finish = () => {
+      if (settled) return
+      settled = true
+      clearTimeout(tailTimer)
+      clearTimeout(budgetTimer)
+      tailTimer = budgetTimer = 0
+      pc.onicecandidate = null
+      pc.onicegatheringstatechange = null
+      this.abort.signal.removeEventListener('abort', finish)
+      enough.resolve()
+    }
+    this.abort.signal.addEventListener('abort', finish, { once: true })
+    pc.onicegatheringstatechange = () => {
+      if (pc.iceGatheringState === 'complete') finish()
+    }
     pc.onicecandidate = e => {
-      if (!e.candidate) enough.resolve()
-      else if (e.candidate.type === 'srflx' || e.candidate.candidate.includes(' typ srflx ')) {
-        timer ||= setTimeout(enough.resolve, 45)
+      if (!e.candidate || (!e.candidate.candidate && !e.candidate.type)) {
+        finish()
+        return
+      }
+      if (tailTimer) return
+      if (isUdpSrflx(e.candidate, retryIce)) {
+        tailTimer = setTimeout(finish, iceTail)
       }
     }
-    await pc.setLocalDescription(await pc.createOffer())
-    await Promise.race([enough.promise, delay(1180)])
-    clearTimeout(timer)
-    pc.onicecandidate = null
+    try {
+      const offer = await pc.createOffer()
+      if (!this.active) throw new DOMException('已取消', 'AbortError')
+      const gatherStart = sample()
+      await pc.setLocalDescription(offer)
+      if (!this.active) throw new DOMException('已取消', 'AbortError')
+      if (pc.iceGatheringState === 'complete') finish()
+      if (!settled) {
+        const remaining = Math.max(1, Math.round(iceBudget - (sample() - gatherStart)))
+        budgetTimer = setTimeout(finish, remaining)
+        await enough.promise
+      }
+    } catch (err) {
+      if (!this.active || err?.name === 'AbortError') throw err
+      throw new Error('准备直连失败')
+    } finally {
+      finish()
+    }
+    if (!this.active || !pc.localDescription?.sdp) throw new DOMException('已取消', 'AbortError')
     return pc.localDescription.sdp
   }
 
@@ -537,6 +852,11 @@ export class Link {
       if (this.permission === 'control' && access !== 'control') this.releaseMic()
       this.permission = access
     }
+    if (packet.event === 'state') {
+      this.setMicBlocked(packet.data?.micBlocked)
+    } else if (packet.event === 'micBlocked') {
+      this.setMicBlocked(readMicBlocked(packet))
+    }
     if (packet.event === 'pong') this.telemetry.ping = this.lastControl - packet.stamp
     else if (packet.event === 'input') {
       const start = this.inFlight.get(packet.seq)
@@ -652,7 +972,11 @@ export class Link {
 
   call(op, args, ms) {
     if (!this.ready) return Promise.reject(new Error('请等待电脑连接'))
-    return this.ctl.call(op, args, ms)
+    const result = this.ctl.call(op, args, ms)
+    return op === 'state' ? result.then(state => {
+      if (this.active) this.setMicBlocked(state?.micBlocked)
+      return state
+    }) : result
   }
 
   cancelMotion() {
@@ -876,10 +1200,21 @@ export class Link {
 
   enableDevices() {
     if (this.options.sound) this.sound(true).catch(e => this.active && this.emit('audioError', e))
-    if (this.options.mic && !this.microphone) this.mic(true).catch(e => this.active && this.emit('micError', e))
+    if (this.options.mic && !this.micBlocked && !this.microphone) this.mic(true).catch(e => this.active && this.emit('micError', e))
   }
 
-  get requesting() { return !!this.micJob }
+  micPending() {
+    return Boolean(this.micJob &&
+      (this.micJob.epoch === this.mediaGeneration || this.micJob.resume === this.mediaGeneration))
+  }
+
+  setMicBlocked(blocked) {
+    if (typeof blocked !== 'boolean') return
+    this.micBlocked = blocked
+    if (blocked && (this.microphone || this.micPending())) this.releaseMic()
+  }
+
+  get requesting() { return !this.micBlocked && this.micPending() }
 
   releaseMic() {
     this.mediaGeneration++
@@ -895,8 +1230,9 @@ export class Link {
       await this.call('audio', { role: 'mic', enabled: false })
       return
     }
+    if (this.micBlocked) throw new Error(MIC_BLOCKED_ERROR)
     if (!navigator.mediaDevices?.getUserMedia) throw new Error('此内置浏览器不提供麦克风，请用系统浏览器打开原网址')
-    const wanted = () => this.ready && !this.playing && !this.stopped && this.permission === 'control' && this.options.mic
+    const wanted = () => this.ready && !this.playing && !this.stopped && this.permission === 'control' && this.options.mic && !this.micBlocked
     if (!wanted() || this.microphone) return
     if (this.micJob) {
       // A permission prompt can survive backgrounding the tab. Remember a
@@ -941,7 +1277,8 @@ export class Link {
   }
 
   fail(message, cause='media') {
-    if (!this.active) return
+    if (!this.active || this.failed) return
+    this.failed = true
     this.emit('error', Object.assign(new Error(message),{connectionCause:cause}))
   }
 
@@ -952,6 +1289,9 @@ export class Link {
     this.clearSecret?.()
     this.clearSecret = null
     const transport = preserveSignal && this.authorized ? this.portal?.handoff() : undefined
+    const canCarry = Boolean(carry && transport && this.ready && this.permission === 'control' &&
+      this.peer?.connectionState === 'connected')
+    this.closing = true
     let done = false, expiry
     const finish = () => {
       if (done) return
@@ -963,8 +1303,7 @@ export class Link {
     }
     // Only the replacement offer can use this channel, and only on a live
     // same-page reconnect. Immediately detach the UI, mic and user input.
-    if (carry && transport && this.ready && this.permission === 'control' &&
-        this.peer?.connectionState === 'connected') {
+    if (canCarry) {
       const drop = transport.close
       transport.close = () => { finish(); drop() }
       transport.finish = finish

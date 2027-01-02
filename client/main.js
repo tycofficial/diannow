@@ -1,10 +1,11 @@
-import { Link } from './session.js'
+import { Link, clearDirectRetry, markDirectRetry } from './session.js'
 import { fitsScreen } from './display.js'
 import { button, glyph, node } from './graphics.js'
 import { Keyboard, Pointer, draggable } from './input.js'
 import { $, Drawer, Popups, Progress } from './panels.js'
 import { Transfers } from './transfers.js'
 import { Tools, qualityName } from './tools.js'
+import { installUsage, openUsage } from './usage.js'
 
 const finite = (n, lo, hi) => Number.isFinite(n) && n >= lo && n <= hi
 const names = { desktop:'电脑桌面', window:'应用窗口', isolated:'独立虚拟屏', camera:'摄像头', off:'电脑桌面' }
@@ -18,6 +19,241 @@ function visualBounds() {
   const size = window.visualViewport
   for (const [key, pixels] of [['vw',size?.width || innerWidth],['vh',size?.height || innerHeight],
       ['dx',size?.offsetLeft || 0],['dy',size?.offsetTop || 0]]) root.style.setProperty('--'+key, pixels + 'px')
+}
+
+const HOST_MIC_DISABLED_RE = /这台设备已被主机停用麦克风|(?:已被主机停用|主机已停用).*麦克风|麦克风.*(?:已被主机停用|被主机停用)/
+const HOST_MIC_BUSY_RE = /(?:另一台|其他|其它)设备.*(?:使用|占用).*麦克风|[两双2]\s*[台路].*(?:麦克风|已满|占满|正在使用|已在使用|在用|上限|不同设备)|麦克风.*(?:[两双2]\s*[台路]|已满|占满|上限|名额|重复(?:占用|开启|使用))|重复(?:占用|开启|使用).*麦克风|(?:同一台?|同)(?:设备|浏览器).*(?:麦克风|重复|正在使用|已经?在使用|已经?开启|占用|标签页|一路)|麦克风.*(?:同一台?|同)(?:设备|浏览器)|(?:这台|这个|该|本|当前|此)(?:设备|浏览器).*(?:正在使用|已经?在使用|已经?开启|重复|同时.*(?:多|[两2])|(?:另一(?:个)?|其他|其它|旧)(?:标签页|页面|连接|会话)|只能(?:同时)?(?:开启|使用)?一路|仅(?:同时)?(?:支持|允许)一路|(?:已经?|正在)占用).*麦克风|(?:另一(?:个)?|其他|其它|旧)(?:标签页|页面|连接|会话).*(?:使用|开启|占用).*麦克风|麦克风.*(?:另一(?:个)?|其他|其它|旧)(?:标签页|页面|连接|会话)/
+const HOST_AUDIO_UNAVAILABLE_RE = /未找到对应的虚拟音频线|找不到支持\s*48\s*kHz\s*的指定音频设备|无法切换系统音频设备|系统音频服务不可用|虚拟音频|虚拟麦克风|vb-audio|cable\s*(?:input|output)/i
+const HOST_VIEW_ONLY_RE = /当前仅能查看/
+const INSECURE_MIC_RE = /请.*HTTPS|非安全|不安全页面|only secure origins|insecure\s+origin/i
+const NO_MIC_API_RE = /不提供麦克风|缺少.*录音接口|没有提供.*录音接口|getUserMedia.*(?:is not a function|undefined|not supported)|reading ['"]getUserMedia['"]/i
+const REFUSED_MIC_RE = /permission\s*denied|not\s*allowed|拒绝.*麦克风|麦克风.*拒绝/i
+const NOT_FOUND_MIC_RE = /requested device not found|no.*microphone|没有找到麦克风|找不到麦克风/i
+const LOCAL_BUSY_MIC_RE = /could not start audio source|device in use|hardware error|麦克风已断开|被.*占用|无法启动.*麦克风/i
+const LINK_WAIT_RE = /连接尚未就绪|主机响应超时|请等待电脑连接|连接已结束|等待超时/
+const MEDIA_ERROR_NAMES = new Set([
+  'NotAllowedError', 'PermissionDeniedError', 'SecurityError',
+  'NotFoundError', 'DevicesNotFoundError',
+  'NotReadableError', 'TrackStartError', 'AbortError',
+  'OverconstrainedError', 'ConstraintNotSatisfiedError'
+])
+
+function micEnvironment() {
+  const nav = typeof navigator === 'object' && navigator ? navigator : null
+  const isSecure = typeof globalThis.isSecureContext === 'boolean'
+    ? globalThis.isSecureContext
+    : (typeof globalThis.window?.isSecureContext === 'boolean' ? globalThis.window.isSecureContext : true)
+  return {
+    hasApi: typeof nav?.mediaDevices?.getUserMedia === 'function',
+    isSecure,
+    userAgent: typeof nav?.userAgent === 'string' ? nav.userAgent : ''
+  }
+}
+
+function detectMicBrowser(userAgent = '') {
+  const ua = String(userAgent || '')
+  const android = /Android/i.test(ua)
+  const wps = /\b(?:wps|wpsoffice|kingsoft|moffice)\b|wps\s*office|cn\.wps\./i.test(ua)
+  const doubao = /doubao|豆包|com\.larus\.nova/i.test(ua)
+  const webview = wps || doubao || /;\s*wv\)|\bwebview\b|bytedancewebview/i.test(ua)
+  const app = wps ? 'wps' : doubao ? 'doubao' : ''
+  const appName = wps ? 'WPS' : doubao ? '豆包' : ''
+  return { android, wps, doubao, webview, app, appName }
+}
+
+const finishSentence = text => (text && /[。！？.]$/.test(text) ? text : text + '。')
+
+export function diagnoseMic(error, options = {}) {
+  const micActive = Boolean(options?.micActive)
+  const env = { ...micEnvironment(), ...options }
+  const browser = detectMicBrowser(env.userAgent)
+  const appTarget = browser.appName || 'WPS 或豆包'
+
+  if (micActive) {
+    return {
+      kind: 'active',
+      summary: '已连接电脑麦克风。',
+      hints: ['当前麦克风已正常工作，无需修改权限。如需暂停，可点击下方按钮关闭。'],
+      canRetry: true,
+      retryLabel: '关闭麦克风',
+      toast: ''
+    }
+  }
+
+  const name = typeof error?.name === 'string' ? error.name : ''
+  const message = typeof error === 'string'
+    ? error.trim()
+    : (typeof error?.message === 'string' ? error.message.trim() : '')
+
+  if (HOST_MIC_DISABLED_RE.test(message)) {
+    const reason = message.replace(/[。！？.]+$/, '') || '这台设备已被主机停用麦克风'
+    return {
+      kind: 'hostDisabled',
+      summary: finishSentence(reason),
+      hints: ['这台设备的远程麦克风已被主机停用，不影响桌面画面和电脑声音。如需恢复，请在主机端重新启用。'],
+      canRetry: false,
+      retryLabel: '',
+      toast: /桌面画面|电脑声音/.test(reason) ? reason : reason + '，不影响桌面画面和电脑声音'
+    }
+  }
+
+  if (HOST_MIC_BUSY_RE.test(message)) {
+    const reason = message.replace(/[。！？.]+$/, '') || '当前无法占用主机麦克风'
+    return {
+      kind: 'hostBusy',
+      summary: finishSentence(reason),
+      hints: ['浏览器已取得录音输入，主机最多同时允许两台不同设备使用麦克风。请先关闭不用的那台设备或旧标签页的麦克风，再回到此处点击下方重试，无需修改系统或浏览器权限。'],
+      canRetry: true,
+      retryLabel: '重试麦克风',
+      toast: /关闭/.test(reason) && /重试/.test(reason)
+        ? reason
+        : reason + '，请先关闭不用的设备或旧标签页的麦克风再重试'
+    }
+  }
+
+  if (HOST_AUDIO_UNAVAILABLE_RE.test(message)) {
+    const summary = message && message !== '电脑虚拟音频设备不可用'
+      ? '电脑虚拟音频设备不可用：' + finishSentence(message)
+      : '电脑虚拟音频设备不可用。'
+    return {
+      kind: 'hostAudio',
+      summary,
+      hints: ['浏览器已取得录音输入，问题出在电脑端虚拟音频设备。请检查电脑的 VB-Audio Virtual Cable 是否已安装、启用并设为 48 kHz，恢复后回到此处点击下方重试，无需修改本机权限。'],
+      canRetry: true,
+      retryLabel: '重试麦克风',
+      toast: '电脑虚拟音频设备不可用，可在右侧「快捷键」查看帮助'
+    }
+  }
+
+  if (HOST_VIEW_ONLY_RE.test(message)) {
+    return {
+      kind: 'hostPermission',
+      summary: '当前仅可查看，暂无法开启麦克风。',
+      hints: ['等待恢复控制权限后再点击下方重试，无需修改系统或浏览器权限。'],
+      canRetry: true,
+      retryLabel: '重试麦克风',
+      toast: '当前仅可查看，暂无法开启麦克风'
+    }
+  }
+
+  if (env.isSecure === false || (name === 'SecurityError' && /https|secure|insecure|安全/i.test(message)) || INSECURE_MIC_RE.test(message)) {
+    return {
+      kind: 'insecure',
+      summary: '当前不是安全页面（HTTPS），浏览器禁止网页访问麦克风。',
+      hints: [browser.android
+        ? '网页麦克风只能在 HTTPS 安全页面使用。请确认原网址以 https:// 开头，复制原网址后用已允许麦克风的 Chrome 打开测试。'
+        : '网页麦克风只能在 HTTPS 安全页面使用。请确认原网址以 https:// 开头，在 Safari、Chrome 或 Edge 中打开。'],
+      canRetry: false,
+      retryLabel: '',
+      toast: '非 HTTPS 安全页面无法使用麦克风，可在右侧「快捷键」查看帮助'
+    }
+  }
+
+  if (!env.hasApi || (!MEDIA_ERROR_NAMES.has(name) && NO_MIC_API_RE.test(message))) {
+    const prefix = browser.appName ? browser.appName + '内置浏览器' : browser.webview ? '当前内置浏览器' : '当前浏览器'
+    return {
+      kind: 'noApi',
+      summary: prefix + '缺少网页录音接口，无法直接调用麦克风。',
+      hints: browser.android
+        ? [
+          '这是内置页面本身未提供网页录音接口，仅改权限通常无法解决。',
+          '请点击下方「复制原网址」，改用已允许麦克风的 Chrome 打开同一原网址测试。'
+        ]
+        : ['请点击下方「复制原网址」，改用 Safari、Chrome 或 Edge 打开同一原网址。'],
+      canRetry: false,
+      retryLabel: '',
+      toast: '当前浏览器缺少录音接口，可在右侧「快捷键」查看帮助'
+    }
+  }
+
+  if (['NotAllowedError', 'PermissionDeniedError', 'SecurityError'].includes(name) || REFUSED_MIC_RE.test(message)) {
+    const prefix = browser.appName ? browser.appName + '内置浏览器' : browser.webview ? '当前内置浏览器' : '浏览器'
+    const summary = name === 'SecurityError'
+      ? prefix + '的页面安全策略阻止了麦克风请求。'
+      : prefix + '拒绝了网站的麦克风请求。'
+    return {
+      kind: 'refused',
+      summary,
+      hints: browser.android
+        ? [
+          'Android 排查：请先打开系统「麦克风」总开关，再到系统设置 → 应用权限中允许 ' + appTarget + ' 使用麦克风（系统权限与网页权限分开管理）。',
+          '若内置页无法弹出授权框，请点击下方「复制原网址」，用已允许麦克风的 Chrome 打开同一原网址测试。'
+        ]
+        : ['应用系统权限与网页权限分开管理。请检查系统麦克风权限与当前网站权限；若内置页无法弹出授权框，请复制原网址改用 Safari、Chrome 或 Edge 打开。'],
+      canRetry: true,
+      retryLabel: '重新请求授权',
+      toast: '浏览器拒绝了麦克风请求，可在右侧「快捷键」查看帮助'
+    }
+  }
+
+  if (['NotFoundError', 'DevicesNotFoundError'].includes(name) || NOT_FOUND_MIC_RE.test(message)) {
+    return {
+      kind: 'notFound',
+      summary: '没有找到可用的麦克风设备。',
+      hints: browser.android
+        ? [
+          '请确认本机麦克风或外接耳麦正常，并检查系统「麦克风」总开关与 ' + appTarget + ' 的应用麦克风权限。',
+          '若内置页仍无法识别，请复制原网址用已允许麦克风的 Chrome 测试同一原网址。'
+        ]
+        : ['请检查本机麦克风或外接耳麦是否已连接且未被系统禁用，确认后再点击下方重试。'],
+      canRetry: true,
+      retryLabel: '重新请求麦克风',
+      toast: '未找到可用麦克风，可在右侧「快捷键」查看帮助'
+    }
+  }
+
+  if (['NotReadableError', 'TrackStartError', 'AbortError', 'OverconstrainedError', 'ConstraintNotSatisfiedError'].includes(name)
+      || LOCAL_BUSY_MIC_RE.test(message)) {
+    const constrained = name === 'OverconstrainedError' || name === 'ConstraintNotSatisfiedError'
+    return {
+      kind: 'localBusy',
+      summary: constrained
+        ? '本机麦克风不支持当前录音参数或暂时不可用。'
+        : '本机麦克风可能被其他程序独占，或录音硬件暂时无法启动。',
+      hints: browser.android
+        ? [
+          '请先关闭本机正在使用麦克风的其他应用（如语音助手、录音、通话或豆包语音），并确认系统「麦克风」总开关与 ' + appTarget + ' 应用权限已开启。',
+          '若内置页仍失败，请复制原网址用已允许麦克风的 Chrome 测试同一原网址。'
+        ]
+        : ['请先关闭本机正在占用麦克风的其他程序（如会议、语音或录音软件），确认未被独占后再点击下方重试。'],
+      canRetry: true,
+      retryLabel: '重新请求麦克风',
+      toast: '本机麦克风可能被其他程序独占，可在右侧「快捷键」查看帮助'
+    }
+  }
+
+  if (!name && !message) {
+    return {
+      kind: 'idle',
+      summary: '麦克风未开启。',
+      hints: browser.android
+        ? ['需要语音输入时可点击下方按钮开启。如在内置页中无法弹出授权框，请检查系统「麦克风」总开关与 ' + appTarget + ' 应用权限，或复制原网址用已允许麦克风的 Chrome 测试同一原网址。']
+        : ['需要向电脑发送语音时，可点击下方按钮开启麦克风。'],
+      canRetry: true,
+      retryLabel: '重新请求授权',
+      toast: ''
+    }
+  }
+
+  return {
+    kind: 'other',
+    summary: message ? finishSentence(message) : '麦克风未能开启。',
+    hints: LINK_WAIT_RE.test(message)
+      ? ['当前与电脑的连接尚未就绪或响应超时，请稍后点击下方重试。']
+      : browser.android
+        ? [
+          '请检查系统「麦克风」总开关及 ' + appTarget + ' 应用麦克风权限。',
+          '若内置页无法弹出授权框，请点击下方「复制原网址」，用已允许麦克风的 Chrome 打开同一原网址测试。'
+        ]
+        : ['请检查麦克风权限或电脑连接状态；若内置浏览器受限，可复制原网址改用 Safari、Chrome 或 Edge 打开。'],
+    canRetry: true,
+    retryLabel: '重新请求麦克风',
+    toast: '麦克风未连接，可在右侧「快捷键」查看帮助'
+  }
+}
+
+export function micErrorToast(error, options = {}) {
+  return diagnoseMic(error, { ...options, micActive: false }).toast || '麦克风未连接，可在右侧「快捷键」查看帮助'
 }
 
 export class Studio {
@@ -50,7 +286,7 @@ export class Studio {
     this.pointer = new Pointer(this.stage,this.screen,$('#pointer'),input,v => this.rightClick(v),
       () => this.link?.cancelMotion?.())
     this.keys = new Keyboard($('#keyboard'), input, () => this.run(() => this.text()),
-      () => this.keyboard(false), () => this.online && !this.pointer.free && !this.panel.current && !$('#modal').open &&
+      () => this.keyboard(false), () => this.online && !this.pointer.free && !this.panel.current && !this.usage?.open && !$('#modal').open &&
         !document.hidden && !this.switching && !this.resuming && !this.paused && this.link?.ready &&
         !this.link.hold && !this.link.stopped && this.access === 'control' && this.progress.container.hidden)
     const saved = setting('pro.preferences')
@@ -95,6 +331,7 @@ export class Studio {
     make(left,'quality','画质','quality')
     make(left,'files','文件','file')
     make(left,'camera','摄像头','camera')
+    make(left,'usage','AI 额度','signal')
     left.append(node('div','spacer'))
     make(left,'power','电源','power')
     make(left,'settings','设置','settings')
@@ -124,6 +361,7 @@ export class Studio {
     drag('movie','视频模式','movie',[1,1])
     drag('keys','网页键盘','keyboard',[0,1])
     drag('full','网页全屏','expand',[.08,0])
+    this.usage = installUsage(this)
   }
 
   events() {
@@ -134,7 +372,7 @@ export class Studio {
       if (this.right) this.rightClick(false)
     }
     window.addEventListener('keydown',e => {
-      if (e.key !== 'Escape' || e.isComposing || this.panel.current || $('#modal').open ||
+      if (e.key !== 'Escape' || e.isComposing || this.panel.current || this.usage?.open || $('#modal').open ||
           !this.pointer.local || this.pointer.pad) return
       // Do not send the physical escape to the target. Leave the browser's
       // native exit-fullscreen action available. The on-screen Esc is remote.
@@ -170,6 +408,8 @@ export class Studio {
     document.addEventListener('visibilitychange',() => {
       if (document.hidden) {
         this.pointer.reset()
+        clearTimeout(this.timer)
+        this.timer = 0
         clearTimeout(this.parkTimer)
         this.parkTimer = setTimeout(() => {
           if (document.hidden && this.link?.ready && this.online) {
@@ -193,7 +433,10 @@ export class Studio {
     window.addEventListener('online',() => {
       if (this.shouldRestart()) this.reconnect(!!this.forcing,'resume')
     })
-    window.addEventListener('pagehide',() => this.dispose())
+    window.addEventListener('pagehide',() => {
+      if (this.link?.answerReceived && !this.link.controlOpened) markDirectRetry()
+      this.dispose()
+    })
     window.addEventListener('pageshow',e => { if (e.persisted && this.shouldRestart()) this.reconnect(!!this.forcing,'resume') })
     const refit = () => {
       clearTimeout(this.fitTimer)
@@ -250,6 +493,7 @@ export class Studio {
   }
 
   reflect() {
+    this.usage?.sync()
     const state = this.host || {}
     const label = names[this.mode] || '电脑桌面'
     const width = this.screen.videoWidth, height = this.screen.videoHeight
@@ -433,6 +677,7 @@ export class Studio {
       case 'settings': return this.tools.settings()
       case 'power': return this.tools.power()
       case 'camera': return this.tools.camera()
+      case 'usage': return openUsage(this)
       case 'shortcuts': return this.tools.shortcuts()
       case 'files':
         this.panel.open('files','文件互传')
@@ -462,9 +707,17 @@ export class Studio {
       case 'movie': return this.movie()
       case 'mic': {
         if (this.playback) await this.tools.stopSpeaker(false)
+        if (!this.link) break
         const enable = !this.micActive && !this.link.requesting
         this.options.mic = enable
-        try { await this.link.mic(enable) } catch (e) { this.helpMic(e) }
+        try {
+          await this.link.mic(enable)
+          if (!enable || this.micActive) this.lastMicError = null
+        } catch (e) {
+          this.options.mic = false
+          this.lastMicError = e
+          this.helpMic(e)
+        }
         break
       }
       case 'sound': {
@@ -553,20 +806,18 @@ export class Studio {
     }
   }
 
-  helpMic(error = this.lastMicError) {
+  helpMic(error = this.micActive ? null : this.lastMicError) {
     this.panel.open('mic','麦克风',true)
-    const noApi = !navigator.mediaDevices?.getUserMedia
-    const refused = ['NotAllowedError','SecurityError'].includes(error?.name)
-    const info = noApi ? '这个内置浏览器没有提供网页录音接口。'
-      : refused ? '浏览器拒绝了网站的麦克风请求。' : error?.name === 'NotFoundError' ? '没有找到麦克风。'
-      : error?.message || (this.micActive ? '已连接电脑麦克风。' : '麦克风未开启。')
-    this.panel.add(node('p','',info))
-    this.panel.explain('WPS 的系统权限和网页权限是分开的。检查网站权限，或在 Safari、Chrome、Edge 中打开原网址。')
+    const diag = diagnoseMic(error, { ...micEnvironment(), micActive: this.micActive })
+    this.panel.add(node('p','',diag.summary))
+    for (const hint of diag.hints) this.panel.explain(hint)
     this.panel.add(button('复制原网址',() => this.run(() => this.copyAddress()),'file'))
-    if (!noApi && this.online) this.panel.add(button(this.micActive ? '关闭麦克风':'重新请求授权',() => {
-      this.panel.close()
-      this.run(() => this.tool('mic'))
-    },'mic','primary'))
+    if ((this.micActive || diag.canRetry) && this.online) {
+      this.panel.add(button(this.micActive ? '关闭麦克风' : diag.retryLabel,() => {
+        this.panel.close()
+        this.run(() => this.tool('mic'))
+      },'mic','primary'))
+    }
   }
 
   cue(kind) {
@@ -789,8 +1040,13 @@ export class Studio {
   handle(name, detail) {
     switch (name) {
       case 'progress': this.progress.advance(detail); break
+      case 'directReady':
+        if (!this.link?.active) break
+        clearDirectRetry()
+        break
       case 'authenticated':
         if (!this.link?.active) break
+        clearDirectRetry()
         this.forcing = false
         this.preWarning = ''
         break
@@ -857,6 +1113,7 @@ export class Studio {
         if (this.online) this.progress.hide()
         break
       case 'frame':
+        clearDirectRetry()
         if (this.disruption) {
           this.disruption = null
           this.toast('连接曾中断，画面已自动恢复')
@@ -878,7 +1135,7 @@ export class Studio {
       case 'micError':
         this.options.mic = false
         this.lastMicError = detail
-        this.toast('麦克风未连接，可在右侧「快捷键」查看帮助')
+        this.toast(micErrorToast(detail, micEnvironment()))
         break
       case 'audioError': this.toast(detail.message || '未获取电脑声音'); break
       case 'tapAudio': this.cue('audio'); break
@@ -891,10 +1148,15 @@ export class Studio {
 
   dispose(preserveSignal = false, carry = false) {
     clearTimeout(this.timer)
+    this.timer = 0
     clearTimeout(this.fitTimer)
+    this.fitTimer = 0
     clearTimeout(this.repairEnd)
+    this.repairEnd = 0
     clearTimeout(this.parkTimer)
+    this.parkTimer = 0
     clearTimeout(this.resumeTimer)
+    this.resumeTimer = 0
     const current = this.link
     const canCarry = carry && current?.ready && !current.stopped
     this.clearMedia()
@@ -936,6 +1198,9 @@ export class Studio {
     const established = this.link.authorized
     const authenticated = Boolean(this.link.authenticated || established)
     const askedPassword = this.link.askedPassword
+    const postAnswerUnopened = Boolean(this.link.answerReceived && !this.link.controlOpened)
+    const mediaFailure = error?.connectionCause === 'video' || error?.connectionCause === 'media'
+    if (postAnswerUnopened && !mediaFailure) markDirectRetry()
     const forced = Boolean(this.forcing)
     if (established && (this.link.streaming || this.link.everShown)) {
       this.disruption = error?.connectionCause || 'media'
@@ -948,14 +1213,25 @@ export class Studio {
     this.render('error','重连中')
     // Retry the loss of a live channel immediately. Repeated failures back off.
     const ms = established && this.fails===1 ? 0 : Math.min(5200,650 * 1.75 ** Math.min(this.fails - 1,4))
-    this.progress.pause('正在等待重连', error?.message || '电脑暂时未响应',[
+    const title = error?.directStage === 'answer' ? '未收到电脑应答'
+      : error?.directStage === 'ice' ? 'ICE 直连未通'
+      : error?.directStage === 'channel' ? '控制通道未打开'
+      : '正在等待重连'
+    this.progress.pause(title, error?.message || '电脑暂时未响应',[
       button('立即重试',() => this.reconnect(forced),'refresh','primary'),
       button('重新配对',() => this.reconnect(true))
     ],true)
-    if (!document.hidden) this.timer = setTimeout(() => this.connect(forced),ms)
+    if (!document.hidden) {
+      clearTimeout(this.timer)
+      this.timer = setTimeout(() => {
+        this.timer = 0
+        this.connect(forced)
+      },ms)
+    }
   }
 
   reconnect(force = false, kind = 'manual') {
+    if (this.link?.answerReceived && !this.link.controlOpened) markDirectRetry()
     if (force || kind==='manual') this.disruption = null
     this.nextConnection = force ? 'pair' : (this.disruption ? 'automatic' : kind)
     const carry = !force && kind==='manual' && this.link?.ready && !this.link.stopped &&
@@ -970,6 +1246,8 @@ export class Studio {
 
   async connect(force = false) {
     if (this.manual || this.link?.active) return
+    clearTimeout(this.timer)
+    this.timer = 0
     if (!window.crypto?.subtle || typeof window.RTCPeerConnection !== 'function'
         || typeof window.RTCPeerConnection.prototype?.addTransceiver !== 'function'
         || typeof window.WebSocket !== 'function') {

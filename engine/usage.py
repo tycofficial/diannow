@@ -13,6 +13,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import secrets
 import subprocess
 import threading
@@ -229,6 +230,29 @@ def parse_codex_rate_limits(result):
     return [{"name": "", "windows": windows}]
 
 
+def codex_summary(result):
+    """Only public plan labels and a finite balance, never the account record."""
+    record = result.get("rateLimits") or result.get("rate_limits") or {}
+    if not isinstance(record, dict):
+        return {}
+    fields = {}
+    kind = record.get("planType", record.get("plan_type"))
+    if isinstance(kind, str):
+        plan = {"pro": "Pro", "prolite": "Pro", "plus": "Plus", "free": "Free",
+                "team": "Team", "go": "Go", "business": "Business", "edu": "Edu",
+                "enterprise": "Enterprise"}.get(kind.casefold().replace("_", ""))
+        if plan:
+            fields["planLabel"] = plan
+    credits = record.get("credits")
+    if isinstance(credits, dict) and not credits.get("unlimited"):
+        raw = credits.get("balance")
+        if isinstance(raw, str) and re.fullmatch(r"[0-9]{1,14}(?:\.[0-9]{1,9})?", raw):
+            raw = float(raw)
+        if type(raw) in (int, float) and 0 <= raw < 10**14:
+            fields["creditBalance"] = raw
+    return fields
+
+
 def parse_antigravity_usage(payload):
     """Extract strictly whitelisted Antigravity groups and bucket windows."""
     if not isinstance(payload, dict):
@@ -377,6 +401,7 @@ def query_codex(*, env=None, popen=subprocess.Popen, timeout=PROVIDER_TIMEOUT, n
         return {
             "id": "codex",
             "name": "Codex",
+            **codex_summary(rate_reply["result"]),
             "status": "ok",
             "message": "",
             "sampledAt": _utc_iso(now_fn()),
@@ -534,6 +559,8 @@ class UsageService:
                     "status": provider["status"],
                     "message": provider["message"],
                     "sampledAt": provider["sampledAt"],
+                    **{k: provider[k] for k in ("planLabel", "creditBalance")
+                       if provider["id"] == "codex" and k in provider},
                     "groups": [
                         {
                             "name": group["name"],
