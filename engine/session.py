@@ -30,6 +30,8 @@ class Session:
     def __init__(self, host, device, key, page, client):
         self.peer_id = client
         self.connection = None
+        self.cold_owner = None
+        self._first_frame_timed = False
         self.answer_digest = None
         self.authenticated = False
         self.slot,self.form,self.display_name = 0,"",""
@@ -130,9 +132,23 @@ class Session:
                 and self.pending_park is None and self.pc.connectionState not in ("failed","closed"))
 
     async def prime_login(self):
+        def retire_cold():
+            owner = getattr(self,"cold_owner",None)
+            if owner is not None:
+                self.cold_owner = None
+                video = getattr(self,"video",None)
+                if video is not None and getattr(video,"cold_owner",None)==owner:
+                    video.cold_owner = None
+                reserve = getattr(self.host,"reserve",None)
+                if reserve is not None and hasattr(reserve,"cancel_cold"):
+                    reserve.cancel_cold(owner)
+
         if not self.preparing_login() or not await asyncio.to_thread(self.host.store.valid,self.device,self.key):
+            retire_cold()
             return
         if not self.preparing_login() or self.authenticated:
+            if not self.authenticated:
+                retire_cold()
             return
         previous = getattr(self.host,"preparing",None)
         if previous and previous is not self and not previous.ended and not previous.authenticated:
@@ -745,6 +761,12 @@ class Session:
             self.host.note("first-frame",ms=self.last_frame,mode=mode,request="resume" if resume else "view",
                            flow=getattr(getattr(self,"connection",None),"flow",0),
                            prepared=bool(getattr(self.video,"prepared",False)))
+            if not getattr(self,"_first_frame_timed",False):
+                self._first_frame_timed = True
+                self.host.note("join-timing","first-frame",
+                               flow=getattr(getattr(self,"connection",None),"flow",0),
+                               ms=max(0,round(self.last_frame)),
+                               prewarmed=bool(getattr(self.video,"prepared",False)))
             if getattr(self,"connection",None):
                 self.connection.sent(self)
             if ((not old or resume) and self.control() and mode in ("desktop","window")
@@ -1088,25 +1110,52 @@ class Session:
                 # A worker that is still answering can replace just the same
                 # capture pool, retaining the sender, audio, and input channel.
                 responsive = self.video.active and self.video.accepted and started-getattr(self.video,"last_worker",0)<1.65
+                stalled_recovered = None
+                if why=="stalled":
+                    ticket = self.video.accepted
+                    proc = self.video.process
+                    before_image = self.video.last_image
+                    before_delivered = self.video.delivered
+                    def stalled_recovered(now):
+                        return (self.can_send() and self.target is failed
+                                and bool(ticket) and self.video.accepted==ticket
+                                and self.video.generation==generation
+                                and proc is not None and self.video.process is proc and self.video.active
+                                and getattr(self.video,"closed_ticket",0)!=ticket
+                                and (not target.app or (target.app.available() and not win.minimized(target.app.hwnd)))
+                                and not self.video.waiting_key
+                                and not self.video.stalled(now)
+                                and self.video.last_image>before_image and self.video.last_image>=started
+                                and self.video.delivered>before_delivered and self.video.delivered>=started)
                 renewed = False
+                recovered = False
                 if responsive and not self.issues and why in ("source","silent","stalled","viewer","first-frame"):
                     if why=="stalled" and self.video.stalled(started):
                         self.video.ease()
                     renewed = await self.video.renew(1.35 if why=="stalled" else 2.1)
                     if renewed and not seamless:
                         end = time.monotonic()+1.25
-                        while self.can_send() and self.video.stalled(time.monotonic()) and time.monotonic()<end:
+                        while self.can_send() and time.monotonic()<end:
+                            now = time.monotonic()
+                            if why=="stalled":
+                                if stalled_recovered(now):
+                                    break
+                            elif not self.video.stalled(now):
+                                break
                             await asyncio.sleep(.05)
-                        renewed = not self.video.stalled(time.monotonic())
+                        now = time.monotonic()
+                        renewed = stalled_recovered(now) if why=="stalled" else not self.video.stalled(now)
                     if not self.can_send() or self.target is not failed:
                         return
-                if not renewed and (why in ("process","stalled") or self.issues):
+                if not renewed and why=="stalled" and stalled_recovered(time.monotonic()):
+                    recovered = True
+                if not renewed and not recovered and (why in ("process","stalled") or self.issues):
                     self.video.restarts += 1
                     await self.video.pause()
-                if not renewed and target.mode in ("desktop","isolated") and not seamless:
+                if not renewed and not recovered and target.mode in ("desktop","isolated") and not seamless:
                     target = await asyncio.to_thread(self.layout.desktop,self.owner,view_only=target.mode=="isolated",
                               high=self.explicit_high,index=0 if target.panel.primary else target.panel.number)
-                if not renewed:
+                if not renewed and not recovered:
                     await self.video.select(target,self.tier,avoid=previous if why in ("source","viewer","first-frame") else "")
                 if not self.can_send():
                     await self.video.pause()
@@ -1121,7 +1170,7 @@ class Session:
                     self.silent_interval = min(36.,getattr(self,"silent_interval",9.)*2)
                 self.recovery_receipt = (serial,why,started,finish,self.video.accepted)
                 self.host.note("recover-ready",why,flow=self.flow,serial=serial,ms=round((finish-started)*1000),
-                               action="refresh" if renewed else "select")
+                               action="keep" if recovered else "refresh" if renewed else "select")
                 link = getattr(self,"connection",None)
                 if link and not link.shown:
                     link.sent(self)
@@ -1233,6 +1282,12 @@ class Session:
         self.ended = True
         stage(self,"closed")
         self.input.release()
+        cold_cleanup = None
+        cold_owner = getattr(self,"cold_owner",None)
+        self.cold_owner = None
+        reserve = getattr(self.host,"reserve",None)
+        if cold_owner is not None and reserve is not None and hasattr(reserve,"cancel_cold"):
+            cold_cleanup = reserve.cancel_cold(cold_owner)
         self.video.invalidate()
         self.key = b""
         self.permissions.clear()
@@ -1241,8 +1296,10 @@ class Session:
             with contextlib.suppress(Exception):
                 await asyncio.wait_for(self.pc.close(),3)
         try:
-            await asyncio.gather(end_transport(),self.files.close(),self.audio.close(),self.video.pause(),
-                                 return_exceptions=True)
+            jobs = [end_transport(),self.files.close(),self.audio.close(),self.video.pause()]
+            if cold_cleanup is not None:
+                jobs.append(asyncio.shield(cold_cleanup))
+            await asyncio.gather(*jobs,return_exceptions=True)
             self.video.stop()
             self.run_close_handlers()
             await asyncio.to_thread(self.layout.release,self.owner)

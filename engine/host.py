@@ -164,45 +164,112 @@ class Host:
                 raise PermissionError()
         already_reported = False
         advisor = getattr(self,"advisor",None)
-        async with self.launch:
-            waiting = [s for s in self.sessions.values() if not s.authenticated and
-                       not s.ended and s.device==device and s.page==page]
-            for old in waiting:
-                # Retire only a superseded, unauthenticated attempt. Its
-                # audio/worker cleanup must not hold the global admission lock.
-                old_link = getattr(old,"connection",None)
-                if old_link:
-                    reclaimed = False
-                    if old_link.reported and advisor is not None and hasattr(advisor,"reclaim_queued"):
-                        with contextlib.suppress(Exception):
-                            reclaimed = bool(advisor.reclaim_queued(old_link.flow,round_key=token))
-                    if old_link.reported and not reclaimed:
-                        already_reported = True
-                    old_link.supersede()
-                old.run(old.close())
-            if waiting:
-                await asyncio.sleep(0)
-            if paired:
-                verify_paired = make_pairing_verifier(self.store,device,connection.guard,pair_stamp)
-                connection.admit(round_key=token,verify_fn=verify_paired)
-                if already_reported:
-                    connection.reported = True
-            live = [s for s in self.sessions.values() if not s.ended]
-            matching = any(s.device==device and s.page==page for s in live)
-            pending = sum(not s.authenticated and s.device.startswith("r-") for s in live)
-            if len(live)>=(6 if matching else 5) or (device.startswith("r-") and pending>=2):
-                raise RuntimeError("已达到当前主机连接上限")
-            if self.loaded is None:
-                self.loaded = await asyncio.to_thread(importlib.import_module,"engine.session")
-            session = self.loaded.Session(self,device,key,page,client)
-            session.connection = connection
-            if not paired:
-                if already_reported:
-                    connection.reported = True
-                connection.admit(round_key=token)
-            self.sessions[session.owner] = session
+        reserve = getattr(self,"reserve",None)
+        verify_paired = None
+        cold_owner = None
+        prewarmed = False
+        session = None
         try:
-            answer = await session.negotiate(sdp)
+            async with self.launch:
+                waiting = [s for s in self.sessions.values() if not s.authenticated and
+                           not s.ended and s.device==device and s.page==page]
+                for old in waiting:
+                    # Retire only a superseded, unauthenticated attempt. Its
+                    # audio/worker cleanup must not hold the global admission lock.
+                    old_link = getattr(old,"connection",None)
+                    if old_link:
+                        reclaimed = False
+                        if old_link.reported and advisor is not None and hasattr(advisor,"reclaim_queued"):
+                            with contextlib.suppress(Exception):
+                                reclaimed = bool(advisor.reclaim_queued(old_link.flow,round_key=token))
+                        if old_link.reported and not reclaimed:
+                            already_reported = True
+                        old_link.supersede()
+                    old_owner = getattr(old,"cold_owner",None)
+                    if old_owner is not None and reserve is not None and hasattr(reserve,"cancel_cold"):
+                        reserve.cancel_cold(old_owner)
+                    old.run(old.close())
+                if waiting:
+                    await asyncio.sleep(0)
+                if paired:
+                    verify_paired = make_pairing_verifier(self.store,device,connection.guard,pair_stamp)
+                    connection.admit(round_key=token,verify_fn=verify_paired)
+                    if already_reported:
+                        connection.reported = True
+                live = [s for s in self.sessions.values() if not s.ended]
+                matching = any(s.device==device and s.page==page for s in live)
+                pending = sum(not s.authenticated and s.device.startswith("r-") for s in live)
+                if len(live)>=(6 if matching else 5) or (device.startswith("r-") and pending>=2):
+                    raise RuntimeError("已达到当前主机连接上限")
+                need_cold = self.loaded is None
+                if (need_cold and paired and reserve is not None and hasattr(reserve,"start_cold")
+                        and not connection.disqualified and not connection.superseded):
+                    candidate = (connection.flow,object())
+                    def cold_verify():
+                        if connection.disqualified or connection.superseded:
+                            return False
+                        return True if verify_paired is None else bool(verify_paired())
+                    if reserve.start_cold("engine.worker",candidate,verify=cold_verify):
+                        cold_owner = candidate
+                        prewarmed = True
+                elif not need_cold and reserve is not None and getattr(reserve,"entry",None) is not None:
+                    prewarmed = True
+                t_import = time.perf_counter()
+                try:
+                    if need_cold:
+                        self.loaded = await asyncio.to_thread(importlib.import_module,"engine.session")
+                finally:
+                    import_ms = max(0,round((time.perf_counter()-t_import)*1000))
+                    import_warm = bool(
+                        prewarmed and (cold_owner is None
+                                       or (reserve is not None and hasattr(reserve,"has_cold")
+                                           and reserve.has_cold(cold_owner)))
+                    )
+                    self.note("join-timing","import",flow=connection.flow,ms=import_ms,prewarmed=import_warm)
+                t_session = time.perf_counter()
+                try:
+                    session = self.loaded.Session(self,device,key,page,client)
+                    session.connection = connection
+                    if cold_owner is not None:
+                        session.cold_owner = cold_owner
+                        video = getattr(session,"video",None)
+                        if video is not None:
+                            video.cold_owner = cold_owner
+                    if not paired:
+                        if already_reported:
+                            connection.reported = True
+                        connection.admit(round_key=token)
+                    self.sessions[session.owner] = session
+                finally:
+                    session_ms = max(0,round((time.perf_counter()-t_session)*1000))
+                    session_warm = bool(
+                        prewarmed and (cold_owner is None
+                                       or (reserve is not None and hasattr(reserve,"has_cold")
+                                           and reserve.has_cold(cold_owner)))
+                    )
+                    self.note("join-timing","session",flow=connection.flow,ms=session_ms,prewarmed=session_warm)
+        except BaseException:
+            cold_cleanup = (reserve.cancel_cold(cold_owner)
+                            if cold_owner is not None and reserve is not None and hasattr(reserve,"cancel_cold")
+                            else None)
+            if cold_cleanup is not None:
+                with contextlib.suppress(BaseException):
+                    await asyncio.shield(cold_cleanup)
+            raise
+        t_negotiate = time.perf_counter()
+        try:
+            try:
+                answer = await session.negotiate(sdp)
+            finally:
+                negotiate_ms = max(0,round((time.perf_counter()-t_negotiate)*1000))
+                video = getattr(session,"video",None)
+                neg_warm = bool(
+                    getattr(video,"prepared",False)
+                    or (cold_owner is not None and reserve is not None and hasattr(reserve,"has_cold")
+                        and reserve.has_cold(cold_owner))
+                    or (cold_owner is None and prewarmed)
+                )
+                self.note("join-timing","negotiate",flow=connection.flow,ms=negotiate_ms,prewarmed=neg_warm)
             if paired and not await asyncio.to_thread(self.store.valid,device,key):
                 connection.disqualify()
                 raise PermissionError()
@@ -213,14 +280,27 @@ class Host:
             return answer
         except PermissionError:
             connection.disqualify()
+            cold_cleanup = (reserve.cancel_cold(cold_owner)
+                            if cold_owner is not None and reserve is not None and hasattr(reserve,"cancel_cold")
+                            else None)
             await session.close()
+            if cold_cleanup is not None:
+                with contextlib.suppress(BaseException):
+                    await asyncio.shield(cold_cleanup)
             raise
         except BaseException:
+            cold_cleanup = (reserve.cancel_cold(cold_owner)
+                            if cold_owner is not None and reserve is not None and hasattr(reserve,"cancel_cold")
+                            else None)
             await session.close()
+            if cold_cleanup is not None:
+                with contextlib.suppress(BaseException):
+                    await asyncio.shield(cold_cleanup)
             raise
 
     def adopt(self, session):
         advisor = getattr(self,"advisor",None)
+        reserve = getattr(self,"reserve",None)
         new_link = getattr(session,"connection",None)
         for old in tuple(self.sessions.values()):
             if (old is not session and old.page==session.page and old.device==session.device
@@ -232,6 +312,9 @@ class Host:
                         with contextlib.suppress(Exception):
                             advisor.reclaim_queued(old_link.flow,round_key=old_link.round_key)
                     old_link.supersede()
+                old_owner = getattr(old,"cold_owner",None)
+                if old_owner is not None and reserve is not None and hasattr(reserve,"cancel_cold"):
+                    reserve.cancel_cold(old_owner)
                 old.run(old.close())
 
     def high_priority(self):

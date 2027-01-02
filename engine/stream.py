@@ -51,6 +51,8 @@ class WorkerExited(NoFirstFrame):
 
 STARTUP = (b'spawn',b'bootstrap',b'event-loop',b'win-api',b'codec',b'native',b'capture-api',b'ready')
 SELECTION = (b'prepare',b'target',b'capture')
+DISPATCH_BUDGET = 1.55
+QUEUED_BUDGET = 3.0
 
 
 class Stream(MediaStreamTrack):
@@ -64,6 +66,8 @@ class Stream(MediaStreamTrack):
         self.on_layers = None
         self.last_layers = self.sending_layers = None
         self.reserve = None
+        self.cold_owner = None
+        self._spawn_permitted = None
         self.prepared = False
         self.output = Profile()
         self.marks = Marks(.055,64)
@@ -106,6 +110,7 @@ class Stream(MediaStreamTrack):
         self.phase = "spawn"
         self.phase_at = 0.
         self.phase_ticket = 0
+        self.handoff_ack = None
         self.select_times = {}
         self.selection_started = 0.
         self.startup_stalls = 0
@@ -235,9 +240,20 @@ class Stream(MediaStreamTrack):
         self.timings = {}
         self.launched = time.perf_counter()
         self.phase,self.phase_at,self.phase_ticket = "spawn",time.monotonic(),0
-        process = self.reserve.take(self.worker_module) if self.reserve else None
+        self.handoff_ack = None
+        process = None
+        if self.reserve is not None:
+            owner = self.cold_owner
+            self.cold_owner = None
+            if owner is not None and hasattr(self.reserve,"claim"):
+                process = await self.reserve.claim(self.worker_module,owner=owner)
+            else:
+                process = self.reserve.take(self.worker_module)
         self.prepared = process is not None
         if not process:
+            check = self._spawn_permitted
+            if check is not None and not check():
+                return
             process = await launch(self.worker_module)
         self.timings["spawn"] = round((time.perf_counter()-self.launched)*1000)
         self.pipe_closed = False
@@ -248,17 +264,35 @@ class Stream(MediaStreamTrack):
 
     def advance(self, ticket, body):
         # Only a new milestone for the current worker/selection buys time.
+        if body==b'queued':
+            ack = self.handoff_ack
+            wait = self.pending.get(ticket) if ticket else None
+            now = time.monotonic()
+            if (not ack or ack[0]!=ticket or ticket!=self.generation or wait is None or wait.done()
+                    or not self.active or not self.accepted or not self.allowed()
+                    or self.phase!="dispatch" or self.phase_ticket!=ticket
+                    or now-ack[1]>=DISPATCH_BUDGET):
+                return
+            self.handoff_ack = None
+            self.phase,self.phase_at,self.phase_ticket = "queued",now,ticket
+            if 'frame' not in self.timings:
+                self.timings[self.phase] = round((time.perf_counter()-self.launched)*1000)
+            self.select_times[self.phase] = round((self.phase_at-self.selection_started)*1000)
+            return
         stages = SELECTION if ticket else STARTUP
         if body not in stages:
             return
         if ticket:
-            if ticket!=self.generation or ticket not in self.pending:
+            wait = self.pending.get(ticket)
+            if ticket!=self.generation or wait is None or wait.done():
                 return
         elif self.phase_ticket or self.phase=="dispatch" or self.accepted:
             return
         previous = self.phase.encode("ascii")
         if self.phase_ticket==ticket and previous in stages and stages.index(body)<=stages.index(previous):
             return
+        if ticket and self.handoff_ack and self.handoff_ack[0]==ticket:
+            self.handoff_ack = None
         self.phase,self.phase_at,self.phase_ticket = body.decode('ascii'),time.monotonic(),ticket
         if 'frame' not in self.timings:
             self.timings[self.phase] = round((time.perf_counter()-self.launched)*1000)
@@ -422,8 +456,16 @@ class Stream(MediaStreamTrack):
                 return
             await self._terminate()
             generation = self.permission_generation
-            await self._spawn()
-            if generation!=self.permission_generation or not permitted() or self.readyState!="live":
+            self._spawn_permitted = permitted
+            try:
+                await self._spawn()
+            except PermissionError:
+                await self._terminate()
+                return
+            finally:
+                self._spawn_permitted = None
+            if (not self.active or generation!=self.permission_generation
+                    or not permitted() or self.readyState!="live"):
                 await self._terminate()
                 return
             proc = self.process
@@ -478,13 +520,20 @@ class Stream(MediaStreamTrack):
                     await self._terminate(stuck=True)
 
     async def _first(self, wait, last, check_progress, *, window=False):
+        if not self.allowed():
+            raise PermissionError()
         if not check_progress:
-            return await asyncio.wait_for(wait,max(.01,last-time.monotonic()))
+            result = await asyncio.wait_for(wait,max(.01,last-time.monotonic()))
+            if not self.allowed():
+                raise PermissionError()
+            return result
         # Both startup and handoff can stall. Give the desktop backends room
         # to fall back without giving the same long timeout to a blocked encoder.
         budget = {"spawn":4.8,"bootstrap":4.8,"event-loop":4.8,"win-api":4.8,
                   "codec":4.8,"native":4.8,"capture-api":4.8,
-                  "ready":1.65,"dispatch":1.55,"prepare":1.8,
+                  "ready":1.65,"dispatch":DISPATCH_BUDGET,
+                  "queued":QUEUED_BUDGET if window and self.accepted else DISPATCH_BUDGET,
+                  "prepare":1.8,
                   "target":3.5 if window and self.accepted else 5.9,"capture":1.65}
         sent = time.monotonic()
         if sent-self.last_overload<12:
@@ -492,12 +541,23 @@ class Stream(MediaStreamTrack):
             # encode. Preserve the overall deadline and the retry limit.
             budget.update(spawn=6.,codec=5.2,native=5.2,capture=3.1)
         while not wait.done():
-            phase_limit = max(sent,self.phase_at)+budget.get(self.phase,5.)
+            if not self.allowed():
+                raise PermissionError()
+            stage_budget = budget.get(self.phase,5.)
+            if (self.phase=="capture" and window and self.accepted
+                    and self.phase_ticket and self.phase_ticket==self.generation
+                    and self.phase_ticket!=self.accepted
+                    and self.pending.get(self.phase_ticket) is wait):
+                stage_budget = max(stage_budget,3.1)
+            phase_limit = max(sent,self.phase_at)+stage_budget
             left = min(last,phase_limit)-time.monotonic()
             if left <= 0:
                 raise TimeoutError()
             await asyncio.wait((wait,),timeout=min(.30,left))
-        return wait.result()
+        result = wait.result()
+        if not self.allowed():
+            raise PermissionError()
+        return result
 
     async def renew(self, timeout=2.1):
         """Refresh the same source without shutting down its encoder or sender."""
@@ -598,12 +658,16 @@ class Stream(MediaStreamTrack):
                 ticket = self.generation
                 wait = asyncio.get_running_loop().create_future()
                 self.pending[ticket] = wait
-                if self.accepted:
-                    self.phase,self.phase_at = "dispatch",time.monotonic()
-                self.push(command(target,config,ticket,self.enhance,avoid))
                 # Retry the same target once on worker loss. Never re-open
                 # a camera or silently substitute the desktop for an app.
                 rescue = not attempt and target.mode!="camera"
+                if self.accepted:
+                    now = time.monotonic()
+                    self.phase,self.phase_at,self.phase_ticket = "dispatch",now,ticket
+                    self.handoff_ack = (ticket,now) if rescue and target.mode=="window" else None
+                else:
+                    self.handoff_ack = None
+                self.push(command(target,config,ticket,self.enhance,avoid))
                 # Keep one progressing cold worker. Restarting it at 8.5 s
                 # throws away all loaded DLLs and leaves only 4.2 s to repeat
                 # that work. Phase deadlines still reject a stuck worker.
@@ -632,6 +696,7 @@ class Stream(MediaStreamTrack):
                         raise RuntimeError("采集超时，正在恢复") from exc
                     self.restarts += 1
                 finally:
+                    self.handoff_ack = None
                     self.pending.pop(ticket,None)
                     if not wait.done():
                         wait.cancel()
@@ -681,6 +746,9 @@ class Stream(MediaStreamTrack):
 
     def invalidate(self):
         self.permission_generation += 1
+        owner,self.cold_owner = self.cold_owner,None
+        if owner is not None and self.reserve is not None and hasattr(self.reserve,"cancel_cold"):
+            self.reserve.cancel_cold(owner)
         self._discard()
 
     def _discard(self):
@@ -688,6 +756,7 @@ class Stream(MediaStreamTrack):
         self.marks.reset()
         self.last_layers = self.sending_layers = None
         self._cancel_renew()
+        self.handoff_ack = None
         self.closed_ticket = 0
         self.bounds = None
         self.bounds_changed.set()

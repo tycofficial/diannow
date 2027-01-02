@@ -339,10 +339,12 @@ class Pump:
             if action=="end":
                 break
             if action=="select":
-                self.wanted = cmd["ticket"]
+                ticket = cmd["ticket"]
+                self.wanted = ticket
                 for task in (self.renew_task,self.check_task):
                     if task:
                         task.cancel()
+                emit(b'S',ticket,b'queued')
                 self.next_job = self.background(self.prepare(cmd))
             elif action=="layers":
                 self.layers(cmd)
