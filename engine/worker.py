@@ -34,19 +34,20 @@ from .layout import Target
 
 def unpack(request):
     mode = request["mode"]
+    local = request.get("localCursor") is True and mode in ("desktop","window")
     if mode=="window":
         hwnd = request["hwnd"]
         app = win.App(hwnd,request["pid"],"","",request["class"])
         if not app.available():
             raise RuntimeError("该窗口已经关闭")
-        return Target("window",app=app)
+        return Target("window",app=app,local_cursor=local)
     if mode not in ("isolated","desktop"):
         raise RuntimeError("未选择画面")
     panels = win.screens()
     screen = next((p for p in panels if p.name==request["screen"]),None)
     if screen is None or (mode=="isolated" and not win.remote_only(screen,panels)):
         raise RuntimeError("该显示器不可用")
-    return Target(mode,panel=screen)
+    return Target(mode,panel=screen,local_cursor=local)
 
 
 def uniform_green(pixels):

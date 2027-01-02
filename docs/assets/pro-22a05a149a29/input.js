@@ -15,7 +15,7 @@ export function picture(video) {
 const SLOP = 8, STEP = 46
 
 export class Pointer {
-  constructor(stage, video, marker, send, onRight) {
+  constructor(stage, video, marker, send, onRight, cancelMove = () => {}) {
     this.stage = stage
     this.video = video
     this.marker = marker
@@ -23,6 +23,8 @@ export class Pointer {
     this.point = { u: .5, v: .5 }
     this.contacts = new Map()
     this.right = this.pad = false
+    this.local = this.released = this.blurred = false
+    this.cancelMove = cancelMove
     this.speed = 1
     this.done = () => { if (this.right) onRight(false) }
     this.drag = false
@@ -36,13 +38,43 @@ export class Pointer {
       if (this.contacts.has(e.pointerId)) this.reset()
     })
     stage.addEventListener('wheel', e => {
+      if (this.free || this.blurred) return
       e.preventDefault()
       const point = this.pad ? this.point : this.locate(e, false)
       const delta = Math.abs(e.deltaX) > Math.abs(e.deltaY) ? e.deltaX : -e.deltaY
       this.send('wheel', { ...point, delta: Math.round(delta * (e.deltaMode === 1 ? 40 : 1.2)),
         horizontal: Math.abs(e.deltaX) > Math.abs(e.deltaY) })
     }, { passive: false })
-    window.addEventListener('blur', () => this.reset())
+    window.addEventListener('blur', () => {
+      this.blurred = true
+      this.reset()
+      this.paintMode()
+    })
+    window.addEventListener('focus', () => {
+      this.blurred = false
+      this.paintMode()
+    })
+  }
+
+  get free() { return this.local && this.released && !this.pad }
+
+  paintMode() {
+    this.stage.classList.toggle('local-mouse',this.local && !this.pad && !this.free && !this.blurred)
+    this.stage.classList.toggle('released',this.local && this.free)
+  }
+
+  setLocal(enabled) {
+    if (this.local === enabled) return
+    this.local = enabled
+    this.paintMode()
+  }
+
+  releaseMouse() {
+    if (!this.local || this.pad || this.released) return false
+    this.reset()
+    this.released = true
+    this.paintMode()
+    return true
   }
 
   locate(e, strict) {
@@ -67,9 +99,11 @@ export class Pointer {
     this.pad = mode
     this.stage.classList.toggle('pad', mode)
     this.cursor(this.point, mode)
+    this.paintMode()
   }
 
   reset() {
+    this.cancelMove()
     if (this.drag) this.send('release', { ...this.point, button: this.button || 'left' })
     clearTimeout(this.holdTimer)
     const ids = [...this.contacts.keys()]
@@ -121,6 +155,16 @@ export class Pointer {
   }
 
   begin(e) {
+    if (this.blurred) return
+    if (this.free && e.pointerType === 'mouse') {
+      // The re-entry click belongs to the browser, including its button-up.
+      e.preventDefault()
+      if (this.local && e.button === 0 && this.locate(e, true)) {
+        this.released = false
+        this.paintMode()
+      }
+      return
+    }
     if (e.button > 2 || this.contacts.has(e.pointerId)) return
     const first = !this.contacts.size
     const point = this.pad || !first ? this.point : this.locate(e, true)
@@ -160,6 +204,7 @@ export class Pointer {
   }
 
   move(e) {
+    if (this.blurred || (e.pointerType === 'mouse' && this.free)) return
     const prev = this.contacts.get(e.pointerId)
     if (!prev && (e.pointerType !== 'mouse' || this.pad || this.contacts.size)) return
     const dx = prev ? e.clientX - prev.x : 0, dy = prev ? e.clientY - prev.y : 0
@@ -189,6 +234,12 @@ export class Pointer {
       const next = this.locate(e, !prev)
       if (!next) return
       this.point = next
+    }
+    // Real mice already get a local OS-composited cursor. Do not wait a
+    // second animation frame before sending the first hover or drag sample.
+    if (e.pointerType === 'mouse' && !this.pad) {
+      this.send('move', this.point)
+      return
     }
     if (!this.pending) this.pending = requestAnimationFrame(() => {
       this.pending = 0
@@ -263,7 +314,7 @@ export class Keyboard {
       this.send('key', { do:'up',code:e.code })
       return
     }
-    if (!down || !this.allow() || e.isComposing || e.keyCode === 229 || e.target?.matches?.('textarea,input,[contenteditable]')) return
+    if (!down || e.defaultPrevented || !this.allow() || e.isComposing || e.keyCode === 229 || e.target?.matches?.('textarea,input,[contenteditable]')) return
     if (!e.code || e.code === 'Unidentified') return
     if (e.code === 'Escape' && document.fullscreenElement) return
     if (e.target?.tagName === 'BUTTON' && ['Space', 'Enter'].includes(e.code) && e.target.matches(':focus-visible') && !this.held.has(e.code)) return

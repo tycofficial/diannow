@@ -292,6 +292,8 @@ class Session:
         target = self.target
         active = target.mode if target and self.want_video else "off"
         status = dict(build=RELEASE,access=self.host.guard.mode,power=self.host.power.info(),view=active,
+                      frameTicket=getattr(self.video,"accepted",0),
+                      localCursor=bool(getattr(self.video,"local_cursor",False)),
                       devices=devices(self),chooseSource=self.needs_selection,
                       highPriority=self.host.high_priority(),
                       revision=self.host.guard.epoch,pending=self.epoch!=self.host.guard.epoch,
@@ -463,10 +465,20 @@ class Session:
 
     def viewer_input(self,msg):
         start = time.perf_counter()
+        seq = msg.get("seq")
         if msg.get("do")=="clear":
+            # A move on the unordered lane can trail a reliable Esc/blur.
+            # Input.release resets the normal per-drag sequence counter.
+            if type(seq) is int:
+                self.motion_floor = max(seq,getattr(self,"motion_floor",-1))
             self.queued_inputs.clear()
             self.input.release()
             return
+        if msg.get("do")=="move":
+            if type(seq) is int and seq<=getattr(self,"motion_floor",-1):
+                return
+            if "frameTicket" in msg and msg["frameTicket"]!=self.video.accepted:
+                return
         if not self.can_input() or (self.changing and msg["op"]!="key"):
             return
         if not self.moving_window and not self.input.reveal_plan(self.target,msg):
@@ -568,6 +580,9 @@ class Session:
         if op=="state":
             identify(self,req.get("form"),req.get("deviceLabel"))
             profile = req.get("initialProfile")
+            if (isinstance(profile,dict) and self.current() and self.target is None
+                    and not self.want_video and not self.changing):
+                self.video.local_cursor = req.get("localCursor") is True
             if getattr(self,"connection",None):
                 self.connection.classify(req)
             # No source exists on first contact, so applying the negotiated
@@ -872,7 +887,7 @@ class Session:
             finally:
                 self.sizing = None
                 self.changing = False
-                self.send(dict(event="fitting",active=False))
+                self.send(dict(event="fitting",active=False,frameTicket=self.video.accepted))
                 if self.target is target and not self.video.accepted:
                     self.broken("resize")
         return dict(tip="" if verify and viewport.matches(after) else target.help,independent=target.detached)

@@ -397,6 +397,14 @@ class Host:
             return
         if now-self.hot_since<1.45 or now-self.paced_at<3.6:
             return
+        # A different process can saturate the CPU while AMF, the control
+        # loop and the sender all keep up. Do not turn that into a 15 Hz
+        # video bottleneck, and never penalize an unaffected second viewer.
+        if lag<85:
+            active = [s for s in active if not (
+                hasattr(s.video,"keeping_up") and s.video.keeping_up(now))]
+            if not active:
+                return
         # The first warning limits sampling temporarily. Only continued
         # pressure permits the worker to reduce encoded dimensions.
         if now-self.paced_at>8:

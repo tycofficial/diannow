@@ -268,11 +268,13 @@ class Pressure:
     def backpressure(self, now):
         # A single late scheduler tick limits redundant work only. Require
         # independent evidence on a later tick before reopening the codec.
-        self.local_until = now + 8
         if now-self.last_warning<.8:
             return False
         sustained = now-self.last_warning<5
         self.last_warning = now
+        # One late callback should not turn into eight seconds of slow
+        # interaction. Never shorten a congestion or low-frequency guard.
+        self.local_until = max(self.local_until,now+(4.5 if sustained else 1.8))
         if not sustained:
             return False
         self.cooldown = max(self.cooldown,now+10)

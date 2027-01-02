@@ -175,6 +175,10 @@ export class Link {
     this.telemetry = new Telemetry()
     this.lastControl = sample()
     this.sequence = 0
+    this.localCursor = false
+    this.nextMotion = -Infinity
+    this.motionTimer = 0
+    this.pendingMotion = null
     this.latestAppearance = 0
     this.layerMark = 0
     this.popupOpen = false
@@ -306,8 +310,12 @@ export class Link {
     this.timer = setInterval(() => this.pulse().catch(() => {}), 1180)
     const label=this.localLabel
     const initialProfile = this.options.profile()
-    const state = await this.call('state',{form:deviceForm(),deviceLabel:label,initialProfile,
+    const form = deviceForm()
+    const localCursor = ['win','mac','computer'].includes(form) &&
+      !!window.matchMedia?.('(any-pointer: fine)').matches
+    const state = await this.call('state',{form,deviceLabel:label,initialProfile,localCursor,
       connectionKind:this.connectionKind,connectionCause:this.connectionCause})
+    this.localCursor = localCursor && state.localCursor === true
     if (!label) defaultModel().then(model=>{
       if (!model || !this.ready || this.named || this.localLabel) return
       this.model=model
@@ -347,6 +355,8 @@ export class Link {
     }
     this.ctl = new Lane(pc.createDataChannel('control'), value => this.control(value))
     this.motion = new Lane(pc.createDataChannel('motion', { ordered: false, maxRetransmits: 0 }), () => {})
+    this.motion.channel.bufferedAmountLowThreshold = 192
+    this.motion.channel.onbufferedamountlow = () => this.flushMotion()
     this.files = new Lane(pc.createDataChannel('files'), data => this.emit('file', data))
     this.ctl.channel.addEventListener('close', () => this.fail('控制通道已断开','channel'))
     pc.ontrack = ({ track }) => {
@@ -397,19 +407,33 @@ export class Link {
       this.videoIssue(new Error('画面解码异常，正在重新获取同一画面')).catch(()=>{})
       return
     }
-    const track = this.picture?.receiver?.track
-    if (reset && track?.readyState==='live') {
-      this.localRefresh=sample()
-      try { this.screen.srcObject = new MediaStream([track]) } catch { /* fall back to a fresh keyframe */ }
-      this.screen.play().catch(() => this.emit('tapVideo'))
-    }
+    if (reset) this.resumePresentation(true)
     this.ctl.send({op:'refresh',decoder:reset,probe})
+  }
+
+  resumePresentation(rebind = false) {
+    const track = this.picture?.receiver?.track
+    if (!this.active || this.stopped || document.hidden || this.permission==='locked' ||
+        track?.readyState !== 'live') return false
+    if (rebind) {
+      try { this.screen.srcObject = new MediaStream([track]) } catch { return false }
+      this.localRefresh = sample()
+    }
+    // A suspended compositor can drop the outstanding one-shot callback.
+    // Re-arm the observer without ever acknowledging an undisplayed frame.
+    this.watch()
+    this.screen.play().catch(() => this.active && this.emit('tapVideo'))
+    return true
   }
 
   watch() {
     const el = this.screen
+    if (this.videoCallback != null) el.cancelVideoFrameCallback?.(this.videoCallback)
+    if (this.raf != null) cancelAnimationFrame(this.raf)
+    this.videoCallback = this.raf = null
+    const generation = this.watchGeneration = (this.watchGeneration || 0) + 1
     const onFrame = (at, meta) => {
-      if (!this.active) return
+      if (!this.active || generation !== this.watchGeneration) return
       // Older WebViews can advance currentTime even while the decoder is
       // frozen. Prefer the number of actual, non-dropped video pictures.
       let changed = !!meta, verified = !!meta
@@ -485,6 +509,11 @@ export class Link {
   control(packet) {
     if (!this.active) return
     this.lastControl = sample()
+    const ticket = packet.event === 'state' ? packet.data?.frameTicket : packet.frameTicket
+    if (Number.isInteger(ticket) && ticket !== this.motionTicket) {
+      this.cancelMotion()
+      this.motionTicket = ticket
+    }
     if (packet.event==='layers' && Number.isInteger(packet.mark)) {
       this.nextLayers = { mark:packet.mark, popup:packet.popup === true, rtp:packet.rtp }
       this.presentLayers(false)
@@ -504,6 +533,7 @@ export class Link {
     }
     if (packet.event==='state' || packet.event==='access') {
       const access = packet.access || packet.data?.access
+      if (access !== 'control' || packet.pending || packet.data?.pending) this.cancelMotion()
       if (this.permission === 'control' && access !== 'control') this.releaseMic()
       this.permission = access
     }
@@ -560,21 +590,15 @@ export class Link {
     const busy = now<this.repairGrace && data.age<18500
     if (data.age>1600 && this.fix<1) {
       this.fix = 1
-      this.screen.play().catch(() => this.emit('tapVideo'))
+      this.resumePresentation()
       this.ctl.send({op:'refresh'})
     } else if (data.age>3200 && this.fix<2 && !busy) {
       this.fix = 2
       // If the decoder is still producing pictures but the element stopped
       // presenting, rebind that same track once. Never create another peer.
-      const track = this.picture?.receiver?.track
-      if (data.received>0 && track?.readyState==='live' && now-this.localRefresh>12000) {
-        this.localRefresh = now
-        try {
-          this.screen.srcObject = new MediaStream([track])
-          this.screen.play().catch(() => this.emit('tapVideo'))
-          this.ctl.send({op:'refresh'})
-          return
-        } catch { /* A native decoder without rebinding still has host repair. */ }
+      if (data.received>0 && now-this.localRefresh>12000 && this.resumePresentation(true)) {
+        this.ctl.send({op:'refresh'})
+        return
       }
       this.ctl.send({op:'refresh',restart:true})
     } else if (data.age>10400 && !busy) {
@@ -631,18 +655,55 @@ export class Link {
     return this.ctl.call(op, args, ms)
   }
 
+  cancelMotion() {
+    if (this.motionTimer) clearTimeout(this.motionTimer)
+    this.pendingMotion = null
+    this.motionTimer = 0
+    this.nextMotion = -Infinity
+  }
+
+  flushMotion() {
+    const item = this.pendingMotion
+    if (!item) return
+    if (!this.ready || this.hold || this.stopped || this.permission !== 'control' ||
+        document.hidden || item.mark !== this.layerMark || item.frameTicket !== this.motionTicket) {
+      this.cancelMotion()
+      return
+    }
+    const now = sample()
+    const lane = this.motion?.open ? this.motion : this.ctl
+    // Limit a high-polling mouse to 120 packets/s. If SCTP is busy, keep
+    // just the newest position rather than queuing a trail of old points.
+    const busy = lane.channel.bufferedAmount > 384
+    if (!busy && now >= this.nextMotion && lane.send(item)) {
+      this.cancelMotion()
+      this.nextMotion = now + 1000/120
+      return
+    }
+    if (!this.motionTimer) {
+      this.motionTimer = setTimeout(() => {
+        this.motionTimer = 0
+        this.flushMotion()
+      },busy ? 40 : now >= this.nextMotion ? 20 : Math.max(2,Math.ceil(this.nextMotion-now)))
+    }
+  }
+
   input(op, data) {
-    if (!this.ready || this.hold || this.stopped || this.permission !== 'control') return
     const moving = op === 'pointer' && data.do === 'move'
+    if (!moving) this.cancelMotion()
+    if (!this.ready || this.hold || this.stopped || this.permission !== 'control') return
     const seq = ++this.sequence
-    const lane = moving && this.motion.open ? this.motion : this.ctl
-    if (moving && lane.channel.bufferedAmount > 8192) return
-    const ack = !moving && data.do !== 'relative' && data.do !== 'clear'
+    if (moving) {
+      this.pendingMotion = { ...data, op, seq, ack:false, mark:this.layerMark, frameTicket:this.motionTicket }
+      this.flushMotion()
+      return
+    }
+    const ack = data.do !== 'relative' && data.do !== 'clear'
     if (ack) {
       this.inFlight.set(seq, sample())
       if (this.inFlight.size > 48) this.inFlight.delete(this.inFlight.keys().next().value)
     }
-    lane.send({ ...data, op, seq, ack, ...(op==='pointer' ? {mark:this.layerMark} : {}) })
+    this.ctl.send({ ...data, op, seq, ack, ...(op==='pointer' ? {mark:this.layerMark} : {}) })
   }
 
   async nameDevice(value) {
@@ -664,6 +725,7 @@ export class Link {
   }
 
   async view(spec, initial = false) {
+    this.cancelMotion()
     this.hold = true
     this.stopped = false
     this.guard.clear()
@@ -681,11 +743,13 @@ export class Link {
       while (this.active && this.latestAppearance <= next) {
         if (this.stopped || this.permission === 'locked') throw new DOMException('画面已暂停','MediaPaused')
         const elapsed = sample() - ack
-        if (elapsed > 1200 && !retry && !this.guard.blocked) {
+        if (elapsed > 950 && !retry && !this.guard.blocked && !document.hidden) {
+          this.resumePresentation()
           this.ctl.send({ op:'refresh' })
           retry = 1
         }
-        if (elapsed > 2600 && retry === 1 && !this.guard.blocked) {
+        if (elapsed > 2300 && retry === 1 && !this.guard.blocked && !document.hidden) {
+          if (sample()-this.localRefresh>12000) this.resumePresentation(true)
           this.ctl.send({ op:'refresh',restart:true })
           retry = 2
         }
@@ -696,6 +760,7 @@ export class Link {
       if (this.stopped || this.permission === 'locked') throw new DOMException('画面已暂停','MediaPaused')
       this.changeSourceTiming(sample())
       this.receipt = result.frameTicket
+      this.motionTicket = result.frameTicket
       this.emit('selected', { ...result, spec })
       this.frameReady()
       return result
@@ -882,6 +947,8 @@ export class Link {
 
   close(preserveSignal = false, carry = false) {
     if (!this.active) return
+    this.cancelMotion()
+    if (this.motion?.channel) this.motion.channel.onbufferedamountlow = null
     this.clearSecret?.()
     this.clearSecret = null
     const transport = preserveSignal && this.authorized ? this.portal?.handoff() : undefined

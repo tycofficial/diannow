@@ -110,6 +110,16 @@ body[data-state="idle"] #surface, body[data-state="error"] #surface { pointer-ev
 #screen::-webkit-media-controls { display: none !important }
 #pointer { position: absolute; z-index: 2; filter: drop-shadow(0 1px 1px #0007); pointer-events: none; transform: translate(-2px,-2px) }
 #stage.direct { cursor: default }
+/* A browser cursor follows the physical mouse independently of the video,
+   the JS event loop, and remote pointer reports. Hotspot = arrow tip. */
+#stage.local-mouse { cursor: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='24' height='28' viewBox='0 0 24 28'%3E%3Cpath d='M3 2v21l5.7-5.5 4.6 8.2 4.2-2.3-4.4-8H21Z' fill='%23111820' stroke='%23fff' stroke-width='2.5' stroke-linejoin='round'/%3E%3Cpath d='M3 2v21l5.7-5.5 4.6 8.2 4.2-2.3-4.4-8H21Z' fill='%23111820' stroke='%23111820' stroke-width='.6' stroke-linejoin='round'/%3E%3C/svg%3E") 3 2, default }
+#stage.released { cursor: auto }
+#stage.released::after {
+  content: "已释放鼠标  ·  点击画面继续控制";
+  position: absolute; z-index: 3; left: 50%; bottom: 14px; transform: translateX(-50%);
+  pointer-events: none; white-space: nowrap; padding: 7px 12px; border-radius: 6px;
+  background: #191a1def; border: 1px solid #ffffff30; color: #f5f6f7; font-size: 12px;
+}
 #stage.pad { cursor: grab }
 #stage.pad:active { cursor: grabbing }
 #bottom { grid-area: bottom; display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 0 16px; border-top: 1px solid #2a2c31; background: #191a1d; color: var(--secondary); font-size: 11.5px; font-variant-numeric: tabular-nums; white-space: nowrap }

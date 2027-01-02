@@ -63,6 +63,7 @@ class Stream(MediaStreamTrack):
         super().__init__()
         self.allowed,self.fault = allowed,fault
         self.confirm_surface = None
+        self.local_cursor = False
         self.on_layers = None
         self.last_layers = self.sending_layers = None
         self.reserve = None
@@ -92,6 +93,8 @@ class Stream(MediaStreamTrack):
         self.base = None
         self.sent = Rate()
         self.data = {}
+        self.report_ticket = 0
+        self.report_at = 0.
         self.waiting_key = False
         self.dropped = 0
         self.idr = self.key_requests = 0
@@ -190,6 +193,24 @@ class Stream(MediaStreamTrack):
         return (not self.active or not self.accepted or now-self.last_image>3.1
                 or now-self.delivered>3.1
                 or (self.waiting_key and now-self.waiting_since>1.7))
+
+    def keeping_up(self, now):
+        """A busy machine can still deliver every update from a slow source."""
+        if (self.report_ticket != self.accepted or not self.accepted or now-self.report_at > 2.5
+                or self.waiting_key or self.events.qsize() >= 2 or self.pipe_ms > 60
+                or now-self.last_image > .85 or now-self.delivered > .85):
+            return False
+        data = self.data
+        if data.get("previewActive") or data.get("sourceState") not in ("motion","still"):
+            return False
+        if data["sourceState"] == "still":
+            return True
+        source = data.get("sourceFps",0)
+        fresh = data.get("newFrameFps",0)
+        # Compare distinct frames to actual publication, not requested FPS
+        # or repeat packets. A 10 Hz compositor with 10 fresh pictures is OK.
+        return (source > 0 and fresh >= .75*source
+                and data.get("encodeMs",1000) < max(30.,1200/max(1,source)))
 
     def ease(self):
         now = time.monotonic()
@@ -356,6 +377,8 @@ class Stream(MediaStreamTrack):
                     continue
                 if kind==b"M":
                     self.data = json.loads(body)
+                    self.report_ticket = ticket
+                    self.report_at = self.last_worker
                     continue
                 if kind==b"X":
                     self.closed_reason = "closed"
@@ -667,7 +690,10 @@ class Stream(MediaStreamTrack):
                     self.handoff_ack = (ticket,now) if rescue and target.mode=="window" else None
                 else:
                     self.handoff_ack = None
-                self.push(command(target,config,ticket,self.enhance,avoid))
+                selection = command(target,config,ticket,self.enhance,avoid)
+                if self.local_cursor and target.mode in ("desktop","window"):
+                    selection["localCursor"] = True
+                self.push(selection)
                 # Keep one progressing cold worker. Restarting it at 8.5 s
                 # throws away all loaded DLLs and leaves only 4.2 s to repeat
                 # that work. Phase deadlines still reject a stuck worker.

@@ -90,6 +90,8 @@ class Target:
     detached: bool = False
     help: str = ""
     group: object | None = None
+    # Per-viewer presentation choice. Never changes the Windows cursor.
+    local_cursor: bool = False
 
     def rect(self):
         if self.app:

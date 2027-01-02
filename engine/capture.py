@@ -53,7 +53,10 @@ class Capture:
         selector = dict(window_hwnd=target.app.hwnd) if target.app else dict(monitor_index=target.panel.number)
         # Owned windows have their own verified source and hit map. Letting
         # Windows flatten secondary surfaces here leaves a duplicate ghost.
-        stream = WindowsCapture(cursor_capture=not self.floating,minimum_update_interval=0,
+        # Desktop browsers already draw the pointer at hardware cursor speed.
+        # Keep it in the stream for touch, read-only and legacy viewers.
+        remote_pointer = not self.floating and not getattr(target,"local_cursor",False)
+        stream = WindowsCapture(cursor_capture=remote_pointer,minimum_update_interval=0,
                                 secondary_window=False,**selector)
 
         @stream.event

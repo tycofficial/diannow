@@ -47,9 +47,10 @@ export class Studio {
     this.tools = new Tools(this)
     this.files = new Transfers(this)
     const input = (op,data) => this.link?.input(op,data)
-    this.pointer = new Pointer(this.stage,this.screen,$('#pointer'),input,v => this.rightClick(v))
+    this.pointer = new Pointer(this.stage,this.screen,$('#pointer'),input,v => this.rightClick(v),
+      () => this.link?.cancelMotion?.())
     this.keys = new Keyboard($('#keyboard'), input, () => this.run(() => this.text()),
-      () => this.keyboard(false), () => this.online && !this.panel.current && !$('#modal').open &&
+      () => this.keyboard(false), () => this.online && !this.pointer.free && !this.panel.current && !$('#modal').open &&
         !document.hidden && !this.switching && !this.resuming && !this.paused && this.link?.ready &&
         !this.link.hold && !this.link.stopped && this.access === 'control' && this.progress.container.hidden)
     const saved = setting('pro.preferences')
@@ -127,6 +128,21 @@ export class Studio {
 
   events() {
     visualBounds()
+    const releaseMouse = () => {
+      if (!this.pointer.releaseMouse()) return
+      this.keys.reset()
+      if (this.right) this.rightClick(false)
+    }
+    window.addEventListener('keydown',e => {
+      if (e.key !== 'Escape' || e.isComposing || this.panel.current || $('#modal').open ||
+          !this.pointer.local || this.pointer.pad) return
+      // Do not send the physical escape to the target. Leave the browser's
+      // native exit-fullscreen action available. The on-screen Esc is remote.
+      e.stopImmediatePropagation()
+      if (!this.inFullscreen()) e.preventDefault()
+      if (!e.repeat) releaseMouse()
+    },true)
+    let wasFull = this.inFullscreen()
     let priorSlim = window.innerWidth < 640
     const update = () => {
       visualBounds()
@@ -139,6 +155,11 @@ export class Studio {
     window.visualViewport?.addEventListener('scroll',visualBounds)
     const fullscreenChanged = () => {
       update()
+      const full = this.inFullscreen()
+      // A browser can reserve Esc and never deliver its keydown.
+      if (wasFull && !full && !this.exitingFull) releaseMouse()
+      this.exitingFull = false
+      wasFull = full
       if (this.combined && !this.inFullscreen()) {
         this.combined = false
         this.focus(false)
@@ -255,6 +276,8 @@ export class Studio {
     this.panel.tick?.()
     const canView = this.link?.ready && this.access !== 'locked'
     const canOperate = this.online && this.access === 'control'
+    this.pointer.setLocal(Boolean(canOperate && this.link?.localCursor &&
+      (this.mode === 'desktop' || this.mode === 'window')))
     const active = {
       desktop:this.mode === 'desktop' || this.mode === 'isolated',
       windows:this.mode === 'window',settings:false,pad:this.pointer.pad,right:this.right,
@@ -481,8 +504,11 @@ export class Studio {
 
   async fullscreen() {
     if (this.inFullscreen()) {
-      if (document.exitFullscreen) await document.exitFullscreen()
-      else document.webkitExitFullscreen()
+      this.exitingFull = true
+      try {
+        if (document.exitFullscreen) await document.exitFullscreen()
+        else document.webkitExitFullscreen()
+      } catch (error) { this.exitingFull = false; throw error }
       return
     }
     try {
